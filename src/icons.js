@@ -9,7 +9,7 @@ const { app } = require('electron');
 const { pathToFileURL } = require('url');
 const helperPaths = require('./helper-paths');
 
-const ICON_CACHE_VER = 3; // bumped to strip Win10 wireframe boxes & badge tiny legacy icons into crisp macOS squircles
+const ICON_CACHE_VER = 4; // 256px Shell extract + normalize, supersampled to crisp 128x128 PNG (4x lower Blink RGBA RAM!)
 const CS_SRC = path.join(__dirname, 'native-helpers', 'icon-extractor.cs');
 const CSC_PATHS = [
   'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
@@ -210,7 +210,7 @@ function flush() {
   }
   try { fs.unlinkSync(outFile); } catch (e) {}
 
-  execFile(exe, [inFile, outFile, dir, '256'], { windowsHide: true, timeout: 60000 }, (err) => {
+  execFile(exe, [inFile, outFile, dir, '256', '128'], { windowsHide: true, timeout: 60000 }, (err) => {
     const res = {};
     let gotOutput = false;
     try {

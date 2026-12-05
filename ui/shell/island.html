@@ -98,10 +98,9 @@
       background-position: center;
       opacity: 0;
       pointer-events: none;
-      will-change: opacity;
       transition: opacity 0.28s ease;
     }
-    #island.mode-expanded.has-art #ambient-bg { opacity: 0.34; }
+    #island.mode-expanded.has-art #ambient-bg { opacity: 0.34; will-change: opacity; }
 
     #island::before {
       content: "";
@@ -135,6 +134,17 @@
     .pulse-dot.amber { background: #ff9f0a; box-shadow: 0 0 8px rgba(255, 159, 10, 0.9); }
     .pulse-dot.crimson { background: #ff453a; box-shadow: 0 0 8px rgba(255, 69, 58, 0.9); }
     .pulse-dot.blue { background: #0a84ff; box-shadow: 0 0 8px rgba(10, 132, 255, 0.9); }
+    .pulse-dot.purple { background: #bf5af2; box-shadow: 0 0 8px rgba(191, 90, 242, 0.9); }
+
+    /* Important message persistent dot (stays visible alongside media/timer until opened; hidden in DND) */
+    .imp-dot {
+      display: none;
+      width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+      background: #ff9f0a;
+      box-shadow: 0 0 0 2px rgba(255, 159, 10, 0.25), 0 0 9px rgba(255, 159, 10, 0.95);
+      cursor: pointer;
+    }
+    .imp-dot.show { display: inline-block; }
 
     /* Native macOS Privacy Dots (Orange = Mic, Green = Camera) */
     .priv-dots { display: none; align-items: center; gap: 3px; flex-shrink: 0; }
@@ -182,11 +192,10 @@
       background: linear-gradient(180deg, #ff375f 0%, #bf5af2 52%, #64d2ff 100%);
       transform: scaleY(0.28);
       transform-origin: center;
-      will-change: transform, opacity;
       animation: eqWave var(--eq-spd, 0.85s) steps(10, end) infinite;
       animation-play-state: paused;
     }
-    .eq.playing span { animation-play-state: running; }
+    .eq.playing span { animation-play-state: running; will-change: transform, opacity; }
     .eq span:nth-child(1) { animation-delay: 0.00s; }
     .eq span:nth-child(2) { animation-delay: 0.16s; }
     .eq span:nth-child(3) { animation-delay: 0.34s; }
@@ -205,10 +214,9 @@
       padding: 0 16px;
       opacity: 0; pointer-events: none;
       transform: translate3d(0, 0, 0) scale(0.95);
-      will-change: opacity, transform;
       transition: opacity 0.16s ease, transform 0.22s cubic-bezier(0.2, 0.92, 0.28, 1);
     }
-    #island.mode-activity .view-activity { opacity: 1; pointer-events: auto; transform: translate3d(0, 0, 0) scale(1); }
+    #island.mode-activity .view-activity { opacity: 1; pointer-events: auto; transform: translate3d(0, 0, 0) scale(1); will-change: opacity, transform; }
     .view-activity.clickable { cursor: pointer; }
     .act-ic {
       width: 22px; height: 22px; border-radius: 50%;
@@ -265,10 +273,10 @@
       opacity: 0; pointer-events: none;
       transform: translate3d(0, -6px, 0) scale(0.94);
       transform-origin: center top;
-      will-change: transform, opacity;
     }
     #island.mode-expanded .view-expanded {
       pointer-events: auto;
+      will-change: transform, opacity;
     }
 
     .exp-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0; }
@@ -286,18 +294,22 @@
       box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.28), 0 1px 4px rgba(0, 0, 0, 0.26);
       pointer-events: none;
       z-index: 0;
-      will-change: transform, width;
       transition: transform 0.24s cubic-bezier(0.22, 1.08, 0.36, 1), width 0.24s cubic-bezier(0.22, 1.08, 0.36, 1);
     }
+    #island.mode-expanded .tab-pill { will-change: transform, width; }
     .tab-pill.instant { transition: none; }
     .exp-tab {
       position: relative; z-index: 1;
       border: none; background: transparent; color: rgba(255, 255, 255, 0.6);
       font-family: var(--font); font-size: 11px; font-weight: 500;
-      padding: 4px 10px; border-radius: 999px; cursor: pointer;
-      display: inline-flex; align-items: center; gap: 4.5px;
+      padding: 4px 8.5px; border-radius: 999px; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 4px;
+      white-space: nowrap;
       transition: color 0.16s ease, transform 0.12s ease;
     }
+    .exp-tab.hidden-tab { display: none; }
+    .exp-tabs.dense .exp-tab { padding: 4px 7px; font-size: 10.5px; gap: 3px; }
+    .exp-tabs.dense .exp-tab svg { width: 11px; height: 11px; }
     .exp-tab:active { transform: scale(0.94); }
     .exp-tab svg { width: 12px; height: 12px; fill: currentColor; opacity: 0.9; }
     .exp-tab:hover { color: rgba(255, 255, 255, 0.94); }
@@ -567,6 +579,62 @@
     .note-box:focus { border-color: rgba(10, 132, 255, 0.65); }
     .note-box::placeholder { color: rgba(255, 255, 255, 0.32); }
 
+    .focus-card.hidden-card { display: none; }
+
+    /* ---------- Panel 4b: AI Quota Card ---------- */
+    .p-ai { flex-direction: column; justify-content: space-between; gap: 7px; }
+    .ai-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .ai-src-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .ai-src-badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2.5px 9px; border-radius: 99px; font-size: 10.5px; font-weight: 600;
+      background: rgba(191, 90, 242, 0.2); color: #e2a6ff;
+      border: 0.5px solid rgba(191, 90, 242, 0.42);
+    }
+    .ai-model-tag {
+      font-size: 10px; color: rgba(255, 255, 255, 0.54);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px;
+    }
+    .ai-win-list {
+      flex: 1; display: flex; flex-direction: column; gap: 6px; overflow-y: auto; padding-right: 2px;
+    }
+    .ai-win-card {
+      border-radius: 12px; padding: 7px 11px;
+      background: rgba(255, 255, 255, 0.065);
+      border: 0.5px solid rgba(255, 255, 255, 0.1);
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .ai-win-card.low {
+      background: rgba(255, 69, 58, 0.14);
+      border-color: rgba(255, 69, 58, 0.42);
+    }
+    .ai-win-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11px;
+    }
+    .ai-win-name { font-weight: 600; color: rgba(255, 255, 255, 0.92); }
+    .ai-win-pct { font-weight: 700; font-variant-numeric: tabular-nums; color: #63e686; }
+    .ai-win-pct.warn { color: #ffd60a; }
+    .ai-win-pct.low { color: #ff6961; }
+    .ai-bar { height: 5px; border-radius: 99px; background: rgba(255, 255, 255, 0.14); overflow: hidden; }
+    .ai-bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #30d158, #63e686); transition: width 0.25s ease; }
+    .ai-bar-fill.warn { background: linear-gradient(90deg, #ff9f0a, #ffd60a); }
+    .ai-bar-fill.low { background: linear-gradient(90deg, #ff453a, #ff6961); }
+    .ai-win-reset { font-size: 10px; color: rgba(255, 255, 255, 0.5); font-variant-numeric: tabular-nums; }
+    .ai-empty {
+      flex: 1; border-radius: 14px; padding: 10px 14px;
+      border: 1px dashed rgba(255, 255, 255, 0.18);
+      background: rgba(255, 255, 255, 0.04);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 6px; text-align: center; color: rgba(255, 255, 255, 0.72); font-size: 11.5px;
+    }
+    .ai-empty small { font-size: 10px; color: rgba(255, 255, 255, 0.44); }
+    .ai-empty-acts { display: flex; gap: 6px; margin-top: 2px; }
+    .ai-foot {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 10px; color: rgba(255, 255, 255, 0.45); font-variant-numeric: tabular-nums;
+    }
+
     /* ---------- Panel 4: Live Notifications + Privacy Monitor ---------- */
     .p-notif { flex-direction: column; gap: 7px; }
     .notif-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -603,9 +671,15 @@
     }
     .notif-x:hover { background: #ff453a; color: #fff; opacity: 1; }
 
-    /* ---------- Panel 5: 8-Tile Quick Deck + Dual Sliders ---------- */
+    /* ---------- Panel 5: Customizable Quick Deck + Dual Sliders ---------- */
     .p-quick { flex-direction: column; justify-content: space-between; gap: 7px; }
     .q-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .q-grid.cols-3 { grid-template-columns: repeat(3, 1fr); }
+    .q-grid.dense-3 { grid-template-columns: repeat(3, 1fr); gap: 4.5px; }
+    .q-grid.dense-3 .q-tile { padding: 4px 7px; font-size: 10.5px; border-radius: 10px; gap: 6px; }
+    .q-grid.dense-3 .q-circle { width: 20px; height: 20px; }
+    .q-grid.dense-3 .q-circle svg { width: 11.5px; height: 11.5px; }
+    .q-tile.hidden-tile { display: none; }
     .q-tile {
       border: 0.5px solid rgba(255, 255, 255, 0.1); border-radius: 12px;
       background: rgba(255, 255, 255, 0.065); color: rgba(255, 255, 255, 0.9);
@@ -674,6 +748,7 @@
         </div>
         <div class="c-right">
           <span class="priv-dots" id="c-priv"></span>
+          <span class="imp-dot" id="c-imp-dot" title="重要消息待查看"></span>
           <span class="c-notif-pill" id="c-notif"></span>
           <div class="eq" id="c-eq" style="display:none"><span></span><span></span><span></span><span></span><span></span><span></span></div>
           <span class="c-val" id="c-sub"></span>
@@ -709,12 +784,16 @@
             </button>
             <button class="exp-tab" data-tab="focus">
               <svg viewBox="0 0 24 24"><path d="M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42A8.962 8.962 0 0 0 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9a8.994 8.994 0 0 0 7.03-14.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z"/></svg>
-              <span>专注</span>
+              <span id="tab-lbl-focus">专注</span>
             </button>
             <button class="exp-tab" data-tab="notif">
               <svg viewBox="0 0 24 24"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4a1.5 1.5 0 0 0-3 0v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
               <span>通知</span>
               <span class="badge-cnt red" id="notif-tab-cnt" style="display:none">0</span>
+            </button>
+            <button class="exp-tab hidden-tab" data-tab="ai">
+              <svg viewBox="0 0 24 24"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>
+              <span>AI 额度</span>
             </button>
             <button class="exp-tab" data-tab="quick">
               <svg viewBox="0 0 24 24"><path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/></svg>
@@ -800,7 +879,7 @@
 
         <!-- Tab 3: Focus Studio (Pomodoro + Persistent Quick Note) -->
         <div class="panel p-focus" id="p-focus">
-          <div class="focus-card">
+          <div class="focus-card" id="focus-card-timer">
             <div class="pomo-head">
               <span class="pomo-badge" id="pomo-badge">专注模式</span>
               <span id="pomo-done">今日完成 0 轮</span>
@@ -817,7 +896,7 @@
               <button id="btn-pomo-reset">重置</button>
             </div>
           </div>
-          <div class="focus-card">
+          <div class="focus-card" id="focus-card-note">
             <div class="pomo-head">
               <span>灵动速记（自动保存）</span>
               <div style="display:flex;gap:5px">
@@ -842,38 +921,69 @@
           <div class="notif-list" id="notif-list" style="display:none"></div>
         </div>
 
-        <!-- Tab 5: 8-Tile Quick Deck + Dual Sliders + Telemetry -->
+        <!-- Tab 4b: AI Quota Card (Claude Code statusline data) -->
+        <div class="panel p-ai" id="p-ai">
+          <div class="ai-top">
+            <div class="ai-src-wrap">
+              <span class="ai-src-badge" id="ai-src-badge">Claude Code</span>
+              <span class="ai-model-tag" id="ai-model-tag"></span>
+            </div>
+            <div class="shelf-top-acts">
+              <button class="mini-link-btn" id="btn-ai-refresh">刷新</button>
+              <button class="mini-link-btn" id="btn-ai-config">配置</button>
+            </div>
+          </div>
+          <div class="ai-empty" id="ai-empty">
+            <div>暂无数据</div>
+            <small>连接 Claude Code 状态栏 JSON 后显示用量窗口与重置时间</small>
+            <div class="ai-empty-acts">
+              <button class="mini-link-btn" id="btn-ai-pick">选择数据文件</button>
+              <button class="mini-link-btn" id="btn-ai-copy-cmd">复制配置命令</button>
+            </div>
+          </div>
+          <div class="ai-win-list" id="ai-win-list" style="display:none"></div>
+          <div class="ai-foot">
+            <span id="ai-updated">上次更新：--</span>
+            <span id="ai-alert-hint">低额提醒：开</span>
+          </div>
+        </div>
+
+        <!-- Tab 5: Customizable Quick Deck + Dual Sliders + Telemetry -->
         <div class="panel p-quick" id="p-quick">
-          <div class="q-grid">
-            <button class="q-tile" id="iq-pad">
+          <div class="q-grid" id="q-grid">
+            <button class="q-tile" id="iq-screen" data-qa="screenSwitch" title="打开 Windows 投影面板（复制 / 扩展 / 仅电脑 / 仅第二屏）">
+              <div class="q-circle c-blue"><svg viewBox="0 0 24 24"><path d="M21 3H3c-1.1 0-2 .9-2 2v11c0 1.1.9 2 2 2h7v2H8v2h8v-2h-2v-2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 13H3V5h18v11zm-5-8.5l4 3-4 3v-2h-3v-2h3v-2z"/></svg></div>
+              <span>切换屏幕</span>
+            </button>
+            <button class="q-tile" id="iq-pad" data-qa="pad">
               <div class="q-circle c-blue"><svg viewBox="0 0 24 24"><path d="M4 4h7v7H4V4zm9 0h7v7h-7V4zM4 13h7v7H4v-7zm9 0h7v7h-7v-7z"/></svg></div>
               <span>启动台</span>
             </button>
-            <button class="q-tile" id="iq-color">
+            <button class="q-tile" id="iq-color" data-qa="color">
               <div class="q-circle c-purple"><svg viewBox="0 0 24 24"><path d="M20.71 5.63l-2.34-2.34a1 1 0 0 0-1.41 0l-3.12 3.12-1.93-1.91-1.41 1.41 1.42 1.42L3 16.25V21h4.75l8.92-8.92 1.42 1.42 1.41-1.41-1.92-1.92 3.12-3.12a1 1 0 0 0 .01-1.42zM6.92 19L5 17.08l8.06-8.06 1.92 1.92L6.92 19z"/></svg></div>
               <span>屏幕取色</span>
             </button>
-            <button class="q-tile" id="iq-awake">
+            <button class="q-tile" id="iq-awake" data-qa="awake">
               <div class="q-circle c-amber"><svg viewBox="0 0 24 24"><path d="M18.5 3H6c-1.1 0-2 .9-2 2v5.71c0 3.83 2.95 7.18 6.78 7.29 3.96.12 7.22-3.06 7.22-7v-1h.5c1.93 0 3.5-1.57 3.5-3.5S20.43 3 18.5 3zM16 5v3H6V5h10zm2.5 3H18V5h.5c.83 0 1.5.67 1.5 1.5S19.33 8 18.5 8zM4 19h16v2H4v-2z"/></svg></div>
               <span>屏幕常亮</span>
             </button>
-            <button class="q-tile" id="iq-ns">
+            <button class="q-tile" id="iq-ns" data-qa="ns">
               <div class="q-circle c-indigo"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg></div>
               <span>护眼夜览</span>
             </button>
-            <button class="q-tile" id="iq-dnd">
+            <button class="q-tile" id="iq-dnd" data-qa="dnd">
               <div class="q-circle c-indigo"><svg viewBox="0 0 24 24"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4a1.5 1.5 0 0 0-3 0v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg></div>
               <span>勿扰模式</span>
             </button>
-            <button class="q-tile" id="iq-desk">
+            <button class="q-tile" id="iq-desk" data-qa="desk">
               <div class="q-circle c-mint"><svg viewBox="0 0 24 24"><path d="M21 3H3c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 14H3V5h18v12z"/></svg></div>
               <span id="iq-desk-lbl">桌面图标</span>
             </button>
-            <button class="q-tile" id="iq-theme">
+            <button class="q-tile" id="iq-theme" data-qa="theme">
               <div class="q-circle c-blue"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18V4c4.41 0 8 3.59 8 8s-3.59 8-8 8z"/></svg></div>
               <span id="iq-theme-lbl">切换外观</span>
             </button>
-            <button class="q-tile" id="iq-lock">
+            <button class="q-tile" id="iq-lock" data-qa="lock">
               <div class="q-circle c-red"><svg viewBox="0 0 24 24"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg></div>
               <span>锁定屏幕</span>
             </button>
@@ -917,6 +1027,7 @@
     const cArt = document.getElementById('c-art');
     const cTitle = document.getElementById('c-title');
     const cPriv = document.getElementById('c-priv');
+    const cImpDot = document.getElementById('c-imp-dot');
     const cNotif = document.getElementById('c-notif');
     const cEq = document.getElementById('c-eq');
     const cSub = document.getElementById('c-sub');
@@ -946,6 +1057,7 @@
       wifiOff: 'M2.28 3L1 4.27l2.47 2.47C2.1 7.62.9 8.7 0 10l12 12 4.35-4.35 3.38 3.38L21 19.73 2.28 3zM12 4c-2.6 0-5.04.7-7.14 1.9l1.56 1.56A11.9 11.9 0 0 1 12 6c3.82 0 7.26 1.68 9.6 4.34l-3.04 3.04 1.44 1.44L24 10C20.98 6.32 16.72 4 12 4z',
       mic: 'M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V21h2v-3.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z',
       cam: 'M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z',
+      ai: 'M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z',
       play: 'M8 5v14l11-7z',
       pause: 'M6 5h4v14H6zm8 0h4v14h-4z',
     };
@@ -954,6 +1066,15 @@
       placement: 'split',
       themeDark: true,
       desktopIcons: true,
+      islandCfg: null,
+      visibleTabs: [
+        { id: 'media', label: '媒体' },
+        { id: 'focus', label: '专注' },
+        { id: 'notif', label: '通知' },
+        { id: 'shelf', label: '暂存架' },
+        { id: 'quick', label: '快捷' },
+      ],
+      visibleQuickActions: ['screenSwitch', 'pad', 'color', 'awake', 'ns', 'dnd', 'desk', 'theme', 'lock'],
       media: { active: false, playing: false, title: '', artist: '', app: '', art: '', pos: 0, dur: 0, canSeek: false, posAt: 0, sessions: [], peak: 0 },
       privacy: { mic: [], cam: [] },
       timer: { running: false, remaining: 1500, total: 1500, mode: 'focus', completed: 0 },
@@ -961,12 +1082,17 @@
       nightShift: { enabled: false, warmth: 45 },
       notifDnd: false,
       notifUnread: 0,
+      notifSyncEnabled: true,
+      importantDot: { active: false, count: 0, apps: [], latest: null },
+      aiQuota: { hasData: false, compactText: '暂无数据', windows: [], isLow: false, updatedAtMs: null },
       notifs: [],
       note: '',
+      shelfCount: 0,
       audio: { volume: 50, muted: false, brightness: 80, rxBps: 0, txBps: 0 },
       stats: { cpu: 0, mem: 0 },
       shelf: [],
     };
+    let currentCompactSlot = { slot: 'idle', width: 136, tab: '' };
     let expanded = false;
     let activeTab = 'media';
     let shelfMode = 'shelf'; // 'shelf' | 'downloads'
@@ -1062,11 +1188,9 @@
       const isNotch = state.placement === 'notch';
       const ch = isNotch ? 30 : 28;
       const cr = isNotch ? 18 : 14;
-      let cw = 136;
-      if (island.classList.contains('has-media')) cw = 244;
-      else if (island.classList.contains('has-timer')) cw = 174;
-      else if (island.classList.contains('has-status')) cw = 170;
-      return { w: cw, h: ch, r: cr, isNotch };
+      const baseW = (currentCompactSlot && currentCompactSlot.width) || 136;
+      const extraDot = (state.importantDot && state.importantDot.active && !state.notifDnd && currentCompactSlot.slot !== 'idle') ? 14 : 0;
+      return { w: Math.min(276, baseW + extraDot), h: ch, r: cr, isNotch };
     }
 
     function getSpringTarget() {
@@ -1241,7 +1365,10 @@
 
     function setExpanded(on, forceTab, forceClose = false) {
       clearTimeout(hoverCloseTimer);
-      if (forceTab) switchTab(forceTab);
+      const visTabs = getActiveTabList();
+      if (on && visTabs.length === 0) return;
+      if (forceTab && visTabs.some((t) => t.id === forceTab)) switchTab(forceTab);
+      else if (on && !visTabs.some((t) => t.id === activeTab)) switchTab(visTabs[0].id);
       if (!on && pinned) {
         if (!forceClose) return;
         pinned = false;
@@ -1279,11 +1406,45 @@
     }
 
     const tabPillEl = document.getElementById('tab-pill');
-    const TAB_ORDER = ['media', 'shelf', 'focus', 'notif', 'quick'];
+    const expTabsEl = document.getElementById('exp-tabs');
+    function getActiveTabList() {
+      return Array.isArray(state.visibleTabs) ? state.visibleTabs : [];
+    }
+    let lastTabsSig = '';
+    function syncVisibleTabs() {
+      const tabs = getActiveTabList();
+      const sig = JSON.stringify(tabs);
+      if (sig !== lastTabsSig) {
+        lastTabsSig = sig;
+        const allowed = new Set(tabs.map((t) => t.id));
+        const byId = new Map();
+        expTabsEl.querySelectorAll('.exp-tab').forEach((btn) => {
+          byId.set(btn.dataset.tab, btn);
+          btn.classList.toggle('hidden-tab', !allowed.has(btn.dataset.tab));
+        });
+        for (const t of tabs) {
+          const btn = byId.get(t.id);
+          if (btn) {
+            expTabsEl.appendChild(btn);
+            if (t.id === 'focus') {
+              const lbl = document.getElementById('tab-lbl-focus');
+              if (lbl) lbl.textContent = t.label;
+            }
+          }
+        }
+        expTabsEl.classList.toggle('dense', tabs.length >= 6);
+      }
+      if (tabs.length && !tabs.some((t) => t.id === activeTab)) {
+        switchTab(tabs[0].id);
+      }
+    }
     function positionTabPill(instant = false) {
       if (!tabPillEl) return;
-      const btn = document.querySelector(`.exp-tab[data-tab="${activeTab}"]`);
-      if (!btn || btn.offsetWidth <= 0) return;
+      const btn = document.querySelector(`.exp-tab[data-tab="${activeTab}"]:not(.hidden-tab)`);
+      if (!btn || btn.offsetWidth <= 0) {
+        tabPillEl.style.width = '0px';
+        return;
+      }
       if (instant) tabPillEl.classList.add('instant');
       tabPillEl.style.width = btn.offsetWidth + 'px';
       tabPillEl.style.transform = `translate3d(${btn.offsetLeft}px, 0, 0)`;
@@ -1294,6 +1455,8 @@
     }
 
     function switchTab(tab) {
+      const tabs = getActiveTabList();
+      if (tabs.length && !tabs.some((t) => t.id === tab)) tab = tabs[0].id;
       activeTab = tab;
       document.querySelectorAll('.exp-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
       document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'p-' + tab));
@@ -1302,7 +1465,12 @@
       if (tab === 'shelf' && shelfMode === 'downloads') loadRecentDownloads();
       if (tab === 'notif') {
         window.macdesk.notifList().then((res) => {
-          if (res && Array.isArray(res.items)) { state.notifs = res.items; state.notifUnread = 0; renderNotifs(); }
+          if (res && Array.isArray(res.items)) {
+            state.notifs = res.items;
+            state.notifUnread = 0;
+            state.importantDot = { active: false, count: 0, apps: [], latest: null };
+            renderNotifs();
+          }
         }).catch(() => {});
       }
     }
@@ -1314,7 +1482,7 @@
       const eqPlaying = Boolean(hasMedia && m.playing && !isMuted);
       const inAct = island.classList.contains('mode-activity');
       // Only animate whichever equalizer is ACTUALLY visible on screen (eliminates hidden-layer repaints!)
-      cEq.classList.toggle('playing', eqPlaying && !expanded && !inAct);
+      cEq.classList.toggle('playing', eqPlaying && currentCompactSlot.slot === 'media' && !expanded && !inAct);
       const npEq = document.getElementById('np-eq');
       if (npEq) npEq.classList.toggle('playing', eqPlaying && expanded && activeTab === 'media');
     }
@@ -1547,6 +1715,9 @@
       const emptyEl = document.getElementById('notif-empty');
       const listEl = document.getElementById('notif-list');
       if (!list.length) {
+        emptyEl.textContent = state.notifSyncEnabled === false
+          ? 'Windows 通知同步已关闭 · 可在设置中重新开启'
+          : '暂无新通知 · Windows / 微信 / QQ 通知实时同步';
         emptyEl.style.display = 'flex';
         listEl.style.display = 'none';
         notifSig = '';
@@ -1600,34 +1771,183 @@
       }
     }
 
+    function fmtResetTime(ms) {
+      if (!ms || !Number.isFinite(ms)) return '重置时间未知';
+      const diffSec = Math.round((ms - Date.now()) / 1000);
+      const d = new Date(ms);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const clock = `${hh}:${mm}`;
+      if (diffSec <= 0) return `即将重置（${clock}）`;
+      const mins = Math.ceil(diffSec / 60);
+      if (mins < 60) return `${mins} 分钟后重置（${clock}）`;
+      const hrs = Math.floor(mins / 60);
+      const remM = mins % 60;
+      if (hrs < 24) return `${hrs} 小时${remM ? ` ${remM} 分` : ''}后重置（${clock}）`;
+      const days = Math.floor(hrs / 24);
+      const remH = hrs % 24;
+      const md = `${d.getMonth() + 1}/${d.getDate()} ${clock}`;
+      return `${days} 天${remH ? ` ${remH} 时` : ''}后重置（${md}）`;
+    }
+
+    function fmtUpdatedAt(ms) {
+      if (!ms || !Number.isFinite(ms)) return '上次更新：暂无';
+      const d = new Date(ms);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const ss = String(d.getSeconds()).padStart(2, '0');
+      return `上次更新：${hh}:${mm}:${ss}`;
+    }
+
+    let aiSig = '';
+    function renderAiQuota() {
+      const q = state.aiQuota || { hasData: false, windows: [], updatedAtMs: null };
+      const ic = state.islandCfg || {};
+      const aiCfg = ic.ai || { lowAlert: true, lowThreshold: 20 };
+      document.getElementById('ai-src-badge').textContent = q.sourceLabel || 'Claude Code';
+      document.getElementById('ai-model-tag').textContent = q.model || '';
+      document.getElementById('ai-updated').textContent = fmtUpdatedAt(q.updatedAtMs);
+      document.getElementById('ai-alert-hint').textContent = aiCfg.lowAlert !== false
+        ? `低额提醒：≤${aiCfg.lowThreshold || 20}%`
+        : '低额提醒：已关闭';
+
+      const emptyEl = document.getElementById('ai-empty');
+      const listEl = document.getElementById('ai-win-list');
+      const wins = Array.isArray(q.windows) ? q.windows : [];
+      const hasAny = Boolean(q.hasData && (wins.length > 0 || q.contextWindow));
+      if (!hasAny) {
+        emptyEl.style.display = 'flex';
+        listEl.style.display = 'none';
+        aiSig = '';
+        return;
+      }
+      emptyEl.style.display = 'none';
+      listEl.style.display = 'flex';
+
+      const thr = aiCfg.lowThreshold || 20;
+      const sig = JSON.stringify([wins, q.contextWindow, thr]);
+      if (sig === aiSig) return;
+      aiSig = sig;
+      listEl.innerHTML = '';
+
+      const cards = wins.map((w) => ({
+        label: w.label,
+        remainingPct: w.remainingPct,
+        sub: fmtResetTime(w.resetsAtMs),
+        isLow: w.remainingPct <= thr,
+      }));
+      if (!cards.length && q.contextWindow) {
+        cards.push({
+          label: '当前会话上下文',
+          remainingPct: q.contextWindow.remainingPct,
+          sub: q.contextWindow.size ? `窗口上限 ${Math.round(q.contextWindow.size / 1000)}K tokens` : '实时会话状态',
+          isLow: q.contextWindow.remainingPct <= thr,
+        });
+      }
+
+      for (const c of cards) {
+        const lvl = c.isLow ? 'low' : (c.remainingPct <= 40 ? 'warn' : '');
+        const card = document.createElement('div');
+        card.className = 'ai-win-card' + (c.isLow ? ' low' : '');
+        card.innerHTML = `
+          <div class="ai-win-head">
+            <span class="ai-win-name"></span>
+            <span class="ai-win-pct ${lvl}"></span>
+          </div>
+          <div class="ai-bar"><div class="ai-bar-fill ${lvl}" style="width:${c.remainingPct}%"></div></div>
+          <div class="ai-win-reset"></div>
+        `;
+        card.querySelector('.ai-win-name').textContent = c.label;
+        card.querySelector('.ai-win-pct').textContent = `剩 ${c.remainingPct}%`;
+        card.querySelector('.ai-win-reset').textContent = c.sub;
+        listEl.appendChild(card);
+      }
+    }
+
+    function computeCompactSlotLocal() {
+      const ic = state.islandCfg;
+      const mods = (ic && ic.modules) || {
+        media: { enabled: true, display: 'compact' },
+        timer: { enabled: true, display: 'compact' },
+        notif: { enabled: true, display: 'compact' },
+        shelf: { enabled: true, display: 'expanded' },
+        note: { enabled: true, display: 'expanded' },
+        aiQuota: { enabled: false, display: 'compact' },
+        quick: { enabled: true, display: 'expanded' },
+      };
+      const order = (ic && Array.isArray(ic.order)) ? ic.order : ['media', 'timer', 'notif', 'shelf', 'note', 'aiQuota', 'quick'];
+      const notifBadgeOn = !ic || ic.notifBadge !== false;
+      const m = state.media || {};
+      const t = state.timer || {};
+      const priv = state.privacy || { mic: [], cam: [] };
+      const hasCam = (priv.cam || []).length > 0;
+      const hasMic = (priv.mic || []).length > 0;
+      const rx = state.audio ? (state.audio.rxBps || 0) : 0;
+      const shelfCnt = typeof state.shelfCount === 'number' ? state.shelfCount : (state.shelf || []).length;
+      const noteText = typeof state.note === 'string' ? state.note.trim() : '';
+      const q = state.aiQuota || null;
+
+      for (const id of order) {
+        const mod = mods[id];
+        if (!mod || !mod.enabled || mod.display !== 'compact') continue;
+        if (id === 'media' && m.active && m.title) return { slot: 'media', width: 244, tab: 'media' };
+        if (id === 'timer' && t.running) return { slot: 'timer', width: 174, tab: 'focus' };
+        if (id === 'aiQuota') {
+          const hasData = Boolean(q && q.hasData);
+          return {
+            slot: 'aiQuota',
+            width: hasData ? 196 : 162,
+            tab: 'ai',
+            text: (q && q.compactText) ? q.compactText : '暂无数据',
+            isLow: Boolean(q && q.isLow),
+            hasData,
+          };
+        }
+        if (id === 'notif') {
+          if (hasCam || hasMic) return { slot: 'privacy', width: 174, tab: 'notif' };
+          if (notifBadgeOn && !state.notifDnd && (state.notifUnread || 0) > 0) {
+            return { slot: 'notif', width: 168, tab: 'notif', count: state.notifUnread };
+          }
+        }
+        if (id === 'shelf' && shelfCnt > 0) return { slot: 'shelf', width: 174, tab: 'shelf', count: shelfCnt };
+        if (id === 'note' && noteText) {
+          const line = noteText.split(/\r?\n/)[0].trim().slice(0, 18);
+          if (line) return { slot: 'note', width: 190, tab: 'focus', text: line };
+        }
+        if (id === 'quick') {
+          if (state.keepAwake) return { slot: 'keepAwake', width: 162, tab: 'quick', text: '常亮中' };
+          if (rx >= 262144) return { slot: 'net', width: 166, tab: 'quick', text: `↓${fmtSpeed(rx)}` };
+        }
+      }
+      return { slot: 'idle', width: 136, tab: '' };
+    }
+
     function render() {
       const isNotch = state.placement === 'notch';
       shell.classList.toggle('mode-notch', isNotch);
+      syncVisibleTabs();
 
+      const ic = state.islandCfg || {};
+      const mods = ic.modules || {};
       const m = state.media || {};
       const t = state.timer || {};
       const priv = state.privacy || { mic: [], cam: [] };
       const hasMic = (priv.mic || []).length > 0;
       const hasCam = (priv.cam || []).length > 0;
       const hasMedia = Boolean(m.active && m.title);
-      const hasTimer = Boolean(t.running);
-      const isMuted = Boolean(state.audio && (state.audio.muted || state.audio.volume === 0));
-      const eqPlaying = Boolean(hasMedia && m.playing && !isMuted);
-      const rx = state.audio ? (state.audio.rxBps || 0) : 0;
-      const busyNet = !hasMedia && !hasTimer && !state.keepAwake && !hasMic && !hasCam && rx >= 262144;
-      const hasStatus = !hasMedia && !hasTimer && (hasMic || hasCam || state.keepAwake || busyNet);
+      const slot = computeCompactSlotLocal();
+      currentCompactSlot = slot;
 
-      island.classList.toggle('has-media', hasMedia);
-      island.classList.toggle('has-timer', !hasMedia && hasTimer);
-      island.classList.toggle('has-status', hasStatus);
-      island.classList.toggle('has-art', Boolean(hasMedia && m.art));
+      island.classList.toggle('has-media', slot.slot === 'media');
+      island.classList.toggle('has-timer', slot.slot === 'timer');
+      island.classList.toggle('has-status', slot.slot !== 'idle' && slot.slot !== 'media' && slot.slot !== 'timer');
+      island.classList.toggle('has-art', Boolean(hasMedia && m.art && (!mods.media || mods.media.enabled !== false)));
       const eqSpd = (m.peak && m.peak > 45) ? '0.68s' : '0.92s';
       if (island._eqSpd !== eqSpd) {
         island._eqSpd = eqSpd;
         island.style.setProperty('--eq-spd', eqSpd);
       }
 
-      // Clear ambient background immediately if no artwork; otherwise defer 28x28 canvas pre-blur until expanded!
       if (!hasMedia || !m.art) {
         if (ambientBg._artKey) {
           ambientBg._artKey = '';
@@ -1635,7 +1955,7 @@
         }
       }
 
-      // Privacy dots (macOS orange mic / green camera) — dirty-checked to avoid redundant HTML parsing!
+      // Privacy dots (show whenever notif module enabled, or camera/mic active)
       const privKey = (hasCam ? '1' : '0') + (hasMic ? '1' : '0');
       if (cPriv._k !== privKey) {
         cPriv._k = privKey;
@@ -1644,14 +1964,29 @@
       }
       cPriv.classList.toggle('show', hasMic || hasCam);
 
-      // Unread notif pill on compact view
+      // Persistent Important Message Dot (independent of media/timer; hidden during DND; clears on view)
+      const imp = state.importantDot || { active: false, count: 0, apps: [] };
+      const showImpDot = Boolean(imp.active && !state.notifDnd);
+      cImpDot.classList.toggle('show', showImpDot);
+      if (showImpDot) {
+        const appStr = (imp.apps && imp.apps.length) ? imp.apps.slice(0, 2).join('、') : '重要消息';
+        cImpDot.title = `${appStr} · ${imp.count || 1} 条待查看提醒（点击查看）`;
+      }
+
+      // Unread notif pill on compact view (obeys independent island.notifBadge toggle!)
       const uc = state.notifUnread || 0;
-      const showNotifBadge = uc > 0 && !state.notifDnd && !hasMedia && !hasTimer;
+      const notifModOn = !mods.notif || mods.notif.enabled !== false;
+      const notifCompactAllowed = !mods.notif || mods.notif.display !== 'expanded';
+      const showNotifBadge = Boolean(
+        notifModOn && notifCompactAllowed && ic.notifBadge !== false
+        && uc > 0 && !state.notifDnd
+        && slot.slot !== 'media' && slot.slot !== 'timer' && slot.slot !== 'notif'
+      );
       cNotif.classList.toggle('show', showNotifBadge);
       if (showNotifBadge) cNotif.textContent = uc > 9 ? '9+' : String(uc);
 
-      // Compact Capsule contents
-      if (hasMedia) {
+      // Compact Capsule contents driven strictly by priority order + display mode
+      if (slot.slot === 'media') {
         cDot.style.display = 'none';
         cArt.style.display = 'flex';
         setArt(cArt, m.art, false);
@@ -1659,7 +1994,7 @@
         cEq.style.display = 'inline-flex';
         cSub.textContent = '';
         cLens.style.display = 'none';
-      } else if (hasTimer) {
+      } else if (slot.slot === 'timer') {
         const mm = String(Math.floor((t.remaining || 0) / 60)).padStart(2, '0');
         const ss = String((t.remaining || 0) % 60).padStart(2, '0');
         cDot.style.display = '';
@@ -1669,14 +2004,46 @@
         cEq.style.display = 'none';
         cSub.textContent = `${mm}:${ss}`;
         cLens.style.display = 'none';
-      } else if (hasCam || hasMic) {
+      } else if (slot.slot === 'aiQuota') {
+        cDot.style.display = '';
+        cDot.className = 'pulse-dot ' + (slot.isLow ? 'crimson' : (slot.hasData ? 'purple' : 'blue'));
+        cArt.style.display = 'none';
+        cTitle.textContent = slot.text || '暂无数据';
+        cEq.style.display = 'none';
+        cSub.textContent = '';
+        cLens.style.display = 'none';
+      } else if (slot.slot === 'privacy') {
         cDot.style.display = 'none';
         cArt.style.display = 'none';
         cTitle.textContent = hasCam ? `摄像头 · ${priv.cam[0]}` : `麦克风 · ${priv.mic[0]}`;
         cEq.style.display = 'none';
         cSub.textContent = '';
         cLens.style.display = 'none';
-      } else if (state.keepAwake) {
+      } else if (slot.slot === 'notif') {
+        cDot.style.display = '';
+        cDot.className = 'pulse-dot crimson';
+        cArt.style.display = 'none';
+        cTitle.textContent = `${slot.count} 条未读通知`;
+        cEq.style.display = 'none';
+        cSub.textContent = '';
+        cLens.style.display = 'none';
+      } else if (slot.slot === 'shelf') {
+        cDot.style.display = '';
+        cDot.className = 'pulse-dot blue';
+        cArt.style.display = 'none';
+        cTitle.textContent = `暂存架 · ${slot.count} 项`;
+        cEq.style.display = 'none';
+        cSub.textContent = '';
+        cLens.style.display = 'none';
+      } else if (slot.slot === 'note') {
+        cDot.style.display = '';
+        cDot.className = 'pulse-dot amber';
+        cArt.style.display = 'none';
+        cTitle.textContent = slot.text;
+        cEq.style.display = 'none';
+        cSub.textContent = '';
+        cLens.style.display = 'none';
+      } else if (slot.slot === 'keepAwake') {
         cDot.style.display = '';
         cDot.className = 'pulse-dot amber';
         cArt.style.display = 'none';
@@ -1684,11 +2051,11 @@
         cEq.style.display = 'none';
         cSub.textContent = '';
         cLens.style.display = '';
-      } else if (busyNet) {
+      } else if (slot.slot === 'net') {
         cDot.style.display = '';
         cDot.className = 'pulse-dot blue';
         cArt.style.display = 'none';
-        cTitle.textContent = `↓${fmtSpeed(rx)}`;
+        cTitle.textContent = slot.text;
         cEq.style.display = 'none';
         cSub.textContent = '';
         cLens.style.display = '';
@@ -1717,8 +2084,10 @@
       const hasMedia = Boolean(m.active && m.title);
       const isMuted = Boolean(state.audio && (state.audio.muted || state.audio.volume === 0));
 
-      // Lazily pre-blur ambient glow ONCE onto a tiny 28x28 offscreen canvas only when expanded!
-      const ambientKey = (hasMedia && m.art) ? m.art : '';
+      // Lazily pre-blur ambient glow ONCE onto a tiny 28x28 offscreen canvas only when expanded & media module is enabled!
+      const mediaModOn = !(state.islandCfg && state.islandCfg.modules && state.islandCfg.modules.media && state.islandCfg.modules.media.enabled === false);
+      const ambientKey = (mediaModOn && hasMedia && m.art) ? m.art : '';
+      if (!mediaModOn) island.classList.remove('has-art');
       if (ambientBg._artKey !== ambientKey) {
         ambientBg._artKey = ambientKey;
         if (!ambientKey) {
@@ -1798,7 +2167,13 @@
       document.getElementById('q-bri-fill').style.width = bri + '%';
       document.getElementById('q-bri-val').textContent = `${bri}%`;
 
-      // Tab 3: Pomodoro + Quick Note
+      // Tab 3: Pomodoro + Quick Note (each card independently hideable!)
+      const mods = (state.islandCfg && state.islandCfg.modules) || {};
+      const timerCardEl = document.getElementById('focus-card-timer');
+      const noteCardEl = document.getElementById('focus-card-note');
+      if (timerCardEl) timerCardEl.classList.toggle('hidden-card', Boolean(mods.timer && mods.timer.enabled === false));
+      if (noteCardEl) noteCardEl.classList.toggle('hidden-card', Boolean(mods.note && mods.note.enabled === false));
+
       const rem = t.remaining ?? 1500;
       const pmm = String(Math.floor(rem / 60)).padStart(2, '0');
       const pss = String(rem % 60).padStart(2, '0');
@@ -1815,7 +2190,27 @@
         noteEl.value = state.note;
       }
 
-      // Tab 5: Quick Deck & Telemetry
+      // Tab 5: Customizable Quick Deck & Telemetry
+      const qGrid = document.getElementById('q-grid');
+      const visQa = Array.isArray(state.visibleQuickActions)
+        ? state.visibleQuickActions
+        : ['screenSwitch', 'pad', 'color', 'awake', 'ns', 'dnd', 'desk', 'theme', 'lock'];
+      const qaSig = visQa.join(',');
+      if (qGrid && qGrid._qaSig !== qaSig) {
+        qGrid._qaSig = qaSig;
+        const allowed = new Set(visQa);
+        const byQa = new Map();
+        qGrid.querySelectorAll('.q-tile[data-qa]').forEach((tile) => {
+          byQa.set(tile.dataset.qa, tile);
+          tile.classList.toggle('hidden-tile', !allowed.has(tile.dataset.qa));
+        });
+        for (const id of visQa) {
+          const tile = byQa.get(id);
+          if (tile) qGrid.appendChild(tile);
+        }
+        qGrid.classList.toggle('dense-3', visQa.length >= 9);
+        qGrid.classList.toggle('cols-3', visQa.length > 0 && visQa.length <= 6);
+      }
       document.getElementById('iq-awake').classList.toggle('on', Boolean(state.keepAwake));
       document.getElementById('iq-ns').classList.toggle('on-indigo', Boolean(state.nightShift && state.nightShift.enabled));
       document.getElementById('iq-dnd').classList.toggle('on-indigo', Boolean(state.notifDnd));
@@ -1840,6 +2235,7 @@
 
       renderShelf();
       renderNotifs();
+      renderAiQuota();
       positionTabPill(false);
     }
 
@@ -1961,6 +2357,7 @@
         icPath.setAttribute('d', PATHS[ic] || PATHS.check);
         if (ic === 'coffee' || ic === 'bri' || ic === 'notif' || ic === 'lock' || ic === 'mic') icBox.classList.add('amber');
         else if (ic === 'wifiOff') icBox.classList.add('red');
+        else if (ic === 'ai') icBox.classList.add('amber');
         else if (ic === 'pin' || ic === 'color' || ic === 'audio' || ic === 'media' || ic === 'wifi') icBox.classList.add('blue');
         else icBox.classList.add('mint');
         txtEl.textContent = p.text || '';
@@ -2119,9 +2516,11 @@
       if (now - lastTabWheel < 140) return;
       lastTabWheel = now;
       const dir = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) > 0 ? 1 : -1;
-      const curIdx = TAB_ORDER.indexOf(activeTab);
-      const nextIdx = (curIdx + dir + TAB_ORDER.length) % TAB_ORDER.length;
-      switchTab(TAB_ORDER[nextIdx]);
+      const orderIds = getActiveTabList().map((t) => t.id);
+      if (!orderIds.length) return;
+      const curIdx = orderIds.indexOf(activeTab);
+      const nextIdx = (curIdx + dir + orderIds.length) % orderIds.length;
+      switchTab(orderIds[nextIdx]);
     }, { passive: false });
     const pinBtn = document.getElementById('btn-isl-pin');
     pinBtn.onclick = () => {
@@ -2213,7 +2612,43 @@
       renderNotifs();
     };
 
-    // Quick Deck 8 Tiles
+    // AI Quota Tab Controls
+    document.getElementById('btn-ai-refresh').onclick = async () => {
+      const snap = await window.macdesk.aiQuotaRefresh();
+      if (snap) { state.aiQuota = snap; render(); }
+    };
+    document.getElementById('btn-ai-config').onclick = () => {
+      setExpanded(false, null, true);
+      window.macdesk.openSettings('extras');
+    };
+    document.getElementById('btn-ai-pick').onclick = async () => {
+      draggingFiles = true;
+      syncLock();
+      try {
+        const res = await window.macdesk.aiQuotaPickFile();
+        if (res && res.snapshot) { state.aiQuota = res.snapshot; render(); }
+      } finally {
+        draggingFiles = false;
+        syncLock();
+      }
+    };
+    document.getElementById('btn-ai-copy-cmd').onclick = async () => {
+      const btn = document.getElementById('btn-ai-copy-cmd');
+      try {
+        const info = await window.macdesk.aiQuotaGetSetup();
+        if (info && info.snippet && navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(info.snippet);
+          btn.textContent = '已复制配置';
+          setTimeout(() => { btn.textContent = '复制配置命令'; }, 1400);
+        }
+      } catch (e) {}
+    };
+
+    // Quick Deck Tiles
+    document.getElementById('iq-screen').onclick = () => {
+      setExpanded(false, null, true);
+      setTimeout(() => window.macdesk.runCommand('display-switch'), 60);
+    };
     document.getElementById('iq-pad').onclick = () => { setExpanded(false, null, true); window.macdesk.openLaunchpad(); };
     document.getElementById('iq-color').onclick = () => { setExpanded(false, null, true); setTimeout(() => window.macdesk.startColorPicker(), 90); };
     document.getElementById('iq-awake').onclick = () => window.macdesk.toggleKeepAwake();
@@ -2226,13 +2661,27 @@
     document.getElementById('iq-theme').onclick = () => window.macdesk.runCommand('toggle-dark');
     document.getElementById('iq-lock').onclick = () => { setExpanded(false, null, true); window.macdesk.runCommand('lock'); };
 
+    // Clicking the persistent important-message dot clears it & jumps straight to notifications!
+    cImpDot.addEventListener('click', (e) => {
+      e.stopPropagation();
+      window.macdesk.islandClearImportantDot();
+      state.importantDot = { active: false, count: 0, apps: [], latest: null };
+      const visTabs = getActiveTabList();
+      if (visTabs.some((t) => t.id === 'notif')) {
+        setExpanded(true, 'notif');
+      } else {
+        window.macdesk.toggleNotifPop();
+      }
+    });
+
     // Compact Capsule Gestures: Left click = smart expand, Right click = play/pause, Middle = mute, Wheel = volume!
     const compactEl = document.getElementById('v-compact');
     compactEl.addEventListener('click', () => {
-      const hasMedia = Boolean(state.media && state.media.active && state.media.title);
-      const hasTimer = Boolean(state.timer && state.timer.running);
-      const hasPriv = Boolean(state.privacy && ((state.privacy.mic || []).length || (state.privacy.cam || []).length));
-      const smartTab = hasMedia ? 'media' : (hasTimer ? 'focus' : (hasPriv || (state.notifUnread > 0 && !state.notifDnd) ? 'notif' : activeTab));
+      const visTabs = getActiveTabList();
+      if (!visTabs.length) return;
+      const smartTab = (currentCompactSlot && currentCompactSlot.tab && visTabs.some((t) => t.id === currentCompactSlot.tab))
+        ? currentCompactSlot.tab
+        : (visTabs.some((t) => t.id === activeTab) ? activeTab : visTabs[0].id);
       setExpanded(true, smartTab);
     });
     compactEl.addEventListener('contextmenu', (e) => {
@@ -2251,8 +2700,12 @@
       window.macdesk.sysCtrlSetVolume(next);
     }, { passive: false });
 
-    // Drag files from Desktop / Explorer directly onto Dynamic Island!
+    // Drag files from Desktop / Explorer directly onto Dynamic Island (only when Shelf module is enabled)!
+    function isShelfEnabled() {
+      return getActiveTabList().some((t) => t.id === 'shelf');
+    }
     island.addEventListener('dragover', (e) => {
+      if (!isShelfEnabled()) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
       draggingFiles = true;
@@ -2269,6 +2722,7 @@
       }
     });
     island.addEventListener('drop', async (e) => {
+      if (!isShelfEnabled()) return;
       e.preventDefault();
       island.classList.remove('drag-over');
       draggingFiles = false;

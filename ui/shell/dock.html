@@ -64,8 +64,12 @@
       z-index: 0;
       pointer-events: none;
       transform-origin: 50% 100%;
-      will-change: transform;
       transition: border-color 0.16s ease;
+    }
+
+    #dock-bar.mode-wave #dock-shelf,
+    #dock-bar.mode-wave .dock-icon-wrap {
+      will-change: transform;
     }
 
     html.dark #dock-shelf {
@@ -113,7 +117,6 @@
       z-index: 1;
       cursor: pointer;
       flex-shrink: 0;
-      will-change: transform;
     }
 
     .dock-icon-wrap {
@@ -125,7 +128,6 @@
       justify-content: center;
       border-radius: 22.5%;
       transform-origin: 50% 100%;
-      will-change: transform;
     }
     .dock-img-slot {
       width: 100%;
@@ -245,7 +247,6 @@
       margin: 0 6px 10px;
       background: var(--glass-divider);
       flex-shrink: 0;
-      will-change: transform;
     }
 
     .dock-item.dragging {

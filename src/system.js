@@ -136,7 +136,149 @@ function getSystemStats(force = false) {
   return cachedStats;
 }
 
-// ---------- Taskbar mode & Original state snapshot ----------
+// ---------- Taskbar mode, Session state & Original state snapshot ----------
+function parseInheritedTaskbarArgs(argv = process.argv) {
+  const args = Array.isArray(argv) ? argv : [];
+  if (!args.includes('--macdesk-relaunch')) return {};
+  let inheritedAutoHide;
+  let inheritedVisible;
+  for (const a of args) {
+    if (typeof a !== 'string') continue;
+    if (a.startsWith('--macdesk-session-autohide=')) {
+      const v = a.slice('--macdesk-session-autohide='.length);
+      if (v === '1' || v === 'true') inheritedAutoHide = true;
+      else if (v === '0' || v === 'false') inheritedAutoHide = false;
+    } else if (a.startsWith('--macdesk-session-visible=')) {
+      const v = a.slice('--macdesk-session-visible='.length);
+      if (v === '1' || v === 'true') inheritedVisible = true;
+      else if (v === '0' || v === 'false') inheritedVisible = false;
+    }
+  }
+  return { inheritedAutoHide, inheritedVisible };
+}
+
+function createTaskbarSessionController(opts = {}) {
+  const nativeApi = opts.nativeApi || native;
+  let sessionState = null;
+  let touched = false;
+
+  function readLiveVisible() {
+    if (typeof nativeApi.hasTaskbarWindow === 'function' && !nativeApi.hasTaskbarWindow()) {
+      return true;
+    }
+    return typeof nativeApi.isTaskbarVisible === 'function' ? Boolean(nativeApi.isTaskbarVisible()) : true;
+  }
+
+  async function captureSessionTaskbar(capOpts = {}) {
+    if (sessionState && !capOpts.force) return { ...sessionState };
+    const autoHide = typeof capOpts.inheritedAutoHide === 'boolean'
+      ? capOpts.inheritedAutoHide
+      : Boolean(await nativeApi.getTaskbarAutoHideAsync());
+    const visible = typeof capOpts.inheritedVisible === 'boolean'
+      ? capOpts.inheritedVisible
+      : readLiveVisible();
+    sessionState = { autoHide, visible };
+    return { ...sessionState };
+  }
+
+  function ensureCapturedSync() {
+    if (sessionState) return sessionState;
+    if (typeof nativeApi.getTaskbarAutoHide === 'function') {
+      sessionState = {
+        autoHide: Boolean(nativeApi.getTaskbarAutoHide()),
+        visible: readLiveVisible(),
+      };
+    }
+    return sessionState;
+  }
+
+  function getSessionTaskbar() {
+    return sessionState ? { ...sessionState } : null;
+  }
+
+  function applyTaskbarMode(mode) {
+    ensureCapturedSync();
+    touched = true;
+    if (mode === 'hidden') {
+      nativeApi.setTaskbarVisible(false);
+      nativeApi.setTaskbarAutoHide(true);
+    } else if (mode === 'autohide') {
+      nativeApi.setTaskbarVisible(true);
+      nativeApi.setTaskbarAutoHide(true);
+    } else {
+      nativeApi.setTaskbarVisible(true);
+      nativeApi.setTaskbarAutoHide(false);
+    }
+  }
+
+  function restoreSessionTaskbar(fallbackOrig = null) {
+    const snap = sessionState || (fallbackOrig ? {
+      autoHide: Boolean(fallbackOrig.taskbarAutoHide),
+      visible: fallbackOrig.taskbarVisible !== false,
+    } : null);
+    if (!snap) {
+      if (touched) {
+        nativeApi.setTaskbarVisible(true);
+        nativeApi.setTaskbarAutoHide(false);
+      }
+      return false;
+    }
+    nativeApi.setTaskbarVisible(snap.visible !== false);
+    nativeApi.setTaskbarAutoHide(Boolean(snap.autoHide));
+    return true;
+  }
+
+  function syncSessionAfterRestoreOriginal(orig) {
+    sessionState = {
+      autoHide: Boolean(orig && orig.taskbarAutoHide),
+      visible: orig ? orig.taskbarVisible !== false : true,
+    };
+    return { ...sessionState };
+  }
+
+  function buildCrashGuardPayload({ mode, resetGamma = false, appbars = [], fallbackOrig = null } = {}) {
+    const snap = sessionState || (fallbackOrig ? {
+      autoHide: Boolean(fallbackOrig.taskbarAutoHide),
+      visible: fallbackOrig.taskbarVisible !== false,
+    } : null);
+    const autoHide = snap ? (snap.autoHide ? 1 : 0) : (mode && mode !== 'normal' ? 0 : null);
+    const showTaskbar = Boolean(mode === 'hidden' || (snap ? snap.visible !== false : false));
+    return {
+      showTaskbar,
+      autoHide,
+      resetGamma: Boolean(resetGamma),
+      appbars: Array.isArray(appbars) ? appbars : [],
+    };
+  }
+
+  function buildRelaunchTaskbarArgs(baseArgs = []) {
+    const clean = (Array.isArray(baseArgs) ? baseArgs : []).filter((a) => (
+      typeof a === 'string'
+      && a !== '--macdesk-relaunch'
+      && !a.startsWith('--macdesk-session-autohide=')
+      && !a.startsWith('--macdesk-session-visible=')
+    ));
+    clean.push('--macdesk-relaunch');
+    if (sessionState) {
+      clean.push(`--macdesk-session-autohide=${sessionState.autoHide ? 1 : 0}`);
+      clean.push(`--macdesk-session-visible=${sessionState.visible !== false ? 1 : 0}`);
+    }
+    return clean;
+  }
+
+  return {
+    captureSessionTaskbar,
+    getSessionTaskbar,
+    applyTaskbarMode,
+    restoreSessionTaskbar,
+    syncSessionAfterRestoreOriginal,
+    buildCrashGuardPayload,
+    buildRelaunchTaskbarArgs,
+  };
+}
+
+const defaultTaskbarSession = createTaskbarSessionController();
+
 async function captureOriginalState() {
   const [theme, taskbarAutoHide] = await Promise.all([getWindowsTheme(), native.getTaskbarAutoHideAsync()]);
   return {
@@ -151,16 +293,7 @@ async function captureOriginalState() {
 }
 
 function applyTaskbarMode(mode) {
-  if (mode === 'hidden') {
-    native.setTaskbarVisible(false);
-    native.setTaskbarAutoHide(true);
-  } else if (mode === 'autohide') {
-    native.setTaskbarVisible(true);
-    native.setTaskbarAutoHide(true);
-  } else {
-    native.setTaskbarVisible(true);
-    native.setTaskbarAutoHide(false);
-  }
+  return defaultTaskbarSession.applyTaskbarMode(mode);
 }
 
 async function restoreOriginalState(orig) {
@@ -400,6 +533,14 @@ function installTool(id, onLog) {
 module.exports = {
   getWindowsTheme, invalidateThemeCache, setWindowsDarkMode, setWindowsTransparency,
   getSystemStats, captureOriginalState, applyTaskbarMode, restoreOriginalState,
+  captureSessionTaskbar: defaultTaskbarSession.captureSessionTaskbar,
+  getSessionTaskbar: defaultTaskbarSession.getSessionTaskbar,
+  restoreSessionTaskbar: defaultTaskbarSession.restoreSessionTaskbar,
+  syncSessionAfterRestoreOriginal: defaultTaskbarSession.syncSessionAfterRestoreOriginal,
+  buildCrashGuardPayload: defaultTaskbarSession.buildCrashGuardPayload,
+  buildRelaunchTaskbarArgs: defaultTaskbarSession.buildRelaunchTaskbarArgs,
+  parseInheritedTaskbarArgs,
+  createTaskbarSessionController,
   discoverDefaultPins, saveAndApplyWallpaper, getRecentDownloads,
   ECOSYSTEM_TOOLS, checkInstalledTools, installTool,
 };

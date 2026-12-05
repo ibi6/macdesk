@@ -30,6 +30,10 @@
     }
     .clock-sec { font-size: 18px; font-weight: 400; opacity: 0.48; margin-left: 2px; }
     .clock-sub { font-size: 11.5px; color: var(--glass-text-muted); margin-top: 4px; }
+    .clock-lunar {
+      display: none; font-size: 11px; color: var(--accent); margin-top: 2px; font-weight: 500;
+    }
+    .cal-box.with-lunar .clock-lunar { display: block; }
     .today-pill {
       border: none; border-radius: 99px; padding: 5px 11px;
       background: rgba(0, 122, 255, 0.14); color: var(--accent);
@@ -69,6 +73,19 @@
       font-size: 12.5px; font-variant-numeric: tabular-nums; cursor: pointer;
       transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
     }
+    .cal-box.with-lunar .cal-grid { gap: 2px; }
+    .cal-box.with-lunar .day {
+      width: 38px; height: 38px; border-radius: 10px;
+      flex-direction: column; gap: 1px; line-height: 1.05;
+    }
+    .day-l {
+      display: none; font-size: 9px; font-weight: 500; line-height: 1;
+      color: var(--glass-text-muted); opacity: 0.85;
+      max-width: 36px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    }
+    .cal-box.with-lunar .day-l { display: block; }
+    .day-l.hl { color: var(--accent); opacity: 1; font-weight: 600; }
+    .day.today .day-l, .day.today .day-l.hl { color: rgba(255, 255, 255, 0.92); opacity: 1; }
     .day:hover:not(.today) { background: var(--glass-hover); }
     .day.other { opacity: 0.3; }
     .day.wknd:not(.today) { color: var(--glass-text-muted); }
@@ -99,6 +116,7 @@
       <div>
         <div class="clock-big"><span id="clk-hm">00:00</span><span class="clock-sec" id="clk-s">:00</span></div>
         <div class="clock-sub" id="clk-date"></div>
+        <div class="clock-lunar" id="clk-lunar"></div>
       </div>
       <button class="today-pill" id="btn-today">今天</button>
     </div>
@@ -118,13 +136,28 @@
       <span id="week-num"></span>
     </div>
   </div>
+  <script src="../shared/lunar.js"></script>
   <script>
     const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
     const DOW_HEADERS = ['一', '二', '三', '四', '五', '六', '日'];
+    const calBox = document.querySelector('.cal-box');
     const nowInit = new Date();
     let viewYear = nowInit.getFullYear();
     let viewMonth = nowInit.getMonth();
     let pickedDate = null;
+    let showLunar = false;
+
+    function applyLunarMode(on) {
+      const next = Boolean(on);
+      if (showLunar === next && calBox.classList.contains('with-lunar') === next) return;
+      showLunar = next;
+      calBox.classList.toggle('with-lunar', showLunar);
+      if (window.macdesk && window.macdesk.resizeMe) {
+        window.macdesk.resizeMe(324, showLunar ? 454 : 398);
+      }
+      updateClock();
+      renderCal();
+    }
 
     function getISOWeek(d) {
       const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
@@ -147,12 +180,22 @@
       }
     }
 
+    function updateLunarHeader() {
+      const el = document.getElementById('clk-lunar');
+      if (!el) return;
+      if (!showLunar || !window.MacDeskLunar) { el.textContent = ''; return; }
+      const target = pickedDate || new Date();
+      const info = window.MacDeskLunar.getLunarInfo(target.getFullYear(), target.getMonth() + 1, target.getDate());
+      el.textContent = info.fullText;
+    }
+
     function updateClock() {
       const d = new Date();
       const pad = (n) => String(n).padStart(2, '0');
       document.getElementById('clk-hm').textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
       document.getElementById('clk-s').textContent = `:${pad(d.getSeconds())}`;
       document.getElementById('clk-date').textContent = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS[d.getDay()]}`;
+      updateLunarHeader();
       if (!pickedDate) updateFooterInfo();
     }
 
@@ -184,7 +227,12 @@
         const isToday = y === today.getFullYear() && m === today.getMonth() && dayNum === today.getDate();
         const isSel = pickedDate && y === pickedDate.getFullYear() && m === pickedDate.getMonth() && dayNum === pickedDate.getDate();
         const cls = ['day', other ? 'other' : '', col >= 5 ? 'wknd' : '', isToday ? 'today' : '', isSel ? 'selected' : ''].filter(Boolean).join(' ');
-        html += `<div class="${cls}" data-y="${y}" data-m="${m}" data-d="${dayNum}">${dayNum}</div>`;
+        if (showLunar && window.MacDeskLunar) {
+          const lu = window.MacDeskLunar.getLunarInfo(y, m + 1, dayNum);
+          html += `<div class="${cls}" data-y="${y}" data-m="${m}" data-d="${dayNum}" title="${lu.fullText}"><span class="day-n">${dayNum}</span><span class="day-l${lu.isHighlight ? ' hl' : ''}">${lu.label}</span></div>`;
+        } else {
+          html += `<div class="${cls}" data-y="${y}" data-m="${m}" data-d="${dayNum}">${dayNum}</div>`;
+        }
       }
       grid.innerHTML = html;
       grid.querySelectorAll('.day').forEach((el) => {
@@ -193,6 +241,7 @@
           viewYear = pickedDate.getFullYear();
           viewMonth = pickedDate.getMonth();
           renderCal();
+          updateLunarHeader();
           updateFooterInfo();
         };
       });
@@ -205,8 +254,12 @@
     window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.macdesk.hideMe(); });
 
     async function syncTheme(resetMonth = false) {
-      const s = await window.macdesk.getSystemState();
+      const [s, c] = await Promise.all([
+        window.macdesk.getSystemState().catch(() => null),
+        window.macdesk.getConfig().catch(() => null),
+      ]);
       if (s && s.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(s.themeDark));
+      if (c && c.calendar) applyLunarMode(Boolean(c.calendar.showLunar));
       if (resetMonth) {
         const d = new Date(); viewYear = d.getFullYear(); viewMonth = d.getMonth(); pickedDate = null;
       }
@@ -233,6 +286,18 @@
     }
 
     window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
+    if (window.macdesk.onCalendarOpen) {
+      window.macdesk.onCalendarOpen((p) => {
+        if (!p) return;
+        if (p.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(p.themeDark));
+        if (p.showLunar !== undefined) applyLunarMode(Boolean(p.showLunar));
+      });
+    }
+    window.macdesk.onConfigUpdate((c) => {
+      if (c && c.calendar && c.calendar.showLunar !== undefined) {
+        applyLunarMode(Boolean(c.calendar.showLunar));
+      }
+    });
     window.addEventListener('blur', markHidden);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') markHidden();

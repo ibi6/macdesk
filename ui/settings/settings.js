@@ -268,6 +268,7 @@
   bindToggle('chk-mb-week', 'menubar.showWeek');
   bindToggle('chk-mb-24h', 'menubar.hour24');
   bindToggle('chk-mb-sec', 'menubar.showSeconds');
+  bindToggle('chk-cal-lunar', 'calendar.showLunar');
   bindToggle('chk-notif-enabled', 'notifications.enabled');
   bindToggle('chk-notif-island', 'notifications.islandAlert');
   bindToggle('chk-notif-dnd', 'notifications.dnd');
@@ -275,6 +276,277 @@
   // Dynamic Island, Desktop Widgets, Hot Corners & OSD
   bindToggle('chk-isl-enabled', 'island.enabled');
   bindToggle('chk-isl-osd', 'island.takeoverOsd');
+  bindToggle('chk-isl-collapse-all', 'island.collapseWhenAllOff');
+  bindToggle('chk-isl-notif-badge', 'island.notifBadge');
+  bindToggle('chk-isl-ai-alert', 'island.ai.lowAlert');
+  bindToggle('chk-isl-imp-enabled', 'island.importantDot.enabled');
+  bindToggle('chk-lp-hide-names', 'launchpad.hideAppNames');
+
+  const ISLAND_MOD_DEFS = [
+    { id: 'media',   name: '音乐',     desc: '媒体封面、实时声波与播放进度控制', defaultEnabled: true, defaultDisplay: 'compact' },
+    { id: 'timer',   name: '计时',     desc: '番茄专注与休息倒计时（排在音乐前时优先显示）', defaultEnabled: true, defaultDisplay: 'compact' },
+    { id: 'notif',   name: '通知',     desc: 'Windows 实时通知列表与麦克风/摄像头隐私指示', defaultEnabled: true, defaultDisplay: 'compact' },
+    { id: 'shelf',   name: '暂存架',   desc: '拖入文件中转与最近下载速取卡片', defaultEnabled: true, defaultDisplay: 'expanded' },
+    { id: 'note',    name: '速记',     desc: '自动保存的随手备忘录', defaultEnabled: true, defaultDisplay: 'expanded' },
+    { id: 'aiQuota', name: 'AI 额度',  desc: 'Claude Code 用量窗口与重置时间（默认关闭，关闭后停止更新）', defaultEnabled: false, defaultDisplay: 'compact' },
+    { id: 'quick',   name: '快捷操作', desc: '切换屏幕、取色、常亮、夜览与系统遥测', defaultEnabled: true, defaultDisplay: 'expanded' },
+  ];
+  const ISLAND_QA_DEFS = [
+    { id: 'screenSwitch', label: '切换屏幕' },
+    { id: 'pad', label: '启动台' },
+    { id: 'color', label: '屏幕取色' },
+    { id: 'awake', label: '屏幕常亮' },
+    { id: 'ns', label: '护眼夜览' },
+    { id: 'dnd', label: '勿扰模式' },
+    { id: 'desk', label: '桌面图标' },
+    { id: 'theme', label: '切换外观' },
+    { id: 'lock', label: '锁定屏幕' },
+  ];
+  const IMP_PRESET_APPS = ['微信', 'QQ', '飞书', '钉钉', '企业微信', 'Teams', 'Outlook', 'Slack', 'Telegram', 'Discord'];
+
+  function normalizedIslandFromCfg() {
+    const raw = (cfg && cfg.island) || {};
+    const allModIds = ISLAND_MOD_DEFS.map((m) => m.id);
+    const order = [];
+    for (const id of Array.isArray(raw.order) ? raw.order : []) {
+      if (allModIds.includes(id) && !order.includes(id)) order.push(id);
+    }
+    for (const id of allModIds) if (!order.includes(id)) order.push(id);
+    const rawMods = raw.modules || {};
+    const modules = {};
+    for (const d of ISLAND_MOD_DEFS) {
+      const m = rawMods[d.id] || {};
+      modules[d.id] = {
+        enabled: typeof m.enabled === 'boolean' ? m.enabled : d.defaultEnabled,
+        display: m.display === 'compact' || m.display === 'expanded' ? m.display : d.defaultDisplay,
+      };
+    }
+    const allQaIds = ISLAND_QA_DEFS.map((q) => q.id);
+    const qaRaw = raw.quickActions || {};
+    const qaOrder = [];
+    for (const id of Array.isArray(qaRaw.order) ? qaRaw.order : []) {
+      if (allQaIds.includes(id) && !qaOrder.includes(id)) qaOrder.push(id);
+    }
+    for (const id of allQaIds) if (!qaOrder.includes(id)) qaOrder.push(id);
+    const qaHidden = Array.isArray(qaRaw.hidden) ? qaRaw.hidden.filter((id) => allQaIds.includes(id)) : [];
+    const impRaw = raw.importantDot || {};
+    const impApps = Array.isArray(impRaw.apps) ? impRaw.apps.map((s) => String(s || '').trim()).filter(Boolean) : ['微信', 'QQ'];
+    const aiRaw = raw.ai || {};
+    return {
+      order,
+      modules,
+      ai: {
+        statusFile: aiRaw.statusFile || '',
+        lowAlert: aiRaw.lowAlert !== false,
+        lowThreshold: Number(aiRaw.lowThreshold ?? 20) || 20,
+      },
+      importantDot: { enabled: Boolean(impRaw.enabled), apps: impApps },
+      quickActions: { order: qaOrder, hidden: qaHidden },
+    };
+  }
+
+  let lastIslModSig = '';
+  function renderIslandModules() {
+    const box = document.getElementById('island-module-list');
+    if (!box) return;
+    const isl = normalizedIslandFromCfg();
+    const sig = JSON.stringify([isl.order, isl.modules]);
+    if (sig === lastIslModSig) return;
+    lastIslModSig = sig;
+    box.innerHTML = '';
+
+    const defMap = Object.fromEntries(ISLAND_MOD_DEFS.map((d) => [d.id, d]));
+    isl.order.forEach((id, idx) => {
+      const def = defMap[id];
+      const st = isl.modules[id];
+      const row = document.createElement('div');
+      row.className = 'isl-mod-row' + (st.enabled ? '' : ' is-off');
+      row.innerHTML = `
+        <div class="isl-mod-info">
+          <strong></strong>
+          <span></span>
+        </div>
+        <div class="isl-mod-ctrls">
+          <select class="mac-select" data-act="disp">
+            <option value="compact">允许在小岛上显示</option>
+            <option value="expanded">仅展开时显示</option>
+          </select>
+          <div class="pin-actions">
+            <button title="提高优先级（上移）" data-act="up">↑</button>
+            <button title="降低优先级（下移）" data-act="down">↓</button>
+          </div>
+          <label class="mac-switch"><input type="checkbox" data-act="toggle" /><span class="slider"></span></label>
+        </div>`;
+      row.querySelector('.isl-mod-info strong').textContent = def.name;
+      row.querySelector('.isl-mod-info span').textContent = def.desc;
+      const sel = row.querySelector('[data-act="disp"]');
+      sel.value = st.display;
+      sel.disabled = !st.enabled;
+      sel.onchange = async () => {
+        await window.macdesk.setConfig(`island.modules.${id}.display`, sel.value);
+      };
+      const upBtn = row.querySelector('[data-act="up"]');
+      const downBtn = row.querySelector('[data-act="down"]');
+      upBtn.disabled = idx === 0;
+      downBtn.disabled = idx === isl.order.length - 1;
+      upBtn.onclick = async () => {
+        if (idx <= 0) return;
+        const next = [...isl.order];
+        [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+        await window.macdesk.setConfig('island.order', next);
+      };
+      downBtn.onclick = async () => {
+        if (idx >= isl.order.length - 1) return;
+        const next = [...isl.order];
+        [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+        await window.macdesk.setConfig('island.order', next);
+      };
+      const chk = row.querySelector('[data-act="toggle"]');
+      chk.checked = st.enabled;
+      chk.onchange = async () => {
+        await window.macdesk.setConfig(`island.modules.${id}.enabled`, chk.checked);
+        if (id === 'aiQuota') {
+          toast(chk.checked ? '已开启 AI 额度卡' : '已关闭 AI 额度卡并停止更新');
+        }
+      };
+      box.appendChild(row);
+    });
+  }
+
+  let lastImpAppsSig = '';
+  function renderImportantAppChips() {
+    const wrap = document.getElementById('isl-imp-chips');
+    const rowEl = document.getElementById('row-isl-imp-apps');
+    if (!wrap) return;
+    const isl = normalizedIslandFromCfg();
+    if (rowEl) rowEl.style.opacity = isl.importantDot.enabled ? '1' : '0.55';
+    const selected = isl.importantDot.apps;
+    const sig = JSON.stringify([isl.importantDot.enabled, selected]);
+    if (sig === lastImpAppsSig) return;
+    lastImpAppsSig = sig;
+    wrap.innerHTML = '';
+
+    const selectedSet = new Set(selected);
+    const customApps = selected.filter((a) => !IMP_PRESET_APPS.includes(a));
+    for (const appName of IMP_PRESET_APPS) {
+      const chip = document.createElement('button');
+      chip.className = 'app-chip' + (selectedSet.has(appName) ? ' on' : '');
+      chip.textContent = appName;
+      chip.onclick = async () => {
+        const next = selectedSet.has(appName)
+          ? selected.filter((x) => x !== appName)
+          : [...selected, appName];
+        await window.macdesk.setConfig('island.importantDot.apps', next);
+      };
+      wrap.appendChild(chip);
+    }
+    for (const appName of customApps) {
+      const chip = document.createElement('button');
+      chip.className = 'app-chip on';
+      chip.innerHTML = '<span></span><span class="chip-x">✕</span>';
+      chip.querySelector('span').textContent = appName;
+      chip.title = '点击移除';
+      chip.onclick = async () => {
+        const next = selected.filter((x) => x !== appName);
+        await window.macdesk.setConfig('island.importantDot.apps', next);
+      };
+      wrap.appendChild(chip);
+    }
+  }
+
+  let lastQaSig = '';
+  function renderIslandQuickActions() {
+    const box = document.getElementById('island-quick-list');
+    if (!box) return;
+    const isl = normalizedIslandFromCfg();
+    const sig = JSON.stringify(isl.quickActions);
+    if (sig === lastQaSig) return;
+    lastQaSig = sig;
+    box.innerHTML = '';
+
+    const labelMap = Object.fromEntries(ISLAND_QA_DEFS.map((q) => [q.id, q.label]));
+    const hiddenSet = new Set(isl.quickActions.hidden);
+    isl.quickActions.order.forEach((id, idx) => {
+      const isHidden = hiddenSet.has(id);
+      const item = document.createElement('div');
+      item.className = 'qa-row' + (isHidden ? ' is-hidden' : '');
+      item.innerHTML = `
+        <label class="qa-row-left"><input type="checkbox" /><span></span></label>
+        <div class="qa-row-btns">
+          <button title="前移" data-act="up">↑</button>
+          <button title="后移" data-act="down">↓</button>
+        </div>`;
+      item.querySelector('span').textContent = labelMap[id] || id;
+      const chk = item.querySelector('input');
+      chk.checked = !isHidden;
+      chk.onchange = async () => {
+        const nextHidden = chk.checked
+          ? isl.quickActions.hidden.filter((x) => x !== id)
+          : [...new Set([...isl.quickActions.hidden, id])];
+        await window.macdesk.setConfig('island.quickActions.hidden', nextHidden);
+      };
+      const upBtn = item.querySelector('[data-act="up"]');
+      const downBtn = item.querySelector('[data-act="down"]');
+      upBtn.disabled = idx === 0;
+      downBtn.disabled = idx === isl.quickActions.order.length - 1;
+      upBtn.onclick = async () => {
+        if (idx <= 0) return;
+        const next = [...isl.quickActions.order];
+        [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+        await window.macdesk.setConfig('island.quickActions.order', next);
+      };
+      downBtn.onclick = async () => {
+        if (idx >= isl.quickActions.order.length - 1) return;
+        const next = [...isl.quickActions.order];
+        [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+        await window.macdesk.setConfig('island.quickActions.order', next);
+      };
+      box.appendChild(item);
+    });
+  }
+
+  const selAiThr = document.getElementById('sel-isl-ai-thr');
+  if (selAiThr) {
+    selAiThr.onchange = async () => {
+      await window.macdesk.setConfig('island.ai.lowThreshold', Number(selAiThr.value) || 20);
+      toast(`AI 额度低额提醒阈值已设为 ≤ ${selAiThr.value}%`);
+    };
+  }
+  bindClick('btn-isl-ai-pick', async () => {
+    const res = await window.macdesk.aiQuotaPickFile();
+    if (res && res.ok) toast('已选择 Claude Code 状态栏 JSON 文件');
+  });
+  bindClick('btn-isl-ai-copy', async () => {
+    try {
+      const info = await window.macdesk.aiQuotaGetSetup();
+      if (info && info.snippet) {
+        await navigator.clipboard.writeText(info.snippet);
+        toast('已复制 Claude Code settings.json statusLine 配置');
+      }
+    } catch (e) {
+      toast('复制失败，请手动配置 ~/.claude/macdesk-statusline.json');
+    }
+  });
+  bindClick('btn-isl-ai-refresh', async () => {
+    const snap = await window.macdesk.aiQuotaRefresh();
+    toast(snap && snap.hasData ? `已刷新：${snap.compactText}` : '暂无数据（请先连接 Claude Code 状态栏数据）');
+  });
+  const addImpApp = async () => {
+    const inp = document.getElementById('inp-isl-imp-app');
+    const val = (inp && inp.value || '').trim();
+    if (!val) return;
+    const isl = normalizedIslandFromCfg();
+    if (!isl.importantDot.apps.includes(val)) {
+      await window.macdesk.setConfig('island.importantDot.apps', [...isl.importantDot.apps, val]);
+    }
+    inp.value = '';
+  };
+  bindClick('btn-isl-imp-add', addImpApp);
+  const inpImpApp = document.getElementById('inp-isl-imp-app');
+  if (inpImpApp) {
+    inpImpApp.addEventListener('keydown', (e) => { if (e.key === 'Enter') addImpApp(); });
+  }
+  bindClick('btn-isl-screen-test', () => window.macdesk.runCommand('display-switch'));
   const segIslPl = document.getElementById('seg-isl-placement');
   segIslPl.querySelectorAll('button').forEach((b) => {
     b.onclick = async () => {
@@ -951,6 +1223,8 @@
     document.getElementById('chk-mb-week').checked = Boolean(cfg.menubar.showWeek);
     document.getElementById('chk-mb-24h').checked = Boolean(cfg.menubar.hour24);
     document.getElementById('chk-mb-sec').checked = Boolean(cfg.menubar.showSeconds);
+    const chkCalLunar = document.getElementById('chk-cal-lunar');
+    if (chkCalLunar) chkCalLunar.checked = Boolean(cfg.calendar && cfg.calendar.showLunar);
     const nf = cfg.notifications || { enabled: true, dnd: false, islandAlert: true };
     document.getElementById('chk-notif-enabled').checked = nf.enabled !== false;
     document.getElementById('chk-notif-island').checked = nf.islandAlert !== false;
@@ -961,6 +1235,25 @@
     const pl = isl.placement || 'split';
     document.getElementById('chk-isl-enabled').checked = isl.enabled !== false;
     document.getElementById('chk-isl-osd').checked = isl.takeoverOsd !== false;
+    const chkCollapseAll = document.getElementById('chk-isl-collapse-all');
+    if (chkCollapseAll) chkCollapseAll.checked = isl.collapseWhenAllOff !== false;
+    const chkNotifBadge = document.getElementById('chk-isl-notif-badge');
+    if (chkNotifBadge) chkNotifBadge.checked = isl.notifBadge !== false;
+    const islNorm = normalizedIslandFromCfg();
+    const chkAiAlert = document.getElementById('chk-isl-ai-alert');
+    if (chkAiAlert) chkAiAlert.checked = islNorm.ai.lowAlert !== false;
+    setSelect('sel-isl-ai-thr', String(islNorm.ai.lowThreshold || 20));
+    const aiFileDesc = document.getElementById('isl-ai-file-desc');
+    if (aiFileDesc) {
+      aiFileDesc.textContent = islNorm.ai.statusFile
+        ? `当前文件：${islNorm.ai.statusFile}`
+        : '默认自动读取 ~/.claude/macdesk-statusline.json（关闭 AI 额度后停止读取）';
+    }
+    const chkImp = document.getElementById('chk-isl-imp-enabled');
+    if (chkImp) chkImp.checked = Boolean(islNorm.importantDot.enabled);
+    renderIslandModules();
+    renderImportantAppChips();
+    renderIslandQuickActions();
     segIslPl.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === pl));
 
     // Widgets, Hot Corners & OSD
@@ -984,6 +1277,8 @@
     document.getElementById('chk-osd-pip').checked = Boolean(cfg.osd && cfg.osd.soundFeedback);
     setSelect('sel-osd-step', String((cfg.osd && cfg.osd.volumeStep) || 2));
     setSelect('sel-lp-hotkey', (cfg.launchpad && cfg.launchpad.hotkey) || 'Alt+F1');
+    const chkLpHideNames = document.getElementById('chk-lp-hide-names');
+    if (chkLpHideNames) chkLpHideNames.checked = Boolean(cfg.launchpad && cfg.launchpad.hideAppNames);
     const ns = cfg.nightShift || { enabled: false, warmth: 45, autoSchedule: false };
     document.getElementById('chk-ns-enabled').checked = Boolean(ns.enabled);
     setRange('rng-ns-warmth', 'val-ns-warmth', ns.warmth || 45, '%');

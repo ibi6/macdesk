@@ -48,7 +48,8 @@ const DEFAULTS = {
   },
   taskbar: { mode: 'normal' }, // normal | hidden | autohide
   tray: { viewMode: 'list' }, // list | grid
-  launchpad: { hotkey: 'Alt+F1' },
+  launchpad: { hotkey: 'Alt+F1', hideAppNames: false },
+  calendar: { showLunar: false },
   osd: {
     enabled: true,
     replaceNative: true,
@@ -64,7 +65,33 @@ const DEFAULTS = {
     enabled: true,
     placement: 'split', // split (分翼悬浮零冲突) | below (顶栏下方) | notch (MacBook 无缝刘海)
     takeoverOsd: true,
+    collapseWhenAllOff: true,
+    notifBadge: true,
     note: '',
+    order: ['media', 'timer', 'notif', 'shelf', 'note', 'aiQuota', 'quick'],
+    modules: {
+      media: { enabled: true, display: 'compact' },
+      timer: { enabled: true, display: 'compact' },
+      notif: { enabled: true, display: 'compact' },
+      shelf: { enabled: true, display: 'expanded' },
+      note: { enabled: true, display: 'expanded' },
+      aiQuota: { enabled: false, display: 'compact' },
+      quick: { enabled: true, display: 'expanded' },
+    },
+    ai: {
+      source: 'claude-code',
+      statusFile: '',
+      lowAlert: true,
+      lowThreshold: 20,
+    },
+    importantDot: {
+      enabled: false,
+      apps: ['微信', 'QQ'],
+    },
+    quickActions: {
+      order: ['screenSwitch', 'pad', 'color', 'awake', 'ns', 'dnd', 'desk', 'theme', 'lock'],
+      hidden: [],
+    },
   },
   windowSnap: { enabled: true },
   nightShift: { enabled: false, warmth: 45, autoSchedule: false },

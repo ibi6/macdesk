@@ -506,15 +506,27 @@
       wpStrip.appendChild(d);
     }
 
-    setInterval(() => { if (document.hasFocus() && !draggingVol && !draggingBri && !draggingNs) refresh(); }, 2500);
+    let pollTimer = null;
+    function startPoll() {
+      if (pollTimer) return;
+      pollTimer = setInterval(() => {
+        if (!document.hidden && document.hasFocus() && !draggingVol && !draggingBri && !draggingNs) refresh();
+      }, 2500);
+    }
+    function stopPoll() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
     window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.macdesk.hideMe(); });
-    window.addEventListener('focus', refresh);
+    window.addEventListener('focus', () => { refresh(); startPoll(); });
+    window.addEventListener('blur', stopPoll);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) stopPoll(); else if (document.hasFocus()) startPoll(); });
     window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
     window.macdesk.onAudioVolUpdate((ev) => {
       if (!ev || draggingVol) return;
       renderSliders({ ...(sys.audio || {}), volume: ev.volume, muted: ev.muted });
     });
     refresh();
+    if (document.hasFocus()) startPoll();
   </script>
 </body>
 </html>

@@ -81,7 +81,15 @@ function start(flags, cbs) {
   }
   embeddedMode = false;
   const exePath = ensureBinary();
-  if (!exePath) return false;
+  if (!exePath) {
+    // Pre-register keyhook flags with sysctrl so once sysctrl recovers on backoff retry, hooks activate automatically!
+    if (typeof sysctrl.setKeyHook === 'function') {
+      embeddedMode = true;
+      ready = false;
+      sysctrl.setKeyHook(currentFlags, dispatchEvent);
+    }
+    return false;
+  }
 
   const args = [
     currentFlags.winTap ? '1' : '0',

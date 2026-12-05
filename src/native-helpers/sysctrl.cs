@@ -44,6 +44,15 @@ namespace MacDeskSysCtrl
     //   stdin EOF without QUIT (parent Electron crashed / was killed) -> apply crash guard, then exit
     internal static class Program
     {
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool K32EmptyWorkingSet(IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
         private static readonly Guid MACDESK_VOL_CTX = new Guid("7A4D4143-4445-534B-564F-4C554D453031");
 
         // ---------- CoreAudio COM ----------
@@ -1075,6 +1084,8 @@ namespace MacDeskSysCtrl
         }
 
         private static readonly object stdoutLock = new object();
+        private static StreamWriter utf8Out = null;
+        private static StreamReader utf8In = null;
 
         private static void WriteLineSafe(string s)
         {
@@ -1083,8 +1094,16 @@ namespace MacDeskSysCtrl
                 // Never let a broken stdout pipe (parent died) crash the helper before the crash guard runs
                 try
                 {
-                    Console.Out.WriteLine(s);
-                    Console.Out.Flush();
+                    if (utf8Out != null)
+                    {
+                        utf8Out.WriteLine(s);
+                        utf8Out.Flush();
+                    }
+                    else
+                    {
+                        Console.Out.WriteLine(s);
+                        Console.Out.Flush();
+                    }
                 }
                 catch { }
             }
@@ -2131,8 +2150,13 @@ namespace MacDeskSysCtrl
         [STAThread]
         private static int Main()
         {
-            Console.OutputEncoding = new UTF8Encoding(false);
-            Console.InputEncoding = new UTF8Encoding(false);
+            var utf8NoBom = new UTF8Encoding(false);
+            // Under detached/no-console spawn (needed to survive parent Job Object close on crash!),
+            // SetConsoleCP/SetConsoleOutputCP throws IOException; wrap std handles directly in UTF-8 streams.
+            try { Console.OutputEncoding = utf8NoBom; } catch { }
+            try { Console.InputEncoding = utf8NoBom; } catch { }
+            try { utf8Out = new StreamWriter(Console.OpenStandardOutput(), utf8NoBom) { AutoFlush = true }; } catch { }
+            try { utf8In = new StreamReader(Console.OpenStandardInput(), utf8NoBom); } catch { }
             // Protect WH_KEYBOARD_LL from stop-the-world blocking Gen2 GC pauses!
             try { System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency; } catch { }
 
@@ -2165,7 +2189,7 @@ namespace MacDeskSysCtrl
             string line;
             while (true)
             {
-                try { line = Console.In.ReadLine(); }
+                try { line = utf8In != null ? utf8In.ReadLine() : Console.In.ReadLine(); }
                 catch { line = null; }
                 if (line == null) break; // stdin EOF / broken pipe: parent is gone
                 line = line.Trim();
@@ -2196,7 +2220,18 @@ namespace MacDeskSysCtrl
                 {
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        try { GC.Collect(2, GCCollectionMode.Optimized, false); } catch { }
+                        bool ok = false;
+                        try
+                        {
+                            GC.Collect(2, GCCollectionMode.Forced, true, true);
+                            GC.WaitForPendingFinalizers();
+                            GC.Collect(2, GCCollectionMode.Forced, true, true);
+                            IntPtr self = GetCurrentProcess();
+                            try { ok = K32EmptyWorkingSet(self); } catch { }
+                            if (!ok) ok = SetProcessWorkingSetSize(self, new IntPtr(-1), new IntPtr(-1));
+                        }
+                        catch { }
+                        WriteLineSafe(ok ? "TRIMMED 1" : "TRIMMED 0");
                     });
                 }
                 else if (line == "GET")

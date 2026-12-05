@@ -327,6 +327,64 @@
     }
     .hc-cell label { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
 
+    /* Dynamic Island module composer & app chips */
+    .isl-mod-row {
+      display: flex; align-items: center; gap: 10px;
+      padding: 10px 14px; border-bottom: 0.5px solid var(--border);
+    }
+    .isl-mod-row:last-child { border-bottom: none; }
+    .isl-mod-row.is-off .isl-mod-info { opacity: 0.52; }
+    .isl-mod-info { flex: 1; min-width: 0; }
+    .isl-mod-info strong { display: block; font-size: 13px; font-weight: 500; }
+    .isl-mod-info span { display: block; font-size: 11px; color: var(--text-secondary); margin-top: 1px; }
+    .isl-mod-ctrls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .isl-mod-ctrls select.mac-select { font-size: 11.5px; padding: 4px 8px; }
+    .isl-mod-ctrls select.mac-select:disabled { opacity: 0.4; cursor: default; }
+
+    .chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .app-chip {
+      border: 0.5px solid var(--border-strong); background: var(--bg-input); color: var(--text);
+      font-family: var(--font); font-size: 11.5px; font-weight: 500;
+      padding: 4px 10px; border-radius: 99px; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 4px;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+    .app-chip:hover { background: var(--bg-card-hover); }
+    .app-chip.on {
+      background: rgba(0, 122, 255, 0.16);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .app-chip .chip-x { font-size: 10px; opacity: 0.72; margin-left: 2px; }
+    .imp-add-bar { display: flex; gap: 6px; margin-top: 8px; max-width: 300px; }
+    .imp-add-bar input {
+      flex: 1; height: 28px; padding: 0 9px; border-radius: 7px;
+      border: 0.5px solid var(--border-strong); background: var(--bg-input); color: var(--text);
+      font-family: var(--font); font-size: 12px; outline: none;
+    }
+    .imp-add-bar input:focus { border-color: var(--accent); }
+
+    .qa-list-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 6px; padding: 12px 14px;
+    }
+    .qa-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 10px; border-radius: 9px;
+      background: var(--bg-input); border: 0.5px solid var(--border);
+    }
+    .qa-row.is-hidden { opacity: 0.5; }
+    .qa-row-left { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 12px; font-weight: 500; }
+    .qa-row-left input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; }
+    .qa-row-btns { display: flex; gap: 3px; }
+    .qa-row-btns button {
+      border: 0.5px solid var(--border-strong); background: transparent; color: var(--text);
+      border-radius: 5px; width: 22px; height: 21px; padding: 0; cursor: pointer; font-size: 10.5px;
+    }
+    .qa-row-btns button:hover:not(:disabled) { background: var(--bg-card-hover); }
+    .qa-row-btns button:disabled { opacity: 0.3; cursor: default; }
+
     #toast {
       position: fixed; bottom: 18px; right: 24px;
       padding: 9px 16px; border-radius: 10px;
@@ -798,6 +856,10 @@
               <div class="row-info"><strong>显示秒数</strong><span>实时跳动显示秒针</span></div>
               <label class="mac-switch"><input type="checkbox" id="chk-mb-sec" /><span class="slider"></span></label>
             </div>
+            <div class="row">
+              <div class="row-info"><strong>日历显示农历</strong><span>点击顶栏时钟打开的日历弹窗中显示农历日期、节气与传统节日（默认关闭）</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-cal-lunar" /><span class="slider"></span></label>
+            </div>
           </div>
 
           <div class="section-title">通知中心（实时同步 Windows 系统与应用通知）</div>
@@ -840,6 +902,78 @@
               <div class="row-info"><strong>由灵动岛承接音量 / 亮度 / 状态提醒</strong><span>开启后调节音量、外接屏亮度、窗口置顶、护眼夜览等都在顶部灵动岛流畅弹出，关闭则恢复底部经典 HUD</span></div>
               <label class="mac-switch"><input type="checkbox" id="chk-isl-osd" /><span class="slider"></span></label>
             </div>
+            <div class="row">
+              <div class="row-info"><strong>全部模块关闭时收起整座灵动岛</strong><span>下方 7 项模块全部关闭时自动隐藏小岛，并让顶部菜单栏恢复完整通栏</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-isl-collapse-all" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="section-title">灵动岛模块自由搭配（独立开关 · 展示位置 · 上下箭头调节小岛优先顺序）</div>
+          <div class="card" id="island-module-list"></div>
+
+          <div class="section-title">灵动岛提醒、AI 额度与快捷页设置</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info">
+                <strong>AI 额度低额提醒（Claude Code）</strong>
+                <span>打开额度卡也可单独关闭提醒；每个重置窗口低于阈值时仅提醒一次</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                <select class="mac-select" id="sel-isl-ai-thr" style="width:118px;">
+                  <option value="10">≤ 10% 提醒</option>
+                  <option value="15">≤ 15% 提醒</option>
+                  <option value="20">≤ 20%（默认）</option>
+                  <option value="30">≤ 30% 提醒</option>
+                </select>
+                <label class="mac-switch"><input type="checkbox" id="chk-isl-ai-alert" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>Claude Code 状态栏数据来源</strong>
+                <span id="isl-ai-file-desc">默认自动读取 ~/.claude/macdesk-statusline.json（关闭 AI 额度后停止读取）</span>
+              </div>
+              <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;">
+                <button class="btn" id="btn-isl-ai-pick">选择文件…</button>
+                <button class="btn" id="btn-isl-ai-copy">复制配置命令</button>
+                <button class="btn" id="btn-isl-ai-refresh">立即刷新</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>小岛显示未读通知角标</strong>
+                <span>打开通知列表也可单独关闭岛面红点；仅控制岛面显示，不改变 Windows 通知同步开关</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-isl-notif-badge" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>重要消息持续留点</strong>
+                <span>横幅消失后在岛面保留提醒小点，音乐与计时照常显示；点开查看后清点，勿扰期间自动收起（默认关闭）</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-isl-imp-enabled" /><span class="slider"></span></label>
+            </div>
+            <div class="row" id="row-isl-imp-apps" style="flex-direction:column;align-items:stretch;gap:6px;">
+              <div class="row-info">
+                <strong>关心的消息应用（仅在 MacDesk 内提醒）</strong>
+                <span>选择微信、QQ、飞书等需要留点的应用，也可手动添加自定义应用名称</span>
+              </div>
+              <div class="chip-wrap" id="isl-imp-chips"></div>
+              <div class="imp-add-bar">
+                <input id="inp-isl-imp-app" type="text" placeholder="添加自定义应用名，如 钉钉 / 企业微信…" autocomplete="off" />
+                <button class="btn" id="btn-isl-imp-add">+ 添加</button>
+              </div>
+            </div>
+            <div class="row" style="flex-direction:column;align-items:stretch;gap:4px;padding-bottom:6px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div class="row-info">
+                  <strong>快捷页按钮显示与排序（含「切换屏幕」）</strong>
+                  <span>「切换屏幕」默认位于快捷页不占小岛空间，点击直接打开 Windows 投影面板，可单独隐藏或调序</span>
+                </div>
+                <button class="btn" id="btn-isl-screen-test" style="flex-shrink:0;">测试切换屏幕</button>
+              </div>
+            </div>
+            <div class="qa-list-grid" id="island-quick-list"></div>
           </div>
 
           <div class="section-title">macOS 自定义桌面小组件（贴附桌面壁纸层，支持自由添加、排序与删除）</div>
@@ -915,6 +1049,10 @@
                 <option value="Alt+Space">Alt + Space</option>
                 <option value="none">关闭快捷键</option>
               </select>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>启动台隐藏应用名</strong><span>开启后仅显示清爽图标，鼠标悬停或键盘方向键选中图标时仍可查看名称（默认关闭）</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-lp-hide-names" /><span class="slider"></span></label>
             </div>
             <div class="row" style="flex-direction:column;align-items:stretch;gap:10px;">
               <div class="row-info"><strong>内置桌面效率工具快捷入口</strong><span>屏幕取色 (Alt+Shift+C) · 应用切换 (Alt+`) · 番茄时钟 · 屏幕常亮</span></div>

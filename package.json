@@ -7,14 +7,15 @@
     "win32"
   ],
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "start": "electron .",
     "start:settings": "electron . --settings",
     "prepare-build": "node scripts/prepare-build.js",
     "dist": "node scripts/prepare-build.js && electron-builder --win --x64 --publish never",
-    "check": "node -e \"const cp=require('child_process');for(const f of ['src/main.js','src/preload.js','src/config.js','src/helper-paths.js','src/native.js','src/system.js','src/icons.js','src/keyhook.js','src/notifications.js','src/sysctrl.js','src/traybridge.js','scripts/prepare-build.js','ui/shell/dock.js','ui/shell/menubar.js','ui/settings/settings.js','ui/shared/wallpapers-gen.js'])cp.execFileSync(process.execPath,['--check',f]);console.log('All JS syntax checks passed.');\""
+    "check": "node -e \"const cp=require('child_process');for(const f of ['src/main.js','src/preload.js','src/config.js','src/helper-paths.js','src/native.js','src/system.js','src/icons.js','src/keyhook.js','src/notifications.js','src/sysctrl.js','src/traybridge.js','src/island-model.js','src/ai-quota.js','src/dock-metrics.js','scripts/prepare-build.js','ui/shell/dock.js','ui/shell/menubar.js','ui/settings/settings.js','ui/shared/wallpapers-gen.js','ui/shared/lunar.js','test/notifications.test.js','test/taskbar-restore.test.js','test/sysctrl-backoff.test.js','test/dock-fullscreen.test.js','test/island-custom.test.js','test/dock-and-memory.test.js'])cp.execFileSync(process.execPath,['--check',f]);console.log('All JS syntax checks passed.');\"",
+    "test": "node --test"
   },
   "keywords": [
     "windows",

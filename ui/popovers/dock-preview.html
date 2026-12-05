@@ -333,6 +333,13 @@
     card.addEventListener('mouseleave', () => window.macdesk.dockPreviewHover(false));
 
     window.macdesk.onDockPreviewShow(render);
+    if (typeof window.macdesk.onDockPreviewClosed === 'function') {
+      window.macdesk.onDockPreviewClosed(() => {
+        curData = null;
+        strip.innerHTML = '';
+        hdrIc.innerHTML = '';
+      });
+    }
     window.macdesk.onDockPreviewThumbs((map) => {
       if (!map || !curData) return;
       for (const w of curData.windows || []) {

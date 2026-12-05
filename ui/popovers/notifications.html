@@ -169,8 +169,8 @@
     <div class="list" id="list"></div>
     <div class="empty" id="empty" style="display:none">
       <svg viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-      <div>暂无未读通知</div>
-      <div style="font-size:11px;opacity:0.76">QQ、微信、浏览器与系统通知会自动同步到这里</div>
+      <div id="empty-title">暂无未读通知</div>
+      <div id="empty-sub" style="font-size:11px;opacity:0.76">QQ、微信、浏览器与系统通知会自动同步到这里</div>
     </div>
 
     <div class="foot">
@@ -183,6 +183,8 @@
     const box = document.getElementById('box');
     const listEl = document.getElementById('list');
     const emptyEl = document.getElementById('empty');
+    const emptyTitleEl = document.getElementById('empty-title');
+    const emptySubEl = document.getElementById('empty-sub');
     const cntEl = document.getElementById('cnt');
     const btnDnd = document.getElementById('btn-dnd');
     const btnClear = document.getElementById('btn-clear');
@@ -223,6 +225,12 @@
     }
 
     let dnd = false;
+    let syncEnabled = true;
+    function applySyncEnabled(on) {
+      syncEnabled = on !== false;
+      if (emptyTitleEl) emptyTitleEl.textContent = syncEnabled ? '暂无未读通知' : '通知同步已关闭';
+      if (emptySubEl) emptySubEl.textContent = syncEnabled ? 'QQ、微信、浏览器与系统通知会自动同步到这里' : '可在 MacDesk 偏好设置中重新开启通知同步';
+    }
     function applyDnd(on) {
       dnd = Boolean(on);
       btnDnd.classList.toggle('dnd-on', dnd);
@@ -305,12 +313,14 @@
     async function load(payload) {
       if (payload) {
         if (payload.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(payload.themeDark));
+        if (payload.enabled !== undefined) applySyncEnabled(payload.enabled);
         if (payload.dnd !== undefined) applyDnd(payload.dnd);
         if (Array.isArray(payload.items)) render(payload.items);
       }
       const res = await window.macdesk.notifList();
       if (res) {
         if (res.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(res.themeDark));
+        if (res.enabled !== undefined) applySyncEnabled(res.enabled);
         if (res.dnd !== undefined) applyDnd(res.dnd);
         render(res.items || []);
       }

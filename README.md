@@ -51,13 +51,17 @@ MacDesk 将程序坞、灵动岛、顶部菜单栏、控制中心、悬浮启动
 
 #### 环境要求
 - Windows 10 / 11（64 位，内置 .NET Framework，无需额外安装 SDK）
-- [Node.js](https://nodejs.org/) `>= 18.0.0`
+- [Node.js](https://nodejs.org/) `>= 22.12.0`
 
 #### 运行与打包
 ```bash
 git clone https://github.com/ibi6/macdesk.git
 cd macdesk
-npm install
+npm ci
+
+# 语法与回归测试检查
+npm run check
+npm test
 
 # 源码运行（也可直接双击根目录的 启动MacDesk.vbs 无黑框启动）
 npm start
@@ -69,6 +73,7 @@ npm run dist
 - 调试日志启动：[`tools/启动MacDesk(调试日志).bat`](tools/启动MacDesk%28调试日志%29.bat)
 - 应急恢复任务栏：[`tools/恢复Windows任务栏.bat`](tools/恢复Windows任务栏.bat)
 - 源码仓库不包含预编译二进制，[`src/native-helpers/`](src/native-helpers/) 下的原生 C# 模块会在首次启动或执行 `npm run dist` 时自动构建。
+- 发布前检查：在干净的 Windows 环境使用最低支持版本（Node.js `22.12.0`）依次运行 `npm ci`、`npm run check`、`npm test` 与 `npm run dist`，并使用 `Get-FileHash dist\MacDesk-* -Algorithm SHA256` 核对安装版与便携包的 SHA-256 哈希与发布页一致。
 
 </details>
 

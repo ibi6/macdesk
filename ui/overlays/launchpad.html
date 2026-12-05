@@ -208,7 +208,6 @@
       padding: 8px 4px 6px;
       border-radius: 16px;
       cursor: pointer;
-      will-change: transform;
       contain: layout style;
       transition: transform 0.15s cubic-bezier(0.2, 0.92, 0.28, 1), background 0.12s ease;
     }
@@ -246,6 +245,38 @@
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
       color: #ffffff;
       text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94), 0 0 8px rgba(0, 0, 0, 0.65);
+      transition: opacity 0.14s ease, transform 0.14s ease;
+    }
+
+    /* Hide app names mode: keep icons clean, reveal crisp name badge on hover or keyboard focus */
+    .grid.hide-names .app-tile {
+      position: relative;
+      overflow: visible;
+    }
+    .grid.hide-names .app-tile .app-name {
+      position: absolute;
+      left: 50%;
+      bottom: 4px;
+      width: auto;
+      max-width: 116px;
+      padding: 1.5px 8px;
+      border-radius: 99px;
+      background: rgba(12, 16, 26, 0.78);
+      border: 0.5px solid rgba(255, 255, 255, 0.22);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.42);
+      opacity: 0;
+      pointer-events: none;
+      transform: translate3d(-50%, 4px, 0);
+      z-index: 5;
+    }
+    .grid.hide-names .app-tile:hover,
+    .grid.hide-names .app-tile.kb-focus {
+      z-index: 4;
+    }
+    .grid.hide-names .app-tile:hover .app-name,
+    .grid.hide-names .app-tile.kb-focus .app-name {
+      opacity: 1;
+      transform: translate3d(-50%, 0, 0);
     }
 
     .empty-state {
@@ -376,8 +407,14 @@
     let filtered = [];
     let page = 0;
     let focusIdx = -1; // keyboard tile index within current page (0..slice.length-1), -1 = none
+    let hideAppNames = false;
     const iconMap = new Map();
     let toastTimer = null;
+
+    function applyHideAppNames(on) {
+      hideAppNames = Boolean(on);
+      grid.classList.toggle('hide-names', hideAppNames);
+    }
 
     function showToast(msg) {
       toastEl.textContent = msg;
@@ -652,6 +689,13 @@
     }
 
     async function openLaunchpad(payload) {
+      if (payload && payload.hideAppNames !== undefined) {
+        applyHideAppNames(Boolean(payload.hideAppNames));
+      } else {
+        window.macdesk.getConfig().then((c) => {
+          if (c && c.launchpad) applyHideAppNames(Boolean(c.launchpad.hideAppNames));
+        }).catch(() => {});
+      }
       if (payload && payload.wallpaperSlice) {
         for (const im of [wallImg, lensImg]) {
           im.style.left = '0px';
@@ -688,6 +732,11 @@
     }
 
     window.macdesk.onLaunchpadOpen(openLaunchpad);
+    window.macdesk.onConfigUpdate((c) => {
+      if (c && c.launchpad && c.launchpad.hideAppNames !== undefined) {
+        applyHideAppNames(Boolean(c.launchpad.hideAppNames));
+      }
+    });
     openLaunchpad();
   </script>
 </body>

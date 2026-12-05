@@ -129,6 +129,11 @@ contextBridge.exposeInMainWorld('macdesk', {
   islandSetNote: (text) => ipcRenderer.invoke('island:setNote', text),
   islandToggleDnd: () => ipcRenderer.invoke('island:toggleDnd'),
   islandDemoActivity: () => ipcRenderer.invoke('island:demo'),
+  islandClearImportantDot: () => ipcRenderer.invoke('island:clearImportantDot'),
+  aiQuotaRefresh: () => ipcRenderer.invoke('aiQuota:refresh'),
+  aiQuotaPickFile: () => ipcRenderer.invoke('aiQuota:pickFile'),
+  aiQuotaGetSetup: () => ipcRenderer.invoke('aiQuota:getSetup'),
+  aiQuotaIngest: (data) => ipcRenderer.invoke('aiQuota:ingest', data),
 
   // Desktop Widgets, Switcher, Timer & Color Picker
   getWidgetsState: () => ipcRenderer.invoke('widgets:state'),
@@ -203,6 +208,7 @@ contextBridge.exposeInMainWorld('macdesk', {
   onTrayOpen: (cb) => on('tray:open', cb),
   onTrayMenuState: (cb) => on('tray:menuState', cb),
   onNotifOpen: (cb) => on('notif:open', cb),
+  onCalendarOpen: (cb) => on('calendar:open', cb),
   onSoundOpen: (cb) => on('sound:open', cb),
   onSoundIcons: (cb) => on('sound:icons', cb),
   onAudioVolUpdate: (cb) => on('audio:volUpdate', cb),

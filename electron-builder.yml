@@ -24,6 +24,7 @@ files:
   - "!build-bin/**"
   - "!dist/**"
   - "!scripts/**"
+  - "!test/**"
   - "!tools/**"
   - "!*.vbs"
   - "!README.md"

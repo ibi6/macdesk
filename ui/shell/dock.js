@@ -31,6 +31,7 @@
   let proxVel = 0;
   let rafId = null;
   let dragPinId = null;
+  let pointerDown = false;
   let lastTrashFull = null;
   let lastHoveredUid = '';
   let previewTimer = null;
@@ -284,6 +285,22 @@
     document.documentElement.style.setProperty('--dock-bottom', `${effectiveBottomOffset()}px`);
   }
 
+  function computeExactMagPadX(base, maxSz, hs, restBarW) {
+    const usesMag = hs === 'wave' || hs === 'pop';
+    if (!usesMag || !restCenters.length || maxSz <= base) return 4;
+    const rangeMul = Math.max(1.0, Math.min(3.2, Number(cfg.magnifyRange ?? 1.95)));
+    const sigma = Math.max(1, base * (hs === 'pop' ? Math.max(0.75, rangeMul * 0.5) : rangeMul));
+    const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+    const extraPerIcon = maxSz - base;
+    let totalExtra = 0;
+    for (let i = 0; i < restCenters.length; i++) {
+      const c = restCenters[i] || 0;
+      totalExtra += extraPerIcon * Math.exp(-(c * c) * invTwoSigmaSq);
+    }
+    const maxAvail = Math.max(12, Math.floor((window.innerWidth - restBarW) / 2));
+    return Math.max(12, Math.min(maxAvail, Math.ceil(totalExtra / 2) + 10));
+  }
+
   function reportHitRect(force = false) {
     if (bar.classList.contains('hidden')) {
       if (lastReportedRectKey !== 'null' || force) {
@@ -303,7 +320,7 @@
     const hs = effectiveHoverStyle();
     const usesMag = hs === 'wave' || hs === 'pop';
     const maxSz = maxIconSize(base);
-    const magPadX = usesMag ? Math.min(72, Math.max(12, Math.round((maxSz - base) * 1.35))) : 4;
+    const magPadX = computeExactMagPadX(base, maxSz, hs, w);
     const rect = {
       left: Math.round(cx - w / 2),
       right: Math.round(cx + w / 2),
@@ -325,6 +342,7 @@
     const nextStruct = entries.map((e) => e.uid).join('|');
     const hs = effectiveHoverStyle();
     bar.classList.toggle('plate-mode', Boolean(cfg.plate));
+    bar.classList.toggle('mode-wave', hs === 'wave' || hs === 'pop');
     bar.classList.toggle('hover-lift', hs === 'lift');
     bar.classList.toggle('hover-none', hs === 'none');
 
@@ -361,7 +379,7 @@
           it.slot.appendChild(img);
         }
       }
-      const layoutKey = `${items.length}|${cfg.iconSize}|${effectiveGap()}|${effectiveBottomOffset()}|${effectiveHoverStyle()}|${cfg.magnifySize || 84}|${window.innerWidth}`;
+      const layoutKey = `${items.length}|${cfg.iconSize}|${effectiveGap()}|${effectiveBottomOffset()}|${effectiveHoverStyle()}|${cfg.magnifySize || 84}|${cfg.magnifyRange ?? 1.95}|${window.innerWidth}`;
       if (layoutKey !== lastLayoutKey) {
         lastLayoutKey = layoutKey;
         const usesMagNow = hs === 'wave' || hs === 'pop';
@@ -513,18 +531,23 @@
         el.addEventListener('dragstart', (e) => {
           dragPinId = rec.raw.id;
           el.classList.add('dragging');
+          clearHoverState(true);
+          startAnim();
           e.dataTransfer.effectAllowed = 'move';
           e.dataTransfer.setData('text/plain', rec.raw.id);
         });
         el.addEventListener('dragend', (e) => {
           const endedId = dragPinId;
           dragPinId = null;
+          pointerDown = false;
           el.classList.remove('dragging');
+          bar.classList.remove('drag-over');
           bar.querySelectorAll('.drop-left, .drop-right').forEach((n) => n.classList.remove('drop-left', 'drop-right'));
           // macOS Dock gesture: dragging a pinned icon far upward off the Dock unpins it!
           if (endedId && e && typeof e.clientY === 'number' && e.clientY < 8 && e.dataTransfer && e.dataTransfer.dropEffect === 'none') {
             window.macdesk.dockUnpin(endedId);
           }
+          startAnim();
         });
         const dropAfter = (e) => {
           const r = el.getBoundingClientRect();
@@ -563,7 +586,7 @@
       items.push(rec);
     }
 
-    lastLayoutKey = `${items.length}|${cfg.iconSize}|${effectiveGap()}|${effectiveBottomOffset()}|${effectiveHoverStyle()}|${cfg.magnifySize || 84}|${window.innerWidth}`;
+    lastLayoutKey = `${items.length}|${cfg.iconSize}|${effectiveGap()}|${effectiveBottomOffset()}|${effectiveHoverStyle()}|${cfg.magnifySize || 84}|${cfg.magnifyRange ?? 1.95}|${window.innerWidth}`;
     computeRestCenters();
     applySizesImmediate();
     requestAnimationFrame(reportHitRect);
@@ -685,19 +708,21 @@
     lastTickTs = ts;
     const speed = Math.max(8, Math.min(34, Number(cfg.magnifySpeed ?? 18)));
     // Soft velvet spring on departure, responsive liquid silk on approach & horizontal glide
-    const activeProx = targetProx > 0.01;
+    // While dragging a pinned icon, smoothly neutralize wave magnification so drop targets stay rock-steady!
+    const effectiveTargetProx = dragPinId ? 0 : targetProx;
+    const activeProx = effectiveTargetProx > 0.01;
     const omega = speed * (activeProx ? 1.24 : 1.04);
     const zeta = activeProx ? 0.85 : 0.90;
 
     let needsMore = false;
 
     // Smooth proximity aura factor (wave gently blooms on approach & recedes with mouse on exit!)
-    if (Math.abs(curProx - targetProx) > 0.002 || Math.abs(proxVel) > 0.01) {
-      [curProx, proxVel] = stepSpring(curProx, proxVel, targetProx, activeProx ? 16.5 : 13.0, activeProx ? 0.86 : 0.92, dt);
+    if (Math.abs(curProx - effectiveTargetProx) > 0.002 || Math.abs(proxVel) > 0.01) {
+      [curProx, proxVel] = stepSpring(curProx, proxVel, effectiveTargetProx, activeProx ? 16.5 : 13.0, activeProx ? 0.86 : 0.92, dt);
       curProx = Math.max(0, Math.min(1.06, curProx));
       needsMore = true;
     } else {
-      curProx = targetProx;
+      curProx = effectiveTargetProx;
       proxVel = 0;
     }
 
@@ -777,21 +802,36 @@
       if (hoveredItemEl) hoveredItemEl.classList.add('is-hovered');
     }
 
-    if (hoveredSlot) {
+    if (hoveredSlot && !dragPinId) {
       const target = items[hoveredSlot.idx];
       const sz = base * target.curScale + (hs === 'lift' ? 9 : 0);
-      const canPreview = Boolean(cfg.showPreview !== false && target.running && target.windows && target.windows.length > 0 && !dragPinId);
+      const canPreview = Boolean(cfg.showPreview !== false && target.running && target.windows && target.windows.length > 0 && !dragPinId && !pointerDown);
       if (lastHoveredUid !== target.uid || tooltip.textContent !== target.name) {
         const changedItem = lastHoveredUid !== target.uid;
         lastHoveredUid = target.uid;
         tooltip.textContent = target.name;
         if (changedItem) {
           clearTimeout(previewTimer);
-          if (canPreview) {
+          if (canPreview && previewUid === target.uid) {
+            // Re-entered the exact icon whose preview card is still open: keep card alive with 0ms flicker!
+            const r = target.el.getBoundingClientRect();
+            const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : Math.round(hoveredSlot.cx);
+            window.macdesk.dockPreviewShow({
+              uid: target.uid,
+              kind: target.kind,
+              name: target.baseName || target.name,
+              icon: target.icon || null,
+              path: (target.raw && target.raw.path) || '',
+              raw: target.raw || null,
+              windows: target.windows || [],
+              activeHwnd: state.activeHwnd,
+              anchorX: liveCx,
+            });
+          } else if (canPreview) {
             const delay = previewUid ? 65 : 260;
             const anchorCx = Math.round(hoveredSlot.cx);
             previewTimer = setTimeout(() => {
-              if (lastHoveredUid !== target.uid || !insideBar) return;
+              if (lastHoveredUid !== target.uid || !insideBar || dragPinId || pointerDown) return;
               previewUid = target.uid;
               tipVisible = false;
               tooltip.classList.remove('visible');
@@ -810,7 +850,6 @@
               });
             }, delay);
           } else if (previewUid) {
-            previewUid = '';
             window.macdesk.dockPreviewHide(false);
           }
         }
@@ -852,7 +891,6 @@
       clearTimeout(previewTimer);
       tooltip.classList.remove('visible');
       if (previewUid) {
-        previewUid = '';
         window.macdesk.dockPreviewHide(false);
       }
     }
@@ -882,7 +920,7 @@
     tipVisible = false;
     tooltip.classList.remove('visible');
     if (previewUid) {
-      previewUid = '';
+      if (hidePreviewImmediate) previewUid = '';
       window.macdesk.dockPreviewHide(hidePreviewImmediate);
     }
   }
@@ -913,14 +951,33 @@
     startAnim();
   });
 
-  // Also track local mousemove while interactive for ultra-low-latency 60-240Hz responsiveness
+  // Refine local mousemove ONLY while main process already confirmed cursor is inside Dock.
+  // Prevents a late native WM_MOUSEMOVE from re-enabling insideBar after setIgnoreMouseEvents(true),
+  // which previously froze magnification / hover state!
   bar.addEventListener('mousemove', (e) => {
+    if (!insideBar) return;
     lastLocalMoveTs = performance.now();
-    insideBar = true;
-    targetProx = 1;
     mouseX = e.clientX;
     mouseY = e.clientY;
     startAnim();
+  });
+
+  bar.addEventListener('mousedown', () => {
+    pointerDown = true;
+    clearTimeout(previewTimer);
+  });
+  window.addEventListener('mouseup', () => {
+    pointerDown = false;
+  });
+
+  window.addEventListener('blur', () => {
+    pointerDown = false;
+    if (dragPinId) {
+      dragPinId = null;
+      bar.classList.remove('drag-over');
+      for (const it of items) it.el.classList.remove('dragging', 'drop-left', 'drop-right', 'trash-drop');
+      startAnim();
+    }
   });
 
   // Right-click empty area / divider of Dock opens Dock context menu

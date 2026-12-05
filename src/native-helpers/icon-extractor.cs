@@ -39,7 +39,7 @@ namespace MacDeskIcons
         [STAThread]
         private static int Main(string[] args)
         {
-            // Usage: macdesk-icons.exe <inListFile> <outTsvFile> <outDir> [size]
+            // Usage: macdesk-icons.exe <inListFile> <outTsvFile> <outDir> [extractSize] [outSize]
             // Input format (UTF-8 lines): id\tpath
             // Output format (UTF-8 lines): id\tpngPath\tappName
             if (args.Length < 3) return 1;
@@ -47,6 +47,7 @@ namespace MacDeskIcons
             string outFile = args[1];
             string outDir = args[2];
             int size = args.Length >= 4 ? int.Parse(args[3]) : 256;
+            int outSize = args.Length >= 5 ? int.Parse(args[4]) : size;
 
             Directory.CreateDirectory(outDir);
             string[] lines = File.ReadAllLines(inFile, Encoding.UTF8);
@@ -65,7 +66,7 @@ namespace MacDeskIcons
                 try
                 {
                     string png = Path.Combine(outDir, id + ".png");
-                    SaveIcon(target, png, size);
+                    SaveIcon(target, png, size, outSize);
                     if (File.Exists(png)) pngOut = png;
                 }
                 catch { }
@@ -89,7 +90,7 @@ namespace MacDeskIcons
             return 0;
         }
 
-        private static void SaveIcon(string path, string outFile, int size)
+        private static void SaveIcon(string path, string outFile, int size, int outSize)
         {
             IShellItemImageFactory factory;
             SHCreateItemFromParsingName(path, IntPtr.Zero, typeof(IShellItemImageFactory).GUID, out factory);
@@ -109,7 +110,17 @@ namespace MacDeskIcons
                 using (Bitmap bmp = ToArgbBitmap(hbm))
                 using (Bitmap normalized = NormalizeIcon(bmp))
                 {
-                    normalized.Save(outFile, ImageFormat.Png);
+                    if (outSize > 0 && (normalized.Width > outSize || normalized.Height > outSize))
+                    {
+                        using (Bitmap scaled = DownsampleIcon(normalized, outSize))
+                        {
+                            scaled.Save(outFile, ImageFormat.Png);
+                        }
+                    }
+                    else
+                    {
+                        normalized.Save(outFile, ImageFormat.Png);
+                    }
                 }
             }
             finally
@@ -117,6 +128,34 @@ namespace MacDeskIcons
                 DeleteObject(hbm);
                 Marshal.ReleaseComObject(factory);
             }
+        }
+
+        private static Bitmap DownsampleIcon(Bitmap src, int maxDim)
+        {
+            int sw = Math.Max(1, src.Width);
+            int sh = Math.Max(1, src.Height);
+            int dw, dh;
+            if (sw >= sh)
+            {
+                dw = maxDim;
+                dh = Math.Max(1, (int)Math.Round((double)sh * maxDim / sw));
+            }
+            else
+            {
+                dh = maxDim;
+                dw = Math.Max(1, (int)Math.Round((double)sw * maxDim / sh));
+            }
+            Bitmap dst = new Bitmap(dw, dh, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(dst))
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(src, new Rectangle(0, 0, dw, dh), new Rectangle(0, 0, sw, sh), GraphicsUnit.Pixel);
+            }
+            return dst;
         }
 
         private static Bitmap ToArgbBitmap(IntPtr hbm)
