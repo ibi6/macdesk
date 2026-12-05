@@ -4,7 +4,13 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createNotificationReader, ensureSqlite } = require('../src/notifications');
+const {
+  createNotificationReader,
+  ensureSqlite,
+  decodeXmlEntities,
+  friendlyNotifApp,
+  parseToastXml,
+} = require('../src/notifications');
 
 const SQLITE_OPEN_READWRITE = 0x00000002;
 const SQLITE_OPEN_CREATE = 0x00000004;
@@ -166,4 +172,66 @@ test('notification sync switch covers all entry points and cleans up snapshots',
   assert.equal(reader.getUnreadCount(), 0);
   await reader.pollAsync(true);
   assert.equal(sourceReads, readsBeforeDisable, 'no further WPN DB reads after disabling again');
+});
+
+test('notification XML entities, friendly app matching, UTF-8 file URI avatars, and transient copy resilience', async (t) => {
+  // Hex entities, out-of-range code point safety, and single-pass &amp; decoding
+  assert.equal(decodeXmlEntities('Hello &#x1F4AC; &amp;lt;tag&amp;gt; &#99999999;'), 'Hello 💬 &lt;tag&gt;');
+
+  // Friendly app matching must not misclassify QQ Music / QQ Browser as QQ
+  assert.equal(friendlyNotifApp('QQMusic'), 'QQ 音乐');
+  assert.equal(friendlyNotifApp('Tencent.QQBrowser'), 'QQ 浏览器');
+  assert.equal(friendlyNotifApp('Tencent.QQ'), 'QQ');
+  assert.equal(friendlyNotifApp('C:\\Program Files\\Tencent\\QQNT\\QQ.exe'), 'QQ');
+
+  // UTF-8 / percent-encoded file:/// avatar paths decode accurately
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'macdesk-notif-resil-'));
+  t.after(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+  const avatarPath = path.join(tmpRoot, '头像 1.png');
+  fs.writeFileSync(avatarPath, 'png');
+  const avatarUri = 'file:///' + encodeURI(avatarPath.replace(/\\/g, '/'));
+  const parsed = parseToastXml(
+    `<toast launch="https://a.test/?x=1&amp;y=2"><visual><binding template="ToastGeneric"><image placement="appLogoOverride" src="${avatarUri}"/><text>标题 &#x2714;</text><text>正文</text></binding></visual></toast>`
+  );
+  assert.equal(parsed.title, '标题 ✔');
+  assert.equal(parsed.body, '正文');
+  assert.equal(parsed.image, avatarPath);
+  assert.equal(parsed.launch, 'https://a.test/?x=1&y=2');
+
+  // Transient copy error (e.g. EBUSY) must NOT wipe cached items or advance lastMtimeKey
+  const wpnDbPath = createMockWpnDb(tmpRoot);
+  const snapDir = path.join(tmpRoot, 'snap');
+  let failCopy = false;
+  const wrappedFs = {
+    ...fs,
+    promises: {
+      ...fs.promises,
+      copyFile: async (...args) => {
+        if (failCopy) {
+          const err = new Error('EBUSY simulated');
+          err.code = 'EBUSY';
+          throw err;
+        }
+        return fs.promises.copyFile(...args);
+      },
+    },
+  };
+  const reader = createNotificationReader({ wpnDbPath, snapDir, enabled: true, fsApi: wrappedFs });
+  const r1 = await reader.pollAsync(true);
+  assert.equal(r1.items.length, 2);
+
+  insertMockToast(wpnDbPath, 201, '王五', '重试后应能读到');
+  failCopy = true;
+  const rFail = await reader.pollAsync(false);
+  assert.equal(rFail.changed, false);
+  assert.equal(rFail.items.length, 2, 'transient copy failure must preserve existing items');
+
+  // Next poll (without force!) must retry because lastMtimeKey was NOT advanced on failure
+  failCopy = false;
+  const rRecover = await reader.pollAsync(false);
+  assert.equal(rRecover.changed, true);
+  assert.equal(rRecover.newItems.length, 1);
+  assert.equal(rRecover.newItems[0].title, '王五');
 });

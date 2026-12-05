@@ -225,3 +225,73 @@ test('sysctrl MEDIA @same preserves cached album art without re-transmitting bas
   assert.ok(written.includes('TRIM DEEP\n'));
   sc.stop();
 });
+
+test('macdesk-tray supports correlated REQ/RES protocol and blocks closing protected system processes', async () => {
+  const exe = findBundledHelper('macdesk-tray-');
+  assert.ok(exe, 'Compiled macdesk-tray helper must exist in build-bin/ or bin/');
+
+  const child = spawn(exe, ['daemon'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let buf = '';
+  const pending = new Map();
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const m = /^RES (\d+)\s+([\s\S]*)$/.exec(line);
+      if (m) {
+        const id = Number(m[1]);
+        const w = pending.get(id);
+        if (w) {
+          pending.delete(id);
+          w.resolve(m[2]);
+        }
+      }
+    }
+  });
+
+  const sendReq = (id, cmd, timeoutMs = 6000) => new Promise((resolve, reject) => {
+    const t = setTimeout(() => { pending.delete(id); reject(new Error(`timeout on REQ ${id} ${cmd}`)); }, timeoutMs);
+    pending.set(id, { resolve: (v) => { clearTimeout(t); resolve(v); } });
+    child.stdin.write(`REQ ${id} ${cmd}\n`);
+  });
+
+  try {
+    const listRaw = await sendReq(1, 'LIST 0', 8000);
+    const list = JSON.parse(listRaw);
+    assert.ok(Array.isArray(list), 'REQ LIST 0 must return a JSON array');
+
+    const unkRaw = await sendReq(2, 'UNKNOWN_CMD');
+    const unk = JSON.parse(unkRaw);
+    assert.equal(unk.ok, false);
+    assert.equal(unk.reason, 'unknown');
+
+    // Find explorer.exe PID and confirm CLOSE refuses to terminate protected system shell
+    let explorerPid = 0;
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', '(Get-Process explorer -ErrorAction SilentlyContinue | Select-Object -First 1).Id'],
+        { windowsHide: true, encoding: 'utf8', timeout: 6000 }
+      ).trim();
+      explorerPid = Number(out) || 0;
+    } catch (e) {}
+    if (explorerPid > 0) {
+      const closeRaw = await sendReq(3, `CLOSE ${explorerPid} 1`);
+      const closeRes = JSON.parse(closeRaw);
+      assert.equal(closeRes.ok, false, 'CLOSE must refuse terminating explorer.exe');
+      assert.equal(closeRes.reason, 'protected');
+    }
+
+    child.stdin.write('QUIT\n');
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 2500);
+      child.once('exit', () => { clearTimeout(t); resolve(); });
+    });
+  } finally {
+    try { if (child.exitCode === null) child.kill(); } catch (e) {}
+  }
+});

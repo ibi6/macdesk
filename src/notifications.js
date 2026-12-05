@@ -1,19 +1,28 @@
 'use strict';
-// Real Windows 10 Toast Notification Reader (zero deps, zero extra processes, zero WPN lock contention!)
-// Reads %LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db via built-in C:\Windows\System32\winsqlite3.dll
-// using an mtime-gated read-only snapshot copy -> 0% idle CPU and instant real-time notification sync.
+// Real Windows 10/11 Toast Notification Reader (zero deps, zero extra processes, zero WPN lock contention!)
+// Reads %LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db via built-in winsqlite3.dll
+// using an async mtime+size+WAL-frame probe and sequential private snapshot copy -> 0% idle CPU and reliable sync.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fileURLToPath } = require('url');
 const koffi = require('koffi');
 
 let sql = null;
 let sfn = null;
+let sqliteFailUntil = 0;
+const SQLITE_RETRY_MS = 5 * 60 * 1000;
 
 function ensureSqlite() {
   if (sfn) return sfn;
-  const dll = 'C:\\Windows\\System32\\winsqlite3.dll';
-  if (!fs.existsSync(dll)) return null;
+  const now = Date.now();
+  if (sqliteFailUntil && now < sqliteFailUntil) return null;
+  const winRoot = process.env.SystemRoot || 'C:\\Windows';
+  const dll = path.join(winRoot, 'System32', 'winsqlite3.dll');
+  if (!fs.existsSync(dll)) {
+    sqliteFailUntil = now + SQLITE_RETRY_MS;
+    return null;
+  }
   try {
     sql = koffi.load(dll);
     sfn = {
@@ -28,6 +37,7 @@ function ensureSqlite() {
     };
     return sfn;
   } catch (e) {
+    sqliteFailUntil = now + SQLITE_RETRY_MS;
     console.error('notifications: winsqlite3 init failed:', e.message);
     return null;
   }
@@ -37,69 +47,92 @@ const DEFAULT_WPN_DIR = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', '
 const DEFAULT_WPN_DB = path.join(DEFAULT_WPN_DIR, 'wpndatabase.db');
 const DEFAULT_SNAP_DIR = path.join(os.tmpdir(), 'macdesk-wpn-snap');
 const SNAP_SUFFIXES = ['', '-wal', '-shm', '-journal'];
+const SNAP_FILE_RE = /^wpn(?:-[\w-]+)?\.db(?:-(?:wal|shm|journal))?$/i;
+
+function safeCodePoint(code) {
+  return Number.isInteger(code) && code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : '';
+}
 
 function decodeXmlEntities(s) {
   return String(s || '')
-    .replace(/&amp;/g, '&')
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => safeCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, n) => safeCodePoint(parseInt(n, 10)))
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_m, n) => {
-      const code = Number(n);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
-    })
+    .replace(/&amp;/g, '&')
     .replace(/[\u2007\u034f\u200b\u200c\u200d\ufeff]+/g, ' ')
     .replace(/\s+\n/g, '\n')
     .replace(/\n{2,}/g, '\n')
     .trim();
 }
 
+const FRIENDLY_APP_MAP = [
+  ['qqmusic', 'QQ 音乐'],
+  ['qqbrowser', 'QQ 浏览器'],
+  ['qqpcmgr', '腾讯电脑管家'],
+  ['tencent.qq', 'QQ'],
+  ['tencent.tim', 'TIM'],
+  ['tencent.wechat', '微信'],
+  ['wechat', '微信'],
+  ['weixin', '微信'],
+  ['screensketch', '截图与草图'],
+  ['microsoftedge', 'Microsoft Edge'],
+  ['msedge', 'Microsoft Edge'],
+  ['chrome', 'Google Chrome'],
+  ['firefox', 'Firefox'],
+  ['dingtalk', '钉钉'],
+  ['feishu', '飞书'],
+  ['lark', '飞书'],
+  ['cloudmusic', '网易云音乐'],
+  ['steam', 'Steam'],
+  ['securityhealth', 'Windows 安全中心'],
+  ['windows.defender', 'Windows 安全中心'],
+  ['systemsettings', '系统设置'],
+  ['windows.systemtoast.security', 'Windows 安全'],
+  ['windows.systemtoast.bth', '蓝牙'],
+  ['windows.systemtoast.autoplay', '自动播放'],
+  ['windows.systemtoast.print', '打印机'],
+  ['windows.systemtoast.nfp', '系统通知'],
+  ['windows.systemtoast', 'Windows 系统'],
+  ['outlook', 'Outlook'],
+  ['mail', '邮件'],
+  ['teams', 'Teams'],
+  ['vscode', 'VS Code'],
+  ['visual studio code', 'VS Code'],
+  ['douyin', '抖音'],
+  ['bilibili', '哔哩哔哩'],
+];
+
 function friendlyNotifApp(primaryId) {
   const raw = String(primaryId || '').trim();
   if (!raw) return '系统通知';
   const low = raw.toLowerCase();
-  const map = [
-    ['qq', 'QQ'],
-    ['tencent.wechat', '微信'],
-    ['wechat', '微信'],
-    ['weixin', '微信'],
-    ['screensketch', '截图与草图'],
-    ['microsoftedge', 'Microsoft Edge'],
-    ['msedge', 'Microsoft Edge'],
-    ['chrome', 'Google Chrome'],
-    ['firefox', 'Firefox'],
-    ['dingtalk', '钉钉'],
-    ['feishu', '飞书'],
-    ['lark', '飞书'],
-    ['cloudmusic', '网易云音乐'],
-    ['steam', 'Steam'],
-    ['securityhealth', 'Windows 安全中心'],
-    ['windows.defender', 'Windows 安全中心'],
-    ['systemsettings', '系统设置'],
-    ['windows.systemtoast.security', 'Windows 安全'],
-    ['windows.systemtoast.bth', '蓝牙'],
-    ['windows.systemtoast.autoplay', '自动播放'],
-    ['windows.systemtoast.print', '打印机'],
-    ['windows.systemtoast.nfp', '系统通知'],
-    ['windows.systemtoast', 'Windows 系统'],
-    ['outlook', 'Outlook'],
-    ['mail', '邮件'],
-    ['teams', 'Teams'],
-    ['vscode', 'VS Code'],
-    ['visual studio code', 'VS Code'],
-    ['douyin', '抖音'],
-    ['bilibili', '哔哩哔哩'],
-  ];
-  for (const [k, v] of map) {
+  for (const [k, v] of FRIENDLY_APP_MAP) {
     if (low === k || low.includes(k)) return v;
   }
+  if (/(^|[\\/.!_\s-])qq(\.exe|nt)?($|[\\/.!_\s-])/i.test(low)) return 'QQ';
   // Extract readable basename from exe path or AUMID
   if (raw.includes('\\')) {
     return path.basename(raw, path.extname(raw));
   }
   const clean = raw.replace(/_[a-z0-9]{13}!.*$/i, '').replace(/^Microsoft\./i, '').replace(/^Windows\./i, '');
   return clean.slice(0, 24) || '应用通知';
+}
+
+function resolveLocalImagePath(rawSrc) {
+  const decoded = decodeXmlEntities(rawSrc);
+  if (!decoded || /^(https?:|ms-appx:|ms-appdata:|ms-resource:|data:)/i.test(decoded)) return '';
+  if (/^file:/i.test(decoded)) {
+    try {
+      return fileURLToPath(decoded);
+    } catch (e) {
+      const stripped = decoded.replace(/^file:\/\/\//i, '');
+      try { return decodeURIComponent(stripped); } catch (e2) { return stripped; }
+    }
+  }
+  return decoded;
 }
 
 function parseToastXml(xml, fsApi = fs) {
@@ -117,8 +150,10 @@ function parseToastXml(xml, fsApi = fs) {
     || /<image[^>]*src=["']([^"']+)["'][^>]*placement=["']appLogoOverride["']/i.exec(raw);
   const imgAny = imgLogo || /<image[^>]*src=["']([^"']+)["']/i.exec(raw);
   if (imgAny && imgAny[1]) {
-    const src = decodeXmlEntities(imgAny[1]).replace(/^file:\/\/\//i, '');
-    if (src && fsApi.existsSync(src)) image = src;
+    const localPath = resolveLocalImagePath(imgAny[1]);
+    if (localPath) {
+      try { if (fsApi.existsSync(localPath)) image = localPath; } catch (e) {}
+    }
   }
 
   let launch = '';
@@ -157,9 +192,11 @@ function createNotificationReader(opts = {}) {
 
   let enabled = opts.enabled !== false;
   let generation = 0;
+  let snapSeq = 0;
   let lastMtimeKey = '';
   let cachedItems = [];
   let highWaterId = 0;
+  let highWaterTime = 0;
   let initialized = false;
   const dismissedIds = new Set();
   let unreadCount = 0;
@@ -170,36 +207,23 @@ function createNotificationReader(opts = {}) {
     return { changed: false, newItems: [], items: [], unreadCount: 0 };
   }
 
-  function cleanupSnapshots() {
+  function cleanupSnapBaseSync(snapBase) {
+    if (!snapBase) return;
     for (const suf of SNAP_SUFFIXES) {
-      try { fsApi.unlinkSync(path.join(snapDir, 'wpn.db' + suf)); } catch (e) {}
+      try { fsApi.unlinkSync(snapBase + suf); } catch (e) {}
     }
     try {
-      if (fsApi.existsSync(snapDir)) {
-        const entries = fsApi.readdirSync(snapDir);
-        for (const entry of entries) {
-          if (/^wpn\.db(?:-(?:wal|shm|journal))?$/i.test(entry)) {
-            try { fsApi.unlinkSync(path.join(snapDir, entry)); } catch (e) {}
-          }
-        }
-        if (fsApi.readdirSync(snapDir).length === 0) {
-          try { fsApi.rmdirSync(snapDir); } catch (e) {}
-        }
+      if (fsApi.existsSync(snapDir) && fsApi.readdirSync(snapDir).length === 0) {
+        fsApi.rmdirSync(snapDir);
       }
     } catch (e) {}
   }
 
-  async function cleanupSnapshotsAsync() {
-    await Promise.all(SNAP_SUFFIXES.map((suf) =>
-      fsApi.promises.unlink(path.join(snapDir, 'wpn.db' + suf)).catch(() => {})
-    ));
+  async function cleanupSnapBaseAsync(snapBase) {
+    if (snapBase) {
+      await Promise.all(SNAP_SUFFIXES.map((suf) => fsApi.promises.unlink(snapBase + suf).catch(() => {})));
+    }
     try {
-      const entries = await fsApi.promises.readdir(snapDir);
-      await Promise.all(entries.map((entry) => (
-        /^wpn\.db(?:-(?:wal|shm|journal))?$/i.test(entry)
-          ? fsApi.promises.unlink(path.join(snapDir, entry)).catch(() => {})
-          : Promise.resolve()
-      )));
       const remaining = await fsApi.promises.readdir(snapDir);
       if (remaining.length === 0) {
         await fsApi.promises.rmdir(snapDir).catch(() => {});
@@ -207,129 +231,179 @@ function createNotificationReader(opts = {}) {
     } catch (e) {}
   }
 
+  function cleanupSnapshots() {
+    try {
+      if (!fsApi.existsSync(snapDir)) return;
+      const entries = fsApi.readdirSync(snapDir);
+      for (const entry of entries) {
+        if (SNAP_FILE_RE.test(entry)) {
+          try { fsApi.unlinkSync(path.join(snapDir, entry)); } catch (e) {}
+        }
+      }
+      if (fsApi.readdirSync(snapDir).length === 0) {
+        try { fsApi.rmdirSync(snapDir); } catch (e) {}
+      }
+    } catch (e) {}
+  }
+
   function querySnapshotFile(snapBase, limit = 32) {
     const api = loadSqlite();
-    if (!api) return [];
+    if (!api) return { ok: false, items: [] };
     const pDb = [null];
-    if (api.open(snapBase, pDb, 1 /* SQLITE_OPEN_READONLY */, null) !== 0 || !pDb[0]) return [];
     const items = [];
     const pStmt = [null];
     try {
+      // Open our PRIVATE temp copy Read-Write (SQLITE_OPEN_READWRITE = 2) so SQLite cleanly recovers
+      // any copied -wal frames into a fresh private -shm index without needing explorer's live -shm!
+      if (api.open(snapBase, pDb, 2 /* SQLITE_OPEN_READWRITE */, null) !== 0 || !pDb[0]) {
+        return { ok: false, items: [] };
+      }
       const sqlQuery = `SELECT n.Id, n.ArrivalTime, h.PrimaryId, CAST(n.Payload AS TEXT)
         FROM Notification n
         LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId
         WHERE n.Type = 'toast'
         ORDER BY n.ArrivalTime DESC
         LIMIT ${Math.max(1, Math.min(60, Number(limit) || 32))}`;
-      if (api.prepare(pDb[0], sqlQuery, -1, pStmt, null) === 0 && pStmt[0]) {
-        while (api.step(pStmt[0]) === 100) {
+      if (api.prepare(pDb[0], sqlQuery, -1, pStmt, null) !== 0 || !pStmt[0]) {
+        return { ok: false, items: [] };
+      }
+      while (api.step(pStmt[0]) === 100) {
+        try {
           const id = Number(api.int64(pStmt[0], 0));
           const arrMs = filetimeToMs(api.int64(pStmt[0], 1));
           const primaryId = String(api.text(pStmt[0], 2) || '');
           const xml = String(api.text(pStmt[0], 3) || '');
           const parsed = parseToastXml(xml, fsApi);
           if (!parsed.title && !parsed.body) continue;
+          const appName = friendlyNotifApp(primaryId);
           items.push({
             id,
             time: arrMs,
             primaryId,
-            app: friendlyNotifApp(primaryId),
-            title: parsed.title || friendlyNotifApp(primaryId),
+            app: appName,
+            title: parsed.title || appName,
             body: parsed.body,
             image: parsed.image,
             launch: parsed.launch,
             activationType: parsed.activationType,
           });
-        }
+        } catch (rowErr) { /* skip single malformed row */ }
       }
+      return { ok: true, items };
+    } catch (e) {
+      return { ok: false, items: [] };
     } finally {
       if (pStmt[0]) try { api.finalize(pStmt[0]); } catch (e) {}
-      try { api.close(pDb[0]); } catch (e) {}
+      // Always close pDb[0] even if sqlite3_open_v2 returned non-zero (prevents native SQLite handle leak!)
+      if (pDb[0]) try { api.close(pDb[0]); } catch (e) {}
     }
-    return items;
   }
 
-  function readSnapshot(limit = 32) {
+  function readSnapshot(limit = 32, reqGen = generation) {
     const api = loadSqlite();
-    if (!api) return [];
+    if (!api) return { ok: false, items: cachedItems };
     if (onSourceRead) onSourceRead('access', wpnDb);
-    if (!fsApi.existsSync(wpnDb)) return [];
-    const snapBase = path.join(snapDir, 'wpn.db');
+    if (!fsApi.existsSync(wpnDb)) return { ok: true, items: [] };
+    const snapBase = path.join(snapDir, `wpn-${reqGen}-${++snapSeq}.db`);
     try {
       fsApi.mkdirSync(snapDir, { recursive: true });
-      for (const suf of ['', '-wal', '-shm']) {
-        const src = wpnDb + suf;
-        const dst = snapBase + suf;
-        if (fsApi.existsSync(src)) {
-          if (onSourceRead && suf === '') onSourceRead('copy', src);
-          fsApi.copyFileSync(src, dst);
-        } else if (fsApi.existsSync(dst)) {
-          try { fsApi.unlinkSync(dst); } catch (e) {}
-        }
+      // Copy main DB first, then -wal sequentially (never copy live -shm!)
+      if (onSourceRead) onSourceRead('copy', wpnDb);
+      fsApi.copyFileSync(wpnDb, snapBase);
+      const walSrc = wpnDb + '-wal';
+      if (fsApi.existsSync(walSrc)) {
+        fsApi.copyFileSync(walSrc, snapBase + '-wal');
       }
       return querySnapshotFile(snapBase, limit);
     } catch (e) {
-      return cachedItems;
+      return { ok: false, items: cachedItems };
     } finally {
-      cleanupSnapshots();
+      cleanupSnapBaseSync(snapBase);
     }
   }
 
   async function readSnapshotAsync(limit = 32, reqGen = generation) {
     const api = loadSqlite();
-    if (!api) return { aborted: false, items: [] };
+    if (!api) return { aborted: false, ok: false, items: cachedItems };
     if (onSourceRead) onSourceRead('access', wpnDb);
     try {
       await fsApi.promises.access(wpnDb);
     } catch (e) {
-      return { aborted: false, items: [] };
+      return { aborted: false, ok: true, items: [] };
     }
-    const snapBase = path.join(snapDir, 'wpn.db');
+    const snapBase = path.join(snapDir, `wpn-${reqGen}-${++snapSeq}.db`);
     try {
       await fsApi.promises.mkdir(snapDir, { recursive: true });
-      await Promise.all(['', '-wal', '-shm'].map(async (suf) => {
-        const src = wpnDb + suf;
-        const dst = snapBase + suf;
-        try {
-          if (onSourceRead && suf === '') onSourceRead('copy', src);
-          await fsApi.promises.copyFile(src, dst);
-        } catch (e) {
-          if (e && e.code === 'ENOENT') {
-            await fsApi.promises.unlink(dst).catch(() => {});
-          } else {
-            throw e;
-          }
-        }
-      }));
+      // Sequential copy (main DB -> -wal, skip -shm) eliminates torn WAL/SHM races!
+      if (onSourceRead) onSourceRead('copy', wpnDb);
+      await fsApi.promises.copyFile(wpnDb, snapBase);
+      try {
+        await fsApi.promises.copyFile(wpnDb + '-wal', snapBase + '-wal');
+      } catch (walErr) {
+        if (!walErr || walErr.code !== 'ENOENT') throw walErr;
+      }
       if (onAfterCopy) {
         await onAfterCopy(snapBase);
       }
       if (!enabled || reqGen !== generation) {
-        return { aborted: true, items: [] };
+        return { aborted: true, ok: false, items: [] };
       }
-      const items = querySnapshotFile(snapBase, limit);
+      const res = querySnapshotFile(snapBase, limit);
       if (!enabled || reqGen !== generation) {
-        return { aborted: true, items: [] };
+        return { aborted: true, ok: false, items: [] };
       }
-      return { aborted: false, items };
+      return { aborted: false, ok: res.ok, items: res.ok ? res.items : cachedItems };
     } catch (e) {
       if (!enabled || reqGen !== generation) {
-        return { aborted: true, items: [] };
+        return { aborted: true, ok: false, items: [] };
       }
-      return { aborted: false, items: cachedItems };
+      return { aborted: false, ok: false, items: cachedItems };
     } finally {
-      await cleanupSnapshotsAsync();
+      await cleanupSnapBaseAsync(snapBase);
     }
   }
 
   function getWpnMtimeKey() {
     try {
       if (onSourceRead) onSourceRead('stat', wpnDb);
-      const s1 = fsApi.existsSync(wpnDb) ? fsApi.statSync(wpnDb).mtimeMs : 0;
-      if (!s1) return '';
-      const wal = wpnDb + '-wal';
-      const s2 = fsApi.existsSync(wal) ? fsApi.statSync(wal).mtimeMs : 0;
-      return `${s1}|${s2}`;
+      const st1 = fsApi.statSync(wpnDb);
+      let s2 = '0:0';
+      let s3 = '0:0';
+      try { const st2 = fsApi.statSync(wpnDb + '-wal'); s2 = `${st2.mtimeMs}:${st2.size}`; } catch (e) {}
+      try { const st3 = fsApi.statSync(wpnDb + '-shm'); s3 = `${st3.mtimeMs}:${st3.size}`; } catch (e) {}
+      return `${st1.mtimeMs}:${st1.size}|${s2}|${s3}`;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  async function readShmMxFrame(shmPath) {
+    if (!fsApi.promises || typeof fsApi.promises.open !== 'function') return 0;
+    let fh = null;
+    try {
+      fh = await fsApi.promises.open(shmPath, 'r');
+      const buf = Buffer.allocUnsafe(20);
+      const { bytesRead } = await fh.read(buf, 0, 20, 0);
+      return bytesRead >= 20 ? buf.readUInt32LE(16) : 0;
+    } catch (e) {
+      return 0;
+    } finally {
+      if (fh) try { await fh.close(); } catch (e) {}
+    }
+  }
+
+  async function getWpnMtimeKeyAsync() {
+    try {
+      if (onSourceRead) onSourceRead('stat', wpnDb);
+      const [st1, st2, st3, mxFrame] = await Promise.all([
+        fsApi.promises.stat(wpnDb),
+        fsApi.promises.stat(wpnDb + '-wal').catch(() => null),
+        fsApi.promises.stat(wpnDb + '-shm').catch(() => null),
+        readShmMxFrame(wpnDb + '-shm'),
+      ]);
+      const s2 = st2 ? `${st2.mtimeMs}:${st2.size}` : '0:0';
+      const s3 = st3 ? `${st3.mtimeMs}:${st3.size}` : '0:0';
+      return `${st1.mtimeMs}:${st1.size}|${s2}|${s3}|${mxFrame}`;
     } catch (e) {
       return '';
     }
@@ -342,10 +416,17 @@ function createNotificationReader(opts = {}) {
 
   function applyFreshItems(fresh) {
     const newItems = [];
+    const maxFreshId = fresh.reduce((mx, it) => Math.max(mx, it.id || 0), 0);
+    const maxFreshTime = fresh.reduce((mx, it) => Math.max(mx, it.time || 0), 0);
     if (!initialized) {
       initialized = true;
-      highWaterId = fresh.reduce((mx, it) => Math.max(mx, it.id || 0), 0);
+      highWaterId = maxFreshId;
+      highWaterTime = maxFreshTime;
     } else {
+      // Handle Windows recreating wpndatabase.db (IDs restart from 1 < old highWaterId)
+      if (fresh.length > 0 && maxFreshId < highWaterId && maxFreshTime > highWaterTime) {
+        highWaterId = 0;
+      }
       for (const it of fresh) {
         if (it.id > highWaterId && !dismissedIds.has(it.id)) {
           newItems.push(it);
@@ -355,13 +436,21 @@ function createNotificationReader(opts = {}) {
         highWaterId = Math.max(highWaterId, ...newItems.map((x) => x.id));
         unreadCount = Math.min(99, unreadCount + newItems.length);
       }
+      if (maxFreshTime > highWaterTime) highWaterTime = maxFreshTime;
     }
     cachedItems = fresh;
+    // Bound dismissedIds over multi-day uptime
+    if (dismissedIds.size > 400) {
+      const liveSet = new Set(fresh.map((x) => x.id));
+      for (const id of dismissedIds) {
+        if (!liveSet.has(id)) dismissedIds.delete(id);
+      }
+    }
     return { changed: true, newItems, items: getVisibleItems(), unreadCount };
   }
 
   /**
-   * Poll Windows Notification DB (fast 0.05ms mtime check; only reads SQLite when WPN wrote changes).
+   * Poll Windows Notification DB (fast mtime+size check; only reads SQLite when WPN wrote changes).
    * Returns { changed, newItems, items, unreadCount }.
    */
   function poll(force = false) {
@@ -372,13 +461,16 @@ function createNotificationReader(opts = {}) {
       return { changed: false, newItems: [], items: getVisibleItems(), unreadCount };
     }
     const reqGen = generation;
-    const fresh = readSnapshot(36);
+    const res = readSnapshot(36, reqGen);
     if (!enabled || reqGen !== generation) {
       cleanupSnapshots();
       return emptyResult();
     }
+    if (!res || !res.ok) {
+      return { changed: false, newItems: [], items: getVisibleItems(), unreadCount };
+    }
     lastMtimeKey = key;
-    return applyFreshItems(fresh);
+    return applyFreshItems(res.items);
   }
 
   async function pollAsync(force = false) {
@@ -388,7 +480,8 @@ function createNotificationReader(opts = {}) {
       try { await activePoll; } catch (e) {}
       if (!enabled) return emptyResult();
     }
-    const key = getWpnMtimeKey();
+    const key = await getWpnMtimeKeyAsync();
+    if (!enabled) return emptyResult();
     if (!key) return { changed: false, newItems: [], items: getVisibleItems(), unreadCount };
     if (!force && initialized && key === lastMtimeKey) {
       return { changed: false, newItems: [], items: getVisibleItems(), unreadCount };
@@ -400,6 +493,10 @@ function createNotificationReader(opts = {}) {
         if (!enabled || reqGen !== generation || !res || res.aborted) {
           cleanupSnapshots();
           return emptyResult();
+        }
+        if (!res.ok) {
+          // Transient EBUSY / torn copy: keep existing notifications & retry on next poll!
+          return { changed: false, newItems: [], items: getVisibleItems(), unreadCount };
         }
         lastMtimeKey = key;
         return applyFreshItems(res.items);
@@ -451,18 +548,17 @@ function createNotificationReader(opts = {}) {
     return enabled;
   }
 
-  function getUnreadCount() {
-    return enabled ? unreadCount : 0;
-  }
-
   function markRead() {
     unreadCount = 0;
   }
 
+  function getUnreadCount() {
+    return enabled ? unreadCount : 0;
+  }
+
   function dismiss(id) {
-    const n = Number(id);
-    if (Number.isFinite(n)) dismissedIds.add(n);
-    if (unreadCount > 0) unreadCount = Math.max(0, Math.min(unreadCount, getVisibleItems().length));
+    dismissedIds.add(id);
+    if (unreadCount > 0) unreadCount--;
     return getVisibleItems();
   }
 
@@ -474,12 +570,11 @@ function createNotificationReader(opts = {}) {
 
   return {
     init,
+    poll,
+    pollAsync,
     setEnabled,
     isEnabled,
     cleanupSnapshots,
-    cleanupSnapshotsAsync,
-    poll,
-    pollAsync,
     getVisibleItems,
     getUnreadCount,
     markRead,
@@ -494,4 +589,7 @@ module.exports = {
   ...defaultReader,
   createNotificationReader,
   ensureSqlite,
+  decodeXmlEntities,
+  friendlyNotifApp,
+  parseToastXml,
 };

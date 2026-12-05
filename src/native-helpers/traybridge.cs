@@ -249,33 +249,68 @@ class TrayBridge
 
     static bool HasVisiblePixels(Bitmap bmp)
     {
-        int visible = 0;
         int w = bmp.Width, h = bmp.Height;
-        for (int y = 2; y < h - 2; y += 2)
+        BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
         {
-            for (int x = 2; x < w - 2; x += 2)
+            int stride = Math.Abs(bd.Stride);
+            byte[] px = new byte[stride * h];
+            IntPtr start = bd.Stride < 0
+                ? new IntPtr(bd.Scan0.ToInt64() + (long)bd.Stride * (h - 1))
+                : bd.Scan0;
+            Marshal.Copy(start, px, 0, px.Length);
+            int visible = 0;
+            for (int y = 2; y < h - 2; y += 2)
             {
-                if (bmp.GetPixel(x, y).A > 20)
+                int row = y * stride;
+                for (int x = 2; x < w - 2; x += 2)
                 {
-                    if (++visible >= 8) return true;
+                    if (px[row + x * 4 + 3] > 20)
+                    {
+                        if (++visible >= 8) return true;
+                    }
                 }
             }
+            return false;
         }
-        return false;
+        finally
+        {
+            bmp.UnlockBits(bd);
+        }
     }
 
-    // Small icon cache inside daemon lifetime keyed by (hIcon, exePath)
-    static readonly Dictionary<string, string> iconCache = new Dictionary<string, string>();
+    sealed class CachedIconEntry
+    {
+        public string Url;
+        public int SrcWidth;
+        public long LastUsed;
+    }
+
+    // Small LRU icon cache inside daemon lifetime keyed by (hIcon, exePath)
+    static readonly Dictionary<string, CachedIconEntry> iconCache = new Dictionary<string, CachedIconEntry>();
+    static long iconCacheClock = 0;
+    static readonly Dictionary<string, string> exeDescCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    static void TrimIconCacheIfNeeded()
+    {
+        if (iconCache.Count <= 120) return;
+        var keys = new List<KeyValuePair<string, long>>(iconCache.Count);
+        foreach (var kv in iconCache) keys.Add(new KeyValuePair<string, long>(kv.Key, kv.Value.LastUsed));
+        keys.Sort((a, b) => a.Value.CompareTo(b.Value));
+        int drop = Math.Min(40, keys.Count);
+        for (int i = 0; i < drop; i++) iconCache.Remove(keys[i].Key);
+    }
 
     static string IconToPngDataUrl(IntPtr hIcon, string exePath, out int srcWidth)
     {
         srcWidth = 0;
         string ckey = hIcon.ToInt64().ToString() + "|" + (exePath ?? "");
-        string cached;
+        CachedIconEntry cached;
         if (iconCache.TryGetValue(ckey, out cached))
         {
-            srcWidth = hIcon != IntPtr.Zero ? GetIconPixelWidth(hIcon) : 32;
-            return cached;
+            cached.LastUsed = ++iconCacheClock;
+            srcWidth = cached.SrcWidth;
+            return cached.Url;
         }
         try
         {
@@ -285,6 +320,7 @@ class TrayBridge
                 using (var g = Graphics.FromImage(bmp))
                 {
                     g.Clear(Color.Transparent);
+                    g.CompositingQuality = CompositingQuality.HighQuality;
                     g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                     g.SmoothingMode = SmoothingMode.HighQuality;
                     g.PixelOffsetMode = PixelOffsetMode.HighQuality;
@@ -293,13 +329,32 @@ class TrayBridge
                         srcWidth = GetIconPixelWidth(hIcon);
                         int drawSz = (srcWidth > 0 && srcWidth <= 20) ? 32 : 40;
                         int off = (48 - drawSz) / 2;
-                        IntPtr hdc = g.GetHdc();
-                        try { drawn = DrawIconEx(hdc, off, off, hIcon, drawSz, drawSz, 0, IntPtr.Zero, 0x0003); }
-                        finally { g.ReleaseHdc(hdc); }
-                        if (drawn && !HasVisiblePixels(bmp))
+                        // Prefer Icon.FromHandle -> ToBitmap -> GDI+ HighQualityBicubic (preserves 32bpp alpha & crisp edges!)
+                        try
                         {
-                            drawn = false;
-                            g.Clear(Color.Transparent);
+                            using (var ico = Icon.FromHandle(hIcon))
+                            using (var raw = ico.ToBitmap())
+                            {
+                                if (raw != null && raw.Width > 0 && raw.Height > 0)
+                                {
+                                    if (srcWidth <= 0) srcWidth = raw.Width;
+                                    g.DrawImage(raw, new Rectangle(off, off, drawSz, drawSz), new Rectangle(0, 0, raw.Width, raw.Height), GraphicsUnit.Pixel);
+                                    drawn = HasVisiblePixels(bmp);
+                                    if (!drawn) g.Clear(Color.Transparent);
+                                }
+                            }
+                        }
+                        catch { drawn = false; }
+                        if (!drawn)
+                        {
+                            IntPtr hdc = g.GetHdc();
+                            try { drawn = DrawIconEx(hdc, off, off, hIcon, drawSz, drawSz, 0, IntPtr.Zero, 0x0003); }
+                            finally { g.ReleaseHdc(hdc); }
+                            if (drawn && !HasVisiblePixels(bmp))
+                            {
+                                drawn = false;
+                                g.Clear(Color.Transparent);
+                            }
                         }
                     }
                     if (!drawn && !string.IsNullOrEmpty(exePath) && File.Exists(exePath))
@@ -310,7 +365,10 @@ class TrayBridge
                             {
                                 if (ic != null)
                                 {
-                                    g.DrawIcon(ic, new Rectangle(4, 4, 40, 40));
+                                    using (var raw = ic.ToBitmap())
+                                    {
+                                        g.DrawImage(raw, new Rectangle(4, 4, 40, 40), new Rectangle(0, 0, raw.Width, raw.Height), GraphicsUnit.Pixel);
+                                    }
                                     drawn = HasVisiblePixels(bmp);
                                     if (drawn) srcWidth = 32;
                                 }
@@ -320,12 +378,12 @@ class TrayBridge
                     }
                 }
                 if (!drawn) return "";
-                using (var ms = new MemoryStream())
+                using (var ms = new MemoryStream(2048))
                 {
                     bmp.Save(ms, ImageFormat.Png);
-                    string url = "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
-                    if (iconCache.Count > 120) iconCache.Clear();
-                    iconCache[ckey] = url;
+                    string url = "data:image/png;base64," + Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
+                    TrimIconCacheIfNeeded();
+                    iconCache[ckey] = new CachedIconEntry { Url = url, SrcWidth = srcWidth, LastUsed = ++iconCacheClock };
                     return url;
                 }
             }
@@ -335,12 +393,15 @@ class TrayBridge
 
     static string ReadRemoteUnicodeString(IntPtr hProc, ulong addr, int maxChars)
     {
-        if (addr <= 0xFFFF) return "";
+        if (addr <= 0xFFFF || maxChars <= 0) return "";
         byte[] buf = new byte[maxChars * 2];
         IntPtr read;
-        if (!ReadProcessMemory(hProc, (IntPtr)addr, buf, buf.Length, out read)) return "";
+        bool ok = ReadProcessMemory(hProc, (IntPtr)addr, buf, buf.Length, out read);
+        int avail = (int)Math.Min(buf.Length, Math.Max(0L, read.ToInt64()));
+        if (!ok && avail < 2) return "";
+        int limit = ok ? (avail > 0 ? avail : buf.Length) : avail;
         int len = 0;
-        while (len + 1 < buf.Length && (buf[len] != 0 || buf[len + 1] != 0)) len += 2;
+        while (len + 1 < limit && (buf[len] != 0 || buf[len + 1] != 0)) len += 2;
         return len > 0 ? Encoding.Unicode.GetString(buf, 0, len).Trim() : "";
     }
 
@@ -375,18 +436,28 @@ class TrayBridge
             if (sep > 1 && sep <= 22) return s.Substring(0, sep).Trim();
             return s.Substring(0, 22);
         }
-        if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+        if (!string.IsNullOrEmpty(exePath))
         {
-            try
+            string cachedDesc;
+            if (!exeDescCache.TryGetValue(exePath, out cachedDesc))
             {
-                string desc = FileVersionInfo.GetVersionInfo(exePath).FileDescription;
-                if (!string.IsNullOrEmpty(desc))
+                cachedDesc = "";
+                try
                 {
-                    desc = desc.Trim();
-                    return desc.Length > 24 ? desc.Substring(0, 24) : desc;
+                    if (File.Exists(exePath))
+                    {
+                        string d = FileVersionInfo.GetVersionInfo(exePath).FileDescription;
+                        if (!string.IsNullOrEmpty(d)) cachedDesc = d.Trim();
+                    }
                 }
+                catch { }
+                if (exeDescCache.Count > 128) exeDescCache.Clear();
+                exeDescCache[exePath] = cachedDesc;
             }
-            catch { }
+            if (!string.IsNullOrEmpty(cachedDesc))
+            {
+                return cachedDesc.Length > 24 ? cachedDesc.Substring(0, 24) : cachedDesc;
+            }
         }
         return !string.IsNullOrEmpty(exeName) ? exeName : "后台应用";
     }
@@ -431,26 +502,25 @@ class TrayBridge
             int btnSz = Marshal.SizeOf(typeof(TBBUTTON64));
             int tdSz = Marshal.SizeOf(typeof(TRAYDATA64));
             byte[] btnBuf = new byte[btnSz];
-            byte[] tdBuf = new byte[tdSz + 64];
-
+            byte[] tdBuf = new byte[tdSz];
+            GCHandle hBtn = GCHandle.Alloc(btnBuf, GCHandleType.Pinned);
+            GCHandle hTd = GCHandle.Alloc(tdBuf, GCHandleType.Pinned);
+            try
+            {
             for (int i = 0; i < count; i++)
             {
                 if (SafeSend(tbHwnd, TB_GETBUTTON, (IntPtr)i, remote) == IntPtr.Zero) continue;
                 IntPtr read;
                 if (!ReadProcessMemory(hProc, remote, btnBuf, btnSz, out read)) continue;
 
-                GCHandle hBtn = GCHandle.Alloc(btnBuf, GCHandleType.Pinned);
                 TBBUTTON64 btn = (TBBUTTON64)Marshal.PtrToStructure(hBtn.AddrOfPinnedObject(), typeof(TBBUTTON64));
-                hBtn.Free();
 
                 // Only skip buttons Explorer explicitly hid in the toolbar itself
                 if ((btn.fsState & TBSTATE_HIDDEN) != 0) continue;
                 if (btn.dwData == 0) continue;
 
-                if (!ReadProcessMemory(hProc, (IntPtr)btn.dwData, tdBuf, tdBuf.Length, out read)) continue;
-                GCHandle hTd = GCHandle.Alloc(tdBuf, GCHandleType.Pinned);
+                if (!ReadProcessMemory(hProc, (IntPtr)btn.dwData, tdBuf, tdSz, out read)) continue;
                 TRAYDATA64 td = (TRAYDATA64)Marshal.PtrToStructure(hTd.AddrOfPinnedObject(), typeof(TRAYDATA64));
-                hTd.Free();
 
                 IntPtr ownerHwnd = (IntPtr)td.hwnd;
                 if (ownerHwnd == IntPtr.Zero || !IsWindow(ownerHwnd)) continue;
@@ -466,8 +536,12 @@ class TrayBridge
                 if (btn.iString > 0xFFFF) tip = ReadRemoteUnicodeString(hProc, (ulong)btn.iString, 220);
                 if (string.IsNullOrEmpty(tip))
                 {
-                    int tlen = (int)SafeSend(tbHwnd, TB_GETBUTTONTEXTW, (IntPtr)btn.idCommand, remote);
-                    if (tlen > 0 && tlen < 250) tip = ReadRemoteUnicodeString(hProc, (ulong)remote.ToInt64(), tlen + 1);
+                    int needLen = (int)SafeSend(tbHwnd, TB_GETBUTTONTEXTW, (IntPtr)btn.idCommand, IntPtr.Zero);
+                    if (needLen > 0 && needLen < 500)
+                    {
+                        int tlen = (int)SafeSend(tbHwnd, TB_GETBUTTONTEXTW, (IntPtr)btn.idCommand, remote);
+                        if (tlen > 0 && tlen < 500) tip = ReadRemoteUnicodeString(hProc, (ulong)remote.ToInt64(), Math.Min(250, tlen + 1));
+                    }
                 }
 
                 int memMB;
@@ -515,9 +589,15 @@ class TrayBridge
                     + "\"path\":\"" + JsonEsc(exePath) + "\","
                     + "\"memMB\":" + memMB.ToString() + ","
                     + "\"hasWindow\":" + (hasWin ? "true" : "false") + ","
-                    + "\"iconSmall\":" + ((srcW > 0 && srcW <= 18) ? "true" : "false") + ","
+                    + "\"iconSmall\":" + ((srcW > 0 && srcW <= 20) ? "true" : "false") + ","
                     + "\"icon\":\"" + iconUrl + "\""
                     + "}");
+            }
+            }
+            finally
+            {
+                if (hBtn.IsAllocated) hBtn.Free();
+                if (hTd.IsAllocated) hTd.Free();
             }
         }
         finally
@@ -616,6 +696,24 @@ class TrayBridge
         return true;
     }
 
+    static bool HasVisibleWindowForPid(uint pid)
+    {
+        if (pid == 0) return false;
+        bool found = false;
+        EnumWindows((h, lp) =>
+        {
+            if (!IsWindowVisible(h)) return true;
+            int ex = GetWindowLong(h, GWL_EXSTYLE);
+            if ((ex & WS_EX_TOOLWINDOW) != 0) return true;
+            if (GetWindowTextLength(h) == 0) return true;
+            uint p;
+            GetWindowThreadProcessId(h, out p);
+            if (p == pid) { found = true; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
     static string ClickIconJson(ulong hwndVal, uint uID, uint uMsg, string kind, int x, int y, uint ver)
     {
         IntPtr hWnd = (IntPtr)hwndVal;
@@ -659,6 +757,8 @@ class TrayBridge
             return "{\"ok\":true,\"activated\":" + (act ? "true" : "false") + ",\"uipi\":" + (uipiBlocked ? "true" : "false") + "}";
         }
 
+        bool hadWinBefore = HasVisibleWindowForPid(pid);
+
         // Smart single-click / open:
         // 1) Send clean v3 or v4 single-click (NO duplicate NIN_SELECT on v3 apps!)
         postEv(WM_MOUSEMOVE);
@@ -666,23 +766,23 @@ class TrayBridge
         postEv(WM_LBUTTONUP);
         if (ver == 4) postEv(NIN_SELECT);
 
-        // 2) Wait briefly: if the app did NOT foreground (e.g. QQ / Steam / NetEase require double-click!),
-        //    automatically promote to double-click so 1 click ALWAYS opens the app smoothly!
-        Thread.Sleep(95);
-        bool activated = IsForegroundPid(pid);
+        // 2) Wait 165ms so slower Electron/Qt toggle apps (Clash/WeChat/Snipaste) finish showing before deciding
+        //    whether to auto-promote to double-click (prevents double-toggling apps open then immediately closed!).
+        Thread.Sleep(165);
+        bool activated = IsForegroundPid(pid) || (!hadWinBefore && HasVisibleWindowForPid(pid));
         if (!activated && !uipiBlocked)
         {
             postEv(WM_LBUTTONDBLCLK);
             postEv(WM_LBUTTONUP);
-            Thread.Sleep(75);
-            activated = IsForegroundPid(pid);
+            Thread.Sleep(85);
+            activated = IsForegroundPid(pid) || (!hadWinBefore && HasVisibleWindowForPid(pid));
         }
         if (!activated && !uipiBlocked && ver != 4)
         {
             PostMessage(hWnd, uMsg, wpV4, MakeWordPair(WM_LBUTTONUP, (int)uID));
             PostMessage(hWnd, uMsg, wpV4, MakeWordPair(NIN_SELECT, (int)uID));
             Thread.Sleep(60);
-            activated = IsForegroundPid(pid);
+            activated = IsForegroundPid(pid) || (!hadWinBefore && HasVisibleWindowForPid(pid));
         }
         // 3) Final fallback: restore/foreground an existing main window of that PID
         if (!activated && !uipiBlocked)
@@ -692,15 +792,28 @@ class TrayBridge
         return "{\"ok\":" + (!uipiBlocked ? "true" : "false") + ",\"activated\":" + (activated ? "true" : "false") + ",\"uipi\":" + (uipiBlocked ? "true" : "false") + "}";
     }
 
+    static readonly HashSet<string> PROTECTED_PROCS = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "explorer", "dwm", "csrss", "winlogon", "lsass", "svchost", "smss", "services", "system", "wininit", "sihost", "shellexperiencehost",
+    };
+
     static string QuitPidJson(uint pid, bool force)
     {
         if (pid == 0) return "{\"ok\":false}";
         try
         {
+            int dummyMem;
+            string exePath = GetProcessPathAndMem(pid, out dummyMem);
+            string exeName = string.IsNullOrEmpty(exePath) ? "" : Path.GetFileNameWithoutExtension(exePath);
+            if (pid == (uint)Process.GetCurrentProcess().Id || (!string.IsNullOrEmpty(exeName) && PROTECTED_PROCS.Contains(exeName)))
+            {
+                return "{\"ok\":false,\"reason\":\"protected\"}";
+            }
             if (force)
             {
                 using (var p = Process.GetProcessById((int)pid))
                 {
+                    if (PROTECTED_PROCS.Contains(p.ProcessName)) return "{\"ok\":false,\"reason\":\"protected\"}";
                     p.Kill();
                 }
                 return "{\"ok\":true,\"forced\":true}";
@@ -720,6 +833,7 @@ class TrayBridge
             {
                 using (var p = Process.GetProcessById((int)pid))
                 {
+                    if (PROTECTED_PROCS.Contains(p.ProcessName)) return "{\"ok\":false,\"reason\":\"protected\"}";
                     if (!p.CloseMainWindow()) return "{\"ok\":false,\"needForce\":true}";
                 }
             }
@@ -733,13 +847,26 @@ class TrayBridge
 
     static void RunDaemon()
     {
-        Console.InputEncoding = new UTF8Encoding(false);
+        try { Console.InputEncoding = new UTF8Encoding(false); } catch { }
         string line;
         while ((line = Console.In.ReadLine()) != null)
         {
             line = line.Trim();
             if (line.Length == 0) continue;
             if (line == "QUIT") break;
+
+            string reqId = "";
+            if (line.StartsWith("REQ "))
+            {
+                int sp1 = line.IndexOf(' ', 4);
+                if (sp1 > 4)
+                {
+                    reqId = line.Substring(4, sp1 - 4).Trim();
+                    line = line.Substring(sp1 + 1).Trim();
+                }
+            }
+            string prefix = string.IsNullOrEmpty(reqId) ? "RES " : ("RES " + reqId + " ");
+
             try
             {
                 if (line.StartsWith("LIST"))
@@ -747,7 +874,7 @@ class TrayBridge
                     uint ex = 0;
                     string[] parts = line.Split(' ');
                     if (parts.Length >= 2) uint.TryParse(parts[1], out ex);
-                    Console.Out.WriteLine("RES " + ListAllJson(ex));
+                    Console.Out.WriteLine(prefix + ListAllJson(ex));
                     Console.Out.Flush();
                 }
                 else if (line.StartsWith("CLICK "))
@@ -762,9 +889,9 @@ class TrayBridge
                         int x = int.Parse(p[5]);
                         int y = int.Parse(p[6]);
                         uint ver = uint.Parse(p[7]);
-                        Console.Out.WriteLine("RES " + ClickIconJson(hwnd, uid, msg, kind, x, y, ver));
+                        Console.Out.WriteLine(prefix + ClickIconJson(hwnd, uid, msg, kind, x, y, ver));
                     }
-                    else Console.Out.WriteLine("RES {\"ok\":false}");
+                    else Console.Out.WriteLine(prefix + "{\"ok\":false}");
                     Console.Out.Flush();
                 }
                 else if (line.StartsWith("CLOSE "))
@@ -772,20 +899,25 @@ class TrayBridge
                     string[] p = line.Split(' ');
                     uint pid = p.Length >= 2 ? uint.Parse(p[1]) : 0;
                     bool force = p.Length >= 3 && p[2] == "1";
-                    Console.Out.WriteLine("RES " + QuitPidJson(pid, force));
+                    Console.Out.WriteLine(prefix + QuitPidJson(pid, force));
+                    Console.Out.Flush();
+                }
+                else
+                {
+                    Console.Out.WriteLine(prefix + "{\"ok\":false,\"reason\":\"unknown\"}");
                     Console.Out.Flush();
                 }
             }
             catch
             {
-                try { Console.Out.WriteLine("RES {\"ok\":false}"); Console.Out.Flush(); } catch { break; }
+                try { Console.Out.WriteLine(prefix + "{\"ok\":false}"); Console.Out.Flush(); } catch { break; }
             }
         }
     }
 
     static int Main(string[] args)
     {
-        Console.OutputEncoding = new UTF8Encoding(false);
+        try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
         if (args.Length > 0 && args[0] == "daemon")
         {
             RunDaemon();
