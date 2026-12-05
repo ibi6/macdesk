@@ -1,0 +1,2137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data:;" />
+  <title>MacDesk 灵动岛</title>
+  <link rel="stylesheet" href="../shared/common.css" />
+  <style>
+    html, body {
+      width: 100%; height: 100%; overflow: hidden; background: transparent;
+      display: flex; justify-content: center; align-items: flex-start;
+      pointer-events: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::-webkit-scrollbar { width: 4px; height: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.22); border-radius: 99px; }
+
+    #island-shell {
+      position: relative;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      margin-top: 4px;
+      transition: margin-top 0.25s ease;
+    }
+    #island-shell.mode-notch { margin-top: 0; }
+
+    /* Concave Apple MacBook Pro ear fillets (notch mode only) */
+    .ear {
+      display: none;
+      width: 12px; height: 12px;
+      flex-shrink: 0;
+      pointer-events: none;
+    }
+    #island-shell.mode-notch .ear { display: block; }
+    .ear path { fill: #000000; }
+
+    #island {
+      pointer-events: auto;
+      position: relative;
+      width: 136px;
+      height: 28px;
+      border-radius: 14px;
+      background: #000000;
+      border: 0.5px solid rgba(255, 255, 255, 0.16);
+      box-shadow:
+        inset 0 0.8px 0 rgba(255, 255, 255, 0.2),
+        0 6px 16px rgba(0, 0, 0, 0.44);
+      color: #f5f5f7;
+      overflow: hidden;
+      contain: layout paint style;
+      /* Width, height & radius are driven at native 180Hz by JS damped-spring physics (100% continuous mid-flight reversal!) */
+      transition: border-color 0.2s ease;
+      will-change: width, height;
+    }
+
+    #island-shell.mode-notch #island {
+      border-top: none;
+      box-shadow:
+        inset 0 -0.8px 0 rgba(255, 255, 255, 0.14),
+        0 6px 18px rgba(0, 0, 0, 0.45);
+    }
+
+    #island.mode-peek {
+      border-color: rgba(255, 255, 255, 0.28);
+    }
+
+    /* Live Activity transient pill styling */
+    #island.mode-activity {
+      border-color: rgba(255, 255, 255, 0.24);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.26),
+        0 10px 24px rgba(0, 0, 0, 0.52);
+    }
+
+    /* Expanded OLED Hub styling (dimensions driven by 180Hz liquid spring to 508 x 226) */
+    #island.mode-expanded {
+      border-color: rgba(255, 255, 255, 0.24);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.18),
+        0 10px 22px rgba(0, 0, 0, 0.54);
+    }
+
+    #island.drag-over {
+      border-color: rgba(10, 132, 255, 0.95);
+      box-shadow:
+        inset 0 0 0 1.5px rgba(10, 132, 255, 0.9),
+        0 12px 28px rgba(10, 132, 255, 0.34);
+    }
+
+    /* Zero-CPU-cost ambient glow (pre-blurred ONCE on a 28x28 offscreen canvas — 0ms per frame!) */
+    #ambient-bg {
+      position: absolute;
+      inset: 0;
+      background-size: cover;
+      background-position: center;
+      opacity: 0;
+      pointer-events: none;
+      will-change: opacity;
+      transition: opacity 0.28s ease;
+    }
+    #island.mode-expanded.has-art #ambient-bg { opacity: 0.34; }
+
+    #island::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0) 40%);
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    /* ---------- 1. Compact View (choreographed opacity synced with 180Hz spring progress) ---------- */
+    .view-compact {
+      position: absolute; inset: 0; z-index: 2;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 11px; gap: 7px;
+      cursor: pointer;
+      opacity: 1;
+      will-change: opacity, transform;
+    }
+    #island.mode-expanded .view-compact,
+    #island.mode-activity .view-compact { pointer-events: none; }
+
+    .c-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+    .c-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+    .pulse-dot {
+      width: 6.5px; height: 6.5px; border-radius: 50%; flex-shrink: 0;
+      background: #30d158;
+      box-shadow: 0 0 8px rgba(48, 209, 88, 0.85);
+    }
+    .pulse-dot.amber { background: #ff9f0a; box-shadow: 0 0 8px rgba(255, 159, 10, 0.9); }
+    .pulse-dot.crimson { background: #ff453a; box-shadow: 0 0 8px rgba(255, 69, 58, 0.9); }
+    .pulse-dot.blue { background: #0a84ff; box-shadow: 0 0 8px rgba(10, 132, 255, 0.9); }
+
+    /* Native macOS Privacy Dots (Orange = Mic, Green = Camera) */
+    .priv-dots { display: none; align-items: center; gap: 3px; flex-shrink: 0; }
+    .priv-dots.show { display: inline-flex; }
+    .priv-dot { width: 6px; height: 6px; border-radius: 50%; }
+    .priv-dot.mic { background: #ff9f0a; box-shadow: 0 0 7px rgba(255, 159, 10, 0.95); }
+    .priv-dot.cam { background: #30d158; box-shadow: 0 0 7px rgba(48, 209, 88, 0.95); }
+
+    .mini-art {
+      width: 19px; height: 19px; border-radius: 6px;
+      overflow: hidden; flex-shrink: 0;
+      background: linear-gradient(135deg, #ff375f, #bf5af2);
+      display: flex; align-items: center; justify-content: center;
+      box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.25);
+    }
+    .mini-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .mini-art svg { width: 11px; height: 11px; fill: #fff; }
+
+    .c-text {
+      font-size: 11.5px; font-weight: 500; color: rgba(255, 255, 255, 0.92);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums; letter-spacing: 0.01em;
+    }
+    .c-val {
+      font-size: 11.5px; font-weight: 600; color: rgba(255, 255, 255, 0.88);
+      font-variant-numeric: tabular-nums;
+    }
+    .c-notif-pill {
+      display: none; min-width: 15px; height: 15px; padding: 0 4px;
+      border-radius: 99px; background: #ff453a; color: #fff;
+      font-size: 9.5px; font-weight: 700; line-height: 15px; text-align: center;
+    }
+    .c-notif-pill.show { display: inline-block; }
+
+    .lens {
+      width: 11px; height: 11px; border-radius: 50%; flex-shrink: 0;
+      background: radial-gradient(circle at 38% 35%, #3b4f82 0%, #16203a 42%, #080b12 72%, #030406 100%);
+      box-shadow: inset 0 0 0 0.6px rgba(255, 255, 255, 0.16), 0 0 0 1px rgba(255, 255, 255, 0.05);
+    }
+
+    /* Organic 6-bar equalizer (stepped compositor-only scaleY -> 90% less CPU on 180Hz software compositor!) */
+    .eq { display: inline-flex; align-items: center; gap: 2px; height: 14px; contain: layout paint style; }
+    .eq span {
+      width: 2.2px; height: 13px; border-radius: 99px;
+      background: linear-gradient(180deg, #ff375f 0%, #bf5af2 52%, #64d2ff 100%);
+      transform: scaleY(0.28);
+      transform-origin: center;
+      will-change: transform, opacity;
+      animation: eqWave var(--eq-spd, 0.85s) steps(10, end) infinite;
+      animation-play-state: paused;
+    }
+    .eq.playing span { animation-play-state: running; }
+    .eq span:nth-child(1) { animation-delay: 0.00s; }
+    .eq span:nth-child(2) { animation-delay: 0.16s; }
+    .eq span:nth-child(3) { animation-delay: 0.34s; }
+    .eq span:nth-child(4) { animation-delay: 0.10s; }
+    .eq span:nth-child(5) { animation-delay: 0.44s; }
+    .eq span:nth-child(6) { animation-delay: 0.24s; }
+    @keyframes eqWave {
+      0%, 100% { transform: scaleY(0.26); opacity: 0.7; }
+      50% { transform: scaleY(1); opacity: 1; }
+    }
+
+    /* ---------- 2. Live Activity View ---------- */
+    .view-activity {
+      position: absolute; inset: 0; z-index: 2;
+      display: flex; align-items: center; gap: 10px;
+      padding: 0 16px;
+      opacity: 0; pointer-events: none;
+      transform: translate3d(0, 0, 0) scale(0.95);
+      will-change: opacity, transform;
+      transition: opacity 0.16s ease, transform 0.22s cubic-bezier(0.2, 0.92, 0.28, 1);
+    }
+    #island.mode-activity .view-activity { opacity: 1; pointer-events: auto; transform: translate3d(0, 0, 0) scale(1); }
+    .view-activity.clickable { cursor: pointer; }
+    .act-ic {
+      width: 22px; height: 22px; border-radius: 50%;
+      display: flex; align-items: center; justify-content: center;
+      color: #fff; flex-shrink: 0;
+    }
+    .act-ic.bri { color: #ffd60a; }
+    .act-ic.amber { color: #ff9f0a; }
+    .act-ic.mint { color: #30d158; }
+    .act-ic.blue { color: #64d2ff; }
+    .act-ic.red { color: #ff453a; }
+    .act-ic svg { width: 17px; height: 17px; fill: currentColor; }
+    .act-art {
+      width: 26px; height: 26px; border-radius: 7px; overflow: hidden; flex-shrink: 0;
+      background: linear-gradient(135deg, #ff375f, #bf5af2);
+      display: none; align-items: center; justify-content: center;
+      box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.28);
+    }
+    .act-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .act-art svg { width: 13px; height: 13px; fill: #fff; }
+    .act-txt-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .act-text {
+      font-size: 12px; font-weight: 600; color: rgba(255, 255, 255, 0.96);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .act-sub {
+      display: none;
+      font-size: 10.5px; color: rgba(255, 255, 255, 0.62);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .act-bar {
+      flex: 1; height: 6px; border-radius: 99px;
+      background: rgba(255, 255, 255, 0.18); overflow: hidden;
+    }
+    .act-fill {
+      height: 100%; border-radius: 99px; background: #ffffff;
+      box-shadow: 0 0 8px rgba(255, 255, 255, 0.45);
+      transition: width 0.08s linear;
+    }
+    .act-fill.bri { background: linear-gradient(90deg, #ffd60a 0%, #ff9f0a 100%); box-shadow: 0 0 10px rgba(255, 195, 10, 0.55); }
+    .act-fill.mint { background: linear-gradient(90deg, #30d158 0%, #63e686 100%); box-shadow: 0 0 10px rgba(48, 209, 88, 0.55); }
+    .act-fill.red { background: linear-gradient(90deg, #ff453a 0%, #ff6961 100%); box-shadow: 0 0 10px rgba(255, 69, 58, 0.55); }
+    .act-val {
+      font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+      color: rgba(255, 255, 255, 0.88); min-width: 34px; text-align: right; flex-shrink: 0;
+    }
+
+    /* ---------- 3. Expanded 5-Tab OLED Hub (choreographed to spring progress so text NEVER clips!) ---------- */
+    .view-expanded {
+      position: absolute; inset: 0; z-index: 2;
+      padding: 12px 16px 13px;
+      display: flex; flex-direction: column; gap: 10px;
+      opacity: 0; pointer-events: none;
+      transform: translate3d(0, -6px, 0) scale(0.94);
+      transform-origin: center top;
+      will-change: transform, opacity;
+    }
+    #island.mode-expanded .view-expanded {
+      pointer-events: auto;
+    }
+
+    .exp-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0; }
+    .exp-tabs {
+      display: inline-flex; gap: 2px; padding: 2.5px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 0.5px solid rgba(255, 255, 255, 0.09);
+    }
+    .exp-tab {
+      border: none; background: transparent; color: rgba(255, 255, 255, 0.6);
+      font-family: var(--font); font-size: 11px; font-weight: 500;
+      padding: 4px 10px; border-radius: 999px; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 4.5px;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .exp-tab svg { width: 12px; height: 12px; fill: currentColor; opacity: 0.9; }
+    .exp-tab:hover { color: rgba(255, 255, 255, 0.94); }
+    .exp-tab.active {
+      background: rgba(255, 255, 255, 0.19);
+      color: #ffffff;
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.25);
+    }
+    .badge-cnt {
+      background: #0a84ff; color: #fff; font-size: 9.5px; font-weight: 700;
+      padding: 0 4.5px; border-radius: 99px; line-height: 14px;
+    }
+    .badge-cnt.red { background: #ff453a; }
+
+    .exp-right { display: flex; align-items: center; gap: 5px; }
+    .exp-pill-btn {
+      width: 24px; height: 24px; border-radius: 50%; border: none;
+      background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.66);
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer; transition: background 0.14s ease, color 0.14s ease;
+    }
+    .exp-pill-btn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+    .exp-pill-btn.active { background: rgba(10, 132, 255, 0.36); color: #64d2ff; box-shadow: inset 0 0 0 1px rgba(100, 210, 255, 0.45); }
+    .exp-pill-btn svg { width: 13px; height: 13px; fill: currentColor; }
+
+    @keyframes tabFadeIn {
+      from { opacity: 0.35; transform: translate3d(0, 3px, 0); }
+      to { opacity: 1; transform: translate3d(0, 0, 0); }
+    }
+    .panel { display: none; flex: 1; min-height: 0; }
+    .panel.active { display: flex; animation: tabFadeIn 0.16s cubic-bezier(0.2, 0.92, 0.28, 1); }
+
+    /* ---------- Panel 1: Flagship Media Center ---------- */
+    .p-media { flex-direction: column; justify-content: space-between; gap: 8px; }
+    .np-top { display: flex; align-items: center; gap: 13px; }
+    .np-art {
+      position: relative; width: 62px; height: 62px; border-radius: 15px;
+      overflow: hidden; flex-shrink: 0; cursor: pointer;
+      background: linear-gradient(135deg, #ff375f 0%, #bf5af2 55%, #5e5ce6 100%);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.6), inset 0 0 0 0.5px rgba(255, 255, 255, 0.3);
+      display: flex; align-items: center; justify-content: center;
+      transition: transform 0.14s ease;
+    }
+    .np-art:hover { transform: scale(1.04); }
+    .np-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .np-art svg { width: 28px; height: 28px; fill: rgba(255, 255, 255, 0.92); }
+    .np-art-jump {
+      position: absolute; inset: 0; background: rgba(0, 0, 0, 0.48);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 10px; font-weight: 600; color: #fff; opacity: 0;
+      transition: opacity 0.14s ease;
+    }
+    .np-art:hover .np-art-jump { opacity: 1; }
+
+    .np-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+    .np-title {
+      font-size: 14.5px; font-weight: 600; color: #ffffff; letter-spacing: -0.01em;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .np-sub {
+      font-size: 12px; color: rgba(255, 255, 255, 0.66);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .np-source-row {
+      margin-top: 2px; display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow: hidden;
+    }
+    .np-src-txt { font-size: 10.5px; color: rgba(255, 255, 255, 0.48); white-space: nowrap; }
+    .sess-pills { display: inline-flex; gap: 4px; margin-left: auto; overflow: hidden; }
+    .sess-pill {
+      border: 0.5px solid rgba(255, 255, 255, 0.14); border-radius: 99px;
+      background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.72);
+      font-family: var(--font); font-size: 9.5px; padding: 1.5px 7px; cursor: pointer;
+      white-space: nowrap; transition: background 0.14s ease, color 0.14s ease;
+    }
+    .sess-pill:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+    .sess-pill.active { background: rgba(10, 132, 255, 0.34); border-color: rgba(100, 210, 255, 0.5); color: #fff; }
+
+    /* Seekable Media Progress Bar */
+    .np-prog-row {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 10px; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, 0.54);
+    }
+    .prog-track {
+      flex: 1; height: 5px; border-radius: 99px;
+      background: rgba(255, 255, 255, 0.16); position: relative; overflow: hidden;
+      transition: height 0.12s ease;
+    }
+    .prog-track.seekable { cursor: pointer; }
+    .prog-track.seekable:hover { height: 7px; background: rgba(255, 255, 255, 0.24); }
+    .prog-fill {
+      height: 100%; border-radius: 99px;
+      background: linear-gradient(90deg, #ff375f 0%, #bf5af2 55%, #64d2ff 100%);
+      pointer-events: none; transition: width 0.2s linear;
+    }
+    .prog-track.dragging .prog-fill,
+    .vol-track.dragging .vol-fill { transition: none; }
+    .np-fallback-hint {
+      font-size: 10.5px; color: rgba(255, 255, 255, 0.45);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .peak-meter {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 10px; color: #64d2ff;
+    }
+
+    .np-controls { display: flex; align-items: center; gap: 7px; }
+    .m-btn {
+      width: 30px; height: 30px; border-radius: 50%; border: none;
+      background: rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.92);
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer; transition: background 0.14s ease, transform 0.1s ease;
+      font-family: var(--font); font-size: 10px; font-weight: 700;
+    }
+    .m-btn:hover { background: rgba(255, 255, 255, 0.2); color: #fff; }
+    .m-btn:active { transform: scale(0.92); }
+    .m-btn.primary {
+      width: 34px; height: 34px; background: #ffffff; color: #000000;
+      box-shadow: 0 4px 14px rgba(255, 255, 255, 0.22);
+    }
+    .m-btn.primary:hover { background: #f0f2f7; }
+    .m-btn svg { width: 15px; height: 15px; fill: currentColor; }
+
+    .vol-mini { flex: 1; display: flex; align-items: center; gap: 7px; margin-left: 4px; }
+    .vol-mini svg { width: 14px; height: 14px; fill: rgba(255, 255, 255, 0.65); flex-shrink: 0; cursor: pointer; }
+    .vol-mini svg:hover { fill: #fff; }
+    .vol-track {
+      flex: 1; height: 6px; border-radius: 99px;
+      background: rgba(255, 255, 255, 0.18); cursor: pointer; position: relative; overflow: hidden;
+      transition: height 0.14s ease, background 0.14s ease;
+    }
+    .vol-track:hover { height: 8px; background: rgba(255, 255, 255, 0.25); }
+    .vol-fill { height: 100%; border-radius: 99px; background: #ffffff; pointer-events: none; transition: width 0.06s ease-out; }
+    .vol-fill.bri { background: linear-gradient(90deg, #ffd60a, #ff9f0a); }
+
+    /* ---------- Panel 2: AirDrop / NotchNook File Shelf + Downloads ---------- */
+    .p-shelf { flex-direction: column; gap: 7px; }
+    .shelf-subbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .sub-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 99px; background: rgba(255, 255, 255, 0.07); }
+    .sub-seg button {
+      border: none; background: transparent; color: rgba(255, 255, 255, 0.58);
+      font-family: var(--font); font-size: 10.5px; font-weight: 500;
+      padding: 2.5px 9px; border-radius: 99px; cursor: pointer;
+    }
+    .sub-seg button.active { background: rgba(255, 255, 255, 0.18); color: #fff; }
+    .shelf-top-acts { display: flex; align-items: center; gap: 6px; }
+    .mini-link-btn {
+      border: none; border-radius: 99px; padding: 3px 9px;
+      background: rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.85);
+      font-family: var(--font); font-size: 10.5px; cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .mini-link-btn:hover { background: rgba(10, 132, 255, 0.45); color: #fff; }
+    .mini-link-btn.danger { color: #ff6961; background: rgba(255, 69, 58, 0.14); }
+    .mini-link-btn.danger:hover { background: rgba(255, 69, 58, 0.35); color: #fff; }
+
+    .shelf-drop {
+      flex: 1; border-radius: 15px;
+      border: 1px dashed rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.04);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 5px; color: rgba(255, 255, 255, 0.62); font-size: 11.5px; cursor: pointer;
+    }
+    .shelf-drop:hover { border-color: rgba(100, 210, 255, 0.55); background: rgba(10, 132, 255, 0.08); }
+    .shelf-drop svg { width: 22px; height: 22px; fill: rgba(100, 210, 255, 0.88); }
+    .shelf-drop small { font-size: 10px; color: rgba(255, 255, 255, 0.42); }
+
+    .shelf-list {
+      flex: 1; display: flex; gap: 8px; overflow-x: auto; align-items: stretch; padding: 1px 0 3px;
+    }
+    .shelf-card {
+      width: 132px; flex-shrink: 0; border-radius: 13px; padding: 8px 9px;
+      background: rgba(255, 255, 255, 0.075);
+      border: 0.5px solid rgba(255, 255, 255, 0.12);
+      display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
+      cursor: grab; transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+    }
+    .shelf-card:hover { background: rgba(255, 255, 255, 0.13); border-color: rgba(255, 255, 255, 0.24); }
+    .shelf-card:active { cursor: grabbing; transform: scale(0.98); }
+    .shelf-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .shelf-ic {
+      width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0; overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .shelf-ic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .shelf-ic.dir { background: rgba(10, 132, 255, 0.24); color: #64d2ff; }
+    .shelf-ic.img { background: rgba(191, 90, 242, 0.24); color: #da8fff; }
+    .shelf-ic.doc { background: rgba(48, 209, 88, 0.22); color: #63e686; }
+    .shelf-ic svg { width: 15px; height: 15px; fill: currentColor; }
+    .shelf-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+    .shelf-name {
+      font-size: 11px; font-weight: 500; color: rgba(255, 255, 255, 0.94);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .shelf-sz { font-size: 9.5px; color: rgba(255, 255, 255, 0.45); font-variant-numeric: tabular-nums; }
+    .shelf-acts { display: flex; gap: 4px; }
+    .shelf-acts button {
+      flex: 1; border: none; border-radius: 6px; padding: 3.5px 0;
+      background: rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.85);
+      font-family: var(--font); font-size: 10px; cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .shelf-acts button:hover { background: #0a84ff; color: #fff; }
+    .shelf-acts button[data-a="del"]:hover { background: #ff453a; color: #fff; }
+    .shelf-foot { font-size: 10px; color: rgba(255, 255, 255, 0.42); display: flex; justify-content: space-between; }
+
+    /* ---------- Panel 3: Focus Studio (Pomodoro + Quick Note) ---------- */
+    .p-focus { gap: 10px; }
+    .focus-card {
+      flex: 1; min-width: 0; border-radius: 16px; padding: 10px 12px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 0.5px solid rgba(255, 255, 255, 0.1);
+      display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
+    }
+    .pomo-head { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: rgba(255, 255, 255, 0.6); }
+    .pomo-badge { padding: 1.5px 7px; border-radius: 99px; font-size: 10px; font-weight: 600; background: rgba(255, 69, 58, 0.22); color: #ff6961; }
+    .pomo-badge.break { background: rgba(48, 209, 88, 0.22); color: #63e686; }
+    .pomo-time {
+      font-size: 32px; font-weight: 700; letter-spacing: 0.02em; text-align: center;
+      font-variant-numeric: tabular-nums; color: #ffffff; line-height: 1.05;
+    }
+    .pomo-presets { display: flex; gap: 4px; justify-content: center; }
+    .pomo-presets button {
+      border: none; border-radius: 99px; padding: 2.5px 8px;
+      background: rgba(255, 255, 255, 0.09); color: rgba(255, 255, 255, 0.78);
+      font-family: var(--font); font-size: 10px; cursor: pointer;
+    }
+    .pomo-presets button:hover { background: rgba(255, 255, 255, 0.2); color: #fff; }
+    .pomo-btns { display: flex; gap: 6px; }
+    .pomo-btns button {
+      flex: 1; border: none; border-radius: 9px; padding: 6px 0;
+      font-family: var(--font); font-size: 11px; font-weight: 600; cursor: pointer;
+      background: rgba(255, 255, 255, 0.12); color: #fff;
+      transition: background 0.14s ease;
+    }
+    .pomo-btns button.primary { background: #ff453a; color: #fff; }
+    .pomo-btns button.primary.break { background: #30d158; color: #000; }
+    .pomo-btns button:hover { filter: brightness(1.12); }
+
+    .note-box {
+      flex: 1; width: 100%; resize: none; border: none; outline: none;
+      background: rgba(0, 0, 0, 0.35); color: rgba(255, 255, 255, 0.92);
+      border-radius: 10px; padding: 7px 9px;
+      font-family: var(--font); font-size: 11.5px; line-height: 1.45;
+      border: 0.5px solid rgba(255, 255, 255, 0.08);
+    }
+    .note-box:focus { border-color: rgba(10, 132, 255, 0.65); }
+    .note-box::placeholder { color: rgba(255, 255, 255, 0.32); }
+
+    /* ---------- Panel 4: Live Notifications + Privacy Monitor ---------- */
+    .p-notif { flex-direction: column; gap: 7px; }
+    .notif-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .priv-status {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 9px; border-radius: 99px; font-size: 10.5px;
+      background: rgba(48, 209, 88, 0.14); color: #63e686;
+      border: 0.5px solid rgba(48, 209, 88, 0.28);
+      max-width: 290px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    }
+    .priv-status.warn { background: rgba(255, 159, 10, 0.2); color: #ffb340; border-color: rgba(255, 159, 10, 0.45); }
+    .notif-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; padding-right: 2px; }
+    .notif-empty {
+      flex: 1; display: flex; align-items: center; justify-content: center;
+      font-size: 11.5px; color: rgba(255, 255, 255, 0.42);
+    }
+    .notif-row {
+      display: flex; align-items: center; gap: 9px; padding: 6px 10px;
+      border-radius: 11px; background: rgba(255, 255, 255, 0.065);
+      border: 0.5px solid rgba(255, 255, 255, 0.09);
+      cursor: pointer; transition: background 0.14s ease;
+    }
+    .notif-row:hover { background: rgba(255, 255, 255, 0.13); }
+    .notif-main { flex: 1; min-width: 0; }
+    .notif-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .notif-app { font-size: 10px; font-weight: 600; color: #64d2ff; }
+    .notif-time { font-size: 9.5px; color: rgba(255, 255, 255, 0.4); font-variant-numeric: tabular-nums; }
+    .notif-title { font-size: 11.5px; font-weight: 500; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .notif-body { font-size: 10.5px; color: rgba(255, 255, 255, 0.58); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .notif-x {
+      width: 20px; height: 20px; border-radius: 50%; border: none; flex-shrink: 0;
+      background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.6);
+      font-size: 10px; cursor: pointer; opacity: 0.65;
+    }
+    .notif-x:hover { background: #ff453a; color: #fff; opacity: 1; }
+
+    /* ---------- Panel 5: 8-Tile Quick Deck + Dual Sliders ---------- */
+    .p-quick { flex-direction: column; justify-content: space-between; gap: 7px; }
+    .q-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .q-tile {
+      border: 0.5px solid rgba(255, 255, 255, 0.1); border-radius: 12px;
+      background: rgba(255, 255, 255, 0.065); color: rgba(255, 255, 255, 0.9);
+      font-family: var(--font); font-size: 11px; font-weight: 500;
+      padding: 6px 8px; cursor: pointer;
+      display: flex; align-items: center; gap: 7px;
+      transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+    }
+    .q-tile:hover { background: rgba(255, 255, 255, 0.14); border-color: rgba(255, 255, 255, 0.22); }
+    .q-tile:active { transform: scale(0.96); }
+    .q-tile span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .q-circle {
+      width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(255, 255, 255, 0.12); color: #fff;
+    }
+    .q-circle svg { width: 13px; height: 13px; fill: currentColor; }
+    .q-circle.c-blue { background: rgba(10, 132, 255, 0.26); color: #64d2ff; }
+    .q-circle.c-purple { background: rgba(191, 90, 242, 0.26); color: #da8fff; }
+    .q-circle.c-amber { background: rgba(255, 159, 10, 0.24); color: #ffb340; }
+    .q-circle.c-indigo { background: rgba(94, 92, 230, 0.28); color: #9a98ff; }
+    .q-circle.c-mint { background: rgba(48, 209, 88, 0.24); color: #63e686; }
+    .q-circle.c-red { background: rgba(255, 69, 58, 0.24); color: #ff6961; }
+
+    .q-tile.on { background: rgba(255, 159, 10, 0.24); border-color: rgba(255, 159, 10, 0.58); }
+    .q-tile.on .q-circle { background: #ff9f0a; color: #000; }
+    .q-tile.on-indigo { background: rgba(94, 92, 230, 0.28); border-color: rgba(154, 152, 255, 0.58); }
+    .q-tile.on-indigo .q-circle { background: #5e5ce6; color: #fff; }
+    .q-tile.on-blue { background: rgba(10, 132, 255, 0.24); border-color: rgba(100, 210, 255, 0.55); }
+    .q-tile.on-blue .q-circle { background: #0a84ff; color: #fff; }
+
+    .q-sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .q-slider-box {
+      display: flex; align-items: center; gap: 7px; padding: 5px 10px;
+      border-radius: 99px; background: rgba(255, 255, 255, 0.065);
+      border: 0.5px solid rgba(255, 255, 255, 0.08);
+    }
+    .q-slider-box svg { width: 13.5px; height: 13.5px; fill: rgba(255, 255, 255, 0.72); flex-shrink: 0; }
+    .q-slider-box span { font-size: 10px; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, 0.7); min-width: 26px; text-align: right; }
+
+    .sys-strip {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 13px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 0.5px solid rgba(255, 255, 255, 0.07);
+      font-size: 10.5px; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, 0.62);
+    }
+    .sys-strip b { color: rgba(255, 255, 255, 0.94); font-weight: 600; margin-left: 3px; }
+  </style>
+</head>
+<body>
+  <div id="island-shell">
+    <svg class="ear" viewBox="0 0 12 12"><path d="M0 0 H12 V12 C12 5.4 6.6 0 0 0 Z"/></svg>
+
+    <div id="island">
+      <div id="ambient-bg"></div>
+
+      <!-- 1. Compact Capsule -->
+      <div class="view-compact" id="v-compact" title="左键展开 · 滚轮调音量 · 右键播放/暂停 · 中键静音">
+        <div class="c-left">
+          <span class="pulse-dot" id="c-dot"></span>
+          <div class="mini-art" id="c-art" style="display:none">
+            <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+          </div>
+          <span class="c-text" id="c-title"></span>
+        </div>
+        <div class="c-right">
+          <span class="priv-dots" id="c-priv"></span>
+          <span class="c-notif-pill" id="c-notif"></span>
+          <div class="eq" id="c-eq" style="display:none"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+          <span class="c-val" id="c-sub"></span>
+          <span class="lens" id="c-lens"></span>
+        </div>
+      </div>
+
+      <!-- 2. Transient Live Activity -->
+      <div class="view-activity" id="v-activity">
+        <div class="act-ic" id="act-ic"><svg viewBox="0 0 24 24"><path d=""/></svg></div>
+        <div class="act-art" id="act-art"></div>
+        <div class="act-txt-wrap" id="act-txt-wrap">
+          <div class="act-text" id="act-text">音量</div>
+          <div class="act-sub" id="act-sub"></div>
+        </div>
+        <div class="act-bar" id="act-bar"><div class="act-fill" id="act-fill" style="width:50%"></div></div>
+        <div class="act-val" id="act-val">50%</div>
+      </div>
+
+      <!-- 3. Expanded 5-Tab OLED Hub -->
+      <div class="view-expanded" id="v-expanded">
+        <div class="exp-top">
+          <div class="exp-tabs">
+            <button class="exp-tab active" data-tab="media">
+              <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+              <span>媒体</span>
+            </button>
+            <button class="exp-tab" data-tab="shelf">
+              <svg viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
+              <span>暂存架</span>
+              <span class="badge-cnt" id="shelf-cnt" style="display:none">0</span>
+            </button>
+            <button class="exp-tab" data-tab="focus">
+              <svg viewBox="0 0 24 24"><path d="M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42A8.962 8.962 0 0 0 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9a8.994 8.994 0 0 0 7.03-14.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z"/></svg>
+              <span>专注</span>
+            </button>
+            <button class="exp-tab" data-tab="notif">
+              <svg viewBox="0 0 24 24"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4a1.5 1.5 0 0 0-3 0v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
+              <span>通知</span>
+              <span class="badge-cnt red" id="notif-tab-cnt" style="display:none">0</span>
+            </button>
+            <button class="exp-tab" data-tab="quick">
+              <svg viewBox="0 0 24 24"><path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/></svg>
+              <span>快捷</span>
+            </button>
+          </div>
+          <div class="exp-right">
+            <button class="exp-pill-btn" id="btn-isl-pin" title="固定展开（不自动收起）">
+              <svg viewBox="0 0 24 24"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>
+            </button>
+            <button class="exp-pill-btn" id="btn-isl-settings" title="灵动岛偏好设置">
+              <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.37 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.57 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.03-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab 1: Flagship Media Center -->
+        <div class="panel p-media active" id="p-media">
+          <div class="np-top">
+            <div class="np-art" id="np-art" title="点击切回播放器窗口">
+              <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+            </div>
+            <div class="np-meta">
+              <div class="np-title" id="np-title">暂无正在播放的媒体</div>
+              <div class="np-sub" id="np-artist">支持 SMTC + 实时音频双引擎识别</div>
+              <div class="np-source-row">
+                <div class="eq" id="np-eq"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+                <span class="np-src-txt" id="np-source">网易云 · QQ音乐 · 酷狗 · 汽水 · B站 · 抖音</span>
+                <div class="sess-pills" id="sess-pills"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="np-prog-row" id="np-prog-row" style="display:none">
+            <span id="np-cur">0:00</span>
+            <div class="prog-track" id="np-prog-track"><div class="prog-fill" id="np-prog-fill" style="width:0%"></div></div>
+            <span id="np-dur">0:00</span>
+          </div>
+          <div class="np-fallback-hint" id="np-fallback-hint">
+            <span id="np-hint-left">播放音乐或视频时自动识别封面与控制条</span>
+            <span class="peak-meter" id="np-peak-lbl" style="display:none">实时音频捕获中</span>
+          </div>
+
+          <div class="np-controls">
+            <button class="m-btn" id="btn-seek-b" data-media="seek-10" title="后退 10 秒" style="display:none">-10</button>
+            <button class="m-btn" data-media="prev" title="上一曲"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
+            <button class="m-btn primary" id="btn-play" data-media="playpause" title="播放 / 暂停"><svg id="ic-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>
+            <button class="m-btn" data-media="next" title="下一曲"><svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
+            <button class="m-btn" id="btn-seek-f" data-media="seek+10" title="快进 10 秒" style="display:none">+10</button>
+            <div class="vol-mini">
+              <svg id="m-mute" viewBox="0 0 24 24" title="静音"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg>
+              <div class="vol-track" id="m-vol-track"><div class="vol-fill" id="m-vol-fill" style="width:50%"></div></div>
+            </div>
+            <button class="m-btn" id="btn-open-mixer" title="打开独立混音器与音频设备">
+              <svg viewBox="0 0 24 24"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab 2: NotchNook File Shelf + Recent Downloads -->
+        <div class="panel p-shelf" id="p-shelf">
+          <div class="shelf-subbar">
+            <div class="sub-seg">
+              <button class="active" id="sub-shelf">暂存文件</button>
+              <button id="sub-dl">最近下载</button>
+            </div>
+            <div class="shelf-top-acts">
+              <button class="mini-link-btn" id="btn-shelf-pick">+ 添加文件</button>
+              <button class="mini-link-btn danger" id="btn-shelf-clear" style="display:none">清空</button>
+            </div>
+          </div>
+          <div class="shelf-drop" id="shelf-empty">
+            <svg viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
+            <div>将任意文件/图片拖到灵动岛暂存，或点击此处选择</div>
+            <small>支持从卡片直接拖出到微信 / QQ / 浏览器 / 桌面</small>
+          </div>
+          <div class="shelf-list" id="shelf-list" style="display:none"></div>
+          <div class="shelf-foot">
+            <span id="shelf-foot-tip">按住卡片可直接拖出到其他应用 · 单击定位文件夹</span>
+          </div>
+        </div>
+
+        <!-- Tab 3: Focus Studio (Pomodoro + Persistent Quick Note) -->
+        <div class="panel p-focus" id="p-focus">
+          <div class="focus-card">
+            <div class="pomo-head">
+              <span class="pomo-badge" id="pomo-badge">专注模式</span>
+              <span id="pomo-done">今日完成 0 轮</span>
+            </div>
+            <div class="pomo-time" id="pomo-time">25:00</div>
+            <div class="pomo-presets">
+              <button data-pomo-m="15" data-pomo-mode="focus">15m</button>
+              <button data-pomo-m="25" data-pomo-mode="focus">25m</button>
+              <button data-pomo-m="45" data-pomo-mode="focus">45m</button>
+              <button data-pomo-m="5" data-pomo-mode="break">休5m</button>
+            </div>
+            <div class="pomo-btns">
+              <button class="primary" id="btn-pomo-toggle">开始专注</button>
+              <button id="btn-pomo-reset">重置</button>
+            </div>
+          </div>
+          <div class="focus-card">
+            <div class="pomo-head">
+              <span>灵动速记（自动保存）</span>
+              <div style="display:flex;gap:5px">
+                <button class="mini-link-btn" id="btn-note-copy" style="padding:1.5px 7px;font-size:10px">复制</button>
+                <button class="mini-link-btn danger" id="btn-note-clear" style="padding:1.5px 7px;font-size:10px">清空</button>
+              </div>
+            </div>
+            <textarea class="note-box" id="island-note" placeholder="随手记待办、命令、号码或灵感…"></textarea>
+          </div>
+        </div>
+
+        <!-- Tab 4: Live Notifications + Privacy Monitor -->
+        <div class="panel p-notif" id="p-notif">
+          <div class="notif-bar">
+            <div class="priv-status" id="priv-status">隐私安全 · 麦克风与摄像头未占用</div>
+            <div class="shelf-top-acts">
+              <button class="mini-link-btn" id="btn-notif-dnd">勿扰：关</button>
+              <button class="mini-link-btn danger" id="btn-notif-clear">全部清除</button>
+            </div>
+          </div>
+          <div class="notif-empty" id="notif-empty">暂无新通知 · Windows / 微信 / QQ 通知实时同步</div>
+          <div class="notif-list" id="notif-list" style="display:none"></div>
+        </div>
+
+        <!-- Tab 5: 8-Tile Quick Deck + Dual Sliders + Telemetry -->
+        <div class="panel p-quick" id="p-quick">
+          <div class="q-grid">
+            <button class="q-tile" id="iq-pad">
+              <div class="q-circle c-blue"><svg viewBox="0 0 24 24"><path d="M4 4h7v7H4V4zm9 0h7v7h-7V4zM4 13h7v7H4v-7zm9 0h7v7h-7v-7z"/></svg></div>
+              <span>启动台</span>
+            </button>
+            <button class="q-tile" id="iq-color">
+              <div class="q-circle c-purple"><svg viewBox="0 0 24 24"><path d="M20.71 5.63l-2.34-2.34a1 1 0 0 0-1.41 0l-3.12 3.12-1.93-1.91-1.41 1.41 1.42 1.42L3 16.25V21h4.75l8.92-8.92 1.42 1.42 1.41-1.41-1.92-1.92 3.12-3.12a1 1 0 0 0 .01-1.42zM6.92 19L5 17.08l8.06-8.06 1.92 1.92L6.92 19z"/></svg></div>
+              <span>屏幕取色</span>
+            </button>
+            <button class="q-tile" id="iq-awake">
+              <div class="q-circle c-amber"><svg viewBox="0 0 24 24"><path d="M18.5 3H6c-1.1 0-2 .9-2 2v5.71c0 3.83 2.95 7.18 6.78 7.29 3.96.12 7.22-3.06 7.22-7v-1h.5c1.93 0 3.5-1.57 3.5-3.5S20.43 3 18.5 3zM16 5v3H6V5h10zm2.5 3H18V5h.5c.83 0 1.5.67 1.5 1.5S19.33 8 18.5 8zM4 19h16v2H4v-2z"/></svg></div>
+              <span>屏幕常亮</span>
+            </button>
+            <button class="q-tile" id="iq-ns">
+              <div class="q-circle c-indigo"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg></div>
+              <span>护眼夜览</span>
+            </button>
+            <button class="q-tile" id="iq-dnd">
+              <div class="q-circle c-indigo"><svg viewBox="0 0 24 24"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4a1.5 1.5 0 0 0-3 0v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg></div>
+              <span>勿扰模式</span>
+            </button>
+            <button class="q-tile" id="iq-desk">
+              <div class="q-circle c-mint"><svg viewBox="0 0 24 24"><path d="M21 3H3c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 14H3V5h18v12z"/></svg></div>
+              <span id="iq-desk-lbl">桌面图标</span>
+            </button>
+            <button class="q-tile" id="iq-theme">
+              <div class="q-circle c-blue"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18V4c4.41 0 8 3.59 8 8s-3.59 8-8 8z"/></svg></div>
+              <span id="iq-theme-lbl">切换外观</span>
+            </button>
+            <button class="q-tile" id="iq-lock">
+              <div class="q-circle c-red"><svg viewBox="0 0 24 24"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg></div>
+              <span>锁定屏幕</span>
+            </button>
+          </div>
+          <div class="q-sliders">
+            <div class="q-slider-box">
+              <svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg>
+              <div class="vol-track" id="q-vol-track"><div class="vol-fill" id="q-vol-fill" style="width:50%"></div></div>
+              <span id="q-vol-val">50%</span>
+            </div>
+            <div class="q-slider-box">
+              <svg viewBox="0 0 24 24" style="fill:#ffd60a"><path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0-5l1.5 3h-3L12 2zm0 20l-1.5-3h3L12 22zM2 12l3-1.5v3L2 12zm20 0l-3 1.5v-3L22 12z"/></svg>
+              <div class="vol-track" id="q-bri-track"><div class="vol-fill bri" id="q-bri-fill" style="width:80%"></div></div>
+              <span id="q-bri-val">80%</span>
+            </div>
+          </div>
+          <div class="sys-strip">
+            <span>CPU<b id="iq-cpu">0%</b></span>
+            <span>内存<b id="iq-mem">0%</b></span>
+            <span>网速<b id="iq-net">↓0K ↑0K</b></span>
+            <span id="iq-bat-wrap">电量<b id="iq-bat">100%</b></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <svg class="ear" viewBox="0 0 12 12"><path d="M12 0 H0 V12 C0 5.4 5.4 0 12 0 Z"/></svg>
+  </div>
+
+  <script>
+    const shell = document.getElementById('island-shell');
+    const island = document.getElementById('island');
+    const ambientBg = document.getElementById('ambient-bg');
+    const cDot = document.getElementById('c-dot');
+    const cArt = document.getElementById('c-art');
+    const cTitle = document.getElementById('c-title');
+    const cPriv = document.getElementById('c-priv');
+    const cNotif = document.getElementById('c-notif');
+    const cEq = document.getElementById('c-eq');
+    const cSub = document.getElementById('c-sub');
+    const cLens = document.getElementById('c-lens');
+
+    const SVG_MUSIC = '<svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>';
+    const SVG_FILE_DIR = '<svg viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>';
+    const SVG_FILE_IMG = '<svg viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>';
+    const SVG_FILE_DOC = '<svg viewBox="0 0 24 24"><path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg>';
+
+    const PATHS = {
+      volHigh: 'M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z',
+      volLow: 'M18.5 12A4.5 4.5 0 0 0 16 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z',
+      volMute: 'M16.5 12A4.5 4.5 0 0 0 14 7.97v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.796 8.796 0 0 0 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06a8.99 8.99 0 0 0 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z',
+      audio: 'M12 3a9 9 0 0 0-9 9v7a2 2 0 0 0 2 2h3v-7H5v-2a7 7 0 0 1 14 0v2h-3v7h3a2 2 0 0 0 2-2v-7a9 9 0 0 0-9-9z',
+      media: 'M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z',
+      bri: 'M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0-5l1.5 3h-3L12 2zm0 20l-1.5-3h3L12 22zM2 12l3-1.5v3L2 12zm20 0l-3 1.5v-3L22 12z',
+      pin: 'M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z',
+      coffee: 'M18.5 3H6c-1.1 0-2 .9-2 2v5.71c0 3.83 2.95 7.18 6.78 7.29 3.96.12 7.22-3.06 7.22-7v-1h.5c1.93 0 3.5-1.57 3.5-3.5S20.43 3 18.5 3zM16 5v3H6V5h10zm2.5 3H18V5h.5c.83 0 1.5.67 1.5 1.5S19.33 8 18.5 8zM4 19h16v2H4v-2z',
+      color: 'M20.71 5.63l-2.34-2.34a1 1 0 0 0-1.41 0l-3.12 3.12-1.93-1.91-1.41 1.41 1.42 1.42L3 16.25V21h4.75l8.92-8.92 1.42 1.42 1.41-1.41-1.92-1.92 3.12-3.12a1 1 0 0 0 .01-1.42zM6.92 19L5 17.08l8.06-8.06 1.92 1.92L6.92 19z',
+      check: 'M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z',
+      notif: 'M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4a1.5 1.5 0 0 0-3 0v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z',
+      lock: 'M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z',
+      battery: 'M15.67 4H14V2h-4v2H8.33C7.6 4 7 4.6 7 5.33v15.33C7 21.4 7.6 22 8.33 22h7.33c.74 0 1.34-.6 1.34-1.33V5.33C17 4.6 16.4 4 15.67 4z',
+      bolt: 'M7 2v11h3v9l7-12h-4l4-8z',
+      wifi: 'M1 9l2 2c4.97-4.97 13.03-4.97 18 0l2-2C16.93 2.93 7.08 2.93 1 9zm8 8l3 3 3-3c-1.65-1.66-4.34-1.66-6 0zm-4-4l2 2c2.76-2.76 7.24-2.76 10 0l2-2C15.14 9.14 8.87 9.14 5 13z',
+      wifiOff: 'M2.28 3L1 4.27l2.47 2.47C2.1 7.62.9 8.7 0 10l12 12 4.35-4.35 3.38 3.38L21 19.73 2.28 3zM12 4c-2.6 0-5.04.7-7.14 1.9l1.56 1.56A11.9 11.9 0 0 1 12 6c3.82 0 7.26 1.68 9.6 4.34l-3.04 3.04 1.44 1.44L24 10C20.98 6.32 16.72 4 12 4z',
+      mic: 'M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V21h2v-3.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z',
+      cam: 'M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z',
+      play: 'M8 5v14l11-7z',
+      pause: 'M6 5h4v14H6zm8 0h4v14h-4z',
+    };
+
+    let state = {
+      placement: 'split',
+      themeDark: true,
+      desktopIcons: true,
+      media: { active: false, playing: false, title: '', artist: '', app: '', art: '', pos: 0, dur: 0, canSeek: false, posAt: 0, sessions: [], peak: 0 },
+      privacy: { mic: [], cam: [] },
+      timer: { running: false, remaining: 1500, total: 1500, mode: 'focus', completed: 0 },
+      keepAwake: false,
+      nightShift: { enabled: false, warmth: 45 },
+      notifDnd: false,
+      notifUnread: 0,
+      notifs: [],
+      note: '',
+      audio: { volume: 50, muted: false, brightness: 80, rxBps: 0, txBps: 0 },
+      stats: { cpu: 0, mem: 0 },
+      shelf: [],
+    };
+    let expanded = false;
+    let activeTab = 'media';
+    let shelfMode = 'shelf'; // 'shelf' | 'downloads'
+    let recentDownloads = [];
+    let pinned = false;
+    let draggingSlider = false;
+    let typingNote = false;
+    let draggingFiles = false;
+    let activityTimer = null;
+    let activeNotifClickItem = null;
+    let hoverCloseTimer = null;
+    let progTicker = null;
+    let noteSaveTimer = null;
+
+    function syncLock() {
+      window.macdesk.islandSetLocked(Boolean(pinned || draggingSlider || typingNote || draggingFiles));
+    }
+
+    function fmtSpeed(bps) {
+      if (!bps || bps < 1024) return `${Math.max(0, Math.round(bps || 0))}B`;
+      if (bps < 1048576) return `${(bps / 1024).toFixed(bps < 10240 ? 1 : 0)}K`;
+      return `${(bps / 1048576).toFixed(1)}M`;
+    }
+
+    function fmtTime(sec) {
+      const s = Math.max(0, Math.floor(Number(sec) || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${m}:${String(r).padStart(2, '0')}`;
+    }
+
+    function fmtSize(bytes) {
+      if (!bytes || bytes <= 0) return '';
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1048576) return (bytes / 1024).toFixed(0) + ' KB';
+      if (bytes < 1073741824) return (bytes / 1048576).toFixed(1) + ' MB';
+      return (bytes / 1073741824).toFixed(2) + ' GB';
+    }
+
+    function fmtAgo(ts) {
+      if (!ts) return '';
+      const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+      if (diff < 60) return '刚刚';
+      if (diff < 3600) return Math.floor(diff / 60) + '分前';
+      if (diff < 86400) return Math.floor(diff / 3600) + '时前';
+      return Math.floor(diff / 86400) + '天前';
+    }
+
+    function friendlySource(appId) {
+      const a = (appId || '').toLowerCase();
+      if (a.includes('cloudmusic')) return '网易云音乐';
+      if (a.includes('qqmusic')) return 'QQ 音乐';
+      if (a.includes('kugou')) return '酷狗音乐';
+      if (a.includes('kwmusic') || a.includes('kuwo')) return '酷我音乐';
+      if (a.includes('soda') || a.includes('qishui')) return '汽水音乐';
+      if (a.includes('yesplay')) return 'YesPlayMusic';
+      if (a.includes('lx-music')) return '洛雪音乐';
+      if (a.includes('spotify')) return 'Spotify';
+      if (a.includes('applemusic')) return 'Apple Music';
+      if (a.includes('bilibili')) return '哔哩哔哩';
+      if (a.includes('douyin')) return '抖音';
+      if (a.includes('chrome')) return 'Chrome';
+      if (a.includes('msedge')) return 'Edge';
+      if (a.includes('firefox')) return 'Firefox';
+      if (a.includes('brave')) return 'Brave';
+      if (a.includes('potplayer')) return 'PotPlayer';
+      if (a.includes('vlc')) return 'VLC';
+      if (a.includes('mpv')) return 'mpv';
+      if (a.includes('foobar')) return 'foobar2000';
+      if (a.includes('musicbee')) return 'MusicBee';
+      if (a.includes('weixin') || a.includes('wechat')) return '微信';
+      if (a.includes('qq')) return 'QQ';
+      return appId ? appId.replace(/\.exe$/i, '').replace(/^.*\\/, '').slice(0, 18) : '系统媒体';
+    }
+
+    const compactView = document.getElementById('v-compact');
+    const expandedView = document.querySelector('.view-expanded');
+
+    // ---------- 180Hz Analytical Underdamped Liquid Spring Engine ----------
+    // Gives true Apple iOS/macOS jelly breath on aim, fluid bloom on expand, velvety settle on close,
+    // AND 100% momentum-preserving mid-flight reversal if pointer enters/leaves partway!
+    let peekHover = false;
+    const spring = {
+      w: 136, h: 28, r: 14,
+      vw: 0, vh: 0, vr: 0,
+      raf: null, lastTs: 0,
+      initialized: false,
+    };
+
+    function getCompactDims() {
+      const isNotch = state.placement === 'notch';
+      const ch = isNotch ? 30 : 28;
+      const cr = isNotch ? 18 : 14;
+      let cw = 136;
+      if (island.classList.contains('has-media')) cw = 244;
+      else if (island.classList.contains('has-timer')) cw = 174;
+      else if (island.classList.contains('has-status')) cw = 170;
+      return { w: cw, h: ch, r: cr, isNotch };
+    }
+
+    function getSpringTarget() {
+      const cd = getCompactDims();
+      if (expanded) {
+        return { w: 508, h: 226, r: 28, omega: 15.8, zeta: 0.77, mode: 'expanded', isNotch: cd.isNotch };
+      }
+      if (island.classList.contains('mode-activity')) {
+        const rich = island.classList.contains('rich-activity');
+        return { w: rich ? 374 : 328, h: rich ? 50 : 44, r: rich ? 25 : 22, omega: 16.5, zeta: 0.79, mode: 'activity', isNotch: cd.isNotch };
+      }
+      if (peekHover) {
+        // 0ms magnetic liquid breath when pointer aims at capsule!
+        return { w: cd.w + 18, h: cd.h + 4, r: cd.isNotch ? 19 : 16, omega: 19.5, zeta: 0.78, mode: 'peek', isNotch: cd.isNotch };
+      }
+      // Velvety cushioned liquid return to compact capsule (no harsh slam!)
+      return { w: cd.w, h: cd.h, r: cd.r, omega: 13.6, zeta: 0.86, mode: 'compact', isNotch: cd.isNotch };
+    }
+
+    // Exact analytical solution to damped harmonic oscillator (unconditionally stable 60Hz–240Hz+)
+    function stepHarmonic(cur, vel, target, omega, zeta, dt) {
+      const x0 = cur - target;
+      const e = Math.exp(-zeta * omega * dt);
+      if (zeta < 0.999) {
+        const wd = omega * Math.sqrt(1 - zeta * zeta);
+        const c1 = x0;
+        const c2 = (vel + zeta * omega * x0) / wd;
+        const cos = Math.cos(wd * dt);
+        const sin = Math.sin(wd * dt);
+        const x1 = e * (c1 * cos + c2 * sin);
+        const v1 = e * ((-zeta * omega * c1 + wd * c2) * cos + (-zeta * omega * c2 - wd * c1) * sin);
+        return [target + x1, v1];
+      }
+      const c2 = vel + omega * x0;
+      const x1 = (x0 + c2 * dt) * e;
+      const v1 = (c2 - omega * (x0 + c2 * dt)) * e;
+      return [target + x1, v1];
+    }
+
+    let visLast = { w: '', h: '', r: '', cOp: '', cTr: '', eOp: '', eTr: '', eVis: '' };
+    function applyIslandVisual(t) {
+      const wStr = spring.w.toFixed(1) + 'px';
+      const hStr = spring.h.toFixed(1) + 'px';
+      const rad = Math.max(10, spring.r).toFixed(1) + 'px';
+      const rStr = t.isNotch ? `0 0 ${rad} ${rad}` : rad;
+      if (visLast.w !== wStr) { visLast.w = wStr; island.style.width = wStr; }
+      if (visLast.h !== hStr) { visLast.h = hStr; island.style.height = hStr; }
+      if (visLast.r !== rStr) { visLast.r = rStr; island.style.borderRadius = rStr; }
+
+      // Choreograph content crossfade & micro-scale to live spring progress so text NEVER clips!
+      const cd = getCompactDims();
+      const pExp = Math.max(0, Math.min(1, (spring.h - cd.h) / Math.max(1, 226 - cd.h)));
+      const inAct = island.classList.contains('mode-activity');
+
+      if (inAct) {
+        if (visLast.cOp !== '0') { visLast.cOp = '0'; compactView.style.opacity = '0'; }
+        if (visLast.eOp !== '0') { visLast.eOp = '0'; expandedView.style.opacity = '0'; }
+        if (visLast.eVis !== 'hidden') { visLast.eVis = 'hidden'; expandedView.style.visibility = 'hidden'; }
+      } else {
+        // Compact view fades cleanly during first 24% of opening, returns softly during final 26% of closing
+        const cOpNum = expanded ? Math.max(0, Math.min(1, 1 - pExp * 4.2)) : Math.max(0, Math.min(1, 1 - pExp * 3.6));
+        const cOp = cOpNum.toFixed(3);
+        if (visLast.cOp !== cOp) { visLast.cOp = cOp; compactView.style.opacity = cOp; }
+        if (cOpNum > 0.002) {
+          const cScale = 1 + Math.min(0.03, Math.max(0, (spring.h - cd.h) * 0.0045));
+          const cTr = `translate3d(0, 0, 0) scale(${cScale.toFixed(4)})`;
+          if (visLast.cTr !== cTr) { visLast.cTr = cTr; compactView.style.transform = cTr; }
+        }
+
+        // Expanded hub blooms cleanly once pill opens past 32%, and dissolves swiftly when closing starts!
+        const eOpNum = expanded
+          ? Math.max(0, Math.min(1, (pExp - 0.30) / 0.44))
+          : Math.max(0, Math.min(1, (pExp - 0.52) / 0.36));
+        const eOp = eOpNum.toFixed(3);
+        const eVis = eOpNum > 0.002 ? 'visible' : 'hidden';
+        if (visLast.eVis !== eVis) { visLast.eVis = eVis; expandedView.style.visibility = eVis; }
+        if (visLast.eOp !== eOp) { visLast.eOp = eOp; expandedView.style.opacity = eOp; }
+        if (eOpNum > 0.002) {
+          const eScale = 0.93 + 0.07 * pExp;
+          const eY = (1 - pExp) * -8;
+          const eTr = `translate3d(0, ${eY.toFixed(2)}px, 0) scale(${eScale.toFixed(4)})`;
+          if (visLast.eTr !== eTr) { visLast.eTr = eTr; expandedView.style.transform = eTr; }
+        }
+      }
+    }
+
+    function syncSpring(immediate = false) {
+      const t = getSpringTarget();
+      if (immediate || !spring.initialized) {
+        spring.initialized = true;
+        spring.w = t.w; spring.h = t.h; spring.r = t.r;
+        spring.vw = 0; spring.vh = 0; spring.vr = 0;
+        if (spring.raf) { cancelAnimationFrame(spring.raf); spring.raf = null; }
+        applyIslandVisual(t);
+        return;
+      }
+      if (!spring.raf) {
+        spring.lastTs = performance.now();
+        spring.raf = requestAnimationFrame(tickSpring);
+      }
+    }
+
+    function tickSpring(nowTs) {
+      const ts = typeof nowTs === 'number' ? nowTs : performance.now();
+      const dt = Math.min(0.032, Math.max(0.001, (ts - spring.lastTs) / 1000));
+      spring.lastTs = ts;
+      const t = getSpringTarget();
+
+      [spring.w, spring.vw] = stepHarmonic(spring.w, spring.vw, t.w, t.omega, t.zeta, dt);
+      [spring.h, spring.vh] = stepHarmonic(spring.h, spring.vh, t.h, t.omega, t.zeta, dt);
+      [spring.r, spring.vr] = stepHarmonic(spring.r, spring.vr, t.r, t.omega, t.zeta, dt);
+
+      const done = Math.abs(spring.w - t.w) < 0.12 && Math.abs(spring.vw) < 0.8
+        && Math.abs(spring.h - t.h) < 0.12 && Math.abs(spring.vh) < 0.8
+        && Math.abs(spring.r - t.r) < 0.12 && Math.abs(spring.vr) < 0.8;
+
+      if (done) {
+        spring.w = t.w; spring.h = t.h; spring.r = t.r;
+        spring.vw = 0; spring.vh = 0; spring.vr = 0;
+        spring.raf = null;
+        applyIslandVisual(t);
+        if (!expanded && !island.classList.contains('mode-activity')) reportHitRect('compact');
+      } else {
+        applyIslandVisual(t);
+        spring.raf = requestAnimationFrame(tickSpring);
+      }
+    }
+
+    // Predictive 0ms hit-rect calculation so opening/closing transitions NEVER drop pointer focus!
+    let lastHitRectKey = '';
+    function reportHitRect(predictMode = null, closedExplicitly = false) {
+      const topOff = state.placement === 'notch' ? 0 : 4;
+      const winW = window.innerWidth || 548;
+      let payload;
+      if (predictMode === 'expanded' || (predictMode === null && expanded)) {
+        const w = 508, h = 226;
+        const left = Math.round((winW - w) / 2);
+        payload = { left, right: left + w, top: topOff, bottom: topOff + h, expanded: true };
+      } else if (predictMode === 'activity' || (predictMode === null && island.classList.contains('mode-activity'))) {
+        const rich = island.classList.contains('rich-activity');
+        const w = rich ? 374 : 328;
+        const h = rich ? 50 : 44;
+        const left = Math.round((winW - w) / 2);
+        payload = { left, right: left + w, top: topOff, bottom: topOff + h, expanded: false };
+      } else {
+        const cd = getCompactDims();
+        const w = peekHover ? cd.w + 18 : cd.w;
+        const h = peekHover ? cd.h + 4 : cd.h;
+        const left = Math.round((winW - w) / 2);
+        payload = {
+          left: left - 6,
+          right: left + w + 6,
+          top: Math.max(0, topOff - 2),
+          bottom: topOff + h + 8,
+          expanded: false,
+          closedExplicitly: Boolean(closedExplicitly),
+        };
+      }
+      const key = `${payload.left},${payload.right},${payload.top},${payload.bottom},${payload.expanded ? 1 : 0}`;
+      if (!closedExplicitly && key === lastHitRectKey) return;
+      lastHitRectKey = key;
+      window.macdesk.islandSetHitRect(payload);
+    }
+
+    function setPeek(on) {
+      const next = Boolean(on) && !expanded && !island.classList.contains('mode-activity');
+      if (peekHover === next) return;
+      peekHover = next;
+      island.classList.toggle('mode-peek', peekHover);
+      syncSpring(false);
+    }
+
+    function setExpanded(on, forceTab, forceClose = false) {
+      clearTimeout(hoverCloseTimer);
+      if (forceTab) switchTab(forceTab);
+      if (!on && pinned) {
+        if (!forceClose) return;
+        pinned = false;
+        const pb = document.getElementById('btn-isl-pin');
+        if (pb) {
+          pb.classList.remove('active');
+          pb.title = '固定展开（不自动收起）';
+        }
+        syncLock();
+      }
+      if (expanded === on) {
+        if (on) reportHitRect('expanded');
+        return;
+      }
+      expanded = on;
+      peekHover = false;
+      island.classList.remove('mode-peek');
+      island.classList.toggle('mode-expanded', on);
+      if (on) {
+        island.classList.remove('mode-activity', 'rich-activity');
+        reportHitRect('expanded');
+        renderExpanded();
+        syncEqPlayback();
+        startProgressTicker();
+        if (activeTab === 'shelf' && shelfMode === 'downloads') loadRecentDownloads();
+      } else {
+        stopProgressTicker();
+        typingNote = false;
+        syncLock();
+        syncEqPlayback();
+        reportHitRect('compact', Boolean(forceClose));
+      }
+      syncSpring(false);
+    }
+
+    function switchTab(tab) {
+      activeTab = tab;
+      document.querySelectorAll('.exp-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+      document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'p-' + tab));
+      syncEqPlayback();
+      if (tab === 'shelf' && shelfMode === 'downloads') loadRecentDownloads();
+      if (tab === 'notif') {
+        window.macdesk.notifList().then((res) => {
+          if (res && Array.isArray(res.items)) { state.notifs = res.items; state.notifUnread = 0; renderNotifs(); }
+        }).catch(() => {});
+      }
+    }
+
+    function syncEqPlayback() {
+      const m = state.media || {};
+      const hasMedia = Boolean(m.active && m.title);
+      const isMuted = Boolean(state.audio && (state.audio.muted || state.audio.volume === 0));
+      const eqPlaying = Boolean(hasMedia && m.playing && !isMuted);
+      const inAct = island.classList.contains('mode-activity');
+      // Only animate whichever equalizer is ACTUALLY visible on screen (eliminates hidden-layer repaints!)
+      cEq.classList.toggle('playing', eqPlaying && !expanded && !inAct);
+      const npEq = document.getElementById('np-eq');
+      if (npEq) npEq.classList.toggle('playing', eqPlaying && expanded && activeTab === 'media');
+    }
+
+    function setArt(el, src, withJump = false) {
+      const key = (src || '') + (withJump ? '|j' : '');
+      if (el._artKey === key) return;
+      el._artKey = key;
+      if (src) {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = src;
+        if (withJump) {
+          const ov = document.createElement('div');
+          ov.className = 'np-art-jump';
+          ov.textContent = '定位';
+          el.replaceChildren(img, ov);
+        } else {
+          el.replaceChildren(img);
+        }
+      } else {
+        el.innerHTML = SVG_MUSIC + (withJump ? '<div class="np-art-jump">定位</div>' : '');
+      }
+    }
+
+    function currentMediaPos() {
+      const m = state.media || {};
+      if (!m.dur || m.dur <= 0) return 0;
+      let p = Number(m.pos) || 0;
+      if (m.playing && m.posAt) {
+        const dt = (Date.now() - m.posAt) / 1000;
+        if (dt > 0 && dt < 3600) p += dt;
+      }
+      return Math.max(0, Math.min(m.dur, p));
+    }
+
+    function updateProgressUI() {
+      const m = state.media || {};
+      const hasProg = Boolean(m.active && m.title && m.dur > 1);
+      const progRow = document.getElementById('np-prog-row');
+      const hintRow = document.getElementById('np-fallback-hint');
+      const seekB = document.getElementById('btn-seek-b');
+      const seekF = document.getElementById('btn-seek-f');
+      if (hasProg) {
+        progRow.style.display = 'flex';
+        hintRow.style.display = 'none';
+        const cur = currentMediaPos();
+        const pct = Math.max(0, Math.min(100, (cur / m.dur) * 100));
+        document.getElementById('np-cur').textContent = fmtTime(cur);
+        document.getElementById('np-dur').textContent = fmtTime(m.dur);
+        document.getElementById('np-prog-fill').style.width = pct.toFixed(1) + '%';
+        document.getElementById('np-prog-track').classList.toggle('seekable', Boolean(m.canSeek));
+        seekB.style.display = m.canSeek ? 'flex' : 'none';
+        seekF.style.display = m.canSeek ? 'flex' : 'none';
+      } else {
+        progRow.style.display = 'none';
+        hintRow.style.display = 'flex';
+        seekB.style.display = 'none';
+        seekF.style.display = 'none';
+        const hl = document.getElementById('np-hint-left');
+        const pk = document.getElementById('np-peak-lbl');
+        if (m.active && m.isFallback) {
+          hl.textContent = '音频实时识别中 · 点击封面切回播放器';
+          pk.style.display = '';
+          pk.textContent = `峰值 ${m.peak || 30}%`;
+        } else if (m.active && m.title) {
+          hl.textContent = '点击左侧封面快速切回播放器窗口';
+          pk.style.display = 'none';
+        } else {
+          hl.textContent = '播放音乐或视频时自动识别封面与进度';
+          pk.style.display = 'none';
+        }
+      }
+    }
+
+    function startProgressTicker() {
+      if (progTicker) return;
+      progTicker = setInterval(() => {
+        if (expanded && state.media && state.media.active && state.media.playing && state.media.dur > 1) {
+          updateProgressUI();
+        }
+      }, 1000);
+    }
+    function stopProgressTicker() {
+      if (progTicker) { clearInterval(progTicker); progTicker = null; }
+    }
+
+    let shelfSig = null;
+    async function loadRecentDownloads() {
+      try {
+        const res = await window.macdesk.getDownloads();
+        recentDownloads = (res && Array.isArray(res.items)) ? res.items : [];
+        shelfSig = null;
+        renderShelf();
+      } catch (e) {}
+    }
+
+    function renderShelf() {
+      const isDl = shelfMode === 'downloads';
+      const list = isDl ? recentDownloads : (state.shelf || []);
+      const shelfCnt = (state.shelf || []).length;
+      const cntEl = document.getElementById('shelf-cnt');
+      const emptyEl = document.getElementById('shelf-empty');
+      const listEl = document.getElementById('shelf-list');
+      const clearBtn = document.getElementById('btn-shelf-clear');
+      const footTip = document.getElementById('shelf-foot-tip');
+
+      cntEl.style.display = shelfCnt ? '' : 'none';
+      cntEl.textContent = String(shelfCnt);
+      clearBtn.style.display = (!isDl && shelfCnt) ? '' : 'none';
+      footTip.textContent = isDl
+        ? '按住最近下载的卡片可直接拖出发送 · 点 + 固定到暂存架'
+        : '按住卡片可直接拖出到微信 / QQ / 桌面 · 单击定位文件夹';
+
+      if (!list.length) {
+        emptyEl.style.display = 'flex';
+        listEl.style.display = 'none';
+        if (shelfSig !== (isDl ? 'dl:empty' : 'sh:empty')) {
+          listEl.innerHTML = '';
+          shelfSig = isDl ? 'dl:empty' : 'sh:empty';
+        }
+        return;
+      }
+      emptyEl.style.display = 'none';
+      listEl.style.display = 'flex';
+      const sig = (isDl ? 'dl|' : 'sh|') + JSON.stringify(list.map((f) => [f.path, f.name, Boolean(f.isDir), f.size || 0, f.thumb ? 1 : 0]));
+      if (sig === shelfSig) return;
+      shelfSig = sig;
+      listEl.innerHTML = '';
+
+      list.forEach((f, idx) => {
+        const isImg = !f.isDir && /\.(png|jpg|jpeg|gif|webp|bmp|svg)$/i.test(f.name);
+        const cls = f.isDir ? 'dir' : (isImg ? 'img' : 'doc');
+        const svg = f.isDir ? SVG_FILE_DIR : (isImg ? SVG_FILE_IMG : SVG_FILE_DOC);
+        const card = document.createElement('div');
+        card.className = 'shelf-card';
+        card.draggable = true;
+        card.addEventListener('dragstart', (ev) => {
+          ev.preventDefault();
+          if (f.path) window.macdesk.islandShelfDrag(f.path);
+        });
+
+        const head = document.createElement('div');
+        head.className = 'shelf-head';
+        const ic = document.createElement('div');
+        ic.className = 'shelf-ic ' + cls;
+        if (f.thumb) {
+          const im = document.createElement('img');
+          im.src = f.thumb;
+          im.alt = '';
+          ic.appendChild(im);
+        } else {
+          ic.innerHTML = svg;
+        }
+        const meta = document.createElement('div');
+        meta.className = 'shelf-meta';
+        const nm = document.createElement('div');
+        nm.className = 'shelf-name';
+        nm.textContent = f.name;
+        nm.title = f.path || '';
+        const sz = document.createElement('div');
+        sz.className = 'shelf-sz';
+        sz.textContent = f.isDir ? '文件夹' : (fmtSize(f.size) || '文件');
+        meta.append(nm, sz);
+        head.append(ic, meta);
+
+        const acts = document.createElement('div');
+        acts.className = 'shelf-acts';
+        const bOpen = document.createElement('button');
+        bOpen.textContent = '打开';
+        bOpen.onclick = (e) => { e.stopPropagation(); window.macdesk.openPath(f.path); };
+        const bCopy = document.createElement('button');
+        bCopy.textContent = '路径';
+        bCopy.onclick = (e) => { e.stopPropagation(); window.macdesk.islandShelfCopyPath(f.path); };
+        acts.append(bOpen, bCopy);
+        if (isDl) {
+          const bPin = document.createElement('button');
+          bPin.textContent = '+';
+          bPin.title = '固定到暂存架';
+          bPin.onclick = async (e) => {
+            e.stopPropagation();
+            state.shelf = await window.macdesk.islandShelfAdd([f.path]);
+            renderShelf();
+          };
+          acts.append(bPin);
+        } else {
+          const bDel = document.createElement('button');
+          bDel.dataset.a = 'del';
+          bDel.textContent = '✕';
+          bDel.title = '移除';
+          bDel.onclick = async (e) => {
+            e.stopPropagation();
+            state.shelf = await window.macdesk.islandShelfRemove(idx);
+            renderShelf();
+          };
+          acts.append(bDel);
+        }
+
+        card.append(head, acts);
+        card.onclick = () => window.macdesk.showInFolder(f.path);
+        listEl.appendChild(card);
+      });
+    }
+
+    let notifSig = '';
+    function renderNotifs() {
+      const list = state.notifs || [];
+      const priv = state.privacy || { mic: [], cam: [] };
+      const privEl = document.getElementById('priv-status');
+      const cams = priv.cam || [];
+      const mics = priv.mic || [];
+      if (cams.length || mics.length) {
+        const parts = [];
+        if (cams.length) parts.push(`摄像头: ${cams.join('、')}`);
+        if (mics.length) parts.push(`麦克风: ${mics.join('、')}`);
+        privEl.textContent = parts.join(' · ');
+        privEl.classList.add('warn');
+      } else {
+        privEl.textContent = '隐私安全 · 麦克风与摄像头未占用';
+        privEl.classList.remove('warn');
+      }
+
+      const dndBtn = document.getElementById('btn-notif-dnd');
+      dndBtn.textContent = state.notifDnd ? '勿扰：开' : '勿扰：关';
+      const tabCnt = document.getElementById('notif-tab-cnt');
+      const uc = state.notifUnread || 0;
+      tabCnt.style.display = (uc > 0 && !state.notifDnd) ? '' : 'none';
+      tabCnt.textContent = uc > 99 ? '99+' : String(uc);
+
+      const emptyEl = document.getElementById('notif-empty');
+      const listEl = document.getElementById('notif-list');
+      if (!list.length) {
+        emptyEl.style.display = 'flex';
+        listEl.style.display = 'none';
+        notifSig = '';
+        return;
+      }
+      emptyEl.style.display = 'none';
+      listEl.style.display = 'flex';
+      const sig = JSON.stringify(list.map((n) => [n.id, n.title]));
+      if (sig === notifSig) return;
+      notifSig = sig;
+      listEl.innerHTML = '';
+      for (const n of list) {
+        const row = document.createElement('div');
+        row.className = 'notif-row';
+        const main = document.createElement('div');
+        main.className = 'notif-main';
+        const top = document.createElement('div');
+        top.className = 'notif-top';
+        const app = document.createElement('span');
+        app.className = 'notif-app';
+        app.textContent = n.app || '通知';
+        const tm = document.createElement('span');
+        tm.className = 'notif-time';
+        tm.textContent = fmtAgo(n.time);
+        top.append(app, tm);
+        const tt = document.createElement('div');
+        tt.className = 'notif-title';
+        tt.textContent = n.title || '';
+        main.append(top, tt);
+        if (n.body) {
+          const bd = document.createElement('div');
+          bd.className = 'notif-body';
+          bd.textContent = n.body;
+          main.append(bd);
+        }
+        const x = document.createElement('button');
+        x.className = 'notif-x';
+        x.textContent = '✕';
+        x.title = '忽略';
+        x.onclick = async (e) => {
+          e.stopPropagation();
+          const res = await window.macdesk.notifDismiss(n.id);
+          if (res && Array.isArray(res.items)) { state.notifs = res.items; renderNotifs(); }
+        };
+        row.append(main, x);
+        row.onclick = () => {
+          setExpanded(false, null, true);
+          window.macdesk.notifOpen(n);
+        };
+        listEl.appendChild(row);
+      }
+    }
+
+    function render() {
+      const isNotch = state.placement === 'notch';
+      shell.classList.toggle('mode-notch', isNotch);
+
+      const m = state.media || {};
+      const t = state.timer || {};
+      const priv = state.privacy || { mic: [], cam: [] };
+      const hasMic = (priv.mic || []).length > 0;
+      const hasCam = (priv.cam || []).length > 0;
+      const hasMedia = Boolean(m.active && m.title);
+      const hasTimer = Boolean(t.running);
+      const isMuted = Boolean(state.audio && (state.audio.muted || state.audio.volume === 0));
+      const eqPlaying = Boolean(hasMedia && m.playing && !isMuted);
+      const rx = state.audio ? (state.audio.rxBps || 0) : 0;
+      const busyNet = !hasMedia && !hasTimer && !state.keepAwake && !hasMic && !hasCam && rx >= 262144;
+      const hasStatus = !hasMedia && !hasTimer && (hasMic || hasCam || state.keepAwake || busyNet);
+
+      island.classList.toggle('has-media', hasMedia);
+      island.classList.toggle('has-timer', !hasMedia && hasTimer);
+      island.classList.toggle('has-status', hasStatus);
+      island.classList.toggle('has-art', Boolean(hasMedia && m.art));
+      const eqSpd = (m.peak && m.peak > 45) ? '0.68s' : '0.92s';
+      if (island._eqSpd !== eqSpd) {
+        island._eqSpd = eqSpd;
+        island.style.setProperty('--eq-spd', eqSpd);
+      }
+
+      // Clear ambient background immediately if no artwork; otherwise defer 28x28 canvas pre-blur until expanded!
+      if (!hasMedia || !m.art) {
+        if (ambientBg._artKey) {
+          ambientBg._artKey = '';
+          ambientBg.style.backgroundImage = 'none';
+        }
+      }
+
+      // Privacy dots (macOS orange mic / green camera) — dirty-checked to avoid redundant HTML parsing!
+      const privKey = (hasCam ? '1' : '0') + (hasMic ? '1' : '0');
+      if (cPriv._k !== privKey) {
+        cPriv._k = privKey;
+        cPriv.innerHTML = (hasCam ? '<span class="priv-dot cam" title="摄像头使用中"></span>' : '')
+          + (hasMic ? '<span class="priv-dot mic" title="麦克风使用中"></span>' : '');
+      }
+      cPriv.classList.toggle('show', hasMic || hasCam);
+
+      // Unread notif pill on compact view
+      const uc = state.notifUnread || 0;
+      const showNotifBadge = uc > 0 && !state.notifDnd && !hasMedia && !hasTimer;
+      cNotif.classList.toggle('show', showNotifBadge);
+      if (showNotifBadge) cNotif.textContent = uc > 9 ? '9+' : String(uc);
+
+      // Compact Capsule contents
+      if (hasMedia) {
+        cDot.style.display = 'none';
+        cArt.style.display = 'flex';
+        setArt(cArt, m.art, false);
+        cTitle.textContent = m.title;
+        cEq.style.display = 'inline-flex';
+        cSub.textContent = '';
+        cLens.style.display = 'none';
+      } else if (hasTimer) {
+        const mm = String(Math.floor((t.remaining || 0) / 60)).padStart(2, '0');
+        const ss = String((t.remaining || 0) % 60).padStart(2, '0');
+        cDot.style.display = '';
+        cDot.className = 'pulse-dot ' + (t.mode === 'break' ? '' : 'crimson');
+        cArt.style.display = 'none';
+        cTitle.textContent = t.mode === 'break' ? '休息' : '专注';
+        cEq.style.display = 'none';
+        cSub.textContent = `${mm}:${ss}`;
+        cLens.style.display = 'none';
+      } else if (hasCam || hasMic) {
+        cDot.style.display = 'none';
+        cArt.style.display = 'none';
+        cTitle.textContent = hasCam ? `摄像头 · ${priv.cam[0]}` : `麦克风 · ${priv.mic[0]}`;
+        cEq.style.display = 'none';
+        cSub.textContent = '';
+        cLens.style.display = 'none';
+      } else if (state.keepAwake) {
+        cDot.style.display = '';
+        cDot.className = 'pulse-dot amber';
+        cArt.style.display = 'none';
+        cTitle.textContent = '常亮中';
+        cEq.style.display = 'none';
+        cSub.textContent = '';
+        cLens.style.display = '';
+      } else if (busyNet) {
+        cDot.style.display = '';
+        cDot.className = 'pulse-dot blue';
+        cArt.style.display = 'none';
+        cTitle.textContent = `↓${fmtSpeed(rx)}`;
+        cEq.style.display = 'none';
+        cSub.textContent = '';
+        cLens.style.display = '';
+      } else {
+        cDot.style.display = '';
+        cDot.className = 'pulse-dot';
+        cArt.style.display = 'none';
+        cTitle.textContent = '';
+        cEq.style.display = 'none';
+        cSub.textContent = '';
+        cLens.style.display = '';
+      }
+
+      // Skip all 25+ hidden expanded-panel DOM updates while collapsed (hydrated instantly on setExpanded(true)!)
+      if (expanded) renderExpanded();
+      syncEqPlayback();
+      syncSpring(!spring.initialized);
+      if (!expanded && !island.classList.contains('mode-activity')) {
+        reportHitRect('compact');
+      }
+    }
+
+    function renderExpanded() {
+      const m = state.media || {};
+      const t = state.timer || {};
+      const hasMedia = Boolean(m.active && m.title);
+      const isMuted = Boolean(state.audio && (state.audio.muted || state.audio.volume === 0));
+
+      // Lazily pre-blur ambient glow ONCE onto a tiny 28x28 offscreen canvas only when expanded!
+      const ambientKey = (hasMedia && m.art) ? m.art : '';
+      if (ambientBg._artKey !== ambientKey) {
+        ambientBg._artKey = ambientKey;
+        if (!ambientKey) {
+          ambientBg.style.backgroundImage = 'none';
+        } else {
+          const im = new Image();
+          im.onload = () => {
+            if (ambientBg._artKey !== ambientKey) return;
+            try {
+              const cv = document.createElement('canvas');
+              cv.width = 28; cv.height = 28;
+              const cx = cv.getContext('2d');
+              cx.imageSmoothingEnabled = true;
+              cx.imageSmoothingQuality = 'high';
+              try { cx.filter = 'blur(3px) saturate(2.1)'; } catch (e) {}
+              cx.drawImage(im, -3, -3, 34, 34);
+              ambientBg.style.backgroundImage = `url("${cv.toDataURL('image/png')}")`;
+            } catch (e) {
+              ambientBg.style.backgroundImage = `url("${ambientKey}")`;
+            }
+          };
+          im.src = ambientKey;
+        }
+      }
+
+      // Tab 1: Media Center
+      setArt(document.getElementById('np-art'), (hasMedia && m.art) ? m.art : '', hasMedia);
+      document.getElementById('np-title').textContent = hasMedia ? m.title : '暂无正在播放的媒体';
+      document.getElementById('np-artist').textContent = hasMedia
+        ? (m.artist || (m.playing ? '正在播放' : '已暂停'))
+        : '支持 SMTC + 实时音频双引擎识别';
+      const srcModeTag = m.isFallback ? ' · 音频识别' : '';
+      document.getElementById('np-source').textContent = hasMedia
+        ? `${friendlySource(m.app)} · ${m.playing ? '播放中' : '已暂停'}${srcModeTag}`
+        : '网易云 · QQ音乐 · 酷狗 · 汽水 · B站 · 抖音';
+      document.querySelector('#ic-play path').setAttribute('d', (hasMedia && m.playing) ? PATHS.pause : PATHS.play);
+
+      // Multi-session source switcher pills (shown when >= 2 SMTC media sessions exist!)
+      const spBox = document.getElementById('sess-pills');
+      const sessList = Array.isArray(m.sessions) ? m.sessions : [];
+      if (sessList.length >= 2) {
+        const spSig = JSON.stringify([m.app, sessList]);
+        if (spBox._sig !== spSig) {
+          spBox._sig = spSig;
+          spBox.innerHTML = '';
+          sessList.slice(0, 3).forEach((s) => {
+            const btn = document.createElement('button');
+            btn.className = 'sess-pill' + (s.app === m.app ? ' active' : '');
+            btn.textContent = (s.playing ? '▶ ' : '') + friendlySource(s.app);
+            btn.title = '切换到 ' + friendlySource(s.app);
+            btn.onclick = () => window.macdesk.islandMediaSelect(s.app);
+            spBox.appendChild(btn);
+          });
+        }
+      } else if (spBox._sig !== '') {
+        spBox._sig = '';
+        spBox.innerHTML = '';
+      }
+      updateProgressUI();
+
+      // Volume & Brightness Sliders
+      const vol = state.audio ? Math.max(0, Math.min(100, Math.round(state.audio.volume || 0))) : 50;
+      const volVis = isMuted ? 0 : vol;
+      document.getElementById('m-vol-fill').style.width = volVis + '%';
+      document.getElementById('q-vol-fill').style.width = volVis + '%';
+      document.getElementById('q-vol-val').textContent = isMuted ? '静音' : `${vol}%`;
+      const bri = (state.audio && typeof state.audio.brightness === 'number' && state.audio.brightness >= 0)
+        ? Math.max(0, Math.min(100, Math.round(state.audio.brightness))) : 80;
+      document.getElementById('q-bri-fill').style.width = bri + '%';
+      document.getElementById('q-bri-val').textContent = `${bri}%`;
+
+      // Tab 3: Pomodoro + Quick Note
+      const rem = t.remaining ?? 1500;
+      const pmm = String(Math.floor(rem / 60)).padStart(2, '0');
+      const pss = String(rem % 60).padStart(2, '0');
+      document.getElementById('pomo-time').textContent = `${pmm}:${pss}`;
+      const badge = document.getElementById('pomo-badge');
+      badge.textContent = t.mode === 'break' ? (t.running ? '休息中' : '休息模式') : (t.running ? '专注中' : '专注模式');
+      badge.classList.toggle('break', t.mode === 'break');
+      document.getElementById('pomo-done').textContent = `今日完成 ${t.completed || 0} 轮`;
+      const pBtn = document.getElementById('btn-pomo-toggle');
+      pBtn.textContent = t.running ? '暂停' : (t.mode === 'break' ? '开始休息' : '开始专注');
+      pBtn.classList.toggle('break', t.mode === 'break');
+      const noteEl = document.getElementById('island-note');
+      if (!typingNote && typeof state.note === 'string' && noteEl.value !== state.note) {
+        noteEl.value = state.note;
+      }
+
+      // Tab 5: Quick Deck & Telemetry
+      document.getElementById('iq-awake').classList.toggle('on', Boolean(state.keepAwake));
+      document.getElementById('iq-ns').classList.toggle('on-indigo', Boolean(state.nightShift && state.nightShift.enabled));
+      document.getElementById('iq-dnd').classList.toggle('on-indigo', Boolean(state.notifDnd));
+      document.getElementById('iq-desk').classList.toggle('on-blue', Boolean(state.desktopIcons));
+      document.getElementById('iq-desk-lbl').textContent = state.desktopIcons ? '隐藏桌面' : '显示桌面';
+      document.getElementById('iq-theme-lbl').textContent = state.themeDark ? '浅色外观' : '深色外观';
+
+      document.getElementById('iq-net').textContent = `↓${fmtSpeed(state.audio && state.audio.rxBps)} ↑${fmtSpeed(state.audio && state.audio.txBps)}`;
+      if (state.stats) {
+        document.getElementById('iq-cpu').textContent = `${state.stats.cpu}%`;
+        document.getElementById('iq-mem').textContent = `${state.stats.mem}%`;
+        const bat = state.stats.battery;
+        const batWrap = document.getElementById('iq-bat-wrap');
+        const batHtml = (bat && bat.hasBattery)
+          ? `电量<b>${bat.percent}%${bat.charging ? '⚡' : ''}</b>`
+          : `音量<b>${vol}%</b>`;
+        if (batWrap._k !== batHtml) {
+          batWrap._k = batHtml;
+          batWrap.innerHTML = batHtml;
+        }
+      }
+
+      renderShelf();
+      renderNotifs();
+    }
+
+    function showLiveActivity(p) {
+      if (!p || expanded) return;
+      const actView = document.getElementById('v-activity');
+      const icBox = document.getElementById('act-ic');
+      const icPath = icBox.querySelector('path');
+      const artBox = document.getElementById('act-art');
+      const txtEl = document.getElementById('act-text');
+      const subEl = document.getElementById('act-sub');
+      const barEl = document.getElementById('act-bar');
+      const fillEl = document.getElementById('act-fill');
+      const valEl = document.getElementById('act-val');
+
+      icBox.className = 'act-ic';
+      icBox.style.display = 'flex';
+      artBox.style.display = 'none';
+      subEl.style.display = 'none';
+      subEl.textContent = '';
+      fillEl.className = 'act-fill';
+      activeNotifClickItem = null;
+      actView.classList.remove('clickable');
+      island.classList.remove('rich-activity');
+
+      if (p.kind === 'media' && p.media && p.media.title) {
+        icBox.style.display = 'none';
+        artBox.style.display = 'flex';
+        setArt(artBox, p.media.art || '', false);
+        txtEl.textContent = p.media.title;
+        barEl.style.display = 'none';
+        valEl.style.display = 'block';
+        valEl.textContent = p.mediaAction === 'next' ? '下一曲'
+          : (p.mediaAction === 'prev' ? '上一曲' : (p.media.playing ? '播放中' : '已暂停'));
+      } else if (p.kind === 'battery') {
+        const val = Math.max(0, Math.min(100, Math.round(p.value || 0)));
+        icPath.setAttribute('d', p.charging ? PATHS.bolt : PATHS.battery);
+        icBox.classList.add(p.low ? 'red' : (p.charging ? 'mint' : 'amber'));
+        txtEl.textContent = p.text || (p.charging ? '正在充电' : '使用电池');
+        barEl.style.display = 'block';
+        fillEl.classList.add(p.low ? 'red' : 'mint');
+        fillEl.style.width = val + '%';
+        valEl.style.display = 'block';
+        valEl.textContent = `${val}%`;
+      } else if (p.kind === 'toast') {
+        const ic = p.icon || 'check';
+        icPath.setAttribute('d', PATHS[ic] || PATHS.check);
+        if (ic === 'coffee' || ic === 'bri' || ic === 'notif' || ic === 'lock' || ic === 'mic') icBox.classList.add('amber');
+        else if (ic === 'wifiOff') icBox.classList.add('red');
+        else if (ic === 'pin' || ic === 'color' || ic === 'audio' || ic === 'media' || ic === 'wifi') icBox.classList.add('blue');
+        else icBox.classList.add('mint');
+        txtEl.textContent = p.text || '';
+        if (p.subText) {
+          subEl.textContent = p.subText;
+          subEl.style.display = 'block';
+          island.classList.add('rich-activity');
+        }
+        if (p.notifItem) {
+          activeNotifClickItem = p.notifItem;
+          actView.classList.add('clickable');
+        }
+        barEl.style.display = 'none';
+        valEl.style.display = 'none';
+      } else {
+        const val = Math.max(0, Math.min(100, Math.round(p.value || 0)));
+        const isBri = p.kind === 'brightness';
+        const volP = (p.muted || val === 0) ? PATHS.volMute : (val < 50 ? PATHS.volLow : PATHS.volHigh);
+        icPath.setAttribute('d', isBri ? PATHS.bri : volP);
+        if (isBri) icBox.classList.add('bri');
+        else if (!p.muted && val > 0) icBox.classList.add('blue');
+        const shortDev = !isBri && p.deviceName ? String(p.deviceName) : '';
+        txtEl.textContent = isBri ? '亮度' : (p.muted ? '已静音' : (shortDev || '音量'));
+        barEl.style.display = 'block';
+        if (isBri) fillEl.classList.add('bri');
+        fillEl.style.width = (p.muted ? 0 : val) + '%';
+        valEl.style.display = 'block';
+        valEl.textContent = p.muted ? '静音' : `${val}%`;
+      }
+
+      peekHover = false;
+      island.classList.remove('mode-peek');
+      island.classList.add('mode-activity');
+      syncEqPlayback();
+      reportHitRect('activity');
+      syncSpring(false);
+      clearTimeout(activityTimer);
+      activityTimer = setTimeout(() => {
+        island.classList.remove('mode-activity', 'rich-activity');
+        activeNotifClickItem = null;
+        actView.classList.remove('clickable');
+        syncEqPlayback();
+        reportHitRect('compact');
+        syncSpring(false);
+      }, p.duration || 1600);
+    }
+
+    // Clickable Live Notification Toast -> opens target app immediately!
+    document.getElementById('v-activity').addEventListener('click', () => {
+      if (activeNotifClickItem) {
+        const item = activeNotifClickItem;
+        activeNotifClickItem = null;
+        island.classList.remove('mode-activity', 'rich-activity');
+        syncSpring(false);
+        window.macdesk.notifOpen(item);
+      } else {
+        setExpanded(true);
+      }
+    });
+
+    // Helper for silky pointer-captured slider tracks (locks Island open & disables lag transition during drag!)
+    function bindSlider(trackEl, fillEl, valEl, onPct) {
+      trackEl.addEventListener('pointerdown', (e) => {
+        draggingSlider = true;
+        trackEl.classList.add('dragging');
+        syncLock();
+        const apply = (ev) => {
+          const r = trackEl.getBoundingClientRect();
+          const pct = Math.max(0, Math.min(100, Math.round(((ev.clientX - r.left) / Math.max(1, r.width)) * 100)));
+          fillEl.style.width = pct + '%';
+          if (valEl) valEl.textContent = `${pct}%`;
+          onPct(pct);
+        };
+        trackEl.setPointerCapture(e.pointerId);
+        apply(e);
+        const mv = (ev) => { if (trackEl.hasPointerCapture(ev.pointerId)) apply(ev); };
+        const up = (ev) => {
+          if (trackEl.hasPointerCapture(ev.pointerId)) trackEl.releasePointerCapture(ev.pointerId);
+          trackEl.removeEventListener('pointermove', mv);
+          trackEl.removeEventListener('pointerup', up);
+          trackEl.removeEventListener('pointercancel', up);
+          trackEl.classList.remove('dragging');
+          draggingSlider = false;
+          syncLock();
+        };
+        trackEl.addEventListener('pointermove', mv);
+        trackEl.addEventListener('pointerup', up);
+        trackEl.addEventListener('pointercancel', up);
+      });
+    }
+
+    bindSlider(document.getElementById('m-vol-track'), document.getElementById('m-vol-fill'), null, (pct) => window.macdesk.sysCtrlSetVolume(pct));
+    bindSlider(document.getElementById('q-vol-track'), document.getElementById('q-vol-fill'), document.getElementById('q-vol-val'), (pct) => window.macdesk.sysCtrlSetVolume(pct));
+    bindSlider(document.getElementById('q-bri-track'), document.getElementById('q-bri-fill'), document.getElementById('q-bri-val'), (pct) => window.macdesk.sysCtrlSetBrightness(pct));
+
+    // Seekable media progress bar
+    const progTrack = document.getElementById('np-prog-track');
+    progTrack.addEventListener('pointerdown', (e) => {
+      const m = state.media || {};
+      if (!m.active || !m.canSeek || !m.dur || m.dur <= 1) return;
+      draggingSlider = true;
+      progTrack.classList.add('dragging');
+      syncLock();
+      let lastSec = 0;
+      const calc = (ev) => {
+        const r = progTrack.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width)));
+        lastSec = ratio * m.dur;
+        document.getElementById('np-prog-fill').style.width = (ratio * 100).toFixed(1) + '%';
+        document.getElementById('np-cur').textContent = fmtTime(lastSec);
+      };
+      progTrack.setPointerCapture(e.pointerId);
+      calc(e);
+      const mv = (ev) => { if (progTrack.hasPointerCapture(ev.pointerId)) calc(ev); };
+      const up = (ev) => {
+        if (progTrack.hasPointerCapture(ev.pointerId)) progTrack.releasePointerCapture(ev.pointerId);
+        progTrack.removeEventListener('pointermove', mv);
+        progTrack.removeEventListener('pointerup', up);
+        progTrack.removeEventListener('pointercancel', up);
+        progTrack.classList.remove('dragging');
+        draggingSlider = false;
+        syncLock();
+        window.macdesk.islandMediaSeek(lastSec);
+      };
+      progTrack.addEventListener('pointermove', mv);
+      progTrack.addEventListener('pointerup', up);
+      progTrack.addEventListener('pointercancel', up);
+    });
+
+    // Header & Tabs
+    document.querySelectorAll('.exp-tab').forEach((b) => { b.onclick = () => switchTab(b.dataset.tab); });
+    const pinBtn = document.getElementById('btn-isl-pin');
+    pinBtn.onclick = () => {
+      pinned = !pinned;
+      pinBtn.classList.toggle('active', pinned);
+      pinBtn.title = pinned ? '已固定（点击取消固定）' : '固定展开（不自动收起）';
+      syncLock();
+    };
+    document.getElementById('btn-isl-settings').onclick = () => { setExpanded(false, null, true); window.macdesk.openSettings('extras'); };
+
+    // Media Controls
+    document.getElementById('np-art').onclick = () => { if (state.media && state.media.active) window.macdesk.islandFocusMedia(); };
+    document.querySelectorAll('[data-media]').forEach((b) => { b.onclick = () => window.macdesk.islandMedia(b.dataset.media); });
+    document.getElementById('m-mute').onclick = () => window.macdesk.sysCtrlToggleMute();
+    document.getElementById('btn-open-mixer').onclick = () => { setExpanded(false, null, true); window.macdesk.toggleSoundPop(); };
+
+    // Shelf Controls
+    const subShelfBtn = document.getElementById('sub-shelf');
+    const subDlBtn = document.getElementById('sub-dl');
+    subShelfBtn.onclick = () => { shelfMode = 'shelf'; subShelfBtn.classList.add('active'); subDlBtn.classList.remove('active'); shelfSig = null; renderShelf(); };
+    subDlBtn.onclick = () => { shelfMode = 'downloads'; subDlBtn.classList.add('active'); subShelfBtn.classList.remove('active'); loadRecentDownloads(); };
+    document.getElementById('btn-shelf-pick').onclick = async () => {
+      draggingFiles = true;
+      syncLock();
+      try {
+        state.shelf = await window.macdesk.islandShelfPick();
+        if (shelfMode !== 'shelf') subShelfBtn.click();
+        else renderShelf();
+      } finally {
+        draggingFiles = false;
+        syncLock();
+      }
+    };
+    document.getElementById('shelf-empty').onclick = () => {
+      if (shelfMode === 'shelf') document.getElementById('btn-shelf-pick').click();
+    };
+    document.getElementById('btn-shelf-clear').onclick = async () => {
+      state.shelf = await window.macdesk.islandShelfClear();
+      renderShelf();
+    };
+
+    // Focus Studio (Pomodoro + Note)
+    document.querySelectorAll('[data-pomo-m]').forEach((b) => {
+      b.onclick = () => window.macdesk.timerControl('preset', { minutes: Number(b.dataset.pomoM), mode: b.dataset.pomoMode });
+    });
+    document.getElementById('btn-pomo-toggle').onclick = () => window.macdesk.timerControl('toggle');
+    document.getElementById('btn-pomo-reset').onclick = () => window.macdesk.timerControl('reset');
+    const noteEl = document.getElementById('island-note');
+    noteEl.addEventListener('pointerdown', () => {
+      typingNote = true;
+      syncLock();
+      window.macdesk.islandFocusWindow();
+    });
+    noteEl.addEventListener('focus', () => { typingNote = true; syncLock(); });
+    noteEl.addEventListener('blur', () => { typingNote = false; syncLock(); });
+    noteEl.addEventListener('input', () => {
+      clearTimeout(noteSaveTimer);
+      const val = noteEl.value;
+      state.note = val;
+      noteSaveTimer = setTimeout(() => window.macdesk.islandSetNote(val), 280);
+    });
+    document.getElementById('btn-note-copy').onclick = () => {
+      if (!noteEl.value) return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(noteEl.value).catch(() => {
+          noteEl.select();
+          document.execCommand('copy');
+        });
+      } else {
+        noteEl.select();
+        document.execCommand('copy');
+      }
+      const btn = document.getElementById('btn-note-copy');
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = '复制'; }, 1000);
+    };
+    document.getElementById('btn-note-clear').onclick = () => {
+      noteEl.value = '';
+      state.note = '';
+      window.macdesk.islandSetNote('');
+    };
+
+    // Notification Controls
+    document.getElementById('btn-notif-dnd').onclick = () => window.macdesk.islandToggleDnd();
+    document.getElementById('btn-notif-clear').onclick = async () => {
+      await window.macdesk.notifClear();
+      state.notifs = [];
+      state.notifUnread = 0;
+      renderNotifs();
+    };
+
+    // Quick Deck 8 Tiles
+    document.getElementById('iq-pad').onclick = () => { setExpanded(false, null, true); window.macdesk.openLaunchpad(); };
+    document.getElementById('iq-color').onclick = () => { setExpanded(false, null, true); setTimeout(() => window.macdesk.startColorPicker(), 90); };
+    document.getElementById('iq-awake').onclick = () => window.macdesk.toggleKeepAwake();
+    document.getElementById('iq-ns').onclick = () => {
+      const ns = state.nightShift || { enabled: false, warmth: 45 };
+      window.macdesk.setNightShift(!ns.enabled, ns.warmth || 45);
+    };
+    document.getElementById('iq-dnd').onclick = () => window.macdesk.islandToggleDnd();
+    document.getElementById('iq-desk').onclick = () => window.macdesk.setDesktopIcons(!state.desktopIcons);
+    document.getElementById('iq-theme').onclick = () => window.macdesk.runCommand('toggle-dark');
+    document.getElementById('iq-lock').onclick = () => { setExpanded(false, null, true); window.macdesk.runCommand('lock'); };
+
+    // Compact Capsule Gestures: Left click = smart expand, Right click = play/pause, Middle = mute, Wheel = volume!
+    const compactEl = document.getElementById('v-compact');
+    compactEl.addEventListener('click', () => {
+      const hasMedia = Boolean(state.media && state.media.active && state.media.title);
+      const hasTimer = Boolean(state.timer && state.timer.running);
+      const hasPriv = Boolean(state.privacy && ((state.privacy.mic || []).length || (state.privacy.cam || []).length));
+      const smartTab = hasMedia ? 'media' : (hasTimer ? 'focus' : (hasPriv || (state.notifUnread > 0 && !state.notifDnd) ? 'notif' : activeTab));
+      setExpanded(true, smartTab);
+    });
+    compactEl.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      window.macdesk.islandMedia('playpause');
+    });
+    compactEl.addEventListener('auxclick', (e) => {
+      if (e.button === 1) { e.preventDefault(); window.macdesk.sysCtrlToggleMute(); }
+    });
+    compactEl.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const cur = state.audio ? (state.audio.volume || 50) : 50;
+      const next = Math.max(0, Math.min(100, Math.round(cur + (e.deltaY < 0 ? 4 : -4))));
+      window.macdesk.sysCtrlSetVolume(next);
+    }, { passive: false });
+
+    // Drag files from Desktop / Explorer directly onto Dynamic Island!
+    island.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      draggingFiles = true;
+      syncLock();
+      island.classList.add('drag-over');
+      if (shelfMode !== 'shelf') subShelfBtn.click();
+      setExpanded(true, 'shelf');
+    });
+    island.addEventListener('dragleave', (e) => {
+      if (!island.contains(e.relatedTarget)) {
+        island.classList.remove('drag-over');
+        draggingFiles = false;
+        syncLock();
+      }
+    });
+    island.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      island.classList.remove('drag-over');
+      draggingFiles = false;
+      syncLock();
+      const files = [...(e.dataTransfer.files || [])];
+      const paths = files.map((f) => window.macdesk.getPathForFile(f)).filter(Boolean);
+      if (paths.length) {
+        state.shelf = await window.macdesk.islandShelfAdd(paths);
+        renderShelf();
+      }
+    });
+
+    window.macdesk.onIslandHover((ev) => {
+      if (!ev) return;
+      if (ev.inside) {
+        clearTimeout(hoverCloseTimer);
+        if (!expanded) {
+          // Instant 0ms mid-flight reversal if pointer re-enters while Island is still closing!
+          const midClose = spring.h > getCompactDims().h + 10 && !island.classList.contains('mode-activity');
+          if (ev.openNow || midClose) setExpanded(true);
+          else setPeek(true); // 0ms immediate magnetic liquid breath when aiming at Island!
+        }
+      } else {
+        setPeek(false);
+        if (expanded && !pinned && !draggingSlider && !typingNote && !draggingFiles) {
+          clearTimeout(hoverCloseTimer);
+          // Crisp 130ms grace period then velvety liquid-spring return!
+          hoverCloseTimer = setTimeout(() => setExpanded(false), 130);
+        }
+      }
+    });
+    window.macdesk.onIslandUpdate((next) => {
+      if (!next) return;
+      state = { ...state, ...next };
+      render();
+    });
+    window.macdesk.onIslandActivity(showLiveActivity);
+
+    window.macdesk.getIslandState().then((s) => {
+      if (s) { state = { ...state, ...s }; render(); }
+      else reportHitRect('compact');
+    });
+  </script>
+</body>
+</html>

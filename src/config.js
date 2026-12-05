@@ -1,0 +1,200 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { app } = require('electron');
+
+const DEFAULTS = {
+  version: 1,
+  firstRun: true,
+  theme: 'auto', // auto | light | dark  (MacDesk UI only)
+  brandStyle: 'clean', // clean (纯净原创无苹果标) | classic (经典苹果生态风格)
+  launchAtLogin: false,
+  dock: {
+    enabled: true,
+    iconSize: 50,
+    magnify: true,
+    magnifySize: 84,
+    hoverStyle: 'wave',   // wave | lift | pop | none
+    magnifyRange: 1.95,   // 1.0 .. 3.2 (wave spread width)
+    magnifySpeed: 18,     // 8 .. 32 (animation follow speed)
+    iconGap: 8,           // 2 .. 16 px
+    bottomOffset: 6,      // 0 .. 18 px
+    bounce: true,
+    showPreview: true,
+    showTooltip: true,
+    opacity: 76,
+    autoHide: false,
+    reserve: true,
+    showRunning: true,
+    plate: false,
+    showDownloads: true,
+    showSettings: true,
+  },
+  menubar: {
+    enabled: true,
+    logoStyle: 'macdesk', // macdesk | sparkle | command | classic | custom
+    customLogo: '',       // optional data URL (PNG/SVG) for custom top-left logo
+    customLogoMono: false,
+    blur: true,
+    reserve: true,
+    showDate: true,
+    showWeek: true,
+    showSeconds: false,
+    hour24: true,
+    showBattery: true,
+    showStats: true,
+    showNetSpeed: true,
+    collapsed: false,
+  },
+  taskbar: { mode: 'normal' }, // normal | hidden | autohide
+  tray: { viewMode: 'list' }, // list | grid
+  launchpad: { hotkey: 'Alt+F1' },
+  osd: {
+    enabled: true,
+    replaceNative: true,
+    volumeStep: 2,
+    soundFeedback: false,
+  },
+  notifications: {
+    enabled: true,
+    dnd: false,
+    islandAlert: true,
+  },
+  island: {
+    enabled: true,
+    placement: 'split', // split (分翼悬浮零冲突) | below (顶栏下方) | notch (MacBook 无缝刘海)
+    takeoverOsd: true,
+    note: '',
+  },
+  windowSnap: { enabled: true },
+  nightShift: { enabled: false, warmth: 45, autoSchedule: false },
+  dynamicWallpaper: { enabled: false, dayId: 'sonoma-horizon', nightId: 'sequoia-twilight' },
+  widgets: {
+    enabled: true,
+    items: null, // auto-migrated to ordered widget instances on first load
+    clock: true,
+    calendar: true,
+    stats: true,
+    note: true,
+    noteText: '',
+    x: null,
+    y: null,
+  },
+  hotCorners: {
+    enabled: true,
+    topLeft: 'none',
+    topRight: 'none',
+    bottomLeft: 'launchpad',
+    bottomRight: 'desktop',
+  },
+  keys: {
+    winKeyAction: 'none', // none | powermenu | launchpad
+    interceptWinA: false,
+  },
+  pins: null, // filled on first run
+  original: null, // snapshot of system state before MacDesk changed anything
+};
+
+let file;
+let origFile;
+let data;
+
+function deepMerge(base, over) {
+  if (Array.isArray(base) || typeof base !== 'object' || base === null) return over === undefined ? base : over;
+  const out = { ...base };
+  for (const k of Object.keys(over || {})) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    out[k] = (k in base) && base[k] && typeof base[k] === 'object' && !Array.isArray(base[k])
+      ? deepMerge(base[k], over[k]) : over[k];
+  }
+  return out;
+}
+
+function load() {
+  const ud = app.getPath('userData');
+  file = path.join(ud, 'config.json');
+  origFile = path.join(ud, 'original.json');
+  const tryRead = (f) => {
+    const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('bad config');
+    return parsed;
+  };
+  let parsed = null;
+  try {
+    parsed = tryRead(file);
+  } catch (e) {
+    // Corrupted / half-written config (e.g. power loss): keep a copy and fall back to the last good backup
+    if (fs.existsSync(file)) {
+      try { fs.copyFileSync(file, `${file}.corrupt-${Date.now()}`); } catch (e2) {}
+    }
+    try { parsed = tryRead(`${file}.bak`); } catch (e3) { parsed = null; }
+  }
+  data = parsed ? deepMerge(DEFAULTS, parsed) : JSON.parse(JSON.stringify(DEFAULTS));
+  // One-time upgrade for existing users who had Win key mapped to Launchpad -> switch to compact Power Menu
+  if (parsed && !data.winMenuMigrated && data.keys && data.keys.winKeyAction === 'launchpad') {
+    data.keys.winKeyAction = 'powermenu';
+    data.winMenuMigrated = true;
+  }
+  // Dedicated write-once original.json survives config resets/corruption so "Restore Windows Defaults" always works
+  try {
+    if (fs.existsSync(origFile)) {
+      const orig = tryRead(origFile);
+      if (orig) data.original = orig;
+    } else if (data.original && typeof data.original === 'object') {
+      saveOriginal(data.original);
+    }
+  } catch (e) {}
+  return data;
+}
+
+function saveOriginal(orig) {
+  if (!orig || typeof orig !== 'object' || !origFile) return;
+  try {
+    if (fs.existsSync(origFile)) return; // write-once
+    fs.mkdirSync(path.dirname(origFile), { recursive: true });
+    const tmp = `${origFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(orig, null, 2), 'utf8');
+    try { fs.renameSync(tmp, origFile); } catch (e) { fs.writeFileSync(origFile, JSON.stringify(orig, null, 2), 'utf8'); }
+  } catch (e) {}
+}
+
+let saveTimer = null;
+function save(now = false) {
+  const write = () => {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const json = JSON.stringify(data, null, 2);
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, json, 'utf8');
+      // Keep the previous good file as .bak, then atomically swap in the new one
+      try { if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak`); } catch (e) {}
+      try {
+        fs.renameSync(tmp, file);
+      } catch (e) {
+        // e.g. antivirus briefly locking config.json: fall back to a direct write
+        fs.writeFileSync(file, json, 'utf8');
+        try { fs.unlinkSync(tmp); } catch (e2) {}
+      }
+    } catch (e) { console.error('config save failed', e); }
+  };
+  clearTimeout(saveTimer);
+  if (now) write(); else saveTimer = setTimeout(write, 300);
+}
+
+function get() { return data; }
+
+const BAD_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+/** Patch by dotted path, e.g. set('dock.iconSize', 56) */
+function set(key, value) {
+  const parts = String(key).split('.');
+  if (parts.some((p) => BAD_KEYS.has(p) || p === '')) return;
+  let o = data;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (typeof o[parts[i]] !== 'object' || o[parts[i]] === null) o[parts[i]] = {};
+    o = o[parts[i]];
+  }
+  o[parts[parts.length - 1]] = value;
+  save();
+}
+
+module.exports = { load, save, saveOriginal, get, set, DEFAULTS, mergeDefaults: deepMerge };

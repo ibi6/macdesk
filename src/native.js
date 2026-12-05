@@ -1,0 +1,986 @@
+'use strict';
+// Win32 bindings via koffi. All Win32 BOOL types use int32 (exact 4-byte Win32 ABI).
+const koffi = require('koffi');
+
+const user32 = koffi.load('user32.dll');
+const gdi32 = koffi.load('gdi32.dll');
+const kernel32 = koffi.load('kernel32.dll');
+const dwmapi = koffi.load('dwmapi.dll');
+const shell32 = koffi.load('shell32.dll');
+const powrprof = koffi.load('powrprof.dll');
+
+const RECT = koffi.struct('MD_RECT', { left: 'int32', top: 'int32', right: 'int32', bottom: 'int32' });
+const APPBARDATA = koffi.struct('MD_APPBARDATA', {
+  cbSize: 'uint32', hWnd: 'intptr', uCallbackMessage: 'uint32', uEdge: 'uint32', rc: RECT, lParam: 'intptr',
+});
+const SHQUERYRBINFO = koffi.struct('MD_SHQUERYRBINFO', { cbSize: 'uint32', i64Size: 'int64', i64NumItems: 'int64' });
+const ACCENT_POLICY = koffi.struct('MD_ACCENT_POLICY', {
+  AccentState: 'int32', AccentFlags: 'int32', GradientColor: 'uint32', AnimationId: 'int32',
+});
+const WCADATA = koffi.struct('MD_WCADATA', { Attrib: 'int32', pvData: 'MD_ACCENT_POLICY *', cbData: 'uintptr' });
+const SYSTEM_POWER_STATUS = koffi.struct('MD_SYSTEM_POWER_STATUS', {
+  ACLineStatus: 'uint8', BatteryFlag: 'uint8', BatteryLifePercent: 'uint8', SystemStatusFlag: 'uint8',
+  BatteryLifeTime: 'uint32', BatteryFullLifeTime: 'uint32',
+});
+
+const EnumWindowsProc = koffi.proto('int32 __stdcall MD_EnumWindowsProc(intptr hwnd, intptr lParam)');
+
+const fn = {
+  EnumWindows: user32.func('int32 __stdcall EnumWindows(MD_EnumWindowsProc *cb, intptr lParam)'),
+  IsWindow: user32.func('int32 __stdcall IsWindow(intptr hwnd)'),
+  IsWindowVisible: user32.func('int32 __stdcall IsWindowVisible(intptr hwnd)'),
+  IsHungAppWindow: user32.func('int32 __stdcall IsHungAppWindow(intptr hwnd)'),
+  IsIconic: user32.func('int32 __stdcall IsIconic(intptr hwnd)'),
+  IsZoomed: user32.func('int32 __stdcall IsZoomed(intptr hwnd)'),
+  GetWindowTextW: user32.func('int32 __stdcall GetWindowTextW(intptr hwnd, void *buf, int32 max)'),
+  GetWindowTextLengthW: user32.func('int32 __stdcall GetWindowTextLengthW(intptr hwnd)'),
+  GetClassNameW: user32.func('int32 __stdcall GetClassNameW(intptr hwnd, void *buf, int32 max)'),
+  GetWindowThreadProcessId: user32.func('uint32 __stdcall GetWindowThreadProcessId(intptr hwnd, void *pid)'),
+  GetWindowLongPtrW: user32.func('intptr __stdcall GetWindowLongPtrW(intptr hwnd, int32 idx)'),
+  GetDC: user32.func('intptr __stdcall GetDC(intptr hwnd)'),
+  ReleaseDC: user32.func('int32 __stdcall ReleaseDC(intptr hwnd, intptr hdc)'),
+  GetClipboardSequenceNumber: user32.func('uint32 __stdcall GetClipboardSequenceNumber()'),
+  GetPixel: gdi32.func('uint32 __stdcall GetPixel(intptr hdc, int32 x, int32 y)'),
+  GetDeviceGammaRamp: gdi32.func('int32 __stdcall GetDeviceGammaRamp(intptr hdc, void *ramp)'),
+  SetDeviceGammaRamp: gdi32.func('int32 __stdcall SetDeviceGammaRamp(intptr hdc, void *ramp)'),
+  GetWindow: user32.func('intptr __stdcall GetWindow(intptr hwnd, uint32 cmd)'),
+  GetForegroundWindow: user32.func('intptr __stdcall GetForegroundWindow()'),
+  SetForegroundWindow: user32.func('int32 __stdcall SetForegroundWindow(intptr hwnd)'),
+  AllowSetForegroundWindow: user32.func('int32 __stdcall AllowSetForegroundWindow(uint32 pid)'),
+  GetAsyncKeyState: user32.func('int16 __stdcall GetAsyncKeyState(int32 vKey)'),
+  BringWindowToTop: user32.func('int32 __stdcall BringWindowToTop(intptr hwnd)'),
+  SwitchToThisWindow: user32.func('void __stdcall SwitchToThisWindow(intptr hwnd, int32 altTab)'),
+  ShowWindow: user32.func('int32 __stdcall ShowWindow(intptr hwnd, int32 cmd)'),
+  ShowWindowAsync: user32.func('int32 __stdcall ShowWindowAsync(intptr hwnd, int32 cmd)'),
+  SetWindowPos: user32.func('int32 __stdcall SetWindowPos(intptr hwnd, intptr after, int32 x, int32 y, int32 cx, int32 cy, uint32 flags)'),
+  GetWindowRect: user32.func('int32 __stdcall GetWindowRect(intptr hwnd, _Out_ MD_RECT *rc)'),
+  PostMessageW: user32.func('int32 __stdcall PostMessageW(intptr hwnd, uint32 msg, uintptr w, intptr l)'),
+  SendMessageW: user32.func('intptr __stdcall SendMessageW(intptr hwnd, uint32 msg, uintptr w, intptr l)'),
+  SendMessageTimeoutW: user32.func('intptr __stdcall SendMessageTimeoutW(intptr hwnd, uint32 msg, uintptr w, str16 l, uint32 flags, uint32 timeout, void *result)'),
+  SendMessageTimeoutW_int: user32.func('__stdcall', 'SendMessageTimeoutW', 'intptr', ['intptr', 'uint32', 'uintptr', 'intptr', 'uint32', 'uint32', 'void *']),
+  FindWindowW: user32.func('intptr __stdcall FindWindowW(str16 cls, str16 title)'),
+  FindWindowExW: user32.func('intptr __stdcall FindWindowExW(intptr parent, intptr after, str16 cls, str16 title)'),
+  keybd_event: user32.func('void __stdcall keybd_event(uint8 vk, uint8 scan, uint32 flags, uintptr extra)'),
+  AttachThreadInput: user32.func('int32 __stdcall AttachThreadInput(uint32 a, uint32 b, int32 attach)'),
+  LockWorkStation: user32.func('int32 __stdcall LockWorkStation()'),
+  SystemParametersInfoW_str: user32.func('__stdcall', 'SystemParametersInfoW', 'int32', ['uint32', 'uint32', 'str16', 'uint32']),
+  SystemParametersInfoW_buf: user32.func('__stdcall', 'SystemParametersInfoW', 'int32', ['uint32', 'uint32', 'void *', 'uint32']),
+  SetWindowCompositionAttribute: user32.func('int32 __stdcall SetWindowCompositionAttribute(intptr hwnd, MD_WCADATA *data)'),
+  GetCurrentThreadId: kernel32.func('uint32 __stdcall GetCurrentThreadId()'),
+  GetCurrentProcess: kernel32.func('intptr __stdcall GetCurrentProcess()'),
+  K32EmptyWorkingSet: kernel32.func('int32 __stdcall K32EmptyWorkingSet(intptr hProc)'),
+  OpenProcess: kernel32.func('intptr __stdcall OpenProcess(uint32 access, int32 inherit, uint32 pid)'),
+  CloseHandle: kernel32.func('int32 __stdcall CloseHandle(intptr h)'),
+  QueryFullProcessImageNameW: kernel32.func('int32 __stdcall QueryFullProcessImageNameW(intptr h, uint32 flags, void *buf, void *size)'),
+  GetSystemPowerStatus: kernel32.func('int32 __stdcall GetSystemPowerStatus(_Out_ MD_SYSTEM_POWER_STATUS *sps)'),
+  DwmGetWindowAttribute: dwmapi.func('int32 __stdcall DwmGetWindowAttribute(intptr hwnd, uint32 attr, void *buf, uint32 size)'),
+  DwmSetWindowAttribute: dwmapi.func('int32 __stdcall DwmSetWindowAttribute(intptr hwnd, uint32 attr, void *buf, uint32 size)'),
+  SHAppBarMessage: shell32.func('uintptr __stdcall SHAppBarMessage(uint32 msg, _Inout_ MD_APPBARDATA *data)'),
+  SHQueryRecycleBinW: shell32.func('int32 __stdcall SHQueryRecycleBinW(str16 root, _Inout_ MD_SHQUERYRBINFO *info)'),
+  SHEmptyRecycleBinW: shell32.func('int32 __stdcall SHEmptyRecycleBinW(intptr hwnd, str16 root, uint32 flags)'),
+  SHQueryUserNotificationState: shell32.func('int32 __stdcall SHQueryUserNotificationState(void *state)'),
+  SetSuspendState: powrprof.func('bool __stdcall SetSuspendState(bool hibernate, bool force, bool disableWake)'),
+};
+
+const GW_OWNER = 4;
+const GWL_STYLE = -16;
+const GWL_EXSTYLE = -20;
+const WS_CAPTION = 0x00c00000;
+const WS_THICKFRAME = 0x00040000;
+const WS_EX_TOOLWINDOW = 0x80;
+const WS_EX_APPWINDOW = 0x40000;
+const WS_EX_NOACTIVATE = 0x08000000;
+const DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+const DWMWA_CLOAKED = 14;
+const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const WM_NULL = 0x00;
+const WM_ACTIVATE = 0x06;
+const WM_KILLFOCUS = 0x08;
+const WM_CLOSE = 0x10;
+const WM_CANCELMODE = 0x1f;
+const WM_KEYDOWN = 0x100;
+const WM_KEYUP = 0x101;
+const WM_COMMAND = 0x111;
+const WM_SYSCOMMAND = 0x112;
+const MN_CANCELMENUS = 0x01e6;
+const SC_MINIMIZE = 0xf020;
+const SC_MAXIMIZE = 0xf030;
+const SC_RESTORE = 0xf120;
+const SW_HIDE = 0;
+const SW_SHOWNOACTIVATE = 4;
+const SW_SHOW = 5;
+const SW_RESTORE = 9;
+
+const textBuf = Buffer.alloc(1024);
+const u32Buf = Buffer.alloc(4);
+const rectBuf = Buffer.alloc(16);
+const pathBuf = Buffer.alloc(2048);
+const pathSzBuf = Buffer.alloc(4);
+const notifyBuf = Buffer.alloc(4);
+
+// Persistent single EnumWindows trampoline (eliminates per-call native callback alloc/free churn!)
+let activeEnumSink = null;
+const enumCbPtr = koffi.register((hwnd) => {
+  if (activeEnumSink) activeEnumSink.push(hwnd);
+  return 1;
+}, koffi.pointer(EnumWindowsProc));
+
+function collectTopLevelHwnds() {
+  const hwnds = [];
+  const prev = activeEnumSink;
+  activeEnumSink = hwnds;
+  try {
+    fn.EnumWindows(enumCbPtr, 0);
+  } catch (e) {
+  } finally {
+    activeEnumSink = prev;
+  }
+  return hwnds;
+}
+
+// Off-thread Koffi async helpers with strict timeout guard:
+// On Windows x64, synchronous Koffi calls switch RSP onto Koffi's heap-allocated sync_stack
+// (outside the OS thread stack). Any Win32 call that can trigger KiUserCallbackDispatcher ->
+// Electron's WndProc -> V8/JS on the main UI thread (SetWindowPos, ShowWindow, SHAppBarMessage,
+// SetWindowCompositionAttribute, DwmSetWindowAttribute, SendMessageTimeout, SystemParametersInfo,
+// SetForegroundWindow, GetWindowText on own HWNDs) MUST run off-thread via Koffi .async() so
+// Electron's WndProc ALWAYS executes on the real OS thread stack (zero 0xc000041d / 0xc0000005 crashes!).
+// Timeout protection guarantees a hung Explorer or third-party app can NEVER deadlock uiQueue/shellQueue!
+function callAsync(koffiFn, ...args) {
+  return callAsyncTimeout(koffiFn, 1600, ...args);
+}
+function callAsyncTimeout(koffiFn, timeoutMs, ...args) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const t = setTimeout(() => {
+      if (!settled) { settled = true; resolve(0); }
+    }, timeoutMs);
+    if (t.unref) t.unref();
+    try {
+      koffiFn.async(...args, (err, res) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(t);
+          resolve(err ? 0 : res);
+        }
+      });
+    } catch (e) {
+      if (!settled) {
+        settled = true;
+        clearTimeout(t);
+        resolve(0);
+      }
+    }
+  });
+}
+
+let uiQueue = Promise.resolve();
+let uiQueueDepth = 0;
+function enqueueUiOp(task) {
+  // Backpressure cap: never allow an unbounded backlog under extreme event storms
+  if (uiQueueDepth > 48) return uiQueue;
+  uiQueueDepth++;
+  uiQueue = uiQueue.then(task, task).catch(() => {}).finally(() => { uiQueueDepth = Math.max(0, uiQueueDepth - 1); });
+  return uiQueue;
+}
+
+let shellQueue = Promise.resolve();
+let shellQueueDepth = 0;
+function enqueueShellOp(task) {
+  if (shellQueueDepth > 32) return shellQueue;
+  shellQueueDepth++;
+  shellQueue = shellQueue.then(task, task).catch(() => {}).finally(() => { shellQueueDepth = Math.max(0, shellQueueDepth - 1); });
+  return shellQueue;
+}
+
+function flushNativeOps(timeoutMs = 450) {
+  return Promise.race([
+    Promise.all([uiQueue, shellQueue]),
+    new Promise((r) => setTimeout(r, timeoutMs)),
+  ]);
+}
+
+function getText(hwnd) {
+  if (!hwnd || getPid(hwnd) === process.pid) return '';
+  const n = fn.GetWindowTextW(hwnd, textBuf, 511);
+  return n > 0 ? textBuf.toString('utf16le', 0, n * 2) : '';
+}
+
+function getClass(hwnd) {
+  const n = fn.GetClassNameW(hwnd, textBuf, 255);
+  return n > 0 ? textBuf.toString('utf16le', 0, n * 2) : '';
+}
+
+function getPid(hwnd) {
+  fn.GetWindowThreadProcessId(hwnd, u32Buf);
+  return u32Buf.readUInt32LE(0);
+}
+
+function isCloaked(hwnd) {
+  if (fn.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, u32Buf, 4) !== 0) return false;
+  return u32Buf.readUInt32LE(0) !== 0;
+}
+
+function extendedBounds(hwnd) {
+  if (fn.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, rectBuf, 16) === 0) {
+    return {
+      left: rectBuf.readInt32LE(0),
+      top: rectBuf.readInt32LE(4),
+      right: rectBuf.readInt32LE(8),
+      bottom: rectBuf.readInt32LE(12),
+    };
+  }
+  return windowRect(hwnd);
+}
+
+// TTL-bounded PID -> exePath cache so Windows PID reuse never poisons Dock app identity
+const pathCache = new Map();
+function getProcessPath(pid) {
+  if (!pid) return '';
+  const now = Date.now();
+  const hit = pathCache.get(pid);
+  if (hit && (now - hit.t) < (hit.p ? 45000 : 4000)) return hit.p;
+  let p = '';
+  const h = fn.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  if (h) {
+    pathSzBuf.writeUInt32LE(1000, 0);
+    if (fn.QueryFullProcessImageNameW(h, 0, pathBuf, pathSzBuf)) {
+      p = pathBuf.toString('utf16le', 0, pathSzBuf.readUInt32LE(0) * 2);
+    }
+    fn.CloseHandle(h);
+  }
+  if (pathCache.size > 1500) pathCache.clear();
+  pathCache.set(pid, { p, t: now });
+  return p;
+}
+
+// Remember resolved real exe path for UWP ApplicationFrameWindow hwnds so minimizing never drops identity
+const uwpHwndPathCache = new Map();
+
+function resolveWindowPath(hwnd, cls, pid) {
+  if (cls === 'ApplicationFrameWindow') {
+    const core = fn.FindWindowExW(hwnd, 0, 'Windows.UI.Core.CoreWindow', null);
+    if (core) {
+      const realPid = getPid(core);
+      const realPath = getProcessPath(realPid);
+      if (realPath) {
+        if (uwpHwndPathCache.size > 500) uwpHwndPathCache.clear();
+        uwpHwndPathCache.set(hwnd, realPath);
+        return { pid: realPid, path: realPath };
+      }
+    }
+    if (uwpHwndPathCache.has(hwnd)) {
+      return { pid, path: uwpHwndPathCache.get(hwnd) };
+    }
+  }
+  return { pid, path: getProcessPath(pid) };
+}
+
+const IGNORED_CLASSES = new Set([
+  'Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd', 'Windows.UI.Core.CoreWindow',
+  'NotifyIconOverflowWindow', 'TaskManagerWindow_', 'MultitaskingViewFrame', 'ForegroundStaging',
+  'TaskListThumbnailWnd', 'Shell_InputSwitchTopLevelWindow', 'EdgeUiInputTopWndClass',
+  'NativeHWNDHost', 'ImmersiveLauncher', 'Windows.UI.Composition.DesktopWindowContentBridge',
+]);
+
+const IGNORED_EXES = new Set([
+  'textinputhost.exe', 'searchapp.exe', 'searchui.exe', 'searchhost.exe',
+  'startmenuexperiencehost.exe', 'shellexperiencehost.exe', 'lockapp.exe',
+  'screenclippinghost.exe', 'systemsettingsbroker.exe', 'pickerhost.exe',
+  'widgets.exe', 'nvidia share.exe', 'nvidia overlay.exe', 'applicationframehost.exe',
+]);
+
+/** Enumerate real user-facing top-level app windows in Z-order (topmost first). */
+function listAppWindows(excludePids = new Set()) {
+  const hwnds = collectTopLevelHwnds();
+  const out = [];
+  for (const hwnd of hwnds) {
+    try {
+      if (!fn.IsWindowVisible(hwnd)) continue;
+      // Check PID BEFORE GetWindowTextLengthW so we NEVER send synchronous WM_GETTEXTLENGTH to our own Electron HWNDs!
+      const rawPid = getPid(hwnd);
+      if (!rawPid || rawPid === process.pid || excludePids.has(rawPid)) continue;
+      if (fn.GetWindow(hwnd, GW_OWNER)) continue;
+      const ex = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+      if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) continue;
+      if ((ex & WS_EX_NOACTIVATE) && !(ex & WS_EX_APPWINDOW)) continue;
+      if (fn.GetWindowTextLengthW(hwnd) === 0) continue;
+      if (isCloaked(hwnd)) continue;
+      const cls = getClass(hwnd);
+      if (IGNORED_CLASSES.has(cls)) continue;
+      const minimized = Boolean(fn.IsIconic(hwnd));
+      if (!minimized) {
+        const rc = extendedBounds(hwnd);
+        if (!rc || (rc.right - rc.left) < 40 || (rc.bottom - rc.top) < 30) continue;
+      }
+      const resolved = resolveWindowPath(hwnd, cls, rawPid);
+      if (excludePids.has(resolved.pid)) continue;
+      const base = resolved.path ? resolved.path.split('\\').pop().toLowerCase() : '';
+      if (base && IGNORED_EXES.has(base)) continue;
+      out.push({ hwnd, pid: resolved.pid, title: getText(hwnd), cls, path: resolved.path, minimized });
+    } catch (e) { /* ignore single window errors */ }
+  }
+  return out;
+}
+
+function windowRect(hwnd) {
+  const rc = {};
+  if (!fn.GetWindowRect(hwnd, rc)) return null;
+  return rc;
+}
+
+function foregroundHwnd() {
+  return fn.GetForegroundWindow() || 0;
+}
+
+function foreground() {
+  const hwnd = fn.GetForegroundWindow();
+  if (!hwnd) return null;
+  const rawPid = getPid(hwnd);
+  const cls = getClass(hwnd);
+  // Never call GetWindowTextW on our own process HWNDs via sync Koffi (triggers synchronous WM_GETTEXT WndProc!)
+  if (rawPid === process.pid) {
+    return {
+      hwnd, pid: rawPid, realPid: rawPid, cls, path: '', title: '',
+      rect: null, visible: Boolean(fn.IsWindowVisible(hwnd)),
+    };
+  }
+  const resolved = resolveWindowPath(hwnd, cls, rawPid);
+  return {
+    hwnd, pid: rawPid, realPid: resolved.pid, cls, path: resolved.path, title: getText(hwnd),
+    rect: extendedBounds(hwnd), visible: Boolean(fn.IsWindowVisible(hwnd)),
+  };
+}
+
+function forceForeground(hwnd) {
+  if (!hwnd || !fn.IsWindow(hwnd)) return false;
+  if (fn.IsIconic(hwnd)) fn.ShowWindowAsync(hwnd, SW_RESTORE);
+  // Shield against frozen/hung third-party apps so clicking them never stalls MacDesk's UI queue
+  if (fn.IsHungAppWindow(hwnd)) {
+    fn.ShowWindowAsync(hwnd, SW_SHOW);
+    return true;
+  }
+  enqueueUiOp(async () => {
+    if (!fn.IsWindow(hwnd) || fn.IsHungAppWindow(hwnd)) return;
+    await callAsyncTimeout(fn.AllowSetForegroundWindow, 600, 0xffffffff);
+    await callAsyncTimeout(fn.SetForegroundWindow, 800, hwnd);
+    if (fn.GetForegroundWindow() === hwnd) return;
+    await callAsyncTimeout(fn.BringWindowToTop, 600, hwnd);
+    await callAsyncTimeout(fn.SetForegroundWindow, 800, hwnd);
+    if (fn.GetForegroundWindow() !== hwnd && !fn.IsHungAppWindow(hwnd)) {
+      // Release Windows foreground lock via harmless Alt keyup pulse + SwitchToThisWindow
+      fn.keybd_event(0x12, 0, 2, 0);
+      await callAsyncTimeout(fn.SwitchToThisWindow, 800, hwnd, 1);
+    }
+  });
+  return true;
+}
+
+const minimize = (h) => fn.PostMessageW(h, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+const closeWindow = (h) => fn.PostMessageW(h, WM_CLOSE, 0, 0);
+function toggleMaximize(h) {
+  fn.PostMessageW(h, WM_SYSCOMMAND, fn.IsZoomed(h) ? SC_RESTORE : SC_MAXIMIZE, 0);
+}
+
+// ---------- keyboard helpers ----------
+const VK = {
+  LWIN: 0x5b, SHIFT: 0x10, CONTROL: 0x11, MENU: 0x12, TAB: 0x09, LEFT: 0x25, RIGHT: 0x27, UP: 0x26, DOWN: 0x28,
+  VOLUME_MUTE: 0xad, VOLUME_DOWN: 0xae, VOLUME_UP: 0xaf, MEDIA_PLAY_PAUSE: 0xb3, MEDIA_NEXT: 0xb0, MEDIA_PREV: 0xb1,
+};
+function sendKeys(...vks) {
+  for (const k of vks) fn.keybd_event(k, 0, 0, 0);
+  for (const k of [...vks].reverse()) fn.keybd_event(k, 0, 2, 0);
+}
+const winKey = (ch) => sendKeys(VK.LWIN, typeof ch === 'string' ? ch.toUpperCase().charCodeAt(0) : ch);
+
+// ---------- AppBar (reserve screen space, serialized off-thread -> zero UI freezes & zero Koffi WndProc crash!) ----------
+const ABM_NEW = 0, ABM_REMOVE = 1, ABM_QUERYPOS = 2, ABM_SETPOS = 3, ABM_GETSTATE = 4, ABM_SETSTATE = 10;
+const appBars = new Set();
+const registeredAppBars = new Set();
+function abd(hwnd) {
+  return {
+    cbSize: koffi.sizeof(APPBARDATA), hWnd: hwnd, uCallbackMessage: 0x0400 + 0x4d44, uEdge: 0,
+    rc: { left: 0, top: 0, right: 0, bottom: 0 }, lParam: 0,
+  };
+}
+function appBarSet(hwnd, edge, rect) {
+  if (!hwnd) return rect;
+  const targetRect = { ...rect };
+  appBars.add(hwnd);
+  enqueueShellOp(async () => {
+    if (!appBars.has(hwnd) || !fn.IsWindow(hwnd)) return;
+    const d = abd(hwnd);
+    if (!registeredAppBars.has(hwnd)) {
+      await callAsync(fn.SHAppBarMessage, ABM_NEW, d);
+      registeredAppBars.add(hwnd);
+    }
+    const h = targetRect.bottom - targetRect.top;
+    d.uEdge = edge;
+    d.rc = { ...targetRect };
+    await callAsync(fn.SHAppBarMessage, ABM_QUERYPOS, d);
+    if (edge === 1) d.rc.bottom = d.rc.top + h; else d.rc.top = d.rc.bottom - h;
+    await callAsync(fn.SHAppBarMessage, ABM_SETPOS, d);
+  });
+  return targetRect;
+}
+function appBarRemove(hwnd) {
+  if (!appBars.has(hwnd)) return;
+  appBars.delete(hwnd);
+  enqueueShellOp(async () => {
+    registeredAppBars.delete(hwnd);
+    await callAsync(fn.SHAppBarMessage, ABM_REMOVE, abd(hwnd));
+  });
+}
+function appBarRemoveAll() { for (const h of [...appBars]) appBarRemove(h); }
+// Explorer restarted: its AppBar registry is gone, so force ABM_NEW again on next appBarSet
+function resetAppBars() {
+  appBars.clear();
+  enqueueShellOp(async () => { registeredAppBars.clear(); });
+}
+function appBarList() { return [...appBars].map((h) => Number(h)).filter((h) => h > 0); }
+
+// ---------- Taskbar ----------
+function trayWindows() {
+  const list = [];
+  const main = fn.FindWindowW('Shell_TrayWnd', null);
+  if (main) list.push(main);
+  let w = 0;
+  while ((w = fn.FindWindowExW(0, w, 'Shell_SecondaryTrayWnd', null))) list.push(w);
+  return list;
+}
+function getTaskbarAutoHide() {
+  const t = fn.FindWindowW('Shell_TrayWnd', null);
+  if (!t) return false;
+  const d = abd(t);
+  return (Number(fn.SHAppBarMessage(ABM_GETSTATE, d)) & 1) === 1;
+}
+async function getTaskbarAutoHideAsync() {
+  const t = fn.FindWindowW('Shell_TrayWnd', null);
+  if (!t) return false;
+  const d = abd(t);
+  const res = await callAsync(fn.SHAppBarMessage, ABM_GETSTATE, d);
+  return (Number(res) & 1) === 1;
+}
+function setTaskbarAutoHide(on) {
+  const want = Boolean(on);
+  enqueueShellOp(async () => {
+    const t = fn.FindWindowW('Shell_TrayWnd', null);
+    if (!t) return;
+    // Skip Explorer ABM_SETSTATE broadcast if Windows taskbar is already in the desired state!
+    const curState = Number(await callAsync(fn.SHAppBarMessage, ABM_GETSTATE, abd(t)));
+    if (((curState & 1) === 1) === want) return;
+    const d = abd(t);
+    d.lParam = want ? 1 : 2; // ABS_AUTOHIDE : ABS_ALWAYSONTOP
+    await callAsync(fn.SHAppBarMessage, ABM_SETSTATE, d);
+  });
+}
+function setTaskbarVisible(v) {
+  for (const t of trayWindows()) fn.ShowWindowAsync(t, v ? SW_SHOWNOACTIVATE : SW_HIDE);
+  const start = fn.FindWindowW('Button', 'Start') || fn.FindWindowW('Button', '开始');
+  if (start) fn.ShowWindowAsync(start, v ? SW_SHOWNOACTIVATE : SW_HIDE);
+}
+function isTaskbarVisible() {
+  const t = fn.FindWindowW('Shell_TrayWnd', null);
+  return !!t && Boolean(fn.IsWindowVisible(t));
+}
+function taskbarRect() {
+  const t = fn.FindWindowW('Shell_TrayWnd', null);
+  return t ? windowRect(t) : null;
+}
+
+// ---------- Desktop icons ----------
+function findDefView() {
+  const progman = fn.FindWindowW('Progman', null);
+  let dv = progman ? fn.FindWindowExW(progman, 0, 'SHELLDLL_DefView', null) : 0;
+  if (!dv) {
+    let w = 0;
+    while ((w = fn.FindWindowExW(0, w, 'WorkerW', null))) {
+      dv = fn.FindWindowExW(w, 0, 'SHELLDLL_DefView', null);
+      if (dv) break;
+    }
+  }
+  return dv;
+}
+function desktopIconsVisible() {
+  const dv = findDefView();
+  if (!dv) return true;
+  const lv = fn.FindWindowExW(dv, 0, 'SysListView32', null);
+  return lv ? Boolean(fn.IsWindowVisible(lv)) : true;
+}
+function setDesktopIcons(visible) {
+  if (desktopIconsVisible() === visible) return;
+  const dv = findDefView();
+  if (dv) enqueueShellOp(() => callAsync(fn.SendMessageTimeoutW_int, dv, WM_COMMAND, 0x7402, 0, 0x0002, 300, null));
+}
+
+// ---------- Theme / wallpaper ----------
+function broadcastSetting(area) {
+  enqueueShellOp(() => callAsync(fn.SendMessageTimeoutW, 0xffff, 0x001a, 0, area, 0x0002, 200, null));
+}
+function setWallpaper(file) {
+  if (!file) return false;
+  enqueueShellOp(() => callAsync(fn.SystemParametersInfoW_str, 0x0014, 0, file, 0x01 | 0x02));
+  return true;
+}
+function getWallpaper() {
+  const b = Buffer.alloc(1040);
+  if (!fn.SystemParametersInfoW_buf(0x0073, 520, b, 0)) return '';
+  const s = b.toString('utf16le');
+  const i = s.indexOf('\0');
+  return i >= 0 ? s.slice(0, i) : s;
+}
+
+// ---------- Blur behind (Win10 accent policy, off-thread -> zero uxtheme/WndProc re-entrancy crash!) ----------
+function setBlur(hwnd, mode, tint = 0x00000000) {
+  if (!hwnd) return false;
+  // mode: 0 off, 3 classic DWM Gaussian blur (zero drag lag on Win10!), 4 acrylic
+  const data = {
+    Attrib: 19,
+    pvData: { AccentState: mode, AccentFlags: mode === 4 ? 2 : 0, GradientColor: tint, AnimationId: 0 },
+    cbData: koffi.sizeof(ACCENT_POLICY),
+  };
+  enqueueUiOp(() => callAsync(fn.SetWindowCompositionAttribute, hwnd, data));
+  return true;
+}
+
+function setDarkTitleBar(hwnd, dark) {
+  if (!hwnd) return;
+  const b = Buffer.alloc(4);
+  b.writeInt32LE(dark ? 1 : 0, 0);
+  enqueueUiOp(async () => {
+    const r = await callAsync(fn.DwmSetWindowAttribute, hwnd, 20, b, 4);
+    if (r !== 0) await callAsync(fn.DwmSetWindowAttribute, hwnd, 19, b, 4);
+  });
+}
+
+function getBatteryStatus() {
+  const sps = {};
+  try {
+    if (!fn.GetSystemPowerStatus(sps)) return null;
+    if (sps.BatteryFlag === 128 || sps.BatteryLifePercent === 255) return { hasBattery: false };
+    return {
+      hasBattery: true,
+      percent: Math.min(100, Math.max(0, sps.BatteryLifePercent)),
+      charging: sps.ACLineStatus === 1 || (sps.BatteryFlag & 8) !== 0,
+    };
+  } catch (e) { return null; }
+}
+
+/**
+ * Accurate fullscreen detection that NEVER false-triggers on normal maximized windows!
+ * Checks official Win32 SHQueryUserNotificationState + borderless fullscreen geometry.
+ */
+function isWindowFullscreen(hwnd, screenRect) {
+  if (!hwnd || !screenRect) return false;
+  const cls = getClass(hwnd);
+  if (IGNORED_CLASSES.has(cls)) return false;
+
+  // Normal maximized/restored windows with WS_CAPTION + WS_THICKFRAME are NEVER fullscreen
+  // (also shields against stale Windows QUNS_RUNNING_D3D_FULL_SCREEN flags after Alt-Tabbing out of games/video!)
+  const style = Number(fn.GetWindowLongPtrW(hwnd, GWL_STYLE));
+  const hasCaption = (style & WS_CAPTION) === WS_CAPTION;
+  const hasThickFrame = (style & WS_THICKFRAME) !== 0;
+  if (hasCaption && hasThickFrame) return false;
+  if (fn.IsZoomed(hwnd) && (hasCaption || hasThickFrame)) return false;
+
+  // Check official Windows D3D / Presentation fullscreen state (only for borderless/non-caption foreground windows)
+  try {
+    if (fn.SHQueryUserNotificationState(notifyBuf) === 0) {
+      const state = notifyBuf.readInt32LE(0);
+      // 3 = QUNS_RUNNING_D3D_FULL_SCREEN, 4 = QUNS_PRESENTATION_MODE
+      if (state === 3 || state === 4) return true;
+    }
+  } catch (e) {}
+
+  const rc = extendedBounds(hwnd);
+  if (!rc) return false;
+  const tol = 2;
+  return rc.left <= screenRect.left + tol && rc.top <= screenRect.top + tol
+    && rc.right >= screenRect.right - tol && rc.bottom >= screenRect.bottom - tol;
+}
+
+// ---------- Recycle bin ----------
+function recycleBinCount() {
+  const info = { cbSize: koffi.sizeof(SHQUERYRBINFO), i64Size: 0, i64NumItems: 0 };
+  try {
+    if (fn.SHQueryRecycleBinW(null, info) !== 0) return 0;
+    return Number(info.i64NumItems);
+  } catch (e) { return 0; }
+}
+function emptyRecycleBin() {
+  enqueueShellOp(() => callAsync(fn.SHEmptyRecycleBinW, 0, null, 0x00000001 /* SHERB_NOCONFIRMATION */));
+  return 0;
+}
+
+function sleep() { return fn.SetSuspendState(false, false, false); }
+
+function hwndOf(win) {
+  const b = win.getNativeWindowHandle();
+  return Number(b.length >= 8 ? b.readBigUInt64LE(0) : b.readUInt32LE(0));
+}
+
+// Bypass Win32 SM_CYMINTRACK (~39px) so slim bars like the 28px/36px macOS menu bar size cleanly.
+// Executed off-thread via Koffi .async() + SWP_ASYNCWINDOWPOS so Electron's WndProc ALWAYS runs
+// on the real OS thread stack (prevents 0xc000041d / 0xc0000005 crash!).
+const pendingBounds = new Map();
+function setExactBounds(hwnd, x, y, w, h) {
+  if (!hwnd) return false;
+  const rx = Math.round(x), ry = Math.round(y), rw = Math.round(w), rh = Math.round(h);
+  const alreadyQueued = pendingBounds.has(hwnd);
+  pendingBounds.set(hwnd, { x: rx, y: ry, w: rw, h: rh });
+  if (!alreadyQueued) {
+    enqueueUiOp(async () => {
+      const b = pendingBounds.get(hwnd);
+      pendingBounds.delete(hwnd);
+      if (!b || !fn.IsWindow(hwnd)) return;
+      const SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_NOSENDCHANGING = 0x0400, SWP_ASYNCWINDOWPOS = 0x4000;
+      await callAsync(fn.SetWindowPos, hwnd, 0, b.x, b.y, b.w, b.h,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+    });
+  }
+  return true;
+}
+
+// Re-assert HWND_TOPMOST without activating — coalesced per HWND so Win+D storms never pile up!
+const pendingTopMost = new Set();
+function keepOnTop(hwnd) {
+  if (!hwnd) return false;
+  if (fn.IsIconic(hwnd) || !fn.IsWindowVisible(hwnd)) fn.ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+  if (pendingTopMost.has(hwnd)) return true;
+  pendingTopMost.add(hwnd);
+  const HWND_TOPMOST = -1;
+  const SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040, SWP_ASYNCWINDOWPOS = 0x4000;
+  enqueueUiOp(async () => {
+    pendingTopMost.delete(hwnd);
+    if (!fn.IsWindow(hwnd)) return;
+    await callAsyncTimeout(fn.SetWindowPos, 900, hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+      SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+  });
+  return true;
+}
+
+function isIconic(hwnd) {
+  if (!hwnd) return false;
+  try { return Boolean(fn.IsIconic(hwnd)); } catch (e) { return false; }
+}
+
+function isTopMost(hwnd) {
+  if (!hwnd) return false;
+  try { return (Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)) & 0x00000008) !== 0; } catch (e) { return false; }
+}
+
+/**
+ * Returns true if a shell bar (Dock / MenuBar / Island) lost WS_EX_TOPMOST or got pushed
+ * behind WorkerW / Progman / any normal non-topmost app window (e.g. after Win+D or UAC).
+ */
+function isWindowBuried(hwnd) {
+  if (!hwnd || !fn.IsWindow(hwnd)) return false;
+  try {
+    if (!fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd)) return true;
+    const WS_EX_TOPMOST = 0x00000008;
+    const ex = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    if ((ex & WS_EX_TOPMOST) === 0) return true;
+    let prev = fn.GetWindow(hwnd, 3); // GW_HWNDPREV: walk up Z-order toward front
+    let steps = 0;
+    let visibleSeen = 0;
+    // Allow up to 256 total HWNDs (Win10 often has 40+ hidden IME/system HWNDs at top of Z-order!)
+    while (prev && steps < 256 && visibleSeen < 32) {
+      steps++;
+      if (fn.IsWindowVisible(prev) && !isCloaked(prev)) {
+        const cls = getClass(prev);
+        if (cls === 'WorkerW' || cls === 'Progman') return true;
+        const rc = windowRect(prev);
+        if (rc && (rc.right - rc.left) > 4 && (rc.bottom - rc.top) > 4) {
+          visibleSeen++;
+          const pex = Number(fn.GetWindowLongPtrW(prev, GWL_EXSTYLE));
+          if ((pex & WS_EX_TOPMOST) === 0) return true;
+        }
+      }
+      prev = fn.GetWindow(prev, 3);
+    }
+  } catch (e) {}
+  return false;
+}
+
+// Keep Desktop Widgets naturally behind regular app windows (coalesced per HWND).
+const pendingBottom = new Set();
+function sendToBottom(hwnd) {
+  if (!hwnd) return false;
+  if (fn.IsIconic(hwnd)) fn.ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+  if (pendingBottom.has(hwnd)) return true;
+  pendingBottom.add(hwnd);
+  const HWND_BOTTOM = 1;
+  const SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_ASYNCWINDOWPOS = 0x4000;
+  enqueueUiOp(async () => {
+    pendingBottom.delete(hwnd);
+    if (!fn.IsWindow(hwnd)) return;
+    await callAsyncTimeout(fn.SetWindowPos, 900, hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+      SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+  });
+  return true;
+}
+
+// Pixel-flush Window Snapping (compensates for Win10 invisible DWM resize borders!)
+function snapWindow(hwnd, targetRect) {
+  if (!hwnd || !fn.IsWindow(hwnd) || !targetRect) return false;
+  if (fn.IsIconic(hwnd) || fn.IsZoomed(hwnd)) fn.ShowWindowAsync(hwnd, SW_RESTORE);
+  const wr = windowRect(hwnd);
+  const er = extendedBounds(hwnd);
+  let padL = 0, padT = 0, padR = 0, padB = 0;
+  if (wr && er) {
+    padL = er.left - wr.left;
+    padT = er.top - wr.top;
+    padR = wr.right - er.right;
+    padB = wr.bottom - er.bottom;
+  }
+  const x = Math.round(targetRect.x - padL);
+  const y = Math.round(targetRect.y - padT);
+  const w = Math.round(targetRect.width + padL + padR);
+  const h = Math.round(targetRect.height + padT + padB);
+  const SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_ASYNCWINDOWPOS = 0x4000;
+  enqueueUiOp(() => callAsync(fn.SetWindowPos, hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS));
+  return true;
+}
+
+// Toggle Always-On-Top for any external Windows app (returns new pinned boolean).
+function toggleWindowPinTop(hwnd) {
+  if (!hwnd || !fn.IsWindow(hwnd)) return null;
+  const WS_EX_TOPMOST = 0x00000008;
+  const ex = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+  const nextPin = (ex & WS_EX_TOPMOST) === 0;
+  const insertAfter = nextPin ? -1 : -2; // HWND_TOPMOST : HWND_NOTOPMOST
+  const SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_ASYNCWINDOWPOS = 0x4000;
+  enqueueUiOp(() => callAsync(fn.SetWindowPos, hwnd, insertAfter, 0, 0, 0, 0,
+    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS));
+  return nextPin;
+}
+
+// Sample exact RGB hex color under physical screen coordinate (x, y) via GDI GetPixel.
+function sampleScreenColor(physX, physY) {
+  const hdc = fn.GetDC(0);
+  if (!hdc) return null;
+  try {
+    const cr = fn.GetPixel(hdc, Math.round(physX), Math.round(physY));
+    if (cr === 0xffffffff) return null;
+    const r = cr & 0xff;
+    const g = (cr >> 8) & 0xff;
+    const b = (cr >> 16) & 0xff;
+    const hex = '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+    return { r, g, b, hex };
+  } finally {
+    fn.ReleaseDC(0, hdc);
+  }
+}
+
+// ---------- Hardware Night Shift + Software Brightness Unified Gamma LUT ----------
+let savedGammaRamp = null;
+const lutState = { nightShift: false, warmth: 45, softBrightness: 100 };
+const lutRampBuf = Buffer.alloc(256 * 3 * 2);
+
+function snapshotGammaRamp() {
+  if (savedGammaRamp) return true;
+  const hdc = fn.GetDC(0);
+  if (!hdc) return false;
+  try {
+    const buf = Buffer.alloc(256 * 3 * 2);
+    if (fn.GetDeviceGammaRamp(hdc, buf)) {
+      savedGammaRamp = buf;
+      return true;
+    }
+    return false;
+  } finally {
+    fn.ReleaseDC(0, hdc);
+  }
+}
+
+function flushDisplayLut() {
+  if (!lutState.nightShift && lutState.softBrightness >= 100) {
+    return restoreGammaRamp();
+  }
+  snapshotGammaRamp();
+  const t = lutState.nightShift ? (Math.max(0, Math.min(100, Number(lutState.warmth) || 0)) / 100) : 0;
+  // Soft brightness scales safely between 0.30 and 1.00 (never black-screens the user!)
+  const bPct = Math.max(15, Math.min(100, Number(lutState.softBrightness) || 100));
+  const bScale = bPct >= 100 ? 1.0 : (0.30 + 0.70 * ((bPct - 15) / 85));
+  const multR = 1.0 * bScale;
+  const multG = (1.0 - 0.24 * t) * bScale;
+  const multB = (1.0 - 0.58 * t) * bScale;
+  for (let i = 0; i < 256; i++) {
+    const baseR = savedGammaRamp ? savedGammaRamp.readUInt16LE(i * 2) : (i * 257);
+    const baseG = savedGammaRamp ? savedGammaRamp.readUInt16LE((256 + i) * 2) : (i * 257);
+    const baseB = savedGammaRamp ? savedGammaRamp.readUInt16LE((512 + i) * 2) : (i * 257);
+    lutRampBuf.writeUInt16LE(Math.min(65535, Math.round(baseR * multR)), i * 2);
+    lutRampBuf.writeUInt16LE(Math.min(65535, Math.round(baseG * multG)), (256 + i) * 2);
+    lutRampBuf.writeUInt16LE(Math.min(65535, Math.round(baseB * multB)), (512 + i) * 2);
+  }
+  const hdc = fn.GetDC(0);
+  if (!hdc) return false;
+  try {
+    return Boolean(fn.SetDeviceGammaRamp(hdc, lutRampBuf));
+  } finally {
+    fn.ReleaseDC(0, hdc);
+  }
+}
+
+function applyNightShift(enabled, warmth = 45) {
+  lutState.nightShift = Boolean(enabled);
+  lutState.warmth = Math.max(0, Math.min(100, Number(warmth) || 0));
+  return flushDisplayLut();
+}
+
+function setSoftBrightness(pct) {
+  lutState.softBrightness = Math.max(15, Math.min(100, Math.round(Number(pct) || 100)));
+  return flushDisplayLut();
+}
+
+function getSoftBrightness() {
+  return lutState.softBrightness;
+}
+
+function restoreGammaRamp() {
+  lutState.nightShift = false;
+  lutState.softBrightness = 100;
+  if (!savedGammaRamp) return true;
+  const hdc = fn.GetDC(0);
+  if (!hdc) return false;
+  try {
+    return Boolean(fn.SetDeviceGammaRamp(hdc, savedGammaRamp));
+  } finally {
+    fn.ReleaseDC(0, hdc);
+  }
+}
+
+function getClipboardSeq() {
+  try { return fn.GetClipboardSequenceNumber(); } catch (e) { return -1; }
+}
+
+/** Gently trim unused working-set pages back to Windows (zero behavior impact, major RAM drop). */
+function trimProcessMemory(pid = 0) {
+  try {
+    if (!pid || pid === process.pid) {
+      return Boolean(fn.K32EmptyWorkingSet(fn.GetCurrentProcess()));
+    }
+    const h = fn.OpenProcess(0x1100, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA
+    if (!h) return false;
+    try { return Boolean(fn.K32EmptyWorkingSet(h)); } finally { fn.CloseHandle(h); }
+  } catch (e) { return false; }
+}
+
+function getNativePopupMenus() {
+  const hwnds = collectTopLevelHwnds();
+  const out = [];
+  const seen = new Set();
+  for (const hwnd of hwnds) {
+    try {
+      if (!fn.IsWindowVisible(hwnd)) continue;
+      if (getClass(hwnd) === '#32768') {
+        const rect = windowRect(hwnd);
+        if (rect && rect.right > rect.left && rect.bottom > rect.top && !seen.has(hwnd)) {
+          seen.add(hwnd);
+          out.push({ hwnd, rect, cls: '#32768' });
+        }
+      }
+    } catch (e) {}
+  }
+  return out;
+}
+
+function getNativePopupMenuRect() {
+  const list = getNativePopupMenus();
+  return list.length ? list[0].rect : null;
+}
+
+function pollMouseButtons() {
+  try {
+    const l = fn.GetAsyncKeyState(0x01);
+    const r = fn.GetAsyncKeyState(0x02);
+    const m = fn.GetAsyncKeyState(0x04);
+    const down = Boolean((l & 0x8000) || (r & 0x8000) || (m & 0x8000));
+    const pressed = Boolean((l & 0x0001) || (r & 0x0001) || (m & 0x0001));
+    return { down, pressed };
+  } catch (e) { return { down: false, pressed: false }; }
+}
+
+/**
+ * MSDN KB135788: Must be called from the CURRENT foreground process (Electron main)
+ * BEFORE sending WM_RBUTTONUP to a tray icon owner, otherwise Windows' TrackPopupMenu
+ * will NOT auto-dismiss when clicking empty space outside the menu!
+ */
+function handoffForegroundToTrayOwner(hwnd, pid) {
+  const p = Number(pid) >>> 0;
+  const h = Number(hwnd) || 0;
+  return enqueueUiOp(async () => {
+    try { await callAsync(fn.AllowSetForegroundWindow, 0xffffffff); } catch (e) {} // ASFW_ANY
+    if (p) {
+      try { await callAsync(fn.AllowSetForegroundWindow, p); } catch (e) {}
+    }
+    if (h && fn.IsWindow(h)) {
+      try { return Boolean(await callAsync(fn.SetForegroundWindow, h)); } catch (e) {}
+    }
+    return false;
+  });
+}
+
+/** Fail-safe dismissal for stubborn Win32 #32768 or custom popup menus when clicking outside. */
+function dismissNativeMenus(menus = [], ownerHwnd = 0) {
+  const owners = new Set();
+  const oh = Number(ownerHwnd) || 0;
+  if (oh && fn.IsWindow(oh)) owners.add(oh);
+  for (const m of menus || []) {
+    const h = Number(m && m.hwnd) || 0;
+    if (!h || !fn.IsWindow(h)) continue;
+    try {
+      const own = fn.GetWindow(h, GW_OWNER);
+      if (own && fn.IsWindow(own)) owners.add(own);
+    } catch (e) {}
+    try {
+      if (m.cls === '#32768') {
+        fn.PostMessageW(h, MN_CANCELMENUS, 0, 0);
+        fn.PostMessageW(h, WM_CANCELMODE, 0, 0);
+      } else {
+        fn.PostMessageW(h, WM_CANCELMODE, 0, 0);
+        fn.PostMessageW(h, WM_ACTIVATE, 0, 0);
+        fn.PostMessageW(h, WM_KILLFOCUS, 0, 0);
+        fn.PostMessageW(h, WM_KEYDOWN, 0x1b, 0);
+        fn.PostMessageW(h, WM_KEYUP, 0x1b, 0);
+      }
+    } catch (e) {}
+  }
+  for (const own of owners) {
+    try {
+      fn.PostMessageW(own, WM_CANCELMODE, 0, 0);
+      fn.PostMessageW(own, WM_NULL, 0, 0);
+    } catch (e) {}
+  }
+}
+
+function listVisiblePidWindows(targetPid) {
+  const pid = Number(targetPid) || 0;
+  if (!pid) return [];
+  const hwnds = collectTopLevelHwnds();
+  const out = [];
+  for (const hwnd of hwnds) {
+    try {
+      if (!fn.IsWindowVisible(hwnd)) continue;
+      if (fn.IsIconic(hwnd)) continue;
+      if (getPid(hwnd) !== pid) continue;
+      if (isCloaked(hwnd)) continue;
+      const rect = windowRect(hwnd);
+      if (!rect || rect.right <= rect.left || rect.bottom <= rect.top) continue;
+      out.push({ hwnd, rect, cls: getClass(hwnd) });
+    } catch (e) {}
+  }
+  return out;
+}
+
+module.exports = {
+  fn, VK, listAppWindows, foregroundHwnd, foreground, forceForeground, minimize, closeWindow, toggleMaximize, windowRect,
+  extendedBounds, getProcessPath, getClass, sendKeys, winKey, appBarSet, appBarRemove, appBarRemoveAll, resetAppBars, appBarList,
+  getTaskbarAutoHide, getTaskbarAutoHideAsync, setTaskbarAutoHide, setTaskbarVisible, isTaskbarVisible, taskbarRect,
+  desktopIconsVisible, setDesktopIcons, broadcastSetting, setWallpaper, getWallpaper, setBlur, setDarkTitleBar,
+  getBatteryStatus, isWindowFullscreen, getNativePopupMenuRect, getNativePopupMenus, pollMouseButtons,
+  handoffForegroundToTrayOwner, dismissNativeMenus, listVisiblePidWindows, flushNativeOps,
+  recycleBinCount, emptyRecycleBin, sleep, hwndOf, setExactBounds, keepOnTop, isIconic, isTopMost, isWindowBuried, sendToBottom,
+  snapWindow, toggleWindowPinTop, sampleScreenColor, applyNightShift, setSoftBrightness, getSoftBrightness,
+  restoreGammaRamp, getClipboardSeq, trimProcessMemory, SW_RESTORE, SW_SHOW,
+};

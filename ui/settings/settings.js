@@ -1,0 +1,989 @@
+'use strict';
+(() => {
+  const PAGE_TITLES = {
+    overview: '概览与一键美化',
+    dock: '程序坞 (Dock)',
+    menubar: '顶部菜单栏',
+    extras: '灵动岛与效率工具',
+    wallpapers: 'Mac 风格壁纸',
+    system: '系统微调与还原',
+    ecosystem: '生态增强工具',
+  };
+
+  let cfg = null;
+  let sys = null;
+  let toastTimer = null;
+
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+  }
+
+  function switchTab(id) {
+    document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === id));
+    document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + id));
+    document.getElementById('page-title').textContent = PAGE_TITLES[id] || '';
+    if (id === 'ecosystem') loadEcosystem();
+    if (id === 'dock') renderPins();
+    if (id === 'system') refreshSystem(false);
+  }
+
+  document.querySelectorAll('.nav-item').forEach((b) => {
+    b.onclick = () => switchTab(b.dataset.tab);
+  });
+
+  // Topbar, Traffic lights & Sidebar actions
+  document.getElementById('tl-close').onclick = () => window.macdesk.winControl('close');
+  document.getElementById('tl-min').onclick = () => window.macdesk.winControl('minimize');
+  document.getElementById('tl-max').onclick = () => window.macdesk.winControl('maximize');
+  document.getElementById('btn-launchpad').onclick = () => window.macdesk.openLaunchpad();
+  document.getElementById('btn-relaunch').onclick = () => window.macdesk.relaunch();
+  document.getElementById('btn-quit').onclick = () => window.macdesk.quit();
+
+  const doRestore = async () => {
+    await window.macdesk.restoreOriginal();
+    toast('已恢复 Windows 原始默认设置');
+    await loadAll();
+  };
+  document.getElementById('btn-restore-top').onclick = doRestore;
+  document.getElementById('btn-restore-all').onclick = doRestore;
+
+  // Presets (guarded against double-click overlap)
+  let presetBusy = false;
+  document.querySelectorAll('.preset').forEach((card) => {
+    card.onclick = async () => {
+      if (presetBusy) return;
+      presetBusy = true;
+      try {
+        const p = card.dataset.preset;
+        if (p === 'restore') return await doRestore();
+        await window.macdesk.applyPreset(p);
+        if (p === 'immersive') {
+          await generateAndApplyWallpaper('sequoia-twilight', true);
+          toast('已应用「极致 macOS 沉浸方案」');
+        } else {
+          toast('已应用「均衡日常办公方案」');
+        }
+        await loadAll();
+      } finally {
+        presetBusy = false;
+      }
+    };
+  });
+
+  // Theme segmented control
+  const segTheme = document.getElementById('seg-theme');
+  segTheme.querySelectorAll('button').forEach((b) => {
+    b.onclick = async () => {
+      await window.macdesk.setConfig('theme', b.dataset.val);
+      await loadAll();
+    };
+  });
+
+  // Autostart & Native Shortcuts
+  document.getElementById('chk-autostart').onchange = async (e) => {
+    await window.macdesk.setLaunchAtLogin(e.target.checked);
+    toast(e.target.checked ? '已开启随 Windows 登录自动启动' : '已关闭开机自启');
+  };
+  document.getElementById('btn-sc-desktop').onclick = async () => {
+    const r = await window.macdesk.createShortcut('desktop');
+    toast(r && r.ok ? '已在桌面创建 MacDesk 快捷方式' : '创建桌面快捷方式失败');
+  };
+  document.getElementById('btn-sc-start').onclick = async () => {
+    const r = await window.macdesk.createShortcut('startmenu');
+    toast(r && r.ok ? '已将 MacDesk 添加到开始菜单' : '添加到开始菜单失败');
+  };
+
+  // Win-key interception controls
+  const segWinKey = document.getElementById('seg-winkey');
+  segWinKey.querySelectorAll('button').forEach((b) => {
+    b.onclick = async () => {
+      await window.macdesk.setConfig('keys.winKeyAction', b.dataset.val);
+      toast(b.dataset.val === 'none' ? '已恢复原版 Win 键开始菜单' : `单按 Win 键已接管为「${b.textContent}」`);
+      await loadAll();
+    };
+  });
+  document.getElementById('chk-key-wina').onchange = async (e) => {
+    await window.macdesk.setConfig('keys.interceptWinA', e.target.checked);
+    toast(e.target.checked ? '已接管 Win+A → 控制中心' : '已恢复原版 Win+A');
+  };
+
+  // Dock settings
+  const bindToggle = (id, key) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.onchange = async (e) => {
+      await window.macdesk.setConfig(key, e.target.checked);
+    };
+  };
+  bindToggle('chk-dock-enabled', 'dock.enabled');
+  bindToggle('chk-dock-bounce', 'dock.bounce');
+  bindToggle('chk-dock-preview', 'dock.showPreview');
+  bindToggle('chk-dock-tooltip', 'dock.showTooltip');
+  bindToggle('chk-dock-autohide', 'dock.autoHide');
+  bindToggle('chk-dock-reserve', 'dock.reserve');
+  bindToggle('chk-dock-plate', 'dock.plate');
+  bindToggle('chk-dock-running', 'dock.showRunning');
+  bindToggle('chk-dock-settings', 'dock.showSettings');
+  bindToggle('chk-dock-downloads', 'dock.showDownloads');
+
+  const segDockHover = document.getElementById('seg-dock-hover');
+  const syncMagRows = (style) => {
+    const usesMag = style === 'wave' || style === 'pop';
+    ['row-dock-magsize', 'row-dock-range', 'row-dock-speed'].forEach((rid) => {
+      const r = document.getElementById(rid);
+      if (r) r.style.opacity = usesMag ? '1' : '0.45';
+    });
+  };
+  segDockHover.querySelectorAll('button').forEach((b) => {
+    b.onclick = async () => {
+      const v = b.dataset.val;
+      const usesMag = v === 'wave' || v === 'pop';
+      await window.macdesk.setConfig('dock.hoverStyle', v);
+      await window.macdesk.setConfig('dock.magnify', usesMag);
+      segDockHover.querySelectorAll('button').forEach((n) => n.classList.toggle('active', n.dataset.val === v));
+      syncMagRows(v);
+      toast(`悬停动效已切为「${b.textContent}」`);
+    };
+  });
+
+  const paintRange = (el) => {
+    if (!el) return;
+    const min = Number(el.min) || 0;
+    const max = Number(el.max) || 100;
+    const pct = max > min ? ((Number(el.value) - min) / (max - min)) * 100 : 0;
+    el.style.setProperty('--pct', Math.max(0, Math.min(100, pct)).toFixed(1) + '%');
+  };
+  const fmtSpeed = (v) => `${v} ${v <= 12 ? '柔和' : (v >= 25 ? '极速' : '均衡')}`;
+  const bindRange = (id, valId, key, unit = 'px', fmt = null) => {
+    const el = document.getElementById(id);
+    const val = document.getElementById(valId);
+    if (!el || !val) return;
+    let t = null;
+    el.oninput = () => {
+      paintRange(el);
+      val.textContent = fmt ? fmt(Number(el.value)) : (el.value + unit);
+      clearTimeout(t);
+      t = setTimeout(() => window.macdesk.setConfig(key, Number(el.value)), 50);
+    };
+  };
+  bindRange('rng-dock-size', 'val-dock-size', 'dock.iconSize', 'px');
+  bindRange('rng-dock-magsize', 'val-dock-magsize', 'dock.magnifySize', 'px');
+  bindRange('rng-dock-range', 'val-dock-range', 'dock.magnifyRange', 'x', (v) => v.toFixed(2) + 'x');
+  bindRange('rng-dock-speed', 'val-dock-speed', 'dock.magnifySpeed', '', fmtSpeed);
+  bindRange('rng-dock-gap', 'val-dock-gap', 'dock.iconGap', 'px');
+  bindRange('rng-dock-bottom', 'val-dock-bottom', 'dock.bottomOffset', 'px');
+  bindRange('rng-dock-opacity', 'val-dock-opacity', 'dock.opacity', '%');
+
+  document.getElementById('btn-dock-reset-feel').onclick = async () => {
+    await window.macdesk.setConfig('dock.iconSize', 50);
+    await window.macdesk.setConfig('dock.hoverStyle', 'wave');
+    await window.macdesk.setConfig('dock.magnify', true);
+    await window.macdesk.setConfig('dock.magnifySize', 84);
+    await window.macdesk.setConfig('dock.magnifyRange', 1.95);
+    await window.macdesk.setConfig('dock.magnifySpeed', 18);
+    await window.macdesk.setConfig('dock.iconGap', 8);
+    await window.macdesk.setConfig('dock.bottomOffset', 6);
+    await window.macdesk.setConfig('dock.bounce', true);
+    await window.macdesk.setConfig('dock.showPreview', true);
+    await window.macdesk.setConfig('dock.showTooltip', true);
+    toast('已恢复程序坞默认手感与动效');
+    await loadAll(false);
+  };
+
+  // Menu bar & Notifications settings
+  const BRAND_SVGS = {
+    macdesk: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M6.5 3h11A3.5 3.5 0 0 1 21 6.5v11a3.5 3.5 0 0 1-3.5 3.5h-11A3.5 3.5 0 0 1 3 17.5v-11A3.5 3.5 0 0 1 6.5 3zm0 2A1.5 1.5 0 0 0 5 6.5v11A1.5 1.5 0 0 0 6.5 19h11a1.5 1.5 0 0 0 1.5-1.5v-11A1.5 1.5 0 0 0 17.5 5h-11zm1.8 10.6a1.1 1.1 0 0 1 1.1-1.1h5.2a1.1 1.1 0 1 1 0 2.2H9.4a1.1 1.1 0 0 1-1.1-1.1zM8 8.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm4 0a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm4 0a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5z"/></svg>',
+    sparkle: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.2c.5 4.2 1.6 6.2 3.2 7.6 1.5 1.3 3.4 2 6.6 2.2-3.2.2-5.1.9-6.6 2.2-1.6 1.4-2.7 3.4-3.2 7.6-.5-4.2-1.6-6.2-3.2-7.6-1.5-1.3-3.4-2-6.6-2.2 3.2-.2 5.1-.9 6.6-2.2 1.6-1.4 2.7-3.4 3.2-7.6z"/></svg>',
+    command: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M18 3a3 3 0 0 0-3 3v2H9V6a3 3 0 1 0-3 3h2v6H6a3 3 0 1 0 3 3v-2h6v2a3 3 0 1 0 3-3h-2V9h2a3 3 0 0 0 0-6zm-3 5h2a1 1 0 1 1-1-1v1zm-6 0V7a1 1 0 1 1-1 1h1zm0 8H8a1 1 0 1 1 1 1v-1zm6 0v1a1 1 0 1 1 1-1h-1zm-6-2V10h6v4H9z"/></svg>',
+    classic: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.09-.52 2.72-1.3z"/></svg>',
+  };
+  const segBrandStyle = document.getElementById('seg-brand-style');
+  segBrandStyle.querySelectorAll('button').forEach((b) => {
+    b.onclick = async () => {
+      await window.macdesk.setConfig('brandStyle', b.dataset.val);
+      toast(b.dataset.val === 'classic' ? '已切换至苹果生态视觉与徽标风格' : '已切换至纯净原创视觉与徽标风格');
+    };
+  });
+  const logoGrid = document.getElementById('logo-grid');
+  logoGrid.querySelectorAll('.logo-opt').forEach((b) => {
+    b.onclick = async () => {
+      const val = b.dataset.logo;
+      if (val === 'custom' && !(cfg && cfg.menubar && cfg.menubar.customLogo)) {
+        const res = await window.macdesk.pickMenuBarLogo();
+        if (res && res.ok) toast('已应用自定义左上角徽标');
+        else if (res && res.error) toast(res.error);
+        return;
+      }
+      await window.macdesk.setConfig('menubar.logoStyle', val);
+      const names = { macdesk: '原创徽标', sparkle: '极简星芒', command: '指令结 ⌘', classic: '经典果标', custom: '自定义徽标' };
+      toast('顶栏徽标已切换为：' + (names[val] || val));
+    };
+  });
+  document.getElementById('btn-mb-pick-logo').onclick = async () => {
+    const res = await window.macdesk.pickMenuBarLogo();
+    if (res && res.ok) toast('已上传并应用自定义左上角徽标');
+    else if (res && res.error) toast(res.error);
+  };
+  document.getElementById('btn-mb-clear-logo').onclick = async () => {
+    await window.macdesk.clearMenuBarLogo();
+    toast('已清除自定义徽标');
+  };
+  bindToggle('chk-mb-logo-mono', 'menubar.customLogoMono');
+
+  bindToggle('chk-mb-enabled', 'menubar.enabled');
+  bindToggle('chk-mb-blur', 'menubar.blur');
+  bindToggle('chk-mb-reserve', 'menubar.reserve');
+  bindToggle('chk-mb-stats', 'menubar.showStats');
+  bindToggle('chk-mb-net', 'menubar.showNetSpeed');
+  bindToggle('chk-mb-battery', 'menubar.showBattery');
+  bindToggle('chk-mb-date', 'menubar.showDate');
+  bindToggle('chk-mb-week', 'menubar.showWeek');
+  bindToggle('chk-mb-24h', 'menubar.hour24');
+  bindToggle('chk-mb-sec', 'menubar.showSeconds');
+  bindToggle('chk-notif-enabled', 'notifications.enabled');
+  bindToggle('chk-notif-island', 'notifications.islandAlert');
+  bindToggle('chk-notif-dnd', 'notifications.dnd');
+
+  // Dynamic Island, Desktop Widgets, Hot Corners & OSD
+  bindToggle('chk-isl-enabled', 'island.enabled');
+  bindToggle('chk-isl-osd', 'island.takeoverOsd');
+  const segIslPl = document.getElementById('seg-isl-placement');
+  segIslPl.querySelectorAll('button').forEach((b) => {
+    b.onclick = async () => {
+      await window.macdesk.setConfig('island.placement', b.dataset.val);
+      const names = { split: '分翼悬浮（零冲突）', below: '顶栏下方悬浮', notch: 'MacBook 无缝刘海' };
+      toast('灵动岛已切为：' + (names[b.dataset.val] || b.dataset.val));
+    };
+  });
+  document.getElementById('btn-isl-demo').onclick = () => window.macdesk.islandDemoActivity();
+  bindToggle('chk-w-enabled', 'widgets.enabled');
+  document.getElementById('btn-w-gallery').onclick = () => window.macdesk.widgetsOpenGallery();
+  bindToggle('chk-hc-enabled', 'hotCorners.enabled');
+  bindToggle('chk-osd-enabled', 'osd.enabled');
+  document.getElementById('chk-osd-native').onchange = async (e) => {
+    await window.macdesk.setConfig('osd.replaceNative', e.target.checked);
+    toast(e.target.checked ? '已接管并隐藏 Windows 原生黑框音量弹窗' : '已恢复 Windows 原生音量弹窗');
+  };
+  bindToggle('chk-osd-pip', 'osd.soundFeedback');
+  document.getElementById('btn-demo-vol').onclick = () => window.macdesk.osdDemoVolume();
+  const selOsdStep = document.getElementById('sel-osd-step');
+  if (selOsdStep) {
+    selOsdStep.onchange = async () => {
+      await window.macdesk.setConfig('osd.volumeStep', Number(selOsdStep.value) || 2);
+      toast(`键盘音量步进已设为 ${selOsdStep.value}%`);
+    };
+  }
+  const selLpHk = document.getElementById('sel-lp-hotkey');
+  if (selLpHk) {
+    selLpHk.onchange = async () => {
+      await window.macdesk.setConfig('launchpad.hotkey', selLpHk.value);
+      toast(selLpHk.value === 'none' ? '已关闭启动台快捷键' : `启动台快捷键已设为 ${selLpHk.value.replace('Control', 'Ctrl')}`);
+    };
+  }
+  document.getElementById('btn-w-reset-pos').onclick = async () => {
+    await window.macdesk.widgetsResetPos();
+    toast('桌面小组件已复位到右上角');
+  };
+  document.getElementById('btn-open-switcher').onclick = () => window.macdesk.toggleSwitcher();
+  document.getElementById('btn-open-color').onclick = () => window.macdesk.startColorPicker();
+  document.getElementById('btn-open-timer').onclick = () => window.macdesk.toggleTimer();
+  document.getElementById('btn-toggle-awake').onclick = async () => {
+    const on = await window.macdesk.toggleKeepAwake();
+    toast(on ? '已开启屏幕常亮防休眠' : '已关闭屏幕常亮');
+  };
+  document.getElementById('chk-ns-enabled').onchange = async (e) => {
+    const w = Number(document.getElementById('rng-ns-warmth').value) || 45;
+    await window.macdesk.setNightShift(e.target.checked, w);
+    toast(e.target.checked ? `已开启护眼夜览 (${w}%)` : '已关闭护眼夜览');
+  };
+  {
+    const rng = document.getElementById('rng-ns-warmth');
+    const val = document.getElementById('val-ns-warmth');
+    let nsT = null;
+    rng.oninput = () => {
+      paintRange(rng);
+      val.textContent = rng.value + '%';
+      clearTimeout(nsT);
+      nsT = setTimeout(() => {
+        const on = document.getElementById('chk-ns-enabled').checked;
+        window.macdesk.setNightShift(on, Number(rng.value));
+      }, 40);
+    };
+  }
+  bindToggle('chk-ns-auto', 'nightShift.autoSchedule');
+  document.getElementById('chk-wp-dynamic').onchange = async (e) => {
+    const want = e.target.checked;
+    try {
+      if (want) {
+        toast('正在准备日夜高清壁纸…');
+        const sw = Math.min(2560, Math.max(1920, Math.round(window.screen.width * (window.devicePixelRatio || 1))));
+        const sh = Math.min(1440, Math.max(1080, Math.round(window.screen.height * (window.devicePixelRatio || 1))));
+        // Pre-save both day & night PNGs with apply=false so screen never flashes the wrong wallpaper!
+        for (const id of ['sonoma-horizon', 'sequoia-twilight']) {
+          const { dataUrl } = await window.MacDeskWallpapers.renderToDataUrlAsync(id, sw, sh);
+          await window.macdesk.saveAndApplyWallpaper(id, dataUrl, false);
+        }
+      }
+      await window.macdesk.setConfig('dynamicWallpaper.enabled', want);
+      toast(want ? '已开启日夜动态壁纸与主题切换' : '已关闭动态壁纸切换');
+    } catch (err) {
+      e.target.checked = !want;
+      toast('动态壁纸准备失败，请重试');
+    }
+  };
+
+  const HC_OPTIONS = [
+    ['none', '关闭（无动作）'],
+    ['launchpad', '启动台 (Launchpad)'],
+    ['desktop', '显示桌面 (Win+D)'],
+    ['taskview', '任务视图 (Win+Tab)'],
+    ['controlcenter', '控制中心'],
+    ['lock', '锁定屏幕'],
+  ];
+  const HC_MAP = [
+    ['sel-hc-tl', 'hotCorners.topLeft'],
+    ['sel-hc-tr', 'hotCorners.topRight'],
+    ['sel-hc-bl', 'hotCorners.bottomLeft'],
+    ['sel-hc-br', 'hotCorners.bottomRight'],
+  ];
+  for (const [id, key] of HC_MAP) {
+    const sel = document.getElementById(id);
+    sel.innerHTML = HC_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+    sel.onchange = () => window.macdesk.setConfig(key, sel.value);
+  }
+
+  // System tweaks
+  const segTaskbar = document.getElementById('seg-taskbar');
+  segTaskbar.querySelectorAll('button').forEach((b) => {
+    b.onclick = async () => {
+      await window.macdesk.setTaskbarMode(b.dataset.val);
+      toast('已更新 Windows 任务栏模式');
+      await loadAll();
+    };
+  });
+  document.getElementById('chk-sys-hideicons').onchange = async (e) => {
+    await window.macdesk.setDesktopIcons(!e.target.checked);
+    toast(e.target.checked ? '已隐藏桌面图标（纯净桌面）' : '已显示桌面图标');
+  };
+  document.getElementById('chk-sys-dark').onchange = async (e) => {
+    await window.macdesk.setDarkMode(e.target.checked);
+    toast(e.target.checked ? '已切换 Windows 深色模式' : '已切换 Windows 浅色模式');
+    await loadAll();
+  };
+  document.getElementById('chk-sys-trans').onchange = async (e) => {
+    await window.macdesk.setTransparency(e.target.checked);
+    toast(e.target.checked ? '已开启 Windows 透明效果' : '已关闭 Windows 透明效果');
+  };
+  document.getElementById('btn-clear-cache').onclick = async () => {
+    await window.macdesk.clearIconCache();
+    toast('图标缓存已清除并正在刷新');
+  };
+  document.getElementById('btn-export-cfg').onclick = async () => {
+    const res = await window.macdesk.exportConfig();
+    if (res && res.ok) toast('已导出配置到 ' + res.path);
+  };
+  document.getElementById('btn-import-cfg').onclick = async () => {
+    const res = await window.macdesk.importConfig();
+    if (res && res.ok) { toast('已导入配置并立即生效'); await loadAll(); renderPins(); }
+    else if (res && res.error) toast('导入失败：' + res.error);
+  };
+
+  // Custom Desktop Widgets list inside Settings
+  const WIDGET_META = {
+    clock: { name: '模拟时钟', bg: 'linear-gradient(145deg,#475569,#1e293b)', svg: '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>' },
+    calendar: { name: '今日日历', bg: 'linear-gradient(145deg,#ff5e57,#d92d20)', svg: '<rect x="3" y="4" width="18" height="18" rx="2.5"/><line x1="3" y1="10" x2="21" y2="10"/>' },
+    weather: { name: '实时天气', bg: 'linear-gradient(145deg,#38bdf8,#0284c7)', svg: '<path d="M17.5 19H7a5 5 0 0 1-.4-9.98 6 6 0 0 1 11.4 2.02A4 4 0 0 1 17.5 19Z"/>' },
+    countdown: { name: '倒数日', bg: 'linear-gradient(145deg,#ff5e7e,#d91c5c)', svg: '<path d="M12 21s-7-4.35-9.2-8.4A5.5 5.5 0 0 1 12 6.5a5.5 5.5 0 0 1 9.2 6.1C19 16.65 12 21 12 21z"/>' },
+    photo: { name: '桌面相框', bg: 'linear-gradient(145deg,#f59e0b,#ea580c)', svg: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/>' },
+    stats: { name: '系统性能环', bg: 'linear-gradient(145deg,#34c759,#00994d)', svg: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>' },
+    media: { name: '正在播放', bg: 'linear-gradient(145deg,#f43f5e,#9333ea)', svg: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>' },
+    todo: { name: '待办清单', bg: 'linear-gradient(145deg,#38a8ff,#0066ff)', svg: '<polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>' },
+    note: { name: '备忘录便签', bg: 'linear-gradient(145deg,#ffd60a,#f59e0b)', svg: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>' },
+  };
+
+  function widgetDesc(it) {
+    if (it.type === 'weather') return `城市：${it.city || '北京'} · 小方卡`;
+    if (it.type === 'countdown') return `${it.title || '倒数日'} · 目标 ${it.targetDate || ''}`;
+    if (it.type === 'photo') return `${it.title || '本地照片'} · ${it.size === 'wide' ? '宽幅 2×1' : '方形 1×1'}`;
+    if (it.type === 'note') return `${it.title || '备忘录'} · ${(it.text || '').trim().slice(0, 18) || '空便签'}`;
+    if (it.type === 'todo') return `${it.title || '今日待办'} · ${(it.todos || []).filter((t) => !t.done).length} 项未完成`;
+    return it.size === 'sm' ? '小方卡 · 1×1' : '宽卡片 · 2×1';
+  }
+
+  function renderWidgetList(items) {
+    const el = document.getElementById('widget-list');
+    if (!el) return;
+    if (!items || !items.length) {
+      el.innerHTML = '<div class="row"><div class="row-info"><span>尚未添加小组件，点击上方「+ 添加小组件」即可从 9 款组件中自由组合</span></div></div>';
+      return;
+    }
+    el.innerHTML = '';
+    items.forEach((it, idx) => {
+      const m = WIDGET_META[it.type] || { name: it.type, bg: '#64748b', svg: '' };
+      const row = document.createElement('div');
+      row.className = 'pin-item';
+      row.innerHTML = `
+        <span class="badge-ic" style="width:26px;height:26px;border-radius:7px;background:${m.bg}"><svg viewBox="0 0 24 24" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;">${m.svg}</svg></span>
+        <div class="pin-name"><strong></strong><span></span></div>
+        <div class="pin-actions">
+          <button title="上移" data-act="up">↑</button>
+          <button title="下移" data-act="down">↓</button>
+          <button title="移除" data-act="del" style="color:var(--danger)">✕</button>
+        </div>`;
+      row.querySelector('.pin-name strong').textContent = it.title ? `${m.name} · ${it.title}` : m.name;
+      row.querySelector('.pin-name span').textContent = widgetDesc(it);
+      row.querySelector('[data-act="up"]').onclick = async () => { if (idx > 0) await window.macdesk.widgetsMoveItem(it.id, -1); };
+      row.querySelector('[data-act="down"]').onclick = async () => { if (idx < items.length - 1) await window.macdesk.widgetsMoveItem(it.id, 1); };
+      row.querySelector('[data-act="del"]').onclick = async () => { await window.macdesk.widgetsRemove(it.id); toast(`已移除「${m.name}」`); };
+      el.appendChild(row);
+    });
+  }
+
+  // Pin management + inline searchable installed-app picker + drag-reorder + rename + custom icon
+  const pickerDrawer = document.getElementById('app-picker-drawer');
+  const pickerSearch = document.getElementById('picker-search');
+  const pickerGrid = document.getElementById('picker-grid');
+  let pickerCatalog = [];
+  let pickerIcons = new Map();
+  let currentPins = [];
+
+  function isAppPinned(appItem) {
+    const norm = (s) => (s ? String(s).replace(/\//g, '\\').toLowerCase() : '');
+    return currentPins.some((p) =>
+      (appItem.appId && p.appId && p.appId === appItem.appId)
+      || (appItem.path && p.path && norm(p.path) === norm(appItem.path))
+    );
+  }
+
+  async function renderPickerGrid() {
+    const q = (pickerSearch.value || '').trim().toLowerCase();
+    const list = (q
+      ? pickerCatalog.filter((a) => `${a.name || ''} ${a.path || ''}`.toLowerCase().includes(q))
+      : pickerCatalog
+    ).slice(0, 48);
+
+    const needKeys = list.map((a) => a.iconKey).filter((k) => k && !pickerIcons.has(k));
+    if (needKeys.length) {
+      window.macdesk.getIcons(needKeys.slice(0, 24)).then((res) => {
+        if (!Array.isArray(res)) return;
+        let updated = false;
+        needKeys.slice(0, 24).forEach((k, i) => {
+          if (res[i] && res[i].icon) { pickerIcons.set(k, res[i].icon); updated = true; }
+        });
+        if (updated && pickerDrawer.classList.contains('open')) renderPickerGrid();
+      }).catch(() => {});
+    }
+
+    pickerGrid.innerHTML = '';
+    if (!list.length) {
+      pickerGrid.innerHTML = '<div style="grid-column:1/-1;padding:16px;text-align:center;font-size:12px;color:var(--text-secondary);">没有匹配的已安装应用</div>';
+      return;
+    }
+    for (const a of list) {
+      const pinned = isAppPinned(a);
+      const btn = document.createElement('button');
+      btn.className = 'picker-app' + (pinned ? ' pinned' : '');
+      const ic = a.iconKey ? pickerIcons.get(a.iconKey) : null;
+      if (ic) {
+        const im = document.createElement('img');
+        im.src = ic; im.alt = '';
+        btn.appendChild(im);
+      } else {
+        const fb = document.createElement('span');
+        fb.className = 'p-fb';
+        fb.textContent = (a.name || 'A').trim().charAt(0).toUpperCase();
+        btn.appendChild(fb);
+      }
+      const nm = document.createElement('span');
+      nm.className = 'p-nm';
+      nm.textContent = a.name;
+      const st = document.createElement('span');
+      st.className = 'p-st';
+      st.textContent = pinned ? '✓ 已固定' : '+ 固定';
+      btn.append(nm, st);
+      btn.onclick = async () => {
+        if (isAppPinned(a)) {
+          toast(`「${a.name}」已在程序坞中`);
+          return;
+        }
+        const ok = await window.macdesk.dockPinApp(a);
+        if (ok) {
+          toast(`已固定 “${a.name}” 到程序坞`);
+          await renderPins();
+          renderPickerGrid();
+        }
+      };
+      pickerGrid.appendChild(btn);
+    }
+  }
+
+  document.getElementById('btn-pick-app').onclick = async () => {
+    const willOpen = !pickerDrawer.classList.contains('open');
+    pickerDrawer.classList.toggle('open', willOpen);
+    if (willOpen) {
+      pickerSearch.value = '';
+      pickerGrid.innerHTML = '<div style="grid-column:1/-1;padding:16px;text-align:center;font-size:12px;color:var(--text-secondary);">正在加载已安装应用列表…</div>';
+      pickerSearch.focus();
+      if (!pickerCatalog.length) {
+        pickerCatalog = (await window.macdesk.getCatalog(false)) || [];
+      }
+      renderPickerGrid();
+    }
+  };
+  document.getElementById('btn-picker-close').onclick = () => pickerDrawer.classList.remove('open');
+  pickerSearch.addEventListener('input', () => renderPickerGrid());
+
+  document.getElementById('btn-add-pin').onclick = async () => {
+    const added = await window.macdesk.dockPickFileToPin();
+    if (added) { toast(`已固定 “${added.name}” 到程序坞`); await renderPins(); if (pickerDrawer.classList.contains('open')) renderPickerGrid(); }
+  };
+  document.getElementById('btn-scan-pins').onclick = async () => {
+    const res = await window.macdesk.dockDiscoverPins();
+    const n = (res && res.added) || 0;
+    toast(n > 0 ? `已自动补充 ${n} 个常用软件到程序坞` : '本机常用软件均已在程序坞中');
+    if (n > 0) { await renderPins(); if (pickerDrawer.classList.contains('open')) renderPickerGrid(); }
+  };
+
+  let dragRowId = null;
+  async function renderPins() {
+    const st = await window.macdesk.getDockState();
+    const list = document.getElementById('pin-list');
+    const pins = (st && st.pinned) || [];
+    currentPins = pins;
+    if (!pins.length) {
+      list.innerHTML = '<div class="row"><div class="row-info"><span>暂无固定应用，点击上方「+ 从应用挑选」或直接拖拽程序到 Dock</span></div></div>';
+      return;
+    }
+    list.innerHTML = '';
+    pins.forEach((p, idx) => {
+      const row = document.createElement('div');
+      row.className = 'pin-item';
+      row.draggable = true;
+      row.dataset.id = p.id;
+      const hasCustomIc = Boolean(p.customIcon);
+      row.innerHTML = `
+        <span class="pin-drag" title="按住上下拖拽排序">⋮⋮</span>
+        ${p.icon ? `<img src="${p.icon}" alt=""/>` : '<span class="badge-ic" style="width:28px;height:28px;border-radius:7px;background:linear-gradient(145deg,#8e98a8,#636d7c)"><svg viewBox="0 0 24 24" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg></span>'}
+        <div class="pin-name"><strong></strong><span></span></div>
+        <div class="pin-actions">
+          <button title="测试启动" data-act="run">▶</button>
+          <button title="重命名" data-act="rename">✎</button>
+          <button title="自定义图标" data-act="icon">图标</button>
+          ${hasCustomIc ? '<button title="恢复默认图标" data-act="reset-icon">还原</button>' : ''}
+          <button title="上移" data-act="up">↑</button>
+          <button title="下移" data-act="down">↓</button>
+          <button title="取消固定" data-act="del" style="color:var(--danger)">✕</button>
+        </div>
+      `;
+      const nameBox = row.querySelector('.pin-name');
+      const strongEl = nameBox.querySelector('strong');
+      strongEl.textContent = p.name;
+      nameBox.querySelector('span').textContent = p.path || p.uri || p.appId || '';
+
+      // Drag & drop reorder right inside Settings list
+      row.addEventListener('dragstart', (e) => {
+        dragRowId = p.id;
+        row.classList.add('dragging');
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', p.id);
+      });
+      row.addEventListener('dragend', () => {
+        dragRowId = null;
+        row.classList.remove('dragging');
+        list.querySelectorAll('.drop-above,.drop-below').forEach((n) => n.classList.remove('drop-above', 'drop-below'));
+      });
+      row.addEventListener('dragover', (e) => {
+        if (!dragRowId || dragRowId === p.id) return;
+        e.preventDefault();
+        const r = row.getBoundingClientRect();
+        const after = e.clientY > r.top + r.height / 2;
+        row.classList.toggle('drop-below', after);
+        row.classList.toggle('drop-above', !after);
+      });
+      row.addEventListener('dragleave', () => row.classList.remove('drop-above', 'drop-below'));
+      row.addEventListener('drop', async (e) => {
+        row.classList.remove('drop-above', 'drop-below');
+        if (!dragRowId || dragRowId === p.id) return;
+        e.preventDefault();
+        const ids = pins.map((x) => x.id);
+        const from = ids.indexOf(dragRowId);
+        const to = ids.indexOf(p.id);
+        if (from >= 0 && to >= 0) {
+          const r = row.getBoundingClientRect();
+          const after = e.clientY > r.top + r.height / 2;
+          ids.splice(from, 1);
+          const target = from < to ? to - 1 : to;
+          ids.splice(after ? target + 1 : target, 0, dragRowId);
+          await window.macdesk.dockReorder(ids);
+          renderPins();
+        }
+      });
+
+      row.querySelector('[data-act="run"]').onclick = () => window.macdesk.launchApp(p);
+      row.querySelector('[data-act="rename"]').onclick = () => {
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'pin-rename-inp';
+        inp.value = p.name;
+        strongEl.replaceWith(inp);
+        inp.focus();
+        inp.select();
+        let done = false;
+        const finish = async (save) => {
+          if (done) return;
+          done = true;
+          const next = inp.value.trim();
+          if (save && next && next !== p.name) {
+            await window.macdesk.dockUpdatePin(p.id, { name: next });
+            toast(`已重命名为「${next}」`);
+          }
+          renderPins();
+        };
+        inp.onkeydown = (ev) => {
+          if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+          else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+        };
+        inp.onblur = () => finish(true);
+      };
+      row.querySelector('[data-act="icon"]').onclick = async () => {
+        const res = await window.macdesk.dockPickCustomIcon(p.id);
+        if (res) { toast(`已更新「${p.name}」的自定义图标`); renderPins(); }
+      };
+      const resetIcBtn = row.querySelector('[data-act="reset-icon"]');
+      if (resetIcBtn) {
+        resetIcBtn.onclick = async () => {
+          await window.macdesk.dockUpdatePin(p.id, { resetIcon: true });
+          toast(`已恢复「${p.name}」的默认图标`);
+          renderPins();
+        };
+      }
+      row.querySelector('[data-act="up"]').onclick = async () => {
+        if (idx === 0) return;
+        const ids = pins.map((x) => x.id);
+        [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]];
+        await window.macdesk.dockReorder(ids);
+        renderPins();
+      };
+      row.querySelector('[data-act="down"]').onclick = async () => {
+        if (idx === pins.length - 1) return;
+        const ids = pins.map((x) => x.id);
+        [ids[idx + 1], ids[idx]] = [ids[idx], ids[idx + 1]];
+        await window.macdesk.dockReorder(ids);
+        renderPins();
+      };
+      row.querySelector('[data-act="del"]').onclick = async () => {
+        await window.macdesk.dockUnpin(p.id);
+        toast(`已取消固定 “${p.name}”`);
+        await renderPins();
+        if (pickerDrawer.classList.contains('open')) renderPickerGrid();
+      };
+      list.appendChild(row);
+    });
+  }
+
+  // Wallpapers gallery (non-blocking async OffscreenCanvas + PNG encoding)
+  async function generateAndApplyWallpaper(id, silent = false) {
+    try {
+      if (!silent) toast('正在渲染并应用壁纸…');
+      const sw = Math.max(1920, Math.round(window.screen.width * (window.devicePixelRatio || 1)));
+      const sh = Math.max(1080, Math.round(window.screen.height * (window.devicePixelRatio || 1)));
+      const { wp, dataUrl } = await window.MacDeskWallpapers.renderToDataUrlAsync(id, Math.min(sw, 2560), Math.min(sh, 1440));
+      const res = await window.macdesk.saveAndApplyWallpaper(id, dataUrl, true);
+      if (!silent) toast(res && res.ok ? `已应用壁纸：${wp.name}` : '壁纸应用失败');
+    } catch (e) {
+      if (!silent) toast('壁纸渲染失败，请重试');
+    }
+  }
+
+  function initWallpapers() {
+    const grid = document.getElementById('wp-grid');
+    grid.innerHTML = '';
+    for (const wp of window.MacDeskWallpapers.list) {
+      const card = document.createElement('div');
+      card.className = 'wp-card';
+      const canvas = document.createElement('canvas');
+      window.MacDeskWallpapers.render(wp.id, canvas, 360, 225);
+      card.appendChild(canvas);
+      const meta = document.createElement('div');
+      meta.className = 'wp-meta';
+      meta.innerHTML = `<strong>${wp.name}</strong><span>${wp.tag}</span>`;
+      card.appendChild(meta);
+      card.onclick = () => generateAndApplyWallpaper(wp.id);
+      grid.appendChild(card);
+    }
+  }
+  document.getElementById('btn-pick-wp').onclick = async () => {
+    const r = await window.macdesk.pickWallpaper();
+    if (r && r.ok) toast('已应用自定义本地壁纸');
+  };
+  document.getElementById('btn-restore-wp').onclick = async () => {
+    const r = await window.macdesk.restoreWallpaper();
+    toast(r && r.ok ? '已还原原始壁纸' : '未记录原始壁纸或原文件已不存在');
+  };
+
+  // Ecosystem tools: render catalog cards in 0ms, then fill winget install status asynchronously!
+  let ecoLoaded = false;
+  function renderEcoCards(tools, installedMap) {
+    const listEl = document.getElementById('eco-list');
+    const logEl = document.getElementById('eco-log');
+    listEl.innerHTML = '';
+    for (const t of tools || []) {
+      const checking = installedMap === null;
+      const installed = Boolean(installedMap && installedMap[t.id]);
+      const item = document.createElement('div');
+      item.className = 'eco-item';
+      item.innerHTML = `
+        <div class="row-info" style="flex:1">
+          <strong>${t.name}<span class="eco-tag">${t.category}</span></strong>
+          <span>${t.desc}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+          <button class="btn" data-url="${t.url}">项目主页</button>
+          ${checking
+            ? '<span style="font-size:11.5px;color:var(--text-secondary);min-width:74px;text-align:center;">检测中…</span>'
+            : (installed
+              ? '<span class="eco-installed">✓ 已安装</span>'
+              : `<button class="btn primary" data-install="${t.id}">winget 安装</button>`)}
+        </div>
+      `;
+      item.querySelector('[data-url]').onclick = () => window.macdesk.openExternal(t.url);
+      const instBtn = item.querySelector('[data-install]');
+      if (instBtn) {
+        instBtn.onclick = async () => {
+          instBtn.disabled = true;
+          instBtn.textContent = '安装中…';
+          logEl.style.display = 'block';
+          logEl.textContent = `> winget install --id ${t.id} -e\n`;
+          const res = await window.macdesk.installEcosystemTool(t.id);
+          if (res && res.ok) {
+            toast(`${t.name} 安装完成`);
+            loadEcosystem(true);
+          } else {
+            instBtn.disabled = false;
+            instBtn.textContent = '重试安装';
+            toast(`${t.name} 安装未完成，请查看下方日志`);
+          }
+        };
+      }
+      listEl.appendChild(item);
+    }
+  }
+  async function loadEcosystem(force = false) {
+    if (ecoLoaded && !force) return;
+    try {
+      const meta = await window.macdesk.getEcosystemMeta();
+      if (meta && meta.tools) renderEcoCards(meta.tools, null);
+    } catch (e) {}
+    const data = await window.macdesk.getEcosystemTools();
+    ecoLoaded = true;
+    renderEcoCards((data && data.tools) || [], (data && data.installed) || {});
+  }
+  window.macdesk.onEcosystemLog((chunk) => {
+    const logEl = document.getElementById('eco-log');
+    logEl.style.display = 'block';
+    logEl.textContent += chunk;
+    logEl.scrollTop = logEl.scrollHeight;
+  });
+
+  // Sync UI state from main
+  // Config-bound inputs that the user is currently interacting with are never
+  // overwritten (config:update fires on every setConfig, incl. while dragging).
+  const draggingEls = new Set();
+  document.addEventListener('pointerdown', (e) => {
+    const t = e.target && e.target.closest ? e.target.closest('input[type="range"]') : null;
+    if (t) draggingEls.add(t);
+  }, true);
+  const endPointer = () => draggingEls.clear();
+  window.addEventListener('pointerup', endPointer, true);
+  window.addEventListener('pointercancel', endPointer, true);
+  window.addEventListener('blur', () => {
+    endPointer();
+    // Don't let a focused slider/select block external updates indefinitely.
+    const a = document.activeElement;
+    if (a && (a.matches('input[type="range"]') || a.tagName === 'SELECT')) a.blur();
+  });
+  const isBusy = (el) => Boolean(el) && (el === document.activeElement || draggingEls.has(el));
+  const setRange = (id, valId, v, unit, fmt = null) => {
+    const el = document.getElementById(id);
+    if (!el || isBusy(el)) return;
+    el.value = v;
+    paintRange(el);
+    document.getElementById(valId).textContent = fmt ? fmt(Number(v)) : (v + unit);
+  };
+  const setSelect = (id, v) => {
+    const el = document.getElementById(id);
+    if (!isBusy(el)) el.value = v;
+  };
+
+  // System state (spawns reg.exe in main) is only fetched on initial load, on
+  // explicit system actions, when the system tab is shown and on window focus (throttled).
+  const SYS_THROTTLE_MS = 5000;
+  let sysFetchedAt = 0;
+  let sysInflight = null;
+  function refreshSystem(force = false) {
+    if (!force && sysInflight) return sysInflight;
+    if (!force && Date.now() - sysFetchedAt < SYS_THROTTLE_MS) return Promise.resolve(sys);
+    const p = Promise.resolve(window.macdesk.getSystemState()).then((s) => {
+      sys = s;
+      sysFetchedAt = Date.now();
+      applySystem();
+      return s;
+    }).catch(() => sys).finally(() => { if (sysInflight === p) sysInflight = null; });
+    sysInflight = p;
+    return p;
+  }
+
+  function applySystem() {
+    if (!sys) return;
+    document.documentElement.classList.toggle('dark', Boolean(sys.themeDark));
+    segTaskbar.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === sys.taskbarMode));
+    document.getElementById('chk-sys-hideicons').checked = !sys.desktopIcons;
+    document.getElementById('chk-sys-dark').checked = Boolean(sys.winDark);
+    document.getElementById('chk-sys-trans').checked = Boolean(sys.transparency);
+  }
+
+  // systemMode: 'force' (default, explicit actions) | 'throttled' | false (config only)
+  async function loadAll(systemMode = 'force') {
+    const sysP = systemMode ? refreshSystem(systemMode === 'force') : null;
+    cfg = await window.macdesk.getConfig();
+    if (cfg) applyConfig();
+    if (sysP) await sysP;
+  }
+
+  let lastWidgetListSig = null;
+  function applyConfig() {
+    if (!cfg) return;
+
+    segTheme.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === cfg.theme));
+    const bStyle = cfg.brandStyle === 'classic' ? 'classic' : 'clean';
+    segBrandStyle.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === bStyle));
+    document.getElementById('chk-autostart').checked = Boolean(cfg.launchAtLogin);
+
+    // Win-key interception
+    const keys = cfg.keys || { winKeyAction: 'none', interceptWinA: false };
+    const wk = (keys.winKeyAction === 'powermenu' || keys.winKeyAction === 'launchpad') ? keys.winKeyAction : 'none';
+    segWinKey.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === wk));
+    document.getElementById('chk-key-wina').checked = Boolean(keys.interceptWinA);
+
+    // Dock
+    document.getElementById('chk-dock-enabled').checked = Boolean(cfg.dock.enabled);
+    setRange('rng-dock-size', 'val-dock-size', cfg.dock.iconSize, 'px');
+    const hs = (cfg.dock.hoverStyle === 'wave' || cfg.dock.hoverStyle === 'pop' || cfg.dock.hoverStyle === 'lift' || cfg.dock.hoverStyle === 'none')
+      ? cfg.dock.hoverStyle
+      : (cfg.dock.magnify ? 'wave' : 'lift');
+    segDockHover.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === hs));
+    syncMagRows(hs);
+    setRange('rng-dock-magsize', 'val-dock-magsize', cfg.dock.magnifySize || 84, 'px');
+    setRange('rng-dock-range', 'val-dock-range', Number(cfg.dock.magnifyRange ?? 1.95), 'x', (v) => v.toFixed(2) + 'x');
+    setRange('rng-dock-speed', 'val-dock-speed', Number(cfg.dock.magnifySpeed ?? 18), '', fmtSpeed);
+    setRange('rng-dock-gap', 'val-dock-gap', Number(cfg.dock.iconGap ?? 8), 'px');
+    setRange('rng-dock-bottom', 'val-dock-bottom', Number(cfg.dock.bottomOffset ?? 6), 'px');
+    const op = typeof cfg.dock.opacity === 'number' ? cfg.dock.opacity : 76;
+    setRange('rng-dock-opacity', 'val-dock-opacity', op, '%');
+    document.getElementById('chk-dock-bounce').checked = cfg.dock.bounce !== false;
+    document.getElementById('chk-dock-preview').checked = cfg.dock.showPreview !== false;
+    document.getElementById('chk-dock-tooltip').checked = cfg.dock.showTooltip !== false;
+    document.getElementById('chk-dock-autohide').checked = Boolean(cfg.dock.autoHide);
+    document.getElementById('chk-dock-reserve').checked = Boolean(cfg.dock.reserve);
+    document.getElementById('chk-dock-plate').checked = Boolean(cfg.dock.plate);
+    document.getElementById('chk-dock-running').checked = Boolean(cfg.dock.showRunning);
+    document.getElementById('chk-dock-settings').checked = cfg.dock.showSettings !== false;
+    document.getElementById('chk-dock-downloads').checked = cfg.dock.showDownloads !== false;
+
+    // MenuBar & Notifications
+    const mbLogo = cfg.menubar.logoStyle || 'macdesk';
+    const customLogo = cfg.menubar.customLogo || '';
+    logoGrid.querySelectorAll('.logo-opt').forEach((b) => b.classList.toggle('active', b.dataset.logo === mbLogo));
+    const custPrev = document.getElementById('custom-logo-preview');
+    const btnClearLogo = document.getElementById('btn-mb-clear-logo');
+    const rowMono = document.getElementById('row-mb-logo-mono');
+    if (customLogo) {
+      custPrev.innerHTML = `<img src="${customLogo}" alt="" />`;
+      btnClearLogo.style.display = '';
+      rowMono.style.display = '';
+    } else {
+      custPrev.innerHTML = '<svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>';
+      btnClearLogo.style.display = 'none';
+      rowMono.style.display = 'none';
+    }
+    document.getElementById('chk-mb-logo-mono').checked = Boolean(cfg.menubar.customLogoMono);
+    const sideIc = document.getElementById('sidebar-brand-ic');
+    if (sideIc) {
+      if (mbLogo === 'custom' && customLogo) sideIc.innerHTML = `<img src="${customLogo}" alt="" />`;
+      else sideIc.innerHTML = BRAND_SVGS[mbLogo] || BRAND_SVGS.macdesk;
+    }
+
+    document.getElementById('chk-mb-enabled').checked = Boolean(cfg.menubar.enabled);
+    document.getElementById('chk-mb-blur').checked = Boolean(cfg.menubar.blur);
+    document.getElementById('chk-mb-reserve').checked = Boolean(cfg.menubar.reserve);
+    document.getElementById('chk-mb-stats').checked = cfg.menubar.showStats !== false;
+    document.getElementById('chk-mb-net').checked = cfg.menubar.showNetSpeed !== false;
+    document.getElementById('chk-mb-battery').checked = Boolean(cfg.menubar.showBattery);
+    document.getElementById('chk-mb-date').checked = Boolean(cfg.menubar.showDate);
+    document.getElementById('chk-mb-week').checked = Boolean(cfg.menubar.showWeek);
+    document.getElementById('chk-mb-24h').checked = Boolean(cfg.menubar.hour24);
+    document.getElementById('chk-mb-sec').checked = Boolean(cfg.menubar.showSeconds);
+    const nf = cfg.notifications || { enabled: true, dnd: false, islandAlert: true };
+    document.getElementById('chk-notif-enabled').checked = nf.enabled !== false;
+    document.getElementById('chk-notif-island').checked = nf.islandAlert !== false;
+    document.getElementById('chk-notif-dnd').checked = Boolean(nf.dnd);
+
+    // Dynamic Island
+    const isl = cfg.island || { enabled: true, placement: 'split', takeoverOsd: true };
+    const pl = isl.placement || 'split';
+    document.getElementById('chk-isl-enabled').checked = isl.enabled !== false;
+    document.getElementById('chk-isl-osd').checked = isl.takeoverOsd !== false;
+    segIslPl.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === pl));
+
+    // Widgets, Hot Corners & OSD
+    const w = cfg.widgets || {};
+    document.getElementById('chk-w-enabled').checked = w.enabled !== false;
+    const wItems = Array.isArray(w.items) ? w.items : [];
+    const wSig = JSON.stringify(wItems);
+    if (wSig !== lastWidgetListSig) { lastWidgetListSig = wSig; renderWidgetList(wItems); }
+
+    const hc = cfg.hotCorners || {};
+    const validHc = new Set(HC_OPTIONS.map((x) => x[0]));
+    const normHc = (v, def) => (validHc.has(v) ? v : def);
+    document.getElementById('chk-hc-enabled').checked = hc.enabled !== false;
+    setSelect('sel-hc-tl', normHc(hc.topLeft, 'none'));
+    setSelect('sel-hc-tr', normHc(hc.topRight, 'none'));
+    setSelect('sel-hc-bl', normHc(hc.bottomLeft, 'launchpad'));
+    setSelect('sel-hc-br', normHc(hc.bottomRight, 'desktop'));
+
+    document.getElementById('chk-osd-enabled').checked = !cfg.osd || cfg.osd.enabled !== false;
+    document.getElementById('chk-osd-native').checked = !cfg.osd || cfg.osd.replaceNative !== false;
+    document.getElementById('chk-osd-pip').checked = Boolean(cfg.osd && cfg.osd.soundFeedback);
+    setSelect('sel-osd-step', String((cfg.osd && cfg.osd.volumeStep) || 2));
+    setSelect('sel-lp-hotkey', (cfg.launchpad && cfg.launchpad.hotkey) || 'Alt+F1');
+    const ns = cfg.nightShift || { enabled: false, warmth: 45, autoSchedule: false };
+    document.getElementById('chk-ns-enabled').checked = Boolean(ns.enabled);
+    setRange('rng-ns-warmth', 'val-ns-warmth', ns.warmth || 45, '%');
+    document.getElementById('chk-ns-auto').checked = Boolean(ns.autoSchedule);
+    document.getElementById('chk-wp-dynamic').checked = Boolean(cfg.dynamicWallpaper && cfg.dynamicWallpaper.enabled);
+  }
+
+  window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
+  let lastPinsSig = '';
+  window.macdesk.onConfigUpdate((nextCfg) => {
+    // Light refresh: config-bound controls only, no getSystemState (reg.exe).
+    if (nextCfg && typeof nextCfg === 'object' && nextCfg.dock && nextCfg.menubar) {
+      cfg = nextCfg;
+      applyConfig();
+    } else {
+      loadAll(false);
+    }
+    const sig = JSON.stringify((nextCfg && nextCfg.pins || []).map((p) => p.id));
+    if (sig !== lastPinsSig) { lastPinsSig = sig; renderPins(); }
+  });
+  window.macdesk.onSettingsTab((tab) => { if (tab) switchTab(tab); loadAll('throttled'); });
+  window.addEventListener('focus', () => { refreshSystem(false); });
+
+  initWallpapers();
+  loadAll('force');
+  renderPins();
+})();

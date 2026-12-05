@@ -1,0 +1,20 @@
+* text=auto
+
+# Keep Windows batch & VBScript launchers CRLF for native WSH / cmd.exe compatibility
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.vbs text eol=crlf
+
+# Source & documentation files
+*.js text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.cs text eol=lf
+*.md text eol=lf
+
+# Binary assets
+*.png binary
+*.ico binary
+*.jpg binary
+*.webp binary

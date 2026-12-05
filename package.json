@@ -1,0 +1,44 @@
+{
+  "name": "macdesk",
+  "version": "1.0.0",
+  "description": "Lightweight, 180Hz macOS-inspired desktop shell for Windows 10/11 (Zero-Reflow Dock, 5-Tab OLED Dynamic Island, Menu Bar, Launchpad, Desktop Widgets & Hardware Tweaks)",
+  "main": "src/main.js",
+  "os": [
+    "win32"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "electron .",
+    "start:settings": "electron . --settings",
+    "check": "node -e \"const fs=require('fs'),cp=require('child_process');for(const f of ['src/main.js','src/preload.js','src/config.js','src/native.js','src/system.js','src/icons.js','src/keyhook.js','src/notifications.js','src/sysctrl.js','src/traybridge.js','ui/shell/dock.js','ui/shell/menubar.js','ui/settings/settings.js','ui/shared/wallpapers-gen.js'])cp.execFileSync(process.execPath,['--check',f]);console.log('All JS syntax checks passed.');\""
+  },
+  "keywords": [
+    "windows",
+    "electron",
+    "dock",
+    "dynamic-island",
+    "menubar",
+    "desktop-shell",
+    "widgets",
+    "launchpad",
+    "beautification"
+  ],
+  "author": "ibi6",
+  "license": "MIT",
+  "homepage": "https://github.com/ibi6/macdesk#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ibi6/macdesk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ibi6/macdesk/issues"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1"
+  },
+  "dependencies": {
+    "koffi": "^3.4.0"
+  }
+}

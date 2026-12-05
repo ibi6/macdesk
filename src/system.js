@@ -1,0 +1,405 @@
+'use strict';
+const os = require('os');
+const fs = require('fs');
+const path = require('path');
+const { execFile, spawn } = require('child_process');
+const { app } = require('electron');
+const native = require('./native');
+
+const PERSONALIZE_KEY = 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize';
+
+function regReadDword(key, name) {
+  return new Promise((resolve) => {
+    execFile('reg.exe', ['query', key, '/v', name], { windowsHide: true }, (err, stdout) => {
+      if (err || !stdout) return resolve(null);
+      const m = /REG_DWORD\s+0x([0-9a-f]+)/i.exec(stdout);
+      resolve(m ? parseInt(m[1], 16) : null);
+    });
+  });
+}
+
+function regWriteDword(key, name, val) {
+  return new Promise((resolve) => {
+    execFile('reg.exe', ['add', key, '/v', name, '/t', 'REG_DWORD', '/d', String(val ? 1 : 0), '/f'],
+      { windowsHide: true }, (err) => resolve(!err));
+  });
+}
+
+let cachedWinTheme = null;
+let cachedWinThemeAt = 0;
+
+function invalidateThemeCache() {
+  cachedWinTheme = null;
+  cachedWinThemeAt = 0;
+}
+
+// Single reg.exe call + 15s TTL cache (eliminates 3x process spawns every 1.5s while Control Center is open!)
+async function getWindowsTheme(force = false) {
+  const now = Date.now();
+  if (!force && cachedWinTheme && now - cachedWinThemeAt < 15000) return cachedWinTheme;
+  const res = await new Promise((resolve) => {
+    execFile('reg.exe', ['query', PERSONALIZE_KEY], { windowsHide: true }, (err, stdout) => {
+      if (err || !stdout) return resolve({ dark: false, appsLight: true, sysLight: true, transparency: true });
+      const readVal = (name) => {
+        const re = new RegExp(name + '\\s+REG_DWORD\\s+0x([0-9a-f]+)', 'i');
+        const m = re.exec(stdout);
+        return m ? parseInt(m[1], 16) : null;
+      };
+      const appsLight = readVal('AppsUseLightTheme');
+      const sysLight = readVal('SystemUsesLightTheme');
+      const transparency = readVal('EnableTransparency');
+      resolve({
+        dark: appsLight === 0,
+        appsLight: appsLight !== 0,
+        sysLight: sysLight !== 0,
+        transparency: transparency !== 0,
+      });
+    });
+  });
+  cachedWinTheme = res;
+  cachedWinThemeAt = Date.now();
+  return res;
+}
+
+async function setWindowsDarkMode(dark) {
+  const v = dark ? 0 : 1;
+  await regWriteDword(PERSONALIZE_KEY, 'AppsUseLightTheme', v);
+  await regWriteDword(PERSONALIZE_KEY, 'SystemUsesLightTheme', v);
+  invalidateThemeCache();
+  native.broadcastSetting('ImmersiveColorSet');
+}
+
+async function setWindowsTransparency(on) {
+  await regWriteDword(PERSONALIZE_KEY, 'EnableTransparency', on ? 1 : 0);
+  invalidateThemeCache();
+  native.broadcastSetting('ImmersiveColorSet');
+}
+
+// ---------- CPU / RAM / Network / Battery telemetry ----------
+let prevCpu = null;
+function sampleCpu() {
+  const cpus = os.cpus();
+  let idle = 0, total = 0;
+  for (const c of cpus) {
+    idle += c.times.idle;
+    total += c.times.user + c.times.nice + c.times.sys + c.times.irq + c.times.idle;
+  }
+  let pct = 0;
+  if (prevCpu && total > prevCpu.total) {
+    pct = Math.round((1 - (idle - prevCpu.idle) / (total - prevCpu.total)) * 100);
+  }
+  prevCpu = { idle, total };
+  return Math.max(0, Math.min(100, pct));
+}
+
+const VIRTUAL_NET = /(vethernet|wsl|vmware|virtualbox|vbox|loopback|hyper-v|tap-|tun|wireguard|tailscale|zerotier|docker|clash|mihomo|sing-box|teredo|isatap)/i;
+
+function getNetworkStatus() {
+  const nets = os.networkInterfaces();
+  let wifi = false, eth = false;
+  for (const [name, list] of Object.entries(nets)) {
+    if (VIRTUAL_NET.test(name)) continue;
+    for (const a of list || []) {
+      if (a.internal || a.family !== 'IPv4' || a.address.startsWith('169.254.')) continue;
+      if (/wi-?fi|wlan|wireless|无线/i.test(name)) wifi = true;
+      else eth = true;
+    }
+  }
+  return { online: wifi || eth, type: wifi ? 'wifi' : (eth ? 'ethernet' : 'offline') };
+}
+
+// Shared 900ms telemetry snapshot so MenuBar, Widgets & Control Center all read accurate CPU% without stepping on prevCpu!
+let cachedStats = null;
+let cachedStatsAt = 0;
+let cachedNet = { online: true, type: 'ethernet' };
+let cachedNetAt = 0;
+
+function getSystemStats(force = false) {
+  const now = Date.now();
+  if (!force && cachedStats && now - cachedStatsAt < 900) return cachedStats;
+  const totalMem = os.totalmem();
+  const freeMem = os.freemem();
+  const memPct = Math.round(((totalMem - freeMem) / totalMem) * 100);
+  if (force || now - cachedNetAt >= 4000) {
+    cachedNet = getNetworkStatus();
+    cachedNetAt = now;
+  }
+  cachedStats = {
+    cpu: sampleCpu(),
+    mem: memPct,
+    memUsedGB: ((totalMem - freeMem) / 1073741824).toFixed(1),
+    memTotalGB: (totalMem / 1073741824).toFixed(0),
+    battery: native.getBatteryStatus(),
+    network: cachedNet,
+  };
+  cachedStatsAt = now;
+  return cachedStats;
+}
+
+// ---------- Taskbar mode & Original state snapshot ----------
+async function captureOriginalState() {
+  const [theme, taskbarAutoHide] = await Promise.all([getWindowsTheme(), native.getTaskbarAutoHideAsync()]);
+  return {
+    taskbarAutoHide,
+    taskbarVisible: native.isTaskbarVisible(),
+    desktopIcons: native.desktopIconsVisible(),
+    wallpaper: native.getWallpaper(),
+    appsLight: theme.appsLight,
+    sysLight: theme.sysLight,
+    transparency: theme.transparency,
+  };
+}
+
+function applyTaskbarMode(mode) {
+  if (mode === 'hidden') {
+    native.setTaskbarVisible(false);
+    native.setTaskbarAutoHide(true);
+  } else if (mode === 'autohide') {
+    native.setTaskbarVisible(true);
+    native.setTaskbarAutoHide(true);
+  } else {
+    native.setTaskbarVisible(true);
+    native.setTaskbarAutoHide(false);
+  }
+}
+
+async function restoreOriginalState(orig) {
+  native.appBarRemoveAll();
+  native.setTaskbarVisible(true);
+  if (!orig) {
+    native.setTaskbarAutoHide(false);
+    native.setDesktopIcons(true);
+    return;
+  }
+  native.setTaskbarAutoHide(Boolean(orig.taskbarAutoHide));
+  native.setDesktopIcons(orig.desktopIcons !== false);
+  if (orig.wallpaper && fs.existsSync(orig.wallpaper)) {
+    native.setWallpaper(orig.wallpaper);
+  }
+  await regWriteDword(PERSONALIZE_KEY, 'AppsUseLightTheme', orig.appsLight ? 1 : 0);
+  await regWriteDword(PERSONALIZE_KEY, 'SystemUsesLightTheme', orig.sysLight ? 1 : 0);
+  await regWriteDword(PERSONALIZE_KEY, 'EnableTransparency', orig.transparency ? 1 : 0);
+  invalidateThemeCache();
+  native.broadcastSetting('ImmersiveColorSet');
+}
+
+// ---------- Default Dock pins discovery ----------
+function discoverDefaultPins() {
+  const candidates = [
+    {
+      name: 'Microsoft Edge',
+      paths: [
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+      ],
+    },
+    {
+      name: 'Google Chrome',
+      paths: [
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+      ],
+    },
+    {
+      name: 'Visual Studio Code',
+      paths: [
+        path.join(process.env.LOCALAPPDATA || '', 'Programs\\Microsoft VS Code\\Code.exe'),
+        'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      ],
+    },
+    {
+      name: '微信',
+      paths: [
+        'C:\\Program Files\\Tencent\\WeChat\\WeChat.exe',
+        'C:\\Program Files (x86)\\Tencent\\WeChat\\WeChat.exe',
+        'D:\\Program Files\\Tencent\\WeChat\\WeChat.exe',
+      ],
+    },
+    {
+      name: '终端',
+      matchExes: ['wt.exe', 'windowsterminal.exe', 'powershell.exe', 'pwsh.exe', 'cmd.exe'],
+      paths: [
+        path.join(process.env.LOCALAPPDATA || '', 'Microsoft\\WindowsApps\\wt.exe'),
+        'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      ],
+    },
+    {
+      name: '记事本',
+      matchExes: ['notepad.exe'],
+      paths: ['C:\\Windows\\notepad.exe'],
+    },
+    {
+      name: '计算器',
+      appId: 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App',
+      matchExes: ['calc.exe', 'calculator.exe', 'calculatorapp.exe'],
+      paths: ['C:\\Windows\\System32\\calc.exe'],
+    },
+    {
+      name: '画图',
+      matchExes: ['mspaint.exe'],
+      paths: ['C:\\Windows\\System32\\mspaint.exe'],
+    },
+    {
+      name: '系统设置',
+      uri: 'ms-settings:',
+      matchExes: ['systemsettings.exe'],
+      iconKey: 'shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel',
+      paths: [],
+    },
+  ];
+
+  const pins = [];
+  for (const c of candidates) {
+    if (c.uri) {
+      pins.push({ id: 'pin-' + pins.length, name: c.name, uri: c.uri, iconKey: c.iconKey, matchExes: c.matchExes || [] });
+      continue;
+    }
+    const found = c.paths.find((p) => p && fs.existsSync(p));
+    if (found) {
+      pins.push({
+        id: 'pin-' + pins.length,
+        name: c.name,
+        path: found,
+        appId: c.appId || null,
+        matchExes: c.matchExes || [],
+        iconKey: c.appId ? 'shell:AppsFolder\\' + c.appId : found,
+      });
+    }
+  }
+  return pins;
+}
+
+// ---------- Wallpaper storage ----------
+function wallpaperDir() {
+  const d = path.join(app.getPath('userData'), 'wallpapers');
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+}
+
+async function saveAndApplyWallpaper(id, dataUrl, apply = true) {
+  const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
+  const file = path.join(wallpaperDir(), `${id}.png`);
+  await fs.promises.writeFile(file, Buffer.from(base64, 'base64'));
+  const ok = apply ? native.setWallpaper(file) : true;
+  return { ok, file };
+}
+
+// ---------- Recent Downloads for Dock Stack (fully async, zero main-thread stutter, handles >260 files) ----------
+async function getRecentDownloads(limit = 16) {
+  const dir = app.getPath('downloads');
+  try {
+    const rawEntries = await fs.promises.readdir(dir, { withFileTypes: true });
+    const filtered = rawEntries.filter((e) => !e.name.startsWith('.') && e.name.toLowerCase() !== 'desktop.ini');
+    const items = new Array(filtered.length);
+    let cursor = 0;
+    const workerCount = Math.min(48, Math.max(1, filtered.length));
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (cursor < filtered.length) {
+        const idx = cursor++;
+        const e = filtered[idx];
+        const full = path.join(dir, e.name);
+        let mtime = 0, size = 0;
+        try {
+          const st = await fs.promises.stat(full);
+          mtime = st.mtimeMs;
+          size = st.size;
+        } catch (err) {}
+        items[idx] = { name: e.name, path: full, isDir: e.isDirectory(), mtime, size };
+      }
+    }));
+    items.sort((a, b) => b.mtime - a.mtime);
+    return { dir, items: items.slice(0, limit) };
+  } catch (e) {
+    return { dir, items: [] };
+  }
+}
+
+// ---------- Mature Ecosystem Companion Tools (verified winget IDs) ----------
+const ECOSYSTEM_TOOLS = [
+  {
+    id: 'CharlesMilette.TranslucentTB',
+    name: 'TranslucentTB',
+    category: '任务栏透明',
+    desc: '经典开源工具，可将 Windows 任务栏设为完全透明、亚克力磨砂或动态自适应。',
+    url: 'https://github.com/TranslucentTB/TranslucentTB',
+  },
+  {
+    id: 'QL-Win.QuickLook',
+    name: 'QuickLook',
+    category: '空格预览',
+    desc: '还原 macOS 最受欢迎的空格键预览：在资源管理器选中图片、PDF、视频、代码按空格即看。',
+    url: 'https://github.com/QL-Win/QuickLook',
+  },
+  {
+    id: 'Flow-Launcher.Flow-Launcher',
+    name: 'Flow Launcher',
+    category: '增强启动器',
+    desc: '类 Alfred/Raycast 的开源效率启动器，支持 Everything 毫秒级全盘文件搜索和丰富插件。',
+    url: 'https://www.flowlauncher.com/',
+  },
+  {
+    id: 'Microsoft.PowerToys',
+    name: 'Microsoft PowerToys',
+    category: '效率套件',
+    desc: '微软官方工具箱，包含 FancyZones 智能分屏、取色器、批量重命名与置顶窗口。',
+    url: 'https://github.com/microsoft/PowerToys',
+  },
+  {
+    id: 'rocksdanister.LivelyWallpaper',
+    name: 'Lively Wallpaper',
+    category: '动态壁纸',
+    desc: '开源免费的动态壁纸引擎，支持 macOS 航拍风景视频与交互式网页壁纸，全屏自动暂停省资源。',
+    url: 'https://github.com/rocksdanister/lively',
+  },
+  {
+    id: 'RamenSoftware.Windhawk',
+    name: 'Windhawk',
+    category: '深度定制',
+    desc: 'Windows 界面定制模块市场，支持任务栏样式、开始菜单美化、窗口圆角等海量开源 Mod。',
+    url: 'https://windhawk.net/',
+  },
+  {
+    id: 'File-New-Project.EarTrumpet',
+    name: 'EarTrumpet',
+    category: '音频控制',
+    desc: '比原生更优雅的托盘音量面板，支持独立调节每个应用的音量与快速切换输出设备。',
+    url: 'https://github.com/File-New-Project/EarTrumpet',
+  },
+];
+
+function checkInstalledTools() {
+  return new Promise((resolve) => {
+    execFile('winget', ['list', '--accept-source-agreements'], { windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8', timeout: 30000 },
+      (err, stdout) => {
+        const text = (stdout || '').toLowerCase();
+        const res = {};
+        for (const t of ECOSYSTEM_TOOLS) {
+          res[t.id] = !err && (text.includes(t.id.toLowerCase()) || text.includes(t.name.toLowerCase()));
+        }
+        resolve(res);
+      });
+  });
+}
+
+function installTool(id, onLog) {
+  return new Promise((resolve) => {
+    const allowed = ECOSYSTEM_TOOLS.find((t) => t.id === id);
+    if (!allowed) return resolve({ ok: false, error: '未知工具 ID' });
+    const child = spawn('winget', [
+      'install', '--id', allowed.id, '-e',
+      '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity',
+    ], { windowsHide: true });
+    child.stdout.on('data', (d) => onLog && onLog(d.toString('utf8')));
+    child.stderr.on('data', (d) => onLog && onLog(d.toString('utf8')));
+    child.on('error', (e) => resolve({ ok: false, error: e.message }));
+    child.on('close', (code) => resolve({ ok: code === 0, code }));
+  });
+}
+
+module.exports = {
+  getWindowsTheme, invalidateThemeCache, setWindowsDarkMode, setWindowsTransparency,
+  getSystemStats, captureOriginalState, applyTaskbarMode, restoreOriginalState,
+  discoverDefaultPins, saveAndApplyWallpaper, getRecentDownloads,
+  ECOSYSTEM_TOOLS, checkInstalledTools, installTool,
+};

@@ -1,0 +1,1026 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data:; style-src 'self' 'unsafe-inline'; img-src 'self' file: data:;" />
+  <title>MacDesk 偏好设置</title>
+  <link rel="stylesheet" href="../shared/common.css" />
+  <style>
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg-page);
+      color: var(--text);
+    }
+
+    .app {
+      display: flex; width: 100%; height: 100%;
+      border: 1px solid var(--border-strong);
+      border-radius: 0;
+      overflow: hidden;
+      background: var(--bg-page);
+    }
+    body.maximized .app {
+      border: none;
+    }
+
+    /* Authentic macOS traffic lights */
+    .traffic-lights {
+      display: flex; align-items: center; gap: 8px;
+      padding: 2px 8px 12px;
+      -webkit-app-region: no-drag;
+    }
+    .tl {
+      width: 12px; height: 12px; border-radius: 50%; border: 0.5px solid rgba(0, 0, 0, 0.16);
+      cursor: pointer; padding: 0; display: flex; align-items: center; justify-content: center;
+      font-size: 9px; font-weight: 800; line-height: 1; color: transparent;
+      transition: filter 0.12s ease, color 0.12s ease;
+    }
+    .traffic-lights:hover .tl { color: rgba(0, 0, 0, 0.58); }
+    .tl.close { background: #ff5f57; }
+    .tl.min { background: #febc2e; }
+    .tl.max { background: #28c840; }
+    .tl:active { filter: brightness(0.85); }
+
+    /* macOS Sidebar */
+    .sidebar {
+      width: 220px; flex-shrink: 0;
+      background: var(--bg-sidebar);
+      border-right: 0.5px solid var(--border);
+      display: flex; flex-direction: column;
+      padding: 14px 10px 12px;
+    }
+
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      padding: 6px 8px 16px;
+      -webkit-app-region: drag;
+    }
+    .brand-ic {
+      width: 34px; height: 34px; border-radius: 9px;
+      background: linear-gradient(135deg, #32ade6, #007aff 55%, #5856d6);
+      display: flex; align-items: center; justify-content: center;
+      color: #fff; font-size: 18px; font-weight: 700;
+      box-shadow: 0 3px 10px rgba(0, 122, 255, 0.35);
+      flex-shrink: 0;
+    }
+    .brand-text strong { display: block; font-size: 14px; font-weight: 700; line-height: 1.2; }
+    .brand-text span { font-size: 11px; color: var(--text-secondary); }
+
+    .nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+    .nav-item {
+      display: flex; align-items: center; gap: 9px;
+      padding: 7.5px 10px; border-radius: 8px; border: none;
+      background: transparent; color: var(--text);
+      font-family: var(--font); font-size: 13px; font-weight: 500;
+      cursor: pointer; text-align: left;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .nav-item:hover { background: var(--glass-hover); }
+    .nav-item.active { background: var(--accent); color: #fff; }
+    .nav-item .badge-ic {
+      width: 22px; height: 22px; border-radius: 6px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 13px; color: #fff; flex-shrink: 0;
+    }
+    .nav-item.active .badge-ic { background: rgba(255, 255, 255, 0.24) !important; }
+
+    .sidebar-footer {
+      border-top: 0.5px solid var(--border);
+      padding-top: 10px; display: flex; flex-direction: column; gap: 6px;
+    }
+
+    /* Content Area */
+    .main {
+      flex: 1; display: flex; flex-direction: column; min-width: 0;
+      background: var(--bg-page);
+    }
+
+    .topbar {
+      height: 46px; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 24px;
+      border-bottom: 0.5px solid var(--border);
+      -webkit-app-region: drag;
+    }
+    .topbar h1 { font-size: 15px; font-weight: 700; }
+    .topbar-actions { display: flex; align-items: center; gap: 8px; -webkit-app-region: no-drag; }
+
+    .content {
+      flex: 1; overflow-y: auto;
+      padding: 20px 26px 28px;
+    }
+
+    .tab-pane { display: none; flex-direction: column; gap: 16px; max-width: 720px; }
+    .tab-pane.active { display: flex; }
+
+    /* macOS Grouped Settings Card */
+    .section-title {
+      font-size: 12px; font-weight: 600; color: var(--text-secondary);
+      margin-bottom: -8px; padding-left: 4px;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 0.5px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .row {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 12px 15px;
+      border-bottom: 0.5px solid var(--border);
+    }
+    .row:last-child { border-bottom: none; }
+    .row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .row-info strong { font-size: 13px; font-weight: 500; }
+    .row-info span { font-size: 11.5px; color: var(--text-secondary); line-height: 1.4; }
+
+    .slider-ctrl { display: flex; align-items: center; gap: 10px; width: 200px; }
+    .slider-ctrl input { flex: 1; }
+    .slider-val { font-size: 12px; color: var(--text-secondary); min-width: 40px; text-align: right; font-variant-numeric: tabular-nums; }
+
+    /* Preset cards */
+    .presets { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .preset {
+      background: var(--bg-card);
+      border: 0.5px solid var(--border);
+      border-radius: 13px;
+      padding: 15px;
+      display: flex; flex-direction: column; gap: 8px;
+      cursor: pointer; transition: border-color 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease;
+    }
+    .preset:hover {
+      border-color: var(--accent);
+      transform: translateY(-2px);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.08);
+    }
+    .preset strong { font-size: 13.5px; font-weight: 600; }
+    .preset p { font-size: 11.5px; color: var(--text-secondary); line-height: 1.45; flex: 1; }
+
+    /* Wallpapers grid (2 balanced gallery columns for 8 wallpapers) */
+    .wp-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+    .wp-card {
+      background: var(--bg-card);
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      cursor: pointer;
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .wp-card:hover { transform: translateY(-2px); border-color: var(--accent); }
+    .wp-card canvas { width: 100%; aspect-ratio: 16/10; display: block; }
+    .wp-meta {
+      padding: 8px 10px;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .wp-meta strong { font-size: 12.5px; font-weight: 600; }
+    .wp-meta span {
+      font-size: 10.5px; padding: 2px 6px; border-radius: 5px;
+      background: var(--bg-input); color: var(--text-secondary);
+    }
+
+    /* Pinned apps list */
+    .pin-item {
+      display: flex; align-items: center; gap: 10px;
+      padding: 9px 14px; border-bottom: 0.5px solid var(--border);
+    }
+    .pin-item:last-child { border-bottom: none; }
+    .pin-item.dragging { opacity: 0.42; }
+    .pin-item.drop-above { box-shadow: inset 0 2px 0 var(--accent); }
+    .pin-item.drop-below { box-shadow: inset 0 -2px 0 var(--accent); }
+    .pin-drag {
+      color: var(--text-secondary); opacity: 0.55; cursor: grab;
+      font-size: 13px; letter-spacing: -1px; user-select: none; padding: 2px 2px;
+    }
+    .pin-drag:hover { opacity: 1; }
+    .pin-item img { width: 28px; height: 28px; object-fit: contain; flex-shrink: 0; border-radius: 6px; }
+    .pin-item .pin-name { flex: 1; min-width: 0; }
+    .pin-item .pin-name strong { display: block; font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pin-item .pin-name span { display: block; font-size: 11px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pin-rename-inp {
+      width: 100%; max-width: 240px; height: 24px; padding: 0 7px;
+      border-radius: 6px; border: 1px solid var(--accent);
+      background: var(--bg-input); color: var(--text);
+      font-family: var(--font); font-size: 12.5px; outline: none;
+    }
+    .pin-actions { display: flex; gap: 4px; flex-shrink: 0; }
+    .pin-actions button {
+      border: 0.5px solid var(--border-strong); background: transparent; color: var(--text);
+      border-radius: 6px; min-width: 26px; height: 24px; padding: 0 6px; cursor: pointer; font-size: 11px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .pin-actions button:hover { background: var(--bg-card-hover); }
+
+    /* Inline searchable app picker drawer */
+    .picker-drawer {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--bg-card);
+      border: 0.5px solid var(--border-strong);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+    }
+    .picker-drawer.open { display: flex; }
+    .picker-top { display: flex; align-items: center; gap: 8px; }
+    .picker-search {
+      flex: 1; height: 30px; padding: 0 11px;
+      border-radius: 8px; border: 0.5px solid var(--border-strong);
+      background: var(--bg-input); color: var(--text);
+      font-family: var(--font); font-size: 12.5px; outline: none;
+    }
+    .picker-search:focus { border-color: var(--accent); }
+    .picker-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+      gap: 6px; max-height: 224px; overflow-y: auto; padding-right: 2px;
+    }
+    .picker-app {
+      display: flex; align-items: center; gap: 8px;
+      padding: 7px 9px; border-radius: 9px;
+      border: 0.5px solid var(--border); background: var(--bg-input);
+      cursor: pointer; text-align: left; color: var(--text); font-family: var(--font);
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .picker-app:hover { background: var(--bg-card-hover); border-color: var(--accent); }
+    .picker-app.pinned { opacity: 0.62; border-color: rgba(52, 199, 89, 0.45); }
+    .picker-app img, .picker-app .p-fb {
+      width: 24px; height: 24px; border-radius: 6px; object-fit: contain; flex-shrink: 0;
+    }
+    .picker-app .p-fb {
+      background: linear-gradient(145deg, #38a8ff, #0066eb); color: #fff;
+      font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+    }
+    .picker-app .p-nm {
+      flex: 1; min-width: 0; font-size: 12px; font-weight: 500;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .picker-app .p-st {
+      font-size: 10.5px; font-weight: 600; flex-shrink: 0; color: var(--accent);
+    }
+    .picker-app.pinned .p-st { color: var(--success); }
+
+    /* Ecosystem cards */
+    .eco-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+      padding: 13px 15px; border-bottom: 0.5px solid var(--border);
+    }
+    .eco-item:last-child { border-bottom: none; }
+    .eco-tag {
+      display: inline-block; font-size: 10.5px; font-weight: 600;
+      padding: 1.5px 7px; border-radius: 5px; margin-left: 6px;
+      background: rgba(0, 122, 255, 0.14); color: var(--accent);
+    }
+    .eco-installed {
+      font-size: 11.5px; font-weight: 600; color: var(--success);
+      padding: 4px 10px; border-radius: 7px; background: rgba(52, 199, 89, 0.12);
+    }
+    #eco-log {
+      display: none;
+      background: #11131a; color: #cbd5e1;
+      font-family: Consolas, monospace; font-size: 11.5px;
+      padding: 10px 12px; border-radius: 10px;
+      max-height: 150px; overflow-y: auto; white-space: pre-wrap;
+      -webkit-user-select: text; user-select: text;
+    }
+
+    .kbd-pill {
+      font-family: Consolas, monospace; font-size: 11.5px;
+      padding: 3px 8px; border-radius: 6px;
+      background: var(--bg-input); border: 0.5px solid var(--border);
+    }
+
+    select.mac-select {
+      font-family: var(--font); font-size: 12.5px;
+      color: var(--text); background: var(--bg-input);
+      border: 0.5px solid var(--border-strong); border-radius: 7px;
+      padding: 5px 10px; outline: none; cursor: pointer;
+    }
+    select.mac-select option {
+      background: var(--bg-card); color: var(--text);
+    }
+    .hc-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 14px;
+    }
+    .hc-cell {
+      background: var(--bg-input); border-radius: 10px; padding: 10px 12px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .hc-cell label { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
+
+    #toast {
+      position: fixed; bottom: 18px; right: 24px;
+      padding: 9px 16px; border-radius: 10px;
+      background: var(--text); color: var(--bg-page);
+      font-size: 12.5px; font-weight: 500;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+      opacity: 0; transform: translateY(8px); pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 200;
+    }
+    .badge-ic {
+      width: 22px; height: 22px; border-radius: 6px;
+      display: inline-flex; align-items: center; justify-content: center;
+      color: #fff; flex-shrink: 0;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 1px 3px rgba(0, 0, 0, 0.16);
+    }
+    .badge-ic svg { width: 13px; height: 13px; fill: currentColor; }
+    .preset-em {
+      width: 42px; height: 42px; border-radius: 12px;
+      display: flex; align-items: center; justify-content: center;
+      color: #fff; margin-bottom: 2px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38), 0 6px 16px rgba(0, 0, 0, 0.16);
+    }
+    .preset-em svg { width: 22px; height: 22px; fill: currentColor; }
+    .preset {
+      transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.16s ease, border-color 0.16s ease;
+    }
+    .preset:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.1);
+    }
+    .logo-grid {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; padding: 12px 15px 14px;
+    }
+    .logo-opt {
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+      padding: 10px 6px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--bg-input);
+      color: var(--text); font-family: var(--font); font-size: 11.5px; font-weight: 500;
+      cursor: pointer; transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+    }
+    .logo-opt:hover { background: var(--bg-card-hover); border-color: var(--border-strong); transform: translateY(-1px); }
+    .logo-opt.active {
+      background: rgba(0, 122, 255, 0.14); border-color: var(--accent); color: var(--accent);
+      box-shadow: inset 0 0 0 1px rgba(0, 122, 255, 0.28);
+    }
+    .logo-opt .lo-ic {
+      width: 24px; height: 24px; display: flex; align-items: center; justify-content: center;
+    }
+    .logo-opt .lo-ic svg { width: 19px; height: 19px; fill: currentColor; }
+    .logo-opt .lo-ic img { width: 20px; height: 20px; object-fit: contain; border-radius: 4px; }
+    .brand-ic img { width: 20px; height: 20px; object-fit: contain; border-radius: 4px; }
+    #toast.show { opacity: 1; transform: translateY(0); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="traffic-lights">
+        <button class="tl close" id="tl-close" title="关闭窗口">×</button>
+        <button class="tl min" id="tl-min" title="最小化">−</button>
+        <button class="tl max" id="tl-max" title="最大化 / 还原">+</button>
+      </div>
+      <div class="brand">
+        <div class="brand-ic" id="sidebar-brand-ic">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M6.5 3h11A3.5 3.5 0 0 1 21 6.5v11a3.5 3.5 0 0 1-3.5 3.5h-11A3.5 3.5 0 0 1 3 17.5v-11A3.5 3.5 0 0 1 6.5 3zm0 2A1.5 1.5 0 0 0 5 6.5v11A1.5 1.5 0 0 0 6.5 19h11a1.5 1.5 0 0 0 1.5-1.5v-11A1.5 1.5 0 0 0 17.5 5h-11zm1.8 10.6a1.1 1.1 0 0 1 1.1-1.1h5.2a1.1 1.1 0 1 1 0 2.2H9.4a1.1 1.1 0 0 1-1.1-1.1zM8 8.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm4 0a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm4 0a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5z"/></svg>
+        </div>
+        <div class="brand-text">
+          <strong>MacDesk</strong>
+          <span>Windows 桌面美化套件</span>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="overview">
+          <span class="badge-ic" style="background:linear-gradient(180deg,#30a1ff,#007aff)"><svg viewBox="0 0 24 24"><path d="M12 2l2.4 7.4L22 12l-7.6 2.6L12 22l-2.4-7.4L2 12l7.6-2.6L12 2z"/></svg></span>概览与一键美化
+        </button>
+        <button class="nav-item" data-tab="dock">
+          <span class="badge-ic" style="background:linear-gradient(180deg,#7a78f2,#5856d6)"><svg viewBox="0 0 24 24"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zm2 9v2h2v-2H6zm4 0v2h4v-2h-4zm6 0v2h2v-2h-2z"/></svg></span>程序坞 (Dock)
+        </button>
+        <button class="nav-item" data-tab="menubar">
+          <span class="badge-ic" style="background:linear-gradient(180deg,#4cd964,#28cd41)"><svg viewBox="0 0 24 24"><path d="M3 5h18v4H3V5zm0 6h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8zm2-4v1h3V7H5zm11 0v1h3V7h-3z"/></svg></span>顶部菜单栏
+        </button>
+        <button class="nav-item" data-tab="extras">
+          <span class="badge-ic" style="background:linear-gradient(180deg,#5ac8fa,#007aff)"><svg viewBox="0 0 24 24"><path d="M4 4h7v7H4V4zm9 0h7v7h-7V4zM4 13h7v7H4v-7zm9 4a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0z"/></svg></span>灵动岛与效率
+        </button>
+        <button class="nav-item" data-tab="wallpapers">
+          <span class="badge-ic" style="background:linear-gradient(180deg,#ffad33,#ff9500)"><svg viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg></span>Mac 风格壁纸
+        </button>
+        <button class="nav-item" data-tab="system">
+          <span class="badge-ic" style="background:linear-gradient(180deg,#c86ef2,#af52de)"><svg viewBox="0 0 24 24"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg></span>系统微调与还原
+        </button>
+        <button class="nav-item" data-tab="ecosystem">
+          <span class="badge-ic" style="background:linear-gradient(180deg,#ff5277,#ff2d55)"><svg viewBox="0 0 24 24"><path d="M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4c-1.1 0-1.99.9-1.99 2v3.8H3.5a2.7 2.7 0 0 1 0 5.4H2V20c0 1.1.9 2 2 2h3.8v-1.5a2.7 2.7 0 0 1 5.4 0V22H17c1.1 0 2-.9 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/></svg></span>生态增强工具
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div style="display:flex;gap:6px;">
+          <button class="btn" id="btn-relaunch" style="flex:1">重启</button>
+          <button class="btn danger" id="btn-quit" style="flex:1">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <h1 id="page-title">概览与一键美化</h1>
+        <div class="topbar-actions">
+          <button class="btn" id="btn-launchpad">启动台</button>
+          <button class="btn" id="btn-restore-top">恢复默认</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <!-- TAB 1: OVERVIEW -->
+        <section class="tab-pane active" id="tab-overview">
+          <div class="section-title">一键应用方案</div>
+          <div class="presets">
+            <div class="preset" data-preset="immersive">
+              <div class="preset-em" style="background:linear-gradient(145deg,#38a5ff 0%,#0066ff 100%)">
+                <svg viewBox="0 0 24 24"><path d="M6.5 3h11A3.5 3.5 0 0 1 21 6.5v11a3.5 3.5 0 0 1-3.5 3.5h-11A3.5 3.5 0 0 1 3 17.5v-11A3.5 3.5 0 0 1 6.5 3zm0 2A1.5 1.5 0 0 0 5 6.5v11A1.5 1.5 0 0 0 6.5 19h11a1.5 1.5 0 0 0 1.5-1.5v-11A1.5 1.5 0 0 0 17.5 5h-11zm1.8 10.6a1.1 1.1 0 0 1 1.1-1.1h5.2a1.1 1.1 0 1 1 0 2.2H9.4a1.1 1.1 0 0 1-1.1-1.1zM8 8.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm4 0a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm4 0a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5z"/></svg>
+              </div>
+              <strong>极致 macOS 沉浸</strong>
+              <p>隐藏 Windows 任务栏与桌面图标，开启浮空 Dock、分翼灵动岛与 Sequoia 壁纸；按 Alt+T 可随时呼出任务栏。</p>
+              <button class="btn primary" style="width:100%">应用沉浸方案</button>
+            </div>
+            <div class="preset" data-preset="balanced">
+              <div class="preset-em" style="background:linear-gradient(145deg,#6e6cf0 0%,#4f46e5 100%)">
+                <svg viewBox="0 0 24 24"><path d="M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5zm2 0v10h6V5H5zm8 0v10h6V5h-6zM2 19h20v2H2v-2z"/></svg>
+              </div>
+              <strong>均衡日常办公</strong>
+              <p>保留原生任务栏（Dock 悬浮其上绝不打架）与桌面图标，同时享有分翼灵动岛与丝滑 Dock 体验。</p>
+              <button class="btn" style="width:100%">应用均衡方案</button>
+            </div>
+            <div class="preset" data-preset="restore">
+              <div class="preset-em" style="background:linear-gradient(145deg,#ff6b6b 0%,#e53935 100%)">
+                <svg viewBox="0 0 24 24"><path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z"/></svg>
+              </div>
+              <strong>恢复 Windows 默认</strong>
+              <p>立即还原首次运行 MacDesk 前的任务栏、桌面图标、原始壁纸与系统主题，安全无残留。</p>
+              <button class="btn danger" style="width:100%">一键还原</button>
+            </div>
+          </div>
+
+          <div class="section-title">外观与启动</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info">
+                <strong>视觉与徽标风格</strong>
+                <span>默认纯净原创（无苹果标识），可一键切换至经典苹果生态风格（同步切换顶栏徽标与菜单文案），或在「顶部菜单栏」上传自定义图标</span>
+              </div>
+              <div class="segmented" id="seg-brand-style">
+                <button data-val="clean">纯净原创</button>
+                <button data-val="classic">苹果生态风格</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>MacDesk 界面外观</strong>
+                <span>选择 Dock、菜单栏与浮窗的毛玻璃主题风格</span>
+              </div>
+              <div class="segmented" id="seg-theme">
+                <button data-val="auto">跟随系统</button>
+                <button data-val="light">浅色玻璃</button>
+                <button data-val="dark">深色玻璃</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>随 Windows 登录自动启动</strong>
+                <span>开机后自动恢复您的 Mac 风格桌面</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-autostart" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>快捷启动入口（带 MacDesk 原生图标）</strong>
+                <span>在桌面或开始菜单生成正式快捷方式，告别脚本启动</span>
+              </div>
+              <div style="display:flex;gap:8px;flex-shrink:0;">
+                <button class="btn" id="btn-sc-desktop">发送到桌面</button>
+                <button class="btn" id="btn-sc-start">添加到开始菜单</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-title">Windows 系统按键接管（默认保持原版，可按需开启）</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info">
+                <strong>单按 Win 键时打开</strong>
+                <span>推荐「电源快捷菜单」（锁屏/睡眠/重启/关机与常用入口），也可恢复原版或改用启动台</span>
+              </div>
+              <div class="segmented" id="seg-winkey">
+                <button data-val="none">原版菜单</button>
+                <button data-val="powermenu">电源快捷菜单</button>
+                <button data-val="launchpad">启动台</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>接管 Win + A 快捷中心</strong>
+                <span>改为呼出 MacDesk 控制中心，不再弹出原版操作中心</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-key-wina" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="section-title">全局快捷键</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>启动台 (Launchpad)</strong><span>在程序坞上方弹出液态玻璃悬浮应用面板，支持搜索、翻页与右键固定到 Dock</span></div>
+              <span class="kbd-pill">Alt + F1</span>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>应用切换器 (App Switcher)</strong><span>macOS Cmd+Tab 风格居中毛玻璃图标切窗，支持方向键/Q 关闭/M 最小化</span></div>
+              <span class="kbd-pill">Alt + `</span>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>屏幕像素取色放大镜</strong><span>9×9 像素放大镜实时拾取 HEX / RGB 色值</span></div>
+              <span class="kbd-pill">Alt + Shift + C</span>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>快速显示 / 隐藏 Windows 任务栏</strong><span>沉浸模式下随时呼出任务栏查看微信/QQ 托盘图标，再按隐藏</span></div>
+              <span class="kbd-pill">Alt + T</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: DOCK -->
+        <section class="tab-pane" id="tab-dock">
+          <div class="section-title">程序坞行为与视觉</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>启用底部程序坞 (Dock)</strong><span>悬浮毛玻璃圆角底座，支持图标拖拽排序与文件拖入固定</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-enabled" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>图标基准大小</strong><span>调整未悬停时的 Dock 图标尺寸</span></div>
+              <div class="slider-ctrl">
+                <input type="range" class="mac-range" id="rng-dock-size" min="36" max="72" step="2" />
+                <span class="slider-val" id="val-dock-size">50px</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>悬停动效风格</strong><span>自由切换经典鱼眼波浪、聚焦弹出、轻盈上浮或纯净静止，实时预览</span></div>
+              <div class="segmented" id="seg-dock-hover">
+                <button data-val="wave">鱼眼波浪</button>
+                <button data-val="pop">聚焦弹出</button>
+                <button data-val="lift">轻盈上浮</button>
+                <button data-val="none">静止</button>
+              </div>
+            </div>
+            <div class="row" id="row-dock-magsize">
+              <div class="row-info"><strong>放大峰值大小</strong><span>鼠标指向图标时的最大放大尺寸</span></div>
+              <div class="slider-ctrl">
+                <input type="range" class="mac-range" id="rng-dock-magsize" min="58" max="112" step="2" />
+                <span class="slider-val" id="val-dock-magsize">84px</span>
+              </div>
+            </div>
+            <div class="row" id="row-dock-range">
+              <div class="row-info"><strong>滑动放大波浪范围</strong><span>调节左右联动放大的扩散宽度（越小越集中，越大越舒展）</span></div>
+              <div class="slider-ctrl">
+                <input type="range" class="mac-range" id="rng-dock-range" min="1.0" max="3.2" step="0.05" />
+                <span class="slider-val" id="val-dock-range">1.95x</span>
+              </div>
+            </div>
+            <div class="row" id="row-dock-speed">
+              <div class="row-info"><strong>跟手响应速度 / 阻尼</strong><span>调节放大动画跟手灵敏度（低值柔和流畅，高值极速跟手）</span></div>
+              <div class="slider-ctrl">
+                <input type="range" class="mac-range" id="rng-dock-speed" min="8" max="32" step="1" />
+                <span class="slider-val" id="val-dock-speed">18 均衡</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>图标间距</strong><span>自由微调相邻图标之间的留白密度</span></div>
+              <div class="slider-ctrl">
+                <input type="range" class="mac-range" id="rng-dock-gap" min="2" max="16" step="1" />
+                <span class="slider-val" id="val-dock-gap">8px</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>离底悬浮高度</strong><span>调节程序坞距离屏幕底边的悬浮空隙</span></div>
+              <div class="slider-ctrl">
+                <input type="range" class="mac-range" id="rng-dock-bottom" min="0" max="18" step="1" />
+                <span class="slider-val" id="val-dock-bottom">6px</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>毛玻璃底托不透明度</strong><span>根据壁纸明暗微调程序坞玻璃质感</span></div>
+              <div class="slider-ctrl">
+                <input type="range" class="mac-range" id="rng-dock-opacity" min="45" max="95" step="1" />
+                <span class="slider-val" id="val-dock-opacity">76%</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>点击启动弹跳动效</strong><span>打开应用时图标轻盈弹跳反馈</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-bounce" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>悬停窗口实时缩略图预览</strong><span>鼠标停在已运行应用上时弹出多窗口预览卡片</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-preview" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>悬停名称气泡提示</strong><span>鼠标经过图标时在上方显示应用名称标签</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-tooltip" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>自动隐藏与显示程序坞</strong><span>平时自动收起以释放屏幕空间，鼠标移至屏幕底边自动滑出</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-autohide" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>为程序坞预留底部工作区</strong><span>关闭自动隐藏时，防止最大化窗口底部被 Dock 遮挡</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-reserve" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>统一圆角图标底托 (Squircle)</strong><span>为形态各异的 Windows 图标加上 macOS 风格圆角玻璃底板</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-plate" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>显示运行中的未固定应用</strong><span>在分隔线右侧自动显示当前打开的窗口并带运行指示点</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-running" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>显示“MacDesk 控制中心”图标</strong><span>在程序坞右侧放置专属入口，单击打开软件设置，右键直达控制中心与重启</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-settings" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>显示“下载”堆栈文件夹</strong><span>在废纸篓旁提供最近下载文件的弹出网格预览</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-downloads" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>恢复默认动效与手感</strong><span>将图标尺寸、放大范围、阻尼速度与间距一键还原为推荐值</span></div>
+              <button class="btn" id="btn-dock-reset-feel">恢复默认手感</button>
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px;flex-wrap:wrap;">
+            <div class="section-title" style="margin:0;">已固定的应用（支持拖拽排序 · 重命名 · 换图标 · 直接拖出 Dock 移除）</div>
+            <div style="display:flex;gap:6px;flex-shrink:0;">
+              <button class="btn primary" id="btn-pick-app">+ 从应用挑选</button>
+              <button class="btn" id="btn-add-pin">+ 浏览文件</button>
+              <button class="btn" id="btn-scan-pins">扫描常用</button>
+            </div>
+          </div>
+          <div class="picker-drawer" id="app-picker-drawer">
+            <div class="picker-top">
+              <input class="picker-search" id="picker-search" type="text" placeholder="搜索本机已安装应用（如 微信、Chrome、QQ、VS Code…）" autocomplete="off" spellcheck="false" />
+              <button class="btn" id="btn-picker-close">收起</button>
+            </div>
+            <div class="picker-grid" id="picker-grid"></div>
+          </div>
+          <div class="card" id="pin-list"></div>
+        </section>
+
+        <!-- TAB 3: MENUBAR -->
+        <section class="tab-pane" id="tab-menubar">
+          <div class="section-title">左上角徽标与风格自定义（即时生效，无需重启）</div>
+          <div class="card">
+            <div class="logo-grid" id="logo-grid">
+              <button class="logo-opt" data-logo="macdesk">
+                <span class="lo-ic"><svg viewBox="0 0 24 24"><path d="M6.5 3h11A3.5 3.5 0 0 1 21 6.5v11a3.5 3.5 0 0 1-3.5 3.5h-11A3.5 3.5 0 0 1 3 17.5v-11A3.5 3.5 0 0 1 6.5 3zm0 2A1.5 1.5 0 0 0 5 6.5v11A1.5 1.5 0 0 0 6.5 19h11a1.5 1.5 0 0 0 1.5-1.5v-11A1.5 1.5 0 0 0 17.5 5h-11zm1.8 10.6a1.1 1.1 0 0 1 1.1-1.1h5.2a1.1 1.1 0 1 1 0 2.2H9.4a1.1 1.1 0 0 1-1.1-1.1zM8 8.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm4 0a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm4 0a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5z"/></svg></span>
+                <span>原创徽标</span>
+              </button>
+              <button class="logo-opt" data-logo="sparkle">
+                <span class="lo-ic"><svg viewBox="0 0 24 24"><path d="M12 2.2c.5 4.2 1.6 6.2 3.2 7.6 1.5 1.3 3.4 2 6.6 2.2-3.2.2-5.1.9-6.6 2.2-1.6 1.4-2.7 3.4-3.2 7.6-.5-4.2-1.6-6.2-3.2-7.6-1.5-1.3-3.4-2-6.6-2.2 3.2-.2 5.1-.9 6.6-2.2 1.6-1.4 2.7-3.4 3.2-7.6z"/></svg></span>
+                <span>极简星芒</span>
+              </button>
+              <button class="logo-opt" data-logo="command">
+                <span class="lo-ic"><svg viewBox="0 0 24 24"><path d="M18 3a3 3 0 0 0-3 3v2H9V6a3 3 0 1 0-3 3h2v6H6a3 3 0 1 0 3 3v-2h6v2a3 3 0 1 0 3-3h-2V9h2a3 3 0 0 0 0-6zm-3 5h2a1 1 0 1 1-1-1v1zm-6 0V7a1 1 0 1 1-1 1h1zm0 8H8a1 1 0 1 1 1 1v-1zm6 0v1a1 1 0 1 1 1-1h-1zm-6-2V10h6v4H9z"/></svg></span>
+                <span>指令结 ⌘</span>
+              </button>
+              <button class="logo-opt" data-logo="classic">
+                <span class="lo-ic"><svg viewBox="0 0 24 24"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.09-.52 2.72-1.3z"/></svg></span>
+                <span>经典果标</span>
+              </button>
+              <button class="logo-opt" data-logo="custom" id="btn-logo-custom-card">
+                <span class="lo-ic" id="custom-logo-preview"><svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg></span>
+                <span>自定义图</span>
+              </button>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>上传自定义左上角徽标（PNG / SVG / ICO）</strong>
+                <span>支持任意本地图片或个人 Logo，自动缩放到顶栏清晰比例</span>
+              </div>
+              <div style="display:flex;gap:8px;flex-shrink:0;">
+                <button class="btn" id="btn-mb-pick-logo">选择图片…</button>
+                <button class="btn" id="btn-mb-clear-logo" style="display:none">清除</button>
+              </div>
+            </div>
+            <div class="row" id="row-mb-logo-mono" style="display:none">
+              <div class="row-info">
+                <strong>单色徽标自适应深浅色主题</strong>
+                <span>开启后纯色/线条图标会自动在浅色顶栏显示黑色、深色顶栏显示白色</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-logo-mono" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="section-title">顶部状态菜单栏</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>启用顶部菜单栏</strong><span>显示系统菜单、当前活跃应用名称、快捷菜单、控制中心与时钟</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-enabled" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>原生 Windows 亚克力毛玻璃模糊</strong><span>调用 Win32 DWM 实时模糊背后桌面内容（如遇显卡兼容问题可关闭）</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-blur" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>为菜单栏预留顶部工作区 (AppBar)</strong><span>让最大化窗口自动停在菜单栏下方，不遮挡标题栏按钮</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-reserve" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>显示实时 CPU / 内存占用</strong><span>在右上角简洁显示硬件负载，点击可打开任务管理器</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-stats" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>显示实时网速监控</strong><span>实时展示当前下载 / 上传速率（↓ / ↑），零额外进程开销</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-net" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>显示电池电量</strong><span>仅在检测到笔记本电池时自动显示</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-battery" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="section-title">时钟格式</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>显示日期</strong><span>例如：12月4日</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-date" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>显示星期</strong><span>例如：周五</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-week" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>24 小时制</strong><span>关闭后将显示“上午 / 下午”</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-24h" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>显示秒数</strong><span>实时跳动显示秒针</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-sec" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="section-title">通知中心（实时同步 Windows 系统与应用通知）</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>同步 Windows 实时通知</strong><span>自动聚合 QQ、微信、浏览器与系统通知到顶栏铃铛面板，零锁库零驻留开销</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-notif-enabled" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>新通知弹出灵动岛提醒</strong><span>收到新通知时在顶部灵动岛优雅提示应用名与标题</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-notif-island" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>勿扰模式</strong><span>开启后隐藏未读红点并静默灵动岛通知提醒</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-notif-dnd" /><span class="slider"></span></label>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3.5: ISLAND, WIDGETS, HOT CORNERS & OSD -->
+        <section class="tab-pane" id="tab-extras">
+          <div class="section-title">灵动岛 (Dynamic Island · 实时音乐封面、隔空文件暂存架 & 灵动提醒)</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>启用顶部灵动岛</strong><span>悬停或拖入文件自动弹簧展开，支持实时媒体封面/声波、文件中转暂存与快捷工具；全屏游戏/视频自动隐藏</span></div>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <button class="btn" id="btn-isl-demo">测试灵动提醒</button>
+                <label class="mac-switch"><input type="checkbox" id="chk-isl-enabled" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>与顶部菜单栏协作方式（彻底防冲突）</strong><span>「分翼悬浮」左右胶囊顶栏 + 中央开放灵动岛；「顶栏下方」保留整条顶栏；「无缝刘海」MacBook Pro 内凹刘海</span></div>
+              <div class="segmented" id="seg-isl-placement">
+                <button data-val="split">分翼悬浮</button>
+                <button data-val="below">顶栏下方</button>
+                <button data-val="notch">无缝刘海</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>由灵动岛承接音量 / 亮度 / 状态提醒</strong><span>开启后调节音量、外接屏亮度、窗口置顶、护眼夜览等都在顶部灵动岛流畅弹出，关闭则恢复底部经典 HUD</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-isl-osd" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="section-title">macOS 自定义桌面小组件（贴附桌面壁纸层，支持自由添加、排序与删除）</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>启用桌面小组件</strong><span>支持模拟时钟、日历、性能环、便签、待办清单、正在播放、倒数日、相框与实时天气（悬停桌面手柄也可直接点「+ 添加」）</span></div>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                <button class="btn primary" id="btn-w-gallery">+ 添加小组件</button>
+                <button class="btn" id="btn-w-reset-pos">复位位置</button>
+                <label class="mac-switch"><input type="checkbox" id="chk-w-enabled" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div id="widget-list"></div>
+          </div>
+
+          <div class="section-title">屏幕触发角 (Hot Corners · 鼠标移到屏幕角落停顿 0.2 秒触发，全屏自动禁用)</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>启用触发角</strong><span>像 macOS 一样把鼠标甩到屏幕四角即可触发快捷操作</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-hc-enabled" /><span class="slider"></span></label>
+            </div>
+            <div class="hc-grid">
+              <div class="hc-cell">
+                <label>↖ 左上角</label>
+                <select class="mac-select" id="sel-hc-tl"></select>
+              </div>
+              <div class="hc-cell">
+                <label>↗ 右上角（默认关闭以免误触窗口关闭键）</label>
+                <select class="mac-select" id="sel-hc-tr"></select>
+              </div>
+              <div class="hc-cell">
+                <label>↙ 左下角</label>
+                <select class="mac-select" id="sel-hc-bl"></select>
+              </div>
+              <div class="hc-cell">
+                <label>↘ 右下角</label>
+                <select class="mac-select" id="sel-hc-br"></select>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-title">声音增强、悬浮 HUD 与实用小工具</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>接管并隐藏 Windows 原生黑框音量弹窗</strong><span>彻底告别 Win10 左上角黑框，按键盘音量/媒体键改由灵动岛或 macOS 液态玻璃 HUD 即时呈现；退出自动还原</span></div>
+              <div style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
+                <button class="btn" id="btn-demo-vol">预览音量弹窗</button>
+                <label class="mac-switch"><input type="checkbox" id="chk-osd-native" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>键盘音量单步步进</strong><span>按住 Shift + 音量键可进行 1% 精细微调；点击顶栏小喇叭可切换输出设备与单应用音量混音</span></div>
+              <select class="mac-select" id="sel-osd-step" style="width:148px;">
+                <option value="2">2%（细腻默认）</option>
+                <option value="4">4%（均衡快捷）</option>
+                <option value="6">6%（仿 Mac 16 格）</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>调节音量时播放 macOS 轻柔提示音</strong><span>仿 macOS 标志性轻快水滴反馈音，静音时自动静音</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-osd-pip" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>启用 macOS 音量 / 亮度悬浮 HUD</strong><span>在灵动岛关闭或全屏看视频/游戏时，于底部居中弹出 16 格毛玻璃音量与媒体卡片</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-osd-enabled" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>启动台呼出快捷键</strong><span>随时一键在程序坞上方弹出液态玻璃启动台，修改后立即生效</span></div>
+              <select class="mac-select" id="sel-lp-hotkey" style="width:148px;">
+                <option value="Alt+F1">Alt + F1（默认）</option>
+                <option value="Alt+L">Alt + L</option>
+                <option value="Control+Space">Ctrl + Space</option>
+                <option value="Alt+Space">Alt + Space</option>
+                <option value="none">关闭快捷键</option>
+              </select>
+            </div>
+            <div class="row" style="flex-direction:column;align-items:stretch;gap:10px;">
+              <div class="row-info"><strong>内置桌面效率工具快捷入口</strong><span>屏幕取色 (Alt+Shift+C) · 应用切换 (Alt+`) · 番茄时钟 · 屏幕常亮</span></div>
+              <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;">
+                <button class="btn" id="btn-open-color">屏幕取色</button>
+                <button class="btn" id="btn-open-switcher">应用切换</button>
+                <button class="btn" id="btn-open-timer">番茄时钟</button>
+                <button class="btn" id="btn-toggle-awake">屏幕常亮</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-title">护眼夜览模式（Night Shift · 硬件级暖色温 LUT，退出自动还原）</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>开启护眼暖色温</strong><span>直接通过显卡 Gamma 曲线柔和屏幕蓝光，不遮挡鼠标且兼容全屏游戏与视频</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-ns-enabled" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>暖色温强度</strong><span>数值越高画面越偏暖琥珀色（推荐 35%–55%）</span></div>
+              <div class="range-wrap">
+                <input type="range" class="mac-range" id="rng-ns-warmth" min="10" max="95" value="45" />
+                <span class="range-val" id="val-ns-warmth">45%</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>夜间自动开启护眼夜览 (21:00–07:00)</strong><span>到点自动柔和色温，清晨自动还原清爽冷白</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-ns-auto" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="section-title">智能窗口分屏 & 置顶快捷键（仿 macOS Sequoia / Rectangle）</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>左 / 右 / 上 / 下半屏（像素贴合无黑边）</strong><span>自动避让顶部菜单栏与底部 Dock，也可在顶部「窗口」菜单点击四分屏 / 三分屏</span></div>
+              <span class="kbd-pill">Ctrl + Alt + 方向键</span>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>居中 76% 黄金比例 / 铺满工作区</strong><span>一键将当前窗口摆放到最舒适的阅读位置</span></div>
+              <span class="kbd-pill">Ctrl+Alt+C / Enter</span>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>任意窗口置顶开关</strong><span>将当前窗口钉在最前端（再按取消），附带 macOS HUD 提示</span></div>
+              <span class="kbd-pill">Ctrl + Alt + T</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: WALLPAPERS -->
+        <section class="tab-pane" id="tab-wallpapers">
+          <div class="card">
+            <div class="row">
+              <div class="row-info">
+                <strong>动态日夜自动切换壁纸与浅深色（仿 macOS 动态壁纸）</strong>
+                <span>白天 (07:00–19:00) 自动切换 Sonoma 晨曦 + 浅色模式，夜晚自动切换 Sequoia 暮色 + 深色模式</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-wp-dynamic" /><span class="slider"></span></label>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <div class="section-title" style="margin:0;">内置高清 Mac 风格壁纸（点击即按屏幕分辨率生成并应用）</div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn" id="btn-pick-wp">选择本地图片…</button>
+              <button class="btn" id="btn-restore-wp">还原原壁纸</button>
+            </div>
+          </div>
+          <div class="wp-grid" id="wp-grid"></div>
+        </section>
+
+        <!-- TAB 5: SYSTEM TWEAKS -->
+        <section class="tab-pane" id="tab-system">
+          <div class="section-title">Windows 系统级美化微调（全部可逆）</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info">
+                <strong>Windows 原生任务栏处理</strong>
+                <span>推荐「彻底隐藏」（按 Alt+T 随时唤出、退出自动恢复）或「保持默认」（Dock 自动悬浮其上）；「自动隐藏」在鼠标靠近底边时会弹出并与 Dock 重叠</span>
+              </div>
+              <div class="segmented" id="seg-taskbar">
+                <button data-val="normal">保持默认</button>
+                <button data-val="hidden">彻底隐藏</button>
+                <button data-val="autohide">自动隐藏</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>隐藏桌面图标（纯净桌面）</strong>
+                <span>等效于桌面右键 → 查看 → 显示桌面图标，不删除任何桌面文件</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-sys-hideicons" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>Windows 系统深色模式</strong>
+                <span>一键切换系统与应用深浅色主题，搭配深色毛玻璃 Dock 效果更佳</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-sys-dark" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>Windows 透明效果</strong>
+                <span>开启系统级亚克力与毛玻璃视觉（EnableTransparency）</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-sys-trans" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="section-title">维护、配置备份与安全还原</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info">
+                <strong>导出 / 导入 MacDesk 配置备份</strong>
+                <span>备份全部 Dock 固定列表、触发角、小组件与偏好设置，换机或重装系统一键恢复</span>
+              </div>
+              <div style="display:flex;gap:8px;flex-shrink:0;">
+                <button class="btn" id="btn-export-cfg">导出配置…</button>
+                <button class="btn" id="btn-import-cfg">导入配置…</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>重建应用高清图标缓存</strong>
+                <span>如果刚安装或更新了软件图标，点击此处立即刷新</span>
+              </div>
+              <button class="btn" id="btn-clear-cache">清除图标缓存</button>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>恢复全部 Windows 原始设置</strong>
+                <span>将任务栏、桌面图标、系统主题与壁纸全部还原为使用 MacDesk 之前的状态</span>
+              </div>
+              <button class="btn danger" id="btn-restore-all">恢复原始设置</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 6: ECOSYSTEM -->
+        <section class="tab-pane" id="tab-ecosystem">
+          <div class="section-title">成熟开源生态推荐（通过 Windows 官方 winget 一键安装，与 MacDesk 互补增强）</div>
+          <div class="card" id="eco-list">
+            <div class="row"><div class="row-info"><span>正在检测已安装的生态工具…</span></div></div>
+          </div>
+          <pre id="eco-log"></pre>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast"></div>
+  <script src="../shared/wallpapers-gen.js"></script>
+  <script src="settings.js"></script>
+</body>
+</html>
