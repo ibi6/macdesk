@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
-const { app } = require('electron');
+const helperPaths = require('./helper-paths');
 
 const IDLE_SHUTDOWN_MS = 45000;
 const CMD_TIMEOUT_MS = 2800;
@@ -30,22 +30,22 @@ function ensureHelper() {
   if (!fs.existsSync(srcPath)) return null;
   const src = fs.readFileSync(srcPath, 'utf8');
   const hash = crypto.createHash('md5').update(src).digest('hex').slice(0, 8);
-  const binDir = path.join(__dirname, '..', 'bin');
-  const bundled = path.join(binDir, `macdesk-tray-${hash}.exe`);
-  if (fs.existsSync(bundled)) { exePath = bundled; return exePath; }
-
-  const outDir = app && app.isReady() ? path.join(app.getPath('userData'), 'bin') : binDir;
-  const out = path.join(outDir, `macdesk-tray-${hash}.exe`);
-  if (fs.existsSync(out)) { exePath = out; return exePath; }
+  const exeName = `macdesk-tray-${hash}.exe`;
+  const existing = helperPaths.findExistingHelper(exeName);
+  if (existing) { exePath = existing; return exePath; }
 
   const csc = findCsc();
   if (!csc) return null;
+  const outDir = helperPaths.getWritableBinDir();
+  const out = path.join(outDir, exeName);
   fs.mkdirSync(outDir, { recursive: true });
+  const srcForCsc = helperPaths.getCompilableSource(srcPath);
   const r = spawnSync(csc, [
     '/nologo', '/optimize', '/platform:x64', '/target:exe',
-    `/out:${out}`, '/r:System.Drawing.dll', srcPath,
+    `/out:${out}`, '/r:System.Drawing.dll', srcForCsc,
   ], { windowsHide: true, encoding: 'utf8', timeout: 30000 });
   if (r.status === 0 && fs.existsSync(out)) {
+    helperPaths.cleanupOldHelpers(/^macdesk-tray.*\.exe$/i, exeName);
     exePath = out;
     return exePath;
   }

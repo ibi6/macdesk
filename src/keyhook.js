@@ -4,9 +4,9 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
 const sysctrl = require('./sysctrl');
+const helperPaths = require('./helper-paths');
 
 const CS_SRC = path.join(__dirname, 'native-helpers', 'keyhook.cs');
-const BIN_DIR = path.join(__dirname, '..', 'bin');
 const CSC_PATHS = [
   'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
   'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe',
@@ -33,35 +33,31 @@ function dispatchEvent(line) {
   else if (line === 'MEDIA_PREV' && handlers.onMediaKey) handlers.onMediaKey('prev');
 }
 
-function targetExePath() {
+function targetExeName() {
   const hash = crypto.createHash('sha1').update(fs.readFileSync(CS_SRC)).digest('hex').slice(0, 8);
-  return path.join(BIN_DIR, `macdesk-keyhook-${hash}.exe`);
+  return `macdesk-keyhook-${hash}.exe`;
 }
 
 function ensureBinary() {
-  fs.mkdirSync(BIN_DIR, { recursive: true });
-  const exePath = targetExePath();
-  if (fs.existsSync(exePath)) return exePath;
+  const exeName = targetExeName();
+  const existing = helperPaths.findExistingHelper(exeName);
+  if (existing) return existing;
 
   const csc = CSC_PATHS.find((p) => fs.existsSync(p));
   if (!csc) {
     console.error('keyhook: csc.exe not found');
     return null;
   }
+  const outDir = helperPaths.getWritableBinDir();
+  const exePath = path.join(outDir, exeName);
   try {
-    execFileSync(csc, ['/nologo', '/optimize+', '/target:exe', `/out:${exePath}`, CS_SRC], {
+    fs.mkdirSync(outDir, { recursive: true });
+    const srcForCsc = helperPaths.getCompilableSource(CS_SRC);
+    execFileSync(csc, ['/nologo', '/optimize+', '/target:exe', `/out:${exePath}`, srcForCsc], {
       windowsHide: true,
       timeout: 30000,
     });
-    // Best-effort cleanup of older unused binaries
-    try {
-      const keep = path.basename(exePath).toLowerCase();
-      for (const f of fs.readdirSync(BIN_DIR)) {
-        if (/^macdesk-keyhook.*\.exe$/i.test(f) && f.toLowerCase() !== keep) {
-          try { fs.unlinkSync(path.join(BIN_DIR, f)); } catch (e) {}
-        }
-      }
-    } catch (e) {}
+    helperPaths.cleanupOldHelpers(/^macdesk-keyhook.*\.exe$/i, exeName);
     return fs.existsSync(exePath) ? exePath : null;
   } catch (e) {
     console.error('keyhook compile failed:', e.message);

@@ -8,6 +8,7 @@
     <img src="https://img.shields.io/badge/License-MIT-34c759?style=flat-square" alt="MIT License" />
   </p>
   <p>
+    <a href="https://github.com/ibi6/macdesk/releases/latest">下载安装包</a> &nbsp;/&nbsp;
     <a href="#核心特性">核心特性</a> &nbsp;/&nbsp;
     <a href="#快速开始">快速开始</a> &nbsp;/&nbsp;
     <a href="#快捷键">快捷键</a> &nbsp;/&nbsp;
@@ -36,25 +37,40 @@ MacDesk 将程序坞、灵动岛、顶部菜单栏、控制中心、悬浮启动
 
 ## 快速开始
 
-### 环境要求
+### 直接下载安装包（推荐）
 
+前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载适合你的版本（仅支持 Windows 10 / 11 64 位，无需安装 Node.js）：
+
+- **安装版（推荐）**：下载 `MacDesk-Setup-1.0.0-x64.exe`，双击安装即可创建桌面与开始菜单快捷方式，自带卸载程序。
+- **便携免安装版**：下载 `MacDesk-1.0.0-x64-Portable.zip`，解压后直接运行 `MacDesk.exe`。
+
+> 若首次运行弹出 Windows SmartScreen 提示（因开源项目未购买商业代码签名证书），点击「更多信息」→「仍要运行」即可。正常退出时会自动恢复原生任务栏；如遇异常退出未恢复，可运行安装目录 `resources/tools/恢复Windows任务栏.bat` 一键复原。
+
+<details>
+<summary>从源码运行或自行打包</summary>
+
+#### 环境要求
 - Windows 10 / 11（64 位，内置 .NET Framework，无需额外安装 SDK）
 - [Node.js](https://nodejs.org/) `>= 18.0.0`
 
-### 安装与运行
-
+#### 运行与打包
 ```bash
 git clone https://github.com/ibi6/macdesk.git
 cd macdesk
 npm install
+
+# 源码运行（也可直接双击根目录的 启动MacDesk.vbs 无黑框启动）
 npm start
+
+# 自行构建 Windows 安装程序与便携包（输出至 dist/）
+npm run dist
 ```
 
-- **日常无黑框启动（推荐）**：直接双击根目录的 [`启动MacDesk.vbs`](启动MacDesk.vbs)
-- **直接打开设置面板**：运行 `npm run start:settings` 或双击 [`tools/启动MacDesk(调试日志).bat`](tools/启动MacDesk%28调试日志%29.bat)
-- **应急恢复任务栏**：正常退出会自动复原；若进程被强制结束导致任务栏未恢复，双击 [`tools/恢复Windows任务栏.bat`](tools/恢复Windows任务栏.bat) 即可一键恢复
+- 调试日志启动：[`tools/启动MacDesk(调试日志).bat`](tools/启动MacDesk%28调试日志%29.bat)
+- 应急恢复任务栏：[`tools/恢复Windows任务栏.bat`](tools/恢复Windows任务栏.bat)
+- 源码仓库不包含预编译二进制，[`src/native-helpers/`](src/native-helpers/) 下的原生 C# 模块会在首次启动或执行 `npm run dist` 时自动构建。
 
-> 仓库不包含任何预编译二进制文件，[`src/native-helpers/`](src/native-helpers/) 下的原生 C# 辅助源码会在首次启动时自动构建到本地 `bin/` 目录。
+</details>
 
 ---
 

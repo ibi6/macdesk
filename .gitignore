@@ -3,6 +3,7 @@ node_modules/
 
 # Auto-compiled native C# helpers (built automatically on first run from src/native-helpers/*.cs)
 bin/
+build-bin/
 
 # Build & packaging outputs
 dist/

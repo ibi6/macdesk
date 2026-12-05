@@ -7,10 +7,10 @@ const crypto = require('crypto');
 const { execFile, execFileSync } = require('child_process');
 const { app } = require('electron');
 const { pathToFileURL } = require('url');
+const helperPaths = require('./helper-paths');
 
 const ICON_CACHE_VER = 3; // bumped to strip Win10 wireframe boxes & badge tiny legacy icons into crisp macOS squircles
 const CS_SRC = path.join(__dirname, 'native-helpers', 'icon-extractor.cs');
-const BIN_DIR = path.join(__dirname, '..', 'bin');
 const CSC_PATHS = [
   'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
   'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe',
@@ -32,9 +32,6 @@ let cacheEpoch = 0;
 function ensureExtractor() {
   if (extractorExe && fs.existsSync(extractorExe)) return extractorExe;
   if (extractorFailAt && Date.now() - extractorFailAt < EXTRACTOR_RETRY_MS) return null;
-  try {
-    fs.mkdirSync(BIN_DIR, { recursive: true });
-  } catch (e) {}
   let hash;
   try {
     hash = crypto.createHash('sha1').update(fs.readFileSync(CS_SRC)).digest('hex').slice(0, 8);
@@ -43,11 +40,12 @@ function ensureExtractor() {
     extractorFailAt = Date.now();
     return null;
   }
-  const exePath = path.join(BIN_DIR, `macdesk-icons-${hash}.exe`);
-  if (fs.existsSync(exePath)) {
-    extractorExe = exePath;
+  const exeName = `macdesk-icons-${hash}.exe`;
+  const existing = helperPaths.findExistingHelper(exeName);
+  if (existing) {
+    extractorExe = existing;
     extractorFailAt = 0;
-    return exePath;
+    return existing;
   }
   const csc = CSC_PATHS.find((p) => fs.existsSync(p));
   if (!csc) {
@@ -55,21 +53,17 @@ function ensureExtractor() {
     extractorFailAt = Date.now();
     return null;
   }
+  const outDir = helperPaths.getWritableBinDir();
+  const exePath = path.join(outDir, exeName);
   try {
+    fs.mkdirSync(outDir, { recursive: true });
+    const srcForCsc = helperPaths.getCompilableSource(CS_SRC);
     execFileSync(csc, [
       '/nologo', '/optimize+', '/target:exe',
       '/r:System.Drawing.dll',
-      `/out:${exePath}`, CS_SRC,
+      `/out:${exePath}`, srcForCsc,
     ], { windowsHide: true, timeout: 30000 });
-    // Best-effort cleanup of older icon extractor binaries
-    try {
-      const keep = path.basename(exePath).toLowerCase();
-      for (const f of fs.readdirSync(BIN_DIR)) {
-        if (/^macdesk-icons.*\.exe$/i.test(f) && f.toLowerCase() !== keep) {
-          try { fs.unlinkSync(path.join(BIN_DIR, f)); } catch (e) {}
-        }
-      }
-    } catch (e) {}
+    helperPaths.cleanupOldHelpers(/^macdesk-icons.*\.exe$/i, exeName);
     extractorExe = fs.existsSync(exePath) ? exePath : null;
     extractorFailAt = extractorExe ? 0 : Date.now();
     return extractorExe;

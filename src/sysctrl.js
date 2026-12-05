@@ -6,9 +6,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
+const helperPaths = require('./helper-paths');
 
 const CS_SRC = path.join(__dirname, 'native-helpers', 'sysctrl.cs');
-const BIN_DIR = path.join(__dirname, '..', 'bin');
 const CSC_PATHS = [
   'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
   'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe',
@@ -56,14 +56,8 @@ function ensureBinary() {
   if (cachedExe && fs.existsSync(cachedExe)) return cachedExe;
   if (compileFailAt && Date.now() - compileFailAt < COMPILE_RETRY_MS) return null;
   try {
-    fs.mkdirSync(BIN_DIR, { recursive: true });
     const csc = CSC_PATHS.find((p) => fs.existsSync(p));
-    if (!csc) {
-      console.error('sysctrl: csc.exe not found');
-      compileFailAt = Date.now();
-      return null;
-    }
-    const fwDir = path.dirname(csc);
+    const fwDir = csc ? path.dirname(csc) : 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319';
     const wmDir = 'C:\\Windows\\System32\\WinMetadata';
     const smtcRefs = [
       path.join(fwDir, 'System.Runtime.dll'),
@@ -73,40 +67,39 @@ function ensureBinary() {
       path.join(wmDir, 'Windows.Storage.winmd'),
     ];
     const hasSmtc = smtcRefs.every((p) => fs.existsSync(p));
-    const hash = crypto.createHash('sha1').update(fs.readFileSync(CS_SRC)).update(hasSmtc ? 'smtc' : 'nosmtc').digest('hex').slice(0, 8);
-    const exePath = path.join(BIN_DIR, `macdesk-sysctrl-${hash}.exe`);
-    if (fs.existsSync(exePath)) {
-      cachedExe = exePath;
+    const hashSmtc = crypto.createHash('sha1').update(fs.readFileSync(CS_SRC)).update('smtc').digest('hex').slice(0, 8);
+    const hashNoSmtc = crypto.createHash('sha1').update(fs.readFileSync(CS_SRC)).update('nosmtc').digest('hex').slice(0, 8);
+    const exeName = `macdesk-sysctrl-${hasSmtc ? hashSmtc : hashNoSmtc}.exe`;
+
+    // Fast path: use pre-bundled resources/bin or cached userData/bin binary (0ms, no csc.exe required!)
+    const existing = helperPaths.findExistingHelper(exeName)
+      || helperPaths.findExistingHelper(`macdesk-sysctrl-${hashSmtc}.exe`);
+    if (existing) {
+      cachedExe = existing;
       compileFailAt = 0;
-      // Best-effort deferred cleanup of older unlocked sysctrl binaries from previous builds
-      const keep = path.basename(exePath).toLowerCase();
-      const ct = setTimeout(() => {
-        try {
-          for (const f of fs.readdirSync(BIN_DIR)) {
-            if (/^macdesk-sysctrl.*\.exe$/i.test(f) && f.toLowerCase() !== keep) {
-              try { fs.unlinkSync(path.join(BIN_DIR, f)); } catch (e) {}
-            }
-          }
-        } catch (e) {}
-      }, 4000);
+      const keepName = path.basename(existing);
+      const ct = setTimeout(() => helperPaths.cleanupOldHelpers(/^macdesk-sysctrl.*\.exe$/i, keepName), 4000);
       if (ct.unref) ct.unref();
-      return exePath;
+      return existing;
     }
+
+    if (!csc) {
+      console.error('sysctrl: csc.exe not found');
+      compileFailAt = Date.now();
+      return null;
+    }
+    const outDir = helperPaths.getWritableBinDir();
+    fs.mkdirSync(outDir, { recursive: true });
+    const exePath = path.join(outDir, exeName);
+    const srcForCsc = helperPaths.getCompilableSource(CS_SRC);
     const args = [
       '/nologo', '/optimize+', '/target:exe',
       '/r:System.Management.dll',
       ...(hasSmtc ? ['/define:HAS_SMTC', ...smtcRefs.map((r) => `/r:${r}`)] : []),
-      `/out:${exePath}`, CS_SRC,
+      `/out:${exePath}`, srcForCsc,
     ];
     execFileSync(csc, args, { windowsHide: true, timeout: 30000 });
-    try {
-      const keep = path.basename(exePath).toLowerCase();
-      for (const f of fs.readdirSync(BIN_DIR)) {
-        if (/^macdesk-sysctrl.*\.exe$/i.test(f) && f.toLowerCase() !== keep) {
-          try { fs.unlinkSync(path.join(BIN_DIR, f)); } catch (e) {}
-        }
-      }
-    } catch (e) {}
+    helperPaths.cleanupOldHelpers(/^macdesk-sysctrl.*\.exe$/i, exeName);
     if (fs.existsSync(exePath)) {
       cachedExe = exePath;
       compileFailAt = 0;

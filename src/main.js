@@ -537,10 +537,12 @@ function friendlyAppName(exePath, title, cls) {
 
 function createTrayIcon() {
   const pngPath = path.join(__dirname, '..', 'assets', 'macdesk.png');
-  if (fs.existsSync(pngPath)) {
-    const img = nativeImage.createFromPath(pngPath);
-    if (!img.isEmpty()) return img;
-  }
+  try {
+    if (fs.existsSync(pngPath)) {
+      const img = nativeImage.createFromBuffer(fs.readFileSync(pngPath));
+      if (!img.isEmpty()) return img;
+    }
+  } catch (e) {}
   const sz = 32;
   const buf = Buffer.alloc(sz * sz * 4);
   for (let y = 0; y < sz; y++) {
@@ -4767,21 +4769,34 @@ function setupIpc() {
   }));
   ipcMain.handle('system:createShortcut', (_e, target) => {
     try {
-      const appDir = path.resolve(__dirname, '..');
-      const iconPath = path.join(appDir, 'assets', 'macdesk.ico');
       const destDir = target === 'startmenu'
         ? path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs')
         : app.getPath('desktop');
       const lnkPath = path.join(destDir, 'MacDesk.lnk');
-      const quoted = /\s/.test(appDir) ? `"${appDir}"` : appDir;
-      const ok = shell.writeShortcutLink(lnkPath, 'create', {
-        target: process.execPath,
-        args: quoted,
-        cwd: appDir,
-        icon: fs.existsSync(iconPath) ? iconPath : process.execPath,
-        iconIndex: 0,
-        description: 'MacDesk — Windows Mac 风格桌面美化套件',
-      });
+      let opts;
+      if (app.isPackaged) {
+        opts = {
+          target: process.execPath,
+          args: '',
+          cwd: path.dirname(process.execPath),
+          icon: process.execPath,
+          iconIndex: 0,
+          description: 'MacDesk — 轻量级液态玻璃桌面外壳与效率套件',
+        };
+      } else {
+        const appDir = path.resolve(__dirname, '..');
+        const iconPath = path.join(appDir, 'assets', 'macdesk.ico');
+        const quoted = /\s/.test(appDir) ? `"${appDir}"` : appDir;
+        opts = {
+          target: process.execPath,
+          args: quoted,
+          cwd: appDir,
+          icon: fs.existsSync(iconPath) ? iconPath : process.execPath,
+          iconIndex: 0,
+          description: 'MacDesk — 轻量级液态玻璃桌面外壳与效率套件',
+        };
+      }
+      const ok = shell.writeShortcutLink(lnkPath, 'create', opts);
       return { ok, path: lnkPath };
     } catch (e) {
       return { ok: false, error: e.message };
@@ -4808,9 +4823,13 @@ function setupIpc() {
   ipcMain.handle('system:setLaunchAtLogin', (_e, on) => {
     config.set('launchAtLogin', Boolean(on));
     try {
-      const appDir = path.resolve(__dirname, '..');
-      const quoted = /\s/.test(appDir) ? `"${appDir}"` : appDir;
-      app.setLoginItemSettings({ openAtLogin: Boolean(on), path: process.execPath, args: [quoted] });
+      if (app.isPackaged) {
+        app.setLoginItemSettings({ openAtLogin: Boolean(on), path: process.execPath, args: [] });
+      } else {
+        const appDir = path.resolve(__dirname, '..');
+        const quoted = /\s/.test(appDir) ? `"${appDir}"` : appDir;
+        app.setLoginItemSettings({ openAtLogin: Boolean(on), path: process.execPath, args: [quoted] });
+      }
     } catch (e) {}
     return true;
   });
