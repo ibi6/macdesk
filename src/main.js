@@ -1905,6 +1905,10 @@ function ensureWindow(current, createFn, onReadyShow, reapMs = 180000, menuBarKe
     });
     win.on('show', () => {
       if (win._reapTimer) { clearTimeout(win._reapTimer); win._reapTimer = null; }
+      if (win._shownOnce) {
+        try { win.webContents.send('popover:animate'); } catch (e) {}
+      }
+      win._shownOnce = true;
     });
     win.on('closed', () => {
       if (win._reapTimer) { clearTimeout(win._reapTimer); win._reapTimer = null; }

@@ -37,6 +37,7 @@
   let lastDockAlpha = '';
   let tipX = null;
   let tipY = null;
+  let tipScale = 0.9;
   let tipVisible = false;
 
   // ---------- Crisp built-in macOS-style SVG icons ----------
@@ -598,7 +599,10 @@
       }
       if (Math.abs(sc - it._lastSc) > 0.0005) {
         it._lastSc = sc;
-        it.wrap.style.transform = `scale3d(${sc.toFixed(4)}, ${sc.toFixed(4)}, 1)`;
+        const liftY = -(it.curScale - 1) * 5.2;
+        it.wrap.style.transform = Math.abs(liftY) > 0.05
+          ? `translate3d(0, ${liftY.toFixed(2)}px, 0) scale3d(${sc.toFixed(4)}, ${sc.toFixed(4)}, 1)`
+          : `scale3d(${sc.toFixed(4)}, ${sc.toFixed(4)}, 1)`;
       }
       relX += w;
     }
@@ -787,24 +791,28 @@
         if (tipVisible) { tipVisible = false; tooltip.classList.remove('visible'); }
       } else {
         const goalX = Math.max(88, Math.min(window.innerWidth - 88, hoveredSlot.cx));
-        const goalY = Math.max(4, window.innerHeight - effectiveBottomOffset() - 54 - sz);
+        const goalY = Math.max(4, window.innerHeight - effectiveBottomOffset() - 56 - sz);
         if (!tipVisible || tipX === null) {
           tipX = goalX;
-          tipY = goalY;
+          tipY = goalY + 6;
+          tipScale = 0.90;
           tipVisible = true;
           tooltip.classList.add('visible');
+          needsMore = true;
         } else {
-          const tipSmooth = 1 - Math.exp(-dt * 24);
-          if (Math.abs(goalX - tipX) > 0.2 || Math.abs(goalY - tipY) > 0.2) {
+          const tipSmooth = 1 - Math.exp(-dt * 26);
+          if (Math.abs(goalX - tipX) > 0.18 || Math.abs(goalY - tipY) > 0.18 || Math.abs(1 - tipScale) > 0.004) {
             tipX += (goalX - tipX) * tipSmooth;
             tipY += (goalY - tipY) * tipSmooth;
+            tipScale += (1 - tipScale) * (1 - Math.exp(-dt * 30));
             needsMore = true;
           } else {
             tipX = goalX;
             tipY = goalY;
+            tipScale = 1;
           }
         }
-        tooltip.style.transform = `translate3d(${tipX.toFixed(1)}px, ${tipY.toFixed(1)}px, 0) translateX(-50%) scale(1)`;
+        tooltip.style.transform = `translate3d(${tipX.toFixed(1)}px, ${tipY.toFixed(1)}px, 0) translateX(-50%) scale(${tipScale.toFixed(4)})`;
       }
     } else if (lastHoveredUid || tipVisible) {
       lastHoveredUid = '';

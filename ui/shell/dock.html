@@ -135,7 +135,7 @@
       justify-content: center;
       pointer-events: none;
       transform-origin: 50% 100%;
-      transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.08s ease;
+      transition: transform 0.2s cubic-bezier(0.22, 1.24, 0.36, 1), opacity 0.09s ease;
     }
     #dock-bar.hover-lift .dock-item:hover .dock-img-slot {
       transform: translateY(-7px) scale(1.09);
@@ -166,8 +166,9 @@
     }
 
     .dock-item:active .dock-img-slot {
-      opacity: 0.78;
-      transform: scale(0.94);
+      opacity: 0.82;
+      transform: translateY(1.5px) scale(0.91);
+      transition-duration: 0.07s;
     }
 
     .dock-item.bouncing .dock-img-slot {

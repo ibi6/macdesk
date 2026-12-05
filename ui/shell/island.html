@@ -272,23 +272,36 @@
 
     .exp-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0; }
     .exp-tabs {
+      position: relative;
       display: inline-flex; gap: 2px; padding: 2.5px; border-radius: 999px;
       background: rgba(255, 255, 255, 0.08);
       border: 0.5px solid rgba(255, 255, 255, 0.09);
     }
+    .tab-pill {
+      position: absolute;
+      top: 2.5px; bottom: 2.5px; left: 0;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.2);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.28), 0 1px 4px rgba(0, 0, 0, 0.26);
+      pointer-events: none;
+      z-index: 0;
+      will-change: transform, width;
+      transition: transform 0.24s cubic-bezier(0.22, 1.08, 0.36, 1), width 0.24s cubic-bezier(0.22, 1.08, 0.36, 1);
+    }
+    .tab-pill.instant { transition: none; }
     .exp-tab {
+      position: relative; z-index: 1;
       border: none; background: transparent; color: rgba(255, 255, 255, 0.6);
       font-family: var(--font); font-size: 11px; font-weight: 500;
       padding: 4px 10px; border-radius: 999px; cursor: pointer;
       display: inline-flex; align-items: center; gap: 4.5px;
-      transition: background 0.15s ease, color 0.15s ease;
+      transition: color 0.16s ease, transform 0.12s ease;
     }
+    .exp-tab:active { transform: scale(0.94); }
     .exp-tab svg { width: 12px; height: 12px; fill: currentColor; opacity: 0.9; }
     .exp-tab:hover { color: rgba(255, 255, 255, 0.94); }
     .exp-tab.active {
-      background: rgba(255, 255, 255, 0.19);
       color: #ffffff;
-      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.25);
     }
     .badge-cnt {
       background: #0a84ff; color: #fff; font-size: 9.5px; font-weight: 700;
@@ -301,9 +314,10 @@
       width: 24px; height: 24px; border-radius: 50%; border: none;
       background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.66);
       display: flex; align-items: center; justify-content: center;
-      cursor: pointer; transition: background 0.14s ease, color 0.14s ease;
+      cursor: pointer; transition: background 0.14s ease, color 0.14s ease, transform 0.12s cubic-bezier(0.22, 1.2, 0.36, 1);
     }
     .exp-pill-btn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+    .exp-pill-btn:active { transform: scale(0.9); }
     .exp-pill-btn.active { background: rgba(10, 132, 255, 0.36); color: #64d2ff; box-shadow: inset 0 0 0 1px rgba(100, 210, 255, 0.45); }
     .exp-pill-btn svg { width: 13px; height: 13px; fill: currentColor; }
 
@@ -658,7 +672,8 @@
       <!-- 3. Expanded 5-Tab OLED Hub -->
       <div class="view-expanded" id="v-expanded">
         <div class="exp-top">
-          <div class="exp-tabs">
+          <div class="exp-tabs" id="exp-tabs">
+            <div class="tab-pill instant" id="tab-pill"></div>
             <button class="exp-tab active" data-tab="media">
               <svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
               <span>媒体</span>
@@ -1216,6 +1231,7 @@
         island.classList.remove('mode-activity', 'rich-activity');
         reportHitRect('expanded');
         renderExpanded();
+        requestAnimationFrame(() => positionTabPill(true));
         syncEqPlayback();
         startProgressTicker();
         if (activeTab === 'shelf' && shelfMode === 'downloads') loadRecentDownloads();
@@ -1229,10 +1245,26 @@
       syncSpring(false);
     }
 
+    const tabPillEl = document.getElementById('tab-pill');
+    const TAB_ORDER = ['media', 'shelf', 'focus', 'notif', 'quick'];
+    function positionTabPill(instant = false) {
+      if (!tabPillEl) return;
+      const btn = document.querySelector(`.exp-tab[data-tab="${activeTab}"]`);
+      if (!btn || btn.offsetWidth <= 0) return;
+      if (instant) tabPillEl.classList.add('instant');
+      tabPillEl.style.width = btn.offsetWidth + 'px';
+      tabPillEl.style.transform = `translate3d(${btn.offsetLeft}px, 0, 0)`;
+      if (instant) {
+        void tabPillEl.offsetWidth;
+        tabPillEl.classList.remove('instant');
+      }
+    }
+
     function switchTab(tab) {
       activeTab = tab;
       document.querySelectorAll('.exp-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
       document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'p-' + tab));
+      positionTabPill(false);
       syncEqPlayback();
       if (tab === 'shelf' && shelfMode === 'downloads') loadRecentDownloads();
       if (tab === 'notif') {
@@ -1767,6 +1799,7 @@
 
       renderShelf();
       renderNotifs();
+      positionTabPill(false);
     }
 
     function showLiveActivity(p) {
@@ -1944,8 +1977,20 @@
       progTrack.addEventListener('pointercancel', up);
     });
 
-    // Header & Tabs
+    // Header & Tabs (click or scroll wheel over tab strip to glide cleanly across tabs!)
     document.querySelectorAll('.exp-tab').forEach((b) => { b.onclick = () => switchTab(b.dataset.tab); });
+    let lastTabWheel = 0;
+    document.getElementById('exp-tabs').addEventListener('wheel', (e) => {
+      if (Math.abs(e.deltaY) < 6 && Math.abs(e.deltaX) < 6) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastTabWheel < 140) return;
+      lastTabWheel = now;
+      const dir = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) > 0 ? 1 : -1;
+      const curIdx = TAB_ORDER.indexOf(activeTab);
+      const nextIdx = (curIdx + dir + TAB_ORDER.length) % TAB_ORDER.length;
+      switchTab(TAB_ORDER[nextIdx]);
+    }, { passive: false });
     const pinBtn = document.getElementById('btn-isl-pin');
     pinBtn.onclick = () => {
       pinned = !pinned;

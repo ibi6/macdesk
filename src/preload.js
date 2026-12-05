@@ -7,6 +7,19 @@ ipcRenderer.on('app:purge-mem', () => {
   try { if (typeof globalThis.gc === 'function') globalThis.gc(); } catch (e) {}
 });
 
+// Replay entrance spring animation cleanly whenever a warm cached popover re-opens
+ipcRenderer.on('popover:animate', () => {
+  try {
+    const el = document.body && document.body.firstElementChild;
+    if (!el) return;
+    const anim = getComputedStyle(el).animationName;
+    if (!anim || anim === 'none') return;
+    el.style.animation = 'none';
+    void el.offsetWidth;
+    el.style.animation = '';
+  } catch (e) {}
+});
+
 function on(channel, handler) {
   const fn = (_e, ...args) => handler(...args);
   ipcRenderer.on(channel, fn);
