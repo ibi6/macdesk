@@ -157,6 +157,8 @@ let cachedIslandBounds = null;
 let cachedDockBounds = null;
 let cachedPrimaryDisp = null;
 let cachedPrimaryDispAt = 0;
+let cachedPrimaryMonInfo = null;
+let cachedPrimaryMonInfoAt = 0;
 let prevBatSnapshot = null;
 let prevNetOnline = null;
 let dockAutoShown = true;
@@ -244,7 +246,7 @@ function trimAllMemory(deep = false) {
     }
     if (typeof global.gc === 'function') global.gc();
     if (deep) {
-      try { sysctrl.trimMemory(); } catch (e) {}
+      try { sysctrl.trimMemory(true); } catch (e) {}
       try { winThumbCache.clear(); } catch (e) {}
       try { native.pruneNativeCaches(); } catch (e) {}
       try { native.trimProcessMemory(0); } catch (e) {}
@@ -640,6 +642,8 @@ function createTrayIcon() {
 function invalidateDisplayCache() {
   cachedPrimaryDisp = null;
   cachedPrimaryDispAt = 0;
+  cachedPrimaryMonInfo = null;
+  cachedPrimaryMonInfoAt = 0;
 }
 
 function primaryDisplay() {
@@ -820,6 +824,7 @@ function layoutShellWindows() {
             if (key !== lastTopBarKey) {
               lastTopBarKey = key;
               appBarEchoUntil = Date.now() + 500;
+              cachedPrimaryMonInfo = null;
               native.appBarSet(hwnd, 1, rect, () => {
                 if (menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
                   const mh = native.hwndOf(menubarWin);
@@ -831,6 +836,7 @@ function layoutShellWindows() {
           } else if (lastTopBarKey) {
             lastTopBarKey = '';
             appBarEchoUntil = Date.now() + 500;
+            cachedPrimaryMonInfo = null;
             native.appBarRemove(hwnd);
           }
 
@@ -893,6 +899,7 @@ function layoutShellWindows() {
             if (key !== lastBottomBarKey) {
               lastBottomBarKey = key;
               appBarEchoUntil = Date.now() + 500;
+              cachedPrimaryMonInfo = null;
               native.appBarSet(hwnd, 3, rect, () => {
                 if (dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
                   const dh = native.hwndOf(dockWin);
@@ -905,6 +912,7 @@ function layoutShellWindows() {
           } else if (lastBottomBarKey) {
             lastBottomBarKey = '';
             appBarEchoUntil = Date.now() + 500;
+            cachedPrimaryMonInfo = null;
             native.appBarRemove(hwnd);
           }
 
@@ -1897,7 +1905,12 @@ async function openColorPickerWindow() {
     }
   });
   colorPickerWin.on('blur', stopColorPicker);
-  colorPickerWin.on('closed', () => { clearInterval(colorPickerTimer); colorPickerTimer = null; colorPickerWin = null; });
+  colorPickerWin.on('closed', () => {
+    clearInterval(colorPickerTimer);
+    colorPickerTimer = null;
+    colorPickerWin = null;
+    scheduleMemoryTrim(300, false);
+  });
 }
 
 // ---------- Hardware Night Shift (Gamma LUT) ----------
@@ -2638,7 +2651,8 @@ function toggleCalendar(anchorRightX) {
   }
   const b = primaryDisplay().bounds;
   const topY = b.y + (isSplitMenuBar() ? 40 : 34);
-  const w = 324, h = 398;
+  const w = 324;
+  const h = (cfg && cfg.calendar && cfg.calendar.showLunar) ? 454 : 398;
   let x = anchorRightX ? b.x + anchorRightX - w : b.x + b.width - w - 10;
   x = Math.max(b.x + 8, Math.min(b.x + b.width - w - 8, x));
 
@@ -3360,11 +3374,17 @@ function startLoops() {
     }
   };
   const currentPrimaryMonitorRects = () => {
+    const now = Date.now();
+    if (cachedPrimaryMonInfo && now - cachedPrimaryMonInfoAt < 2500) return cachedPrimaryMonInfo;
     const monInfo = native.getPrimaryMonitorInfo();
-    if (monInfo) return monInfo;
+    if (monInfo) {
+      cachedPrimaryMonInfo = monInfo;
+      cachedPrimaryMonInfoAt = now;
+      return monInfo;
+    }
     const disp = primaryDisplay();
     const sf = disp.scaleFactor || 1;
-    return {
+    const fallback = {
       monitor: {
         left: Math.round(disp.bounds.x * sf),
         top: Math.round(disp.bounds.y * sf),
@@ -3378,6 +3398,9 @@ function startLoops() {
         bottom: Math.round((disp.workArea.y + disp.workArea.height) * sf),
       },
     };
+    cachedPrimaryMonInfo = fallback;
+    cachedPrimaryMonInfoAt = now;
+    return fallback;
   };
   setInterval(() => {
     if (systemPaused) return;
@@ -3388,7 +3411,7 @@ function startLoops() {
     const monInfo = currentPrimaryMonitorRects();
 
     // Fast path: unchanged non-self HWND checks fullscreen every 280ms without OpenProcess overhead!
-    if (!hwndChanged && fgTick % 4 !== 0) {
+    if (!hwndChanged && fgTick % 12 !== 0) {
       if (lastFgHwnd && lastFgCls !== 'WorkerW' && lastFgCls !== 'Progman') {
         const isFs = native.isWindowFullscreen(rawHwnd, monInfo.monitor, { monitorInfo: monInfo, prevFullscreenHwnd: fullscreenHwnd });
         applyFullscreenTransition(isFs, rawHwnd);
@@ -3450,7 +3473,7 @@ function startLoops() {
     } else if (!fullscreenActive && (fg.cls === 'WorkerW' || fg.cls === 'Progman')) {
       // Win+D (Show Desktop) pushes top-level windows behind WorkerW; keep MenuBar & Dock floating cleanly & Widgets visible!
       if (cfg.menubar.enabled && menubarWin && !menubarWin.isDestroyed()) native.keepOnTop(native.hwndOf(menubarWin));
-      if (cfg.island && cfg.island.enabled !== false && islandWin && !islandWin.isDestroyed()) native.keepOnTop(native.hwndOf(islandWin));
+      if (isIslandEffectivelyEnabled() && islandWin && !islandWin.isDestroyed()) native.keepOnTop(native.hwndOf(islandWin));
       if (cfg.dock.enabled && dockWin && !dockWin.isDestroyed()) native.keepOnTop(native.hwndOf(dockWin));
       if (widgetsWin && !widgetsWin.isDestroyed()) native.sendToBottom(native.hwndOf(widgetsWin));
     }
@@ -3466,7 +3489,7 @@ function startLoops() {
       const kind = isDock ? 'dock' : (win === islandWin ? 'island' : '');
       showLayeredWindowCleanly(win, level, kind);
       native.setExactBounds(hwnd, targetPhys.x, targetPhys.y, targetPhys.w, targetPhys.h);
-      if (win === menubarWin && cfg && cfg.island && cfg.island.enabled !== false && islandWin && !islandWin.isDestroyed() && islandWin.isVisible()) {
+      if (win === menubarWin && isIslandEffectivelyEnabled() && islandWin && !islandWin.isDestroyed() && islandWin.isVisible()) {
         // Always re-raise Dynamic Island right after MenuBar so MenuBar NEVER jumps above Island!
         native.keepOnTop(native.hwndOf(islandWin));
       }
@@ -3889,6 +3912,7 @@ function showDockContextMenu({ kind, raw }) {
           const nextMag = !cfg.dock.magnify;
           config.set('dock.magnify', nextMag);
           config.set('dock.hoverStyle', nextMag ? 'wave' : 'lift');
+          layoutShellWindows();
           pushDockUpdate(true);
           broadcast('config:update', cfg);
         },
@@ -4382,8 +4406,27 @@ function setupIpc() {
       const ext = path.extname(src).toLowerCase() || '.png';
       const dir = path.join(app.getPath('userData'), 'pin-icons');
       fs.mkdirSync(dir, { recursive: true });
-      const dest = path.join(dir, `${hit.id}${ext}`);
-      fs.copyFileSync(src, dest);
+      const prevIcon = hit.customIcon;
+      let dest = path.join(dir, `${hit.id}${ext}`);
+      if (ext === '.svg') {
+        fs.copyFileSync(src, dest);
+      } else {
+        const img = nativeImage.createFromPath(src);
+        if (!img.isEmpty()) {
+          const sz = img.getSize();
+          const maxDim = 128;
+          const scaled = (sz.width > maxDim || sz.height > maxDim)
+            ? img.resize(sz.width >= sz.height ? { width: maxDim, quality: 'best' } : { height: maxDim, quality: 'best' })
+            : img;
+          dest = path.join(dir, `${hit.id}.png`);
+          fs.writeFileSync(dest, scaled.toPNG());
+        } else {
+          fs.copyFileSync(src, dest);
+        }
+      }
+      if (prevIcon && prevIcon !== dest && prevIcon.startsWith(dir)) {
+        try { fs.unlinkSync(prevIcon); } catch (e) {}
+      }
       hit.customIcon = dest;
       hit.customIconAt = Date.now();
       config.set('pins', pins);
@@ -4811,7 +4854,17 @@ function setupIpc() {
         isDir = st.isDirectory();
         size = isDir ? 0 : st.size;
         if (!isDir && /\.(png|jpg|jpeg|webp|bmp|gif)$/i.test(p) && size > 0 && size < 15 * 1024 * 1024) {
-          thumb = pathToFileURL(p).href;
+          try {
+            const img = nativeImage.createFromPath(p);
+            if (!img.isEmpty()) {
+              const sz = img.getSize();
+              const maxThumb = 96;
+              const resized = (sz.width > maxThumb || sz.height > maxThumb)
+                ? img.resize(sz.width >= sz.height ? { width: maxThumb } : { height: maxThumb })
+                : img;
+              thumb = 'data:image/jpeg;base64,' + resized.toJPEG(78).toString('base64');
+            }
+          } catch (thumbErr) {}
         }
       } catch (e) {}
       islandShelf.unshift({ name: path.basename(p), path: p, isDir, size, thumb });
@@ -4951,7 +5004,7 @@ function setupIpc() {
       themeDark: isDark(),
       stats: sys.getSystemStats(),
       audio: sysctrl.peek(),
-      media: sysctrl.peekMedia(),
+      media: resolveEffectiveMedia(),
     };
   });
   ipcMain.handle('widgets:openGallery', () => { openWidgetGallery(); return true; });
@@ -5235,13 +5288,55 @@ function setupIpc() {
       audio: effectiveAudioState(audio),
     };
   });
-  ipcMain.handle('system:health', () => ({
-    dock: Boolean(dockWin && !dockWin.isDestroyed() && cfg.dock.enabled),
-    menubar: Boolean(menubarWin && !menubarWin.isDestroyed() && cfg.menubar.enabled),
-    sysctrl: Boolean(sysctrl.peek()),
-    snapshot: Boolean(cfg && cfg.original),
-    version: app.getVersion(),
-  }));
+  const buildHealthSnapshot = () => {
+    let browserKB = 0, rendererKB = 0, gpuKB = 0, totalKB = 0;
+    try {
+      for (const m of app.getAppMetrics()) {
+        const ws = Number(m && m.memory && m.memory.workingSetSize) || 0;
+        totalKB += ws;
+        if (m.type === 'Browser') browserKB += ws;
+        else if (m.type === 'Tab') rendererKB += ws;
+        else if (m.type === 'GPU') gpuKB += ws;
+      }
+    } catch (e) {}
+    const allWins = BrowserWindow.getAllWindows().filter((w) => w && !w.isDestroyed());
+    const toMB = (kb) => Math.round((kb / 1024) * 10) / 10;
+    return {
+      dock: Boolean(dockWin && !dockWin.isDestroyed() && cfg.dock.enabled),
+      menubar: Boolean(menubarWin && !menubarWin.isDestroyed() && cfg.menubar.enabled),
+      island: Boolean(islandWin && !islandWin.isDestroyed() && isIslandEffectivelyEnabled()),
+      widgets: Boolean(widgetsWin && !widgetsWin.isDestroyed() && cfg.widgets && cfg.widgets.enabled),
+      sysctrl: Boolean(sysctrl.peek()),
+      keyhook: Boolean(keyhook && typeof keyhook.isRunning === 'function' && keyhook.isRunning()),
+      snapshot: Boolean(cfg && cfg.original),
+      version: app.getVersion(),
+      windowCount: allWins.length,
+      visibleWindowCount: allWins.filter((w) => w.isVisible()).length,
+      memory: {
+        browserMB: toMB(browserKB),
+        rendererMB: toMB(rendererKB),
+        gpuMB: toMB(gpuKB),
+        totalElectronMB: toMB(totalKB),
+      },
+    };
+  };
+  ipcMain.handle('system:health', () => buildHealthSnapshot());
+  ipcMain.handle('system:trimMemory', async () => {
+    const before = buildHealthSnapshot();
+    trimAllMemory(false);
+    try { sysctrl.trimMemory(false); } catch (e) {}
+    try { native.pruneNativeCaches(); } catch (e) {}
+    try { winThumbCache.clear(); } catch (e) {}
+    try { dockMetrics.pruneTtlMap(weatherCache, 60 * 60 * 1000, 24); } catch (e) {}
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    const after = buildHealthSnapshot();
+    return {
+      ok: true,
+      beforeMB: before.memory.totalElectronMB,
+      afterMB: after.memory.totalElectronMB,
+      health: after,
+    };
+  });
   ipcMain.handle('system:createShortcut', (_e, target) => {
     try {
       const destDir = target === 'startmenu'

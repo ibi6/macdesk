@@ -178,6 +178,7 @@ contextBridge.exposeInMainWorld('macdesk', {
   clearIconCache: () => ipcRenderer.invoke('icons:clearCache'),
   createShortcut: (target) => ipcRenderer.invoke('system:createShortcut', target),
   getHealth: () => ipcRenderer.invoke('system:health'),
+  trimMemoryNow: () => ipcRenderer.invoke('system:trimMemory'),
 
   // Subscriptions
   onDockUpdate: (cb) => on('dock:update', cb),

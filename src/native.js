@@ -706,7 +706,7 @@ function evaluateFullscreenState(input) {
   const isZoomed = Boolean(input.isZoomed);
   if (!hasCaption || !hasThickFrame || !isZoomed) return true;
 
-  const quns = Number(input.qunsState) || 0;
+  const quns = Number(typeof input.qunsState === 'function' ? input.qunsState() : input.qunsState) || 0;
   if (quns === 3 || quns === 4) return true;
 
   // Normal maximized WS_THICKFRAME windows on Win10/11 overhang monRect by ~7-8px invisible resize border,
@@ -777,7 +777,7 @@ function isWindowFullscreen(hwnd, screenRect, opts = {}) {
     rawRect,
     monRect,
     workRect,
-    qunsState: queryUserNotificationState(),
+    qunsState: queryUserNotificationState,
     prevFullscreenHwnd: opts.prevFullscreenHwnd || 0,
   });
 }

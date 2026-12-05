@@ -186,3 +186,54 @@ test('screen-recording transparent borders, layered overlays, and recorder QUNS 
     }), false);
   }
 });
+
+test('evaluateFullscreenState defers Shell QUNS query unless full-monitor fallback truly needs it', () => {
+  let calls = 0;
+  const lazyQuns = () => { calls++; return 3; };
+
+  // Normal window on desktop -> must NOT call QUNS
+  assert.equal(evaluateFullscreenState({
+    hwnd: 4001,
+    cls: 'Chrome_WidgetWin_1',
+    exeName: 'chrome.exe',
+    style: WS_CAPTION | WS_THICKFRAME,
+    exStyle: 0,
+    isZoomed: true,
+    rect: WORK_WITH_BARS,
+    monRect: MON_1080P,
+    workRect: WORK_WITH_BARS,
+    qunsState: lazyQuns,
+  }), false);
+  assert.equal(calls, 0);
+
+  // Fullscreen over reserved workArea -> must NOT call QUNS
+  assert.equal(evaluateFullscreenState({
+    hwnd: 4002,
+    cls: 'Chrome_WidgetWin_1',
+    exeName: 'chrome.exe',
+    style: WS_CAPTION | WS_THICKFRAME,
+    exStyle: 0,
+    isZoomed: true,
+    rect: MON_1080P,
+    monRect: MON_1080P,
+    workRect: WORK_WITH_BARS,
+    qunsState: lazyQuns,
+  }), true);
+  assert.equal(calls, 0);
+
+  // Ambiguous fallback (workRect === monRect + WS_CAPTION + WS_THICKFRAME + IsZoomed) -> calls QUNS once
+  assert.equal(evaluateFullscreenState({
+    hwnd: 4003,
+    cls: 'Chrome_WidgetWin_1',
+    exeName: 'chrome.exe',
+    style: WS_CAPTION | WS_THICKFRAME,
+    exStyle: 0,
+    isZoomed: true,
+    rect: MON_1080P,
+    rawRect: { left: -8, top: -8, right: 1928, bottom: 1088 },
+    monRect: MON_1080P,
+    workRect: WORK_FULL,
+    qunsState: lazyQuns,
+  }), true);
+  assert.equal(calls, 1);
+});
