@@ -9,9 +9,10 @@ const { spawn, execFileSync } = require('child_process');
 const helperPaths = require('./helper-paths');
 
 const CS_SRC = path.join(__dirname, 'native-helpers', 'sysctrl.cs');
+const WIN_ROOT = process.env.SystemRoot || 'C:\\Windows';
 const CSC_PATHS = [
-  'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
-  'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe',
+  path.join(WIN_ROOT, 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'),
+  path.join(WIN_ROOT, 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe'),
 ];
 
 const COMPILE_RETRY_MS = 5 * 60 * 1000; // don't re-run csc for 5 min after a failed build
@@ -81,8 +82,8 @@ function createSysCtrl(deps = {}) {
     }
     try {
       const csc = cscPaths.find((p) => fsApi.existsSync(p));
-      const fwDir = csc ? path.dirname(csc) : 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319';
-      const wmDir = 'C:\\Windows\\System32\\WinMetadata';
+      const fwDir = csc ? path.dirname(csc) : path.join(WIN_ROOT, 'Microsoft.NET\\Framework64\\v4.0.30319');
+      const wmDir = path.join(WIN_ROOT, 'System32\\WinMetadata');
       const smtcRefs = [
         path.join(fwDir, 'System.Runtime.dll'),
         path.join(fwDir, 'System.Runtime.InteropServices.WindowsRuntime.dll'),
@@ -120,6 +121,7 @@ function createSysCtrl(deps = {}) {
       const args = [
         '/nologo', '/optimize+', '/target:exe',
         '/r:System.Management.dll',
+        '/r:System.Drawing.dll',
         ...(hasSmtc ? ['/define:HAS_SMTC', ...smtcRefs.map((r) => `/r:${r}`)] : []),
         `/out:${exePath}`, srcForCsc,
       ];
@@ -295,8 +297,11 @@ function createSysCtrl(deps = {}) {
     } else if (line.startsWith('MEDIA ')) {
       try {
         const next = JSON.parse(line.slice(6));
-        media = next;
-        if (onMediaCb) onMediaCb(media);
+        if (next && typeof next === 'object') {
+          if (next.art === '@same') next.art = (media && media.art) || '';
+          media = next;
+          if (onMediaCb) onMediaCb(media);
+        }
       } catch (e) {}
     } else if (line.startsWith('AUDIOACTIVE ')) {
       try {
@@ -412,8 +417,8 @@ function createSysCtrl(deps = {}) {
   function isKeyHookActive() {
     return Boolean(proc && anyKeyFlag(keyHookFlags) && keyHookReady);
   }
-  function trimMemory() {
-    if (proc) writeLine(proc, 'TRIM');
+  function trimMemory(deep = false) {
+    if (proc) writeLine(proc, deep ? 'TRIM DEEP' : 'TRIM');
   }
 
   function start(onChange, onMedia, onVolEvent, onDevChange, onAux) {

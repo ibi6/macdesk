@@ -1,11 +1,12 @@
 using System;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace MacDeskKeyHook
 {
+    // Ultra-lightweight, zero-allocation, zero-SendInput-reentrancy WH_KEYBOARD_LL standalone helper.
+    // Offloads SendInput and stdout writes to a dedicated WriterLoop thread so HookCallback returns in <5us.
     internal static class Program
     {
         private const int WH_KEYBOARD_LL = 13;
@@ -14,6 +15,8 @@ namespace MacDeskKeyHook
         private const int WM_SYSKEYDOWN = 0x0104;
         private const int WM_SYSKEYUP = 0x0105;
         private const int WM_QUIT = 0x0012;
+        private const uint PM_NOREMOVE = 0x0000;
+        private const uint WM_USER = 0x0400;
 
         private const int VK_SHIFT = 0x10;
         private const int VK_CONTROL = 0x11;
@@ -28,44 +31,57 @@ namespace MacDeskKeyHook
         private const int VK_MEDIA_NEXT = 0xB0;
         private const int VK_MEDIA_PREV = 0xB1;
         private const int VK_MEDIA_PLAY_PAUSE = 0xB3;
-        private const ushort VK_MASK = 0xE8; // Unassigned virtual key used by PowerToys/AHK to mask Start Menu
-
+        private const ushort VK_MASK = 0xE8;
         private const uint LLKHF_INJECTED = 0x10;
         private const uint INPUT_KEYBOARD = 1;
         private const uint KEYEVENTF_KEYUP = 0x0002;
 
-        private static volatile bool interceptWinTap = true;
-        private static volatile bool interceptWinS = true;
-        private static volatile bool interceptWinA = true;
+        private static volatile bool interceptWinTap = false;
+        private static volatile bool interceptWinS = false;
+        private static volatile bool interceptWinA = false;
         private static volatile bool interceptVolKeys = false;
         private static volatile bool observeMediaKeys = false;
+        private static volatile bool running = true;
 
         private static bool winDown = false;
         private static bool otherKey = false;
         private static long winDownTick = 0;
         private static int swallowedKey = 0;
+        private static int lastPingTick = Environment.TickCount;
 
         private static IntPtr hookId = IntPtr.Zero;
         private static uint mainThreadId = 0;
         private static LowLevelKeyboardProc hookDelegate;
 
-        private static readonly ConcurrentQueue<string> outQueue = new ConcurrentQueue<string>();
+        private const int RING_MASK = 63;
+        private static readonly int[] ring = new int[64];
+        private static int ringHead = 0;
+        private static int ringTail = 0;
         private static readonly AutoResetEvent outSignal = new AutoResetEvent(false);
-        private static volatile bool running = true;
-        // Dead-man heartbeat: if Electron hangs and stops sending PING for >5s, pass all keys through!
-        private static int lastPingTick = Environment.TickCount;
+
+        private const int ACT_READY = 1;
+        private const int ACT_WIN_TAP = 2;
+        private const int ACT_WIN_S = 3;
+        private const int ACT_WIN_A = 4;
+        private const int ACT_VOL_UP = 5;
+        private const int ACT_VOL_UP_FINE = 6;
+        private const int ACT_VOL_DOWN = 7;
+        private const int ACT_VOL_DOWN_FINE = 8;
+        private const int ACT_VOL_MUTE = 9;
+        private const int ACT_MEDIA_PP = 10;
+        private const int ACT_MEDIA_NEXT = 11;
+        private const int ACT_MEDIA_PREV = 12;
+        private const int ACT_SEND_MASK = 100;
+        private const int ACT_SEND_MASK_WIN_UP = 101;
+
+        private static readonly string[] EVENT_NAMES = new string[]
+        {
+            "", "READY", "WIN_TAP", "WIN_S", "WIN_A",
+            "VOL_UP", "VOL_UP_FINE", "VOL_DOWN", "VOL_DOWN_FINE", "VOL_MUTE",
+            "MEDIA_PLAYPAUSE", "MEDIA_NEXT", "MEDIA_PREV",
+        };
 
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct KBDLLHOOKSTRUCT
-        {
-            public uint vkCode;
-            public uint scanCode;
-            public uint flags;
-            public uint time;
-            public UIntPtr dwExtraInfo;
-        }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MSG
@@ -80,14 +96,10 @@ namespace MacDeskKeyHook
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct INPUT
-        {
-            public uint type;
-            public INPUTUNION u;
-        }
+        private struct INPUT { public uint type; public InputUnion u; }
 
         [StructLayout(LayoutKind.Explicit)]
-        private struct INPUTUNION
+        private struct InputUnion
         {
             [FieldOffset(0)] public MOUSEINPUT mi;
             [FieldOffset(0)] public KEYBDINPUT ki;
@@ -96,226 +108,169 @@ namespace MacDeskKeyHook
         [StructLayout(LayoutKind.Sequential)]
         private struct MOUSEINPUT
         {
-            public int dx;
-            public int dy;
-            public uint mouseData;
-            public uint dwFlags;
-            public uint time;
+            public int dx, dy;
+            public uint mouseData, dwFlags, time;
             public UIntPtr dwExtraInfo;
         }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct KEYBDINPUT
         {
-            public ushort wVk;
-            public ushort wScan;
-            public uint dwFlags;
-            public uint time;
+            public ushort wVk, wScan;
+            public uint dwFlags, time;
             public UIntPtr dwExtraInfo;
         }
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
-
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool UnhookWindowsHookEx(IntPtr hhk);
-
         [DllImport("user32.dll")]
         private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
-
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
-
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-
         [DllImport("user32.dll")]
         private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
-
         [DllImport("user32.dll")]
         private static extern bool TranslateMessage(ref MSG lpMsg);
-
         [DllImport("user32.dll")]
         private static extern IntPtr DispatchMessage(ref MSG lpMsg);
-
         [DllImport("user32.dll")]
-        private static extern bool PostThreadMessage(uint threadId, uint msg, UIntPtr wParam, IntPtr lParam);
-
+        private static extern bool PostThreadMessage(uint idThread, uint Msg, UIntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")]
         private static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
-
-        private const uint PM_NOREMOVE = 0x0000;
-        private const uint WM_USER = 0x0400;
-
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentThreadId();
-
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr GetModuleHandle(string lpModuleName);
 
-        private static bool IsKeyDown(int vk)
-        {
-            return (GetAsyncKeyState(vk) & 0x8000) != 0;
-        }
+        private static bool IsKeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
         private static INPUT KeyInput(ushort vk, bool keyUp)
         {
             INPUT inp = new INPUT();
             inp.type = INPUT_KEYBOARD;
             inp.u.ki.wVk = vk;
-            inp.u.ki.wScan = 0;
             inp.u.ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
-            inp.u.ki.time = 0;
             inp.u.ki.dwExtraInfo = UIntPtr.Zero;
             return inp;
         }
 
-        private static void Emit(string ev)
+        private static void EnqueueAction(int act, int arg = 0)
         {
-            outQueue.Enqueue(ev);
+            int next = (ringTail + 1) & RING_MASK;
+            if (next != Thread.VolatileRead(ref ringHead))
+            {
+                ring[ringTail] = (act << 16) | (arg & 0xFFFF);
+                Thread.VolatileWrite(ref ringTail, next);
+            }
             outSignal.Set();
         }
 
-        // Send atomic [0xE8 DOWN, 0xE8 UP] so Windows Explorer will NOT open Start Menu when Win is released.
+        private static readonly INPUT[] maskOnlyBuf = new INPUT[2];
+        private static readonly INPUT[] maskWinUpBuf = new INPUT[3];
+        private static readonly int INPUT_SIZE = Marshal.SizeOf(typeof(INPUT));
+
         private static void SendMaskOnly()
         {
-            INPUT[] inputs = new INPUT[2];
-            inputs[0] = KeyInput(VK_MASK, false);
-            inputs[1] = KeyInput(VK_MASK, true);
-            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            maskOnlyBuf[0] = KeyInput(VK_MASK, false);
+            maskOnlyBuf[1] = KeyInput(VK_MASK, true);
+            SendInput(2, maskOnlyBuf, INPUT_SIZE);
         }
 
-        // Send atomic [0xE8 DOWN, 0xE8 UP, winVk UP] and swallow original winVk UP so order is guaranteed.
         private static void SendMaskAndWinUp(ushort winVk)
         {
-            INPUT[] inputs = new INPUT[3];
-            inputs[0] = KeyInput(VK_MASK, false);
-            inputs[1] = KeyInput(VK_MASK, true);
-            inputs[2] = KeyInput(winVk, true);
-            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            maskWinUpBuf[0] = KeyInput(VK_MASK, false);
+            maskWinUpBuf[1] = KeyInput(VK_MASK, true);
+            maskWinUpBuf[2] = KeyInput(winVk, true);
+            SendInput(3, maskWinUpBuf, INPUT_SIZE);
         }
 
         private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0)
             {
-                KBDLLHOOKSTRUCT kb = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                // Always pass through injected keys (including our own 0xE8 mask & MacDesk SendKeys)
-                if ((kb.flags & LLKHF_INJECTED) != 0)
+                try
                 {
-                    return CallNextHookEx(hookId, nCode, wParam, lParam);
-                }
+                    int vk = Marshal.ReadInt32(lParam, 0);
+                    uint flags = (uint)Marshal.ReadInt32(lParam, 8);
+                    if ((flags & LLKHF_INJECTED) != 0) return CallNextHookEx(hookId, nCode, wParam, lParam);
+                    if (unchecked((uint)(Environment.TickCount - Thread.VolatileRead(ref lastPingTick))) > 5000U)
+                    {
+                        winDown = false; otherKey = false; swallowedKey = 0;
+                        return CallNextHookEx(hookId, nCode, wParam, lParam);
+                    }
 
-                // Dead-man safety: if Electron hasn't sent a heartbeat in >5s, pass everything through untouched
-                if (unchecked((uint)(Environment.TickCount - Thread.VolatileRead(ref lastPingTick))) > 5000U)
-                {
-                    winDown = false;
-                    otherKey = false;
-                    swallowedKey = 0;
-                    return CallNextHookEx(hookId, nCode, wParam, lParam);
-                }
+                    int msg = wParam.ToInt32();
+                    bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+                    bool isUp = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
 
-                int msg = wParam.ToInt32();
-                int vk = (int)kb.vkCode;
-                bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
-                bool isUp = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
+                    if (interceptVolKeys && (vk == VK_VOLUME_UP || vk == VK_VOLUME_DOWN || vk == VK_VOLUME_MUTE))
+                    {
+                        bool noCtrlAltWin = !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU) && !IsKeyDown(VK_LWIN) && !IsKeyDown(VK_RWIN);
+                        if (noCtrlAltWin)
+                        {
+                            if (isDown)
+                            {
+                                bool fine = IsKeyDown(VK_SHIFT);
+                                if (vk == VK_VOLUME_UP) EnqueueAction(fine ? ACT_VOL_UP_FINE : ACT_VOL_UP);
+                                else if (vk == VK_VOLUME_DOWN) EnqueueAction(fine ? ACT_VOL_DOWN_FINE : ACT_VOL_DOWN);
+                                else EnqueueAction(ACT_VOL_MUTE);
+                            }
+                            if (isDown || isUp) return (IntPtr)1;
+                        }
+                    }
 
-                // Hardware Volume keys: swallow cleanly BEFORE explorer.exe sees them (zero Win10 black-box flash!)
-                if (interceptVolKeys && (vk == VK_VOLUME_UP || vk == VK_VOLUME_DOWN || vk == VK_VOLUME_MUTE))
-                {
-                    bool noCtrlAltWin = !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU) && !IsKeyDown(VK_LWIN) && !IsKeyDown(VK_RWIN);
-                    if (noCtrlAltWin)
+                    if (observeMediaKeys && isDown)
+                    {
+                        if (vk == VK_MEDIA_PLAY_PAUSE) EnqueueAction(ACT_MEDIA_PP);
+                        else if (vk == VK_MEDIA_NEXT) EnqueueAction(ACT_MEDIA_NEXT);
+                        else if (vk == VK_MEDIA_PREV) EnqueueAction(ACT_MEDIA_PREV);
+                    }
+
+                    if (vk == VK_LWIN || vk == VK_RWIN)
                     {
                         if (isDown)
                         {
-                            bool fine = IsKeyDown(VK_SHIFT);
-                            if (vk == VK_VOLUME_UP) Emit(fine ? "VOL_UP_FINE" : "VOL_UP");
-                            else if (vk == VK_VOLUME_DOWN) Emit(fine ? "VOL_DOWN_FINE" : "VOL_DOWN");
-                            else Emit("VOL_MUTE");
+                            if (!winDown) { winDown = true; otherKey = false; winDownTick = Environment.TickCount; }
                         }
-                        if (isDown || isUp) return (IntPtr)1;
-                    }
-                }
-
-                // Hardware Media keys: observe ONLY (never swallow so every player keeps working!)
-                if (observeMediaKeys && isDown)
-                {
-                    if (vk == VK_MEDIA_PLAY_PAUSE) Emit("MEDIA_PLAYPAUSE");
-                    else if (vk == VK_MEDIA_NEXT) Emit("MEDIA_NEXT");
-                    else if (vk == VK_MEDIA_PREV) Emit("MEDIA_PREV");
-                }
-
-                if (vk == VK_LWIN || vk == VK_RWIN)
-                {
-                    if (isDown)
-                    {
-                        if (!winDown)
+                        else if (isUp)
                         {
-                            winDown = true;
-                            otherKey = false;
-                            winDownTick = Environment.TickCount;
-                        }
-                    }
-                    else if (isUp)
-                    {
-                        bool noMods = !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU) && !IsKeyDown(VK_SHIFT);
-                        long elapsed = unchecked((uint)(Environment.TickCount - winDownTick));
-                        bool pureTap = winDown && !otherKey && noMods && interceptWinTap;
-                        winDown = false;
-                        otherKey = false;
-
-                        if (pureTap)
-                        {
-                            SendMaskAndWinUp((ushort)vk);
-                            if (elapsed < 750)
+                            bool noMods = !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU) && !IsKeyDown(VK_SHIFT);
+                            long elapsed = unchecked((uint)(Environment.TickCount - winDownTick));
+                            bool pureTap = winDown && !otherKey && noMods && interceptWinTap;
+                            winDown = false; otherKey = false;
+                            if (pureTap)
                             {
-                                Emit("WIN_TAP");
+                                EnqueueAction(ACT_SEND_MASK_WIN_UP, vk);
+                                if (elapsed < 750) EnqueueAction(ACT_WIN_TAP);
+                                return (IntPtr)1;
                             }
-                            return (IntPtr)1;
                         }
+                        return CallNextHookEx(hookId, nCode, wParam, lParam);
                     }
-                    return CallNextHookEx(hookId, nCode, wParam, lParam);
-                }
 
-                // Recover cleanly if Win key was released across Lock Screen / UAC
-                if (winDown && !IsKeyDown(VK_LWIN) && !IsKeyDown(VK_RWIN))
-                {
-                    winDown = false;
-                    otherKey = false;
-                }
-
-                // Swallow matching keyup of an intercepted Win+S / Win+A
-                if (isUp && swallowedKey != 0 && vk == swallowedKey)
-                {
-                    swallowedKey = 0;
-                    return (IntPtr)1;
-                }
-
-                if (winDown && isDown)
-                {
-                    otherKey = true;
-                    // Swallow key auto-repeat if we already intercepted this key
-                    if (swallowedKey != 0 && vk == swallowedKey)
+                    if (winDown && !IsKeyDown(VK_LWIN) && !IsKeyDown(VK_RWIN))
                     {
+                        winDown = false; otherKey = false; swallowedKey = 0;
+                    }
+                    if (isUp && swallowedKey != 0 && vk == swallowedKey)
+                    {
+                        swallowedKey = 0;
                         return (IntPtr)1;
                     }
-                    bool noOtherMods = !IsKeyDown(VK_SHIFT) && !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU);
-
-                    if (noOtherMods && vk == VK_S && interceptWinS)
+                    if (winDown && isDown)
                     {
-                        swallowedKey = VK_S;
-                        SendMaskOnly();
-                        Emit("WIN_S");
-                        return (IntPtr)1;
-                    }
-                    if (noOtherMods && vk == VK_A && interceptWinA)
-                    {
-                        swallowedKey = VK_A;
-                        SendMaskOnly();
-                        Emit("WIN_A");
-                        return (IntPtr)1;
+                        otherKey = true;
+                        if (swallowedKey != 0 && vk == swallowedKey) return (IntPtr)1;
+                        bool noOtherMods = !IsKeyDown(VK_SHIFT) && !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU);
+                        if (noOtherMods && vk == VK_S && interceptWinS) { swallowedKey = VK_S; EnqueueAction(ACT_SEND_MASK); EnqueueAction(ACT_WIN_S); return (IntPtr)1; }
+                        if (noOtherMods && vk == VK_A && interceptWinA) { swallowedKey = VK_A; EnqueueAction(ACT_SEND_MASK); EnqueueAction(ACT_WIN_A); return (IntPtr)1; }
                     }
                 }
+                catch { }
             }
             return CallNextHookEx(hookId, nCode, wParam, lParam);
         }
@@ -324,14 +279,23 @@ namespace MacDeskKeyHook
         {
             while (running)
             {
-                outSignal.WaitOne(250);
-                string line;
-                while (outQueue.TryDequeue(out line))
+                outSignal.WaitOne();
+                int head;
+                while ((head = Thread.VolatileRead(ref ringHead)) != Thread.VolatileRead(ref ringTail))
                 {
+                    int item = ring[head];
+                    Thread.VolatileWrite(ref ringHead, (head + 1) & RING_MASK);
+                    int act = (item >> 16) & 0xFFFF;
+                    int arg = item & 0xFFFF;
                     try
                     {
-                        Console.Out.WriteLine(line);
-                        Console.Out.Flush();
+                        if (act == ACT_SEND_MASK) SendMaskOnly();
+                        else if (act == ACT_SEND_MASK_WIN_UP) SendMaskAndWinUp((ushort)arg);
+                        else if (act > 0 && act < EVENT_NAMES.Length)
+                        {
+                            Console.Out.WriteLine(EVENT_NAMES[act]);
+                            Console.Out.Flush();
+                        }
                     }
                     catch { return; }
                 }
@@ -367,19 +331,18 @@ namespace MacDeskKeyHook
             finally
             {
                 running = false;
-                // The main thread's message queue is created before this thread starts, so this normally
-                // succeeds; if it does not (or the main thread is stuck), never leave an orphaned hook behind.
+                outSignal.Set();
                 bool posted = false;
                 try { posted = mainThreadId != 0 && PostThreadMessage(mainThreadId, WM_QUIT, UIntPtr.Zero, IntPtr.Zero); } catch { }
                 if (!posted)
                 {
-                    try { if (hookId != IntPtr.Zero) UnhookWindowsHookEx(hookId); } catch { }
+                    IntPtr h = hookId;
+                    try { if (h != IntPtr.Zero) UnhookWindowsHookEx(h); } catch { }
                     Environment.Exit(0);
                 }
                 else
                 {
-                    // Safety net: if the message loop does not exit promptly, force the process down.
-                    Thread.Sleep(3000);
+                    Thread.Sleep(2000);
                     Environment.Exit(0);
                 }
             }
@@ -388,6 +351,7 @@ namespace MacDeskKeyHook
         [STAThread]
         private static int Main(string[] args)
         {
+            try { System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency; } catch { }
             if (args.Length >= 3)
             {
                 interceptWinTap = args[0] == "1";
@@ -398,16 +362,8 @@ namespace MacDeskKeyHook
             }
 
             mainThreadId = GetCurrentThreadId();
-            // Force creation of this thread's message queue BEFORE the stdin reader can post WM_QUIT to it
-            // (PostThreadMessage fails on a thread that has no queue yet -> hook process would run forever).
             MSG peekMsg;
             PeekMessage(out peekMsg, IntPtr.Zero, WM_USER, WM_USER, PM_NOREMOVE);
-
-            Thread writer = new Thread(WriterLoop) { IsBackground = true };
-            writer.Start();
-
-            Thread reader = new Thread(ReaderLoop) { IsBackground = true };
-            reader.Start();
 
             hookDelegate = HookCallback;
             using (Process curProc = Process.GetCurrentProcess())
@@ -422,7 +378,13 @@ namespace MacDeskKeyHook
                 return 1;
             }
 
-            Emit("READY");
+            Thread writer = new Thread(WriterLoop) { IsBackground = true, Priority = ThreadPriority.AboveNormal };
+            writer.Start();
+
+            Thread reader = new Thread(ReaderLoop) { IsBackground = true };
+            reader.Start();
+
+            EnqueueAction(ACT_READY);
 
             MSG msg;
             while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
@@ -430,10 +392,9 @@ namespace MacDeskKeyHook
                 TranslateMessage(ref msg);
                 DispatchMessage(ref msg);
             }
-
-            UnhookWindowsHookEx(hookId);
             running = false;
             outSignal.Set();
+            try { if (hookId != IntPtr.Zero) UnhookWindowsHookEx(hookId); } catch { }
             return 0;
         }
     }

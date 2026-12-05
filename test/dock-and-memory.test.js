@@ -8,12 +8,19 @@ const { execFileSync, spawn } = require('child_process');
 
 const dockMetrics = require('../src/dock-metrics');
 const native = require('../src/native');
+const { createSysCtrl } = require('../src/sysctrl');
 
 function findBundledHelper(prefix) {
-  const dir = path.join(__dirname, '..', 'bin');
-  if (!fs.existsSync(dir)) return null;
-  const hit = fs.readdirSync(dir).find((f) => f.toLowerCase().startsWith(prefix) && f.toLowerCase().endsWith('.exe'));
-  return hit ? path.join(dir, hit) : null;
+  for (const sub of ['build-bin', 'bin']) {
+    const dir = path.join(__dirname, '..', sub);
+    if (!fs.existsSync(dir)) continue;
+    const matches = fs.readdirSync(dir)
+      .filter((f) => f.toLowerCase().startsWith(prefix) && f.toLowerCase().endsWith('.exe'))
+      .map((f) => ({ full: path.join(dir, f), mt: fs.statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.mt - a.mt);
+    if (matches.length) return matches[0].full;
+  }
+  return null;
 }
 
 test('computeDockWinHeight shrinks framebuffer when magnify is off/moderate and protects max headroom', () => {
@@ -183,4 +190,38 @@ test('macdesk-sysctrl TRIM trims working set while remaining responsive to GET',
   } finally {
     try { if (child.exitCode === null) child.kill(); } catch (e) {}
   }
+});
+
+test('sysctrl MEDIA @same preserves cached album art without re-transmitting base64', () => {
+  const EventEmitter = require('events');
+  const fakeOut = new EventEmitter();
+  const fakeErr = new EventEmitter();
+  const written = [];
+  const fakeProc = Object.assign(new EventEmitter(), {
+    pid: 99999,
+    exitCode: null,
+    signalCode: null,
+    stdout: Object.assign(fakeOut, { setEncoding() {} }),
+    stderr: Object.assign(fakeErr, { setEncoding() {} }),
+    stdin: { writable: true, destroyed: false, on() {}, write(s) { written.push(s); }, end() {} },
+    kill() { this.exitCode = 0; },
+  });
+  const mediaUpdates = [];
+  const sc = createSysCtrl({
+    silent: true,
+    fs: { existsSync: () => true, readFileSync: () => Buffer.from('src'), mkdirSync() {} },
+    helperPaths: { findExistingHelper: () => 'fake-sysctrl.exe', cleanupOldHelpers() {}, getWritableBinDir: () => '.', getCompilableSource: (p) => p },
+    spawn: () => fakeProc,
+  });
+  sc.start(null, (m) => mediaUpdates.push(m));
+  fakeOut.emit('data', 'MEDIA {"active":true,"playing":true,"title":"Song A","artist":"Artist","app":"spotify","art":"data:image/jpeg;base64,ABC123","pos":1,"dur":180,"canSeek":true,"posAt":1000,"sessions":[]}\n');
+  fakeOut.emit('data', 'MEDIA {"active":true,"playing":true,"title":"Song A","artist":"Artist","app":"spotify","art":"@same","pos":12,"dur":180,"canSeek":true,"posAt":12000,"sessions":[]}\n');
+  assert.equal(mediaUpdates.length, 2);
+  assert.equal(mediaUpdates[1].art, 'data:image/jpeg;base64,ABC123');
+  assert.equal(mediaUpdates[1].pos, 12);
+  sc.trimMemory(false);
+  sc.trimMemory(true);
+  assert.ok(written.includes('TRIM\n'));
+  assert.ok(written.includes('TRIM DEEP\n'));
+  sc.stop();
 });

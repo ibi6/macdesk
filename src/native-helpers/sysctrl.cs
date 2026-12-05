@@ -2,6 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Management;
 using System.Net.NetworkInformation;
@@ -46,6 +49,11 @@ namespace MacDeskSysCtrl
     {
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentProcessId();
+
+        private static readonly uint SelfPid = GetCurrentProcessId();
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool K32EmptyWorkingSet(IntPtr hProcess);
@@ -317,25 +325,34 @@ namespace MacDeskSysCtrl
 
         private static volatile string currentDeviceShortName = "扬声器";
 
+        private static bool GetDefaultRenderEndpoint(IMMDeviceEnumerator en, out IMMDevice dev)
+        {
+            dev = null;
+            if (en == null) return false;
+            if (en.GetDefaultAudioEndpoint(0, 1, out dev) == 0 && dev != null) return true; // eMultimedia
+            if (en.GetDefaultAudioEndpoint(0, 0, out dev) == 0 && dev != null) return true; // eConsole fallback
+            dev = null;
+            return false;
+        }
+
         private static void WithAudio(Action<IAudioEndpointVolume> fn)
         {
             IMMDeviceEnumerator en = null;
             IMMDevice dev = null;
-            IAudioEndpointVolume aev = null;
+            object rawObj = null;
             try
             {
                 en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return;
+                if (!GetDefaultRenderEndpoint(en, out dev)) return;
                 Guid iid = typeof(IAudioEndpointVolume).GUID;
-                object obj;
-                if (dev.Activate(ref iid, 23, IntPtr.Zero, out obj) != 0 || obj == null) return;
-                aev = (IAudioEndpointVolume)obj;
-                fn(aev);
+                if (dev.Activate(ref iid, 23, IntPtr.Zero, out rawObj) != 0 || rawObj == null) return;
+                var aev = rawObj as IAudioEndpointVolume;
+                if (aev != null) fn(aev);
             }
             catch { }
             finally
             {
-                if (aev != null) try { Marshal.ReleaseComObject(aev); } catch { }
+                if (rawObj != null) try { Marshal.ReleaseComObject(rawObj); } catch { }
                 if (dev != null) try { Marshal.ReleaseComObject(dev); } catch { }
                 if (en != null) try { Marshal.ReleaseComObject(en); } catch { }
             }
@@ -605,7 +622,7 @@ namespace MacDeskSysCtrl
             try
             {
                 en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                if (en.GetDefaultAudioEndpoint(0, 1, out defDev) == 0 && defDev != null)
+                if (GetDefaultRenderEndpoint(en, out defDev))
                 {
                     string did;
                     if (defDev.GetId(out did) == 0 && did != null) defaultId = did;
@@ -619,15 +636,15 @@ namespace MacDeskSysCtrl
                     object mgrObj;
                     if (defDev.Activate(ref iidMgr, 23, IntPtr.Zero, out mgrObj) == 0 && mgrObj != null)
                     {
-                        var mgr = (IAudioSessionManager2)mgrObj;
                         IAudioSessionEnumerator sEnum = null;
                         try
                         {
-                            if (mgr.GetSessionEnumerator(out sEnum) == 0 && sEnum != null)
+                            var mgr = mgrObj as IAudioSessionManager2;
+                            if (mgr != null && mgr.GetSessionEnumerator(out sEnum) == 0 && sEnum != null)
                             {
                                 int cnt = 0;
                                 sEnum.GetCount(out cnt);
-                                uint myPid = (uint)Process.GetCurrentProcess().Id;
+                                uint myPid = SelfPid;
                                 for (int i = 0; i < cnt; i++)
                                 {
                                     object sObj = null;
@@ -699,7 +716,7 @@ namespace MacDeskSysCtrl
                         finally
                         {
                             if (sEnum != null) try { Marshal.ReleaseComObject(sEnum); } catch { }
-                            try { Marshal.ReleaseComObject(mgr); } catch { }
+                            try { Marshal.ReleaseComObject(mgrObj); } catch { }
                         }
                     }
                 }
@@ -800,17 +817,16 @@ namespace MacDeskSysCtrl
             if (string.IsNullOrEmpty(key)) return;
             IMMDeviceEnumerator en = null;
             IMMDevice defDev = null;
-            IAudioSessionManager2 mgr = null;
+            object mgrObj = null;
             IAudioSessionEnumerator sEnum = null;
             try
             {
                 en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                if (en.GetDefaultAudioEndpoint(0, 1, out defDev) != 0 || defDev == null) return;
+                if (!GetDefaultRenderEndpoint(en, out defDev)) return;
                 Guid iidMgr = typeof(IAudioSessionManager2).GUID;
-                object mgrObj;
                 if (defDev.Activate(ref iidMgr, 23, IntPtr.Zero, out mgrObj) != 0 || mgrObj == null) return;
-                mgr = (IAudioSessionManager2)mgrObj;
-                if (mgr.GetSessionEnumerator(out sEnum) != 0 || sEnum == null) return;
+                var mgr = mgrObj as IAudioSessionManager2;
+                if (mgr == null || mgr.GetSessionEnumerator(out sEnum) != 0 || sEnum == null) return;
                 int cnt = 0;
                 sEnum.GetCount(out cnt);
                 Guid g = MACDESK_VOL_CTX;
@@ -848,7 +864,7 @@ namespace MacDeskSysCtrl
             finally
             {
                 if (sEnum != null) try { Marshal.ReleaseComObject(sEnum); } catch { }
-                if (mgr != null) try { Marshal.ReleaseComObject(mgr); } catch { }
+                if (mgrObj != null) try { Marshal.ReleaseComObject(mgrObj); } catch { }
                 if (defDev != null) try { Marshal.ReleaseComObject(defDev); } catch { }
                 if (en != null) try { Marshal.ReleaseComObject(en); } catch { }
             }
@@ -890,6 +906,7 @@ namespace MacDeskSysCtrl
             public uint Max;
         }
 
+        private static readonly object probeLock = new object();
         private static readonly object ddcLock = new object();
         private static readonly List<PHYSICAL_MONITOR[]> ddcRawGroups = new List<PHYSICAL_MONITOR[]>();
         private static readonly List<DdcMonitor> ddcMonitors = new List<DdcMonitor>();
@@ -921,8 +938,11 @@ namespace MacDeskSysCtrl
                 {
                     foreach (ManagementObject obj in col)
                     {
-                        wmiSupported = true;
-                        return Convert.ToInt32(obj["CurrentBrightness"]);
+                        using (obj)
+                        {
+                            wmiSupported = true;
+                            return Convert.ToInt32(obj["CurrentBrightness"]);
+                        }
                     }
                 }
             }
@@ -941,8 +961,11 @@ namespace MacDeskSysCtrl
                 {
                     foreach (ManagementObject obj in col)
                     {
-                        obj.InvokeMethod("WmiSetBrightness", new object[] { (uint)1, (byte)pct });
-                        return;
+                        using (obj)
+                        {
+                            obj.InvokeMethod("WmiSetBrightness", new object[] { (uint)0, (byte)pct });
+                            return;
+                        }
                     }
                 }
             }
@@ -951,57 +974,62 @@ namespace MacDeskSysCtrl
 
         private static void ProbeDisplays()
         {
-            int ddcInitial = -1;
-            lock (ddcLock)
+            lock (probeLock)
             {
-                DisposeDdcLocked();
-                try
+                int ddcInitial = -1;
+                bool hasDdc = false;
+                lock (ddcLock)
                 {
-                    EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (hm, hdc, rc, data) =>
+                    DisposeDdcLocked();
+                    if (workerStop) return;
+                    try
                     {
-                        uint cnt = 0;
-                        if (GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out cnt) && cnt > 0)
+                        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (hm, hdc, rc, data) =>
                         {
-                            var arr = new PHYSICAL_MONITOR[cnt];
-                            if (GetPhysicalMonitorsFromHMONITOR(hm, cnt, arr))
+                            uint cnt = 0;
+                            if (GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out cnt) && cnt > 0)
                             {
-                                bool anyGood = false;
-                                for (int i = 0; i < cnt; i++)
+                                var arr = new PHYSICAL_MONITOR[cnt];
+                                if (GetPhysicalMonitorsFromHMONITOR(hm, cnt, arr))
                                 {
-                                    uint min, cur, max;
-                                    if (GetMonitorBrightness(arr[i].hPhysicalMonitor, out min, out cur, out max) && max > min)
+                                    bool anyGood = false;
+                                    for (int i = 0; i < cnt; i++)
                                     {
-                                        ddcMonitors.Add(new DdcMonitor { Handle = arr[i].hPhysicalMonitor, Min = min, Max = max });
-                                        if (ddcInitial < 0)
+                                        uint min, cur, max;
+                                        if (GetMonitorBrightness(arr[i].hPhysicalMonitor, out min, out cur, out max) && max > min)
                                         {
-                                            ddcInitial = (int)Math.Round(((cur - min) * 100.0) / (max - min));
+                                            ddcMonitors.Add(new DdcMonitor { Handle = arr[i].hPhysicalMonitor, Min = min, Max = max });
+                                            if (ddcInitial < 0)
+                                            {
+                                                ddcInitial = (int)Math.Round(((cur - min) * 100.0) / (max - min));
+                                            }
+                                            anyGood = true;
                                         }
-                                        anyGood = true;
                                     }
+                                    if (anyGood) ddcRawGroups.Add(arr);
+                                    else try { DestroyPhysicalMonitors(cnt, arr); } catch { }
                                 }
-                                if (anyGood) ddcRawGroups.Add(arr);
-                                else try { DestroyPhysicalMonitors(cnt, arr); } catch { }
                             }
-                        }
-                        return true;
-                    }, IntPtr.Zero);
+                            return true;
+                        }, IntPtr.Zero);
+                    }
+                    catch { }
+                    hasDdc = ddcMonitors.Count > 0;
                 }
-                catch { }
-            }
 
-            int wmiInitial = ReadWmiBrightness();
-            bool hasDdc = ddcMonitors.Count > 0;
-            if (hasDdc && wmiSupported) { briMode = "both"; currentBri = ddcInitial >= 0 ? ddcInitial : wmiInitial; }
-            else if (hasDdc) { briMode = "ddc"; currentBri = ddcInitial; }
-            else if (wmiSupported) { briMode = "wmi"; currentBri = wmiInitial; }
-            else { briMode = "none"; currentBri = -1; }
+                int wmiInitial = ReadWmiBrightness();
+                if (hasDdc && wmiSupported) { briMode = "both"; currentBri = ddcInitial >= 0 ? ddcInitial : wmiInitial; }
+                else if (hasDdc) { briMode = "ddc"; currentBri = ddcInitial; }
+                else if (wmiSupported) { briMode = "wmi"; currentBri = wmiInitial; }
+                else { briMode = "none"; currentBri = -1; }
+            }
         }
 
         private static void BrightnessWorkerLoop()
         {
             while (!workerStop)
             {
-                briEvent.WaitOne(1000);
+                briEvent.WaitOne();
                 if (workerStop) break;
                 while (!workerStop)
                 {
@@ -1019,9 +1047,11 @@ namespace MacDeskSysCtrl
                         }
                     }
                     // If a monitor handle went stale after sleep/hotplug, re-probe once & retry
-                    if (anyDdcFailed)
+                    if (anyDdcFailed && !workerStop)
                     {
                         ProbeDisplays();
+                        if (workerStop) break;
+                        currentBri = target;
                         lock (ddcLock)
                         {
                             foreach (var m in ddcMonitors)
@@ -1032,7 +1062,7 @@ namespace MacDeskSysCtrl
                         }
                     }
                     // Also keep laptop internal panel in sync if present
-                    if (wmiSupported) SetWmiBrightness(target);
+                    if (wmiSupported && !workerStop) SetWmiBrightness(target);
                 }
             }
         }
@@ -1040,12 +1070,12 @@ namespace MacDeskSysCtrl
         // ---------- Physical NIC Counters (cached NIC list = 0.15ms reads, 600x faster than GetAllNetworkInterfaces!) ----------
         private static long lastRx = 0, lastTx = 0;
         private static readonly List<NetworkInterface> cachedNics = new List<NetworkInterface>();
-        private static long lastNicProbeTick = 0;
+        private static int lastNicProbeTick = 0;
 
         private static void ProbeNics(bool force)
         {
-            long now = Environment.TickCount;
-            if (!force && cachedNics.Count > 0 && unchecked(now - lastNicProbeTick) < 30000) return;
+            int now = Environment.TickCount;
+            if (!force && cachedNics.Count > 0 && unchecked((uint)(now - lastNicProbeTick)) < 30000U) return;
             cachedNics.Clear();
             try
             {
@@ -1064,23 +1094,25 @@ namespace MacDeskSysCtrl
 
         private static void ReadNetBytes(out long rx, out long tx)
         {
-            rx = 0; tx = 0;
+            long nextRx = 0, nextTx = 0;
             ProbeNics(false);
             try
             {
                 foreach (NetworkInterface ni in cachedNics)
                 {
-                    IPv4InterfaceStatistics st = ni.GetIPv4Statistics();
-                    rx += st.BytesReceived;
-                    tx += st.BytesSent;
+                    IPInterfaceStatistics st = ni.GetIPStatistics();
+                    nextRx += st.BytesReceived;
+                    nextTx += st.BytesSent;
                 }
+                lastRx = nextRx;
+                lastTx = nextTx;
             }
             catch
             {
                 ProbeNics(true);
             }
-            lastRx = rx;
-            lastTx = tx;
+            rx = lastRx;
+            tx = lastTx;
         }
 
         private static readonly object stdoutLock = new object();
@@ -1148,21 +1180,21 @@ namespace MacDeskSysCtrl
             try
             {
                 en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                if (en.GetDefaultAudioEndpoint(0, 1, out defDev) == 0 && defDev != null)
+                if (GetDefaultRenderEndpoint(en, out defDev))
                 {
                     Guid iidMgr = typeof(IAudioSessionManager2).GUID;
                     object mgrObj;
                     if (defDev.Activate(ref iidMgr, 23, IntPtr.Zero, out mgrObj) == 0 && mgrObj != null)
                     {
-                        var mgr = (IAudioSessionManager2)mgrObj;
                         IAudioSessionEnumerator sEnum = null;
                         try
                         {
-                            if (mgr.GetSessionEnumerator(out sEnum) == 0 && sEnum != null)
+                            var mgr = mgrObj as IAudioSessionManager2;
+                            if (mgr != null && mgr.GetSessionEnumerator(out sEnum) == 0 && sEnum != null)
                             {
                                 int cnt = 0;
                                 sEnum.GetCount(out cnt);
-                                uint myPid = (uint)Process.GetCurrentProcess().Id;
+                                uint myPid = SelfPid;
                                 for (int i = 0; i < cnt; i++)
                                 {
                                     object sObj = null;
@@ -1213,7 +1245,7 @@ namespace MacDeskSysCtrl
                         finally
                         {
                             if (sEnum != null) try { Marshal.ReleaseComObject(sEnum); } catch { }
-                            try { Marshal.ReleaseComObject(mgr); } catch { }
+                            try { Marshal.ReleaseComObject(mgrObj); } catch { }
                         }
                     }
                 }
@@ -1364,21 +1396,158 @@ namespace MacDeskSysCtrl
         private static GlobalSystemMediaTransportControlsSession smtcSess = null;
         private static readonly List<GlobalSystemMediaTransportControlsSession> hookedSessions = new List<GlobalSystemMediaTransportControlsSession>();
         private static readonly object smtcLock = new object();
+        private static readonly object mediaEmitLock = new object();
         private static string preferredAppId = "";
         private static string lastMediaKey = "";
         private static string lastArtDataUrl = "";
+        private static string lastSentArtUrl = "";
         private static int artRetryCount = 0;
-        private static string lastEmittedMediaJson = "";
+        private static string lastEmittedMetaSig = "";
+        private static double lastEmittedPos = -1;
+        private static long lastEmittedPosAtMs = 0;
+        private static bool lastEmittedPlaying = false;
+        private static int mediaEmitPending = 0;
+        private static int mediaEmitForce = 0;
+        private static ImageCodecInfo jpegCodecCached = null;
+
+        private static ImageCodecInfo GetJpegCodec()
+        {
+            if (jpegCodecCached != null) return jpegCodecCached;
+            try
+            {
+                foreach (var c in ImageCodecInfo.GetImageEncoders())
+                {
+                    if (c.MimeType == "image/jpeg") { jpegCodecCached = c; return c; }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // Downscales arbitrary SMTC cover art (up to 8MB PNG/JPG/BMP) to crisp 160x160 JPEG (~5-9KB)
+        // so album art NEVER allocates on the .NET Large Object Heap (>85KB) and slashes IPC by ~100x!
+        private static string DownscaleSmtcArt(byte[] raw, string contentType)
+        {
+            if (raw == null || raw.Length == 0) return "";
+            try
+            {
+                using (var srcMs = new MemoryStream(raw, false))
+                using (var srcImg = Image.FromStream(srcMs, false, false))
+                {
+                    int sw = Math.Max(1, srcImg.Width);
+                    int sh = Math.Max(1, srcImg.Height);
+                    const int maxDim = 160;
+                    int dw = sw, dh = sh;
+                    if (sw > maxDim || sh > maxDim)
+                    {
+                        if (sw >= sh) { dw = maxDim; dh = Math.Max(1, (int)Math.Round((double)sh * maxDim / sw)); }
+                        else { dh = maxDim; dw = Math.Max(1, (int)Math.Round((double)sw * maxDim / sh)); }
+                    }
+                    using (var dst = new Bitmap(dw, dh, PixelFormat.Format24bppRgb))
+                    {
+                        using (var g = Graphics.FromImage(dst))
+                        {
+                            g.Clear(Color.Black);
+                            g.CompositingQuality = CompositingQuality.HighQuality;
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.SmoothingMode = SmoothingMode.AntiAlias;
+                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g.DrawImage(srcImg, new Rectangle(0, 0, dw, dh), new Rectangle(0, 0, sw, sh), GraphicsUnit.Pixel);
+                        }
+                        using (var outMs = new MemoryStream(8192))
+                        {
+                            var codec = GetJpegCodec();
+                            if (codec != null)
+                            {
+                                using (var ep = new EncoderParameters(1))
+                                {
+                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 84L);
+                                    dst.Save(outMs, codec, ep);
+                                }
+                            }
+                            else
+                            {
+                                dst.Save(outMs, ImageFormat.Jpeg);
+                            }
+                            return "data:image/jpeg;base64," + Convert.ToBase64String(outMs.GetBuffer(), 0, (int)outMs.Length);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Fallback for formats GDI+ cannot decode (e.g. WebP) if reasonably small
+                if (raw.Length <= 180 * 1024)
+                {
+                    string ct = (contentType ?? "").ToLowerInvariant();
+                    string mime = ct.Contains("png") ? "image/png" : (ct.Contains("webp") ? "image/webp" : "image/jpeg");
+                    return "data:" + mime + ";base64," + Convert.ToBase64String(raw);
+                }
+                return "";
+            }
+        }
 
         private static T WaitOp<T>(IAsyncOperation<T> op, int timeoutMs)
         {
             if (op == null) return default(T);
-            using (var ev = new ManualResetEventSlim(false))
+            var ev = new ManualResetEventSlim(false);
+            int finished = 0;
+            try
             {
-                op.Completed = (info, status) => { try { ev.Set(); } catch { } };
+                op.Completed = (info, status) =>
+                {
+                    if (Interlocked.CompareExchange(ref finished, 0, 0) == 0)
+                    {
+                        try { ev.Set(); } catch { }
+                    }
+                    else if (status == AsyncStatus.Completed)
+                    {
+                        // Late completion after timeout: dispose disposable WinRT objects (e.g. streams) to prevent native leaks
+                        try
+                        {
+                            T late = info.GetResults();
+                            var disp = late as IDisposable;
+                            if (disp != null) disp.Dispose();
+                        }
+                        catch { }
+                    }
+                };
                 if (op.Status == AsyncStatus.Started) ev.Wait(timeoutMs);
-                return op.Status == AsyncStatus.Completed ? op.GetResults() : default(T);
+                Interlocked.Exchange(ref finished, 1);
+                if (op.Status == AsyncStatus.Completed) return op.GetResults();
+                try { op.Cancel(); } catch { }
+                return default(T);
             }
+            catch
+            {
+                Interlocked.Exchange(ref finished, 1);
+                return default(T);
+            }
+            finally
+            {
+                try { op.Close(); } catch { }
+                try { ev.Dispose(); } catch { }
+            }
+        }
+
+        private static void ScheduleMediaEmit(bool force, int delayMs = 60)
+        {
+            if (force) Interlocked.Exchange(ref mediaEmitForce, 1);
+            if (Interlocked.CompareExchange(ref mediaEmitPending, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    if (delayMs > 0) Thread.Sleep(delayMs);
+                    bool doForce = Interlocked.Exchange(ref mediaEmitForce, 0) != 0;
+                    Interlocked.Exchange(ref mediaEmitPending, 0);
+                    EmitMediaSnapshot(doForce);
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref mediaEmitPending, 0);
+                }
+            });
         }
 
         private static int SmtcAppScore(string appId)
@@ -1464,6 +1633,8 @@ namespace MacDeskSysCtrl
 
         private static void EmitMediaSnapshot(bool force)
         {
+            lock (mediaEmitLock)
+            {
             try
             {
                 List<GlobalSystemMediaTransportControlsSession> allList;
@@ -1475,11 +1646,14 @@ namespace MacDeskSysCtrl
                 }
                 if (sess == null)
                 {
-                    string none = "{\"active\":false,\"playing\":false,\"title\":\"\",\"artist\":\"\",\"app\":\"\",\"art\":\"\",\"pos\":0,\"dur\":0,\"canSeek\":false,\"posAt\":0,\"sessions\":[]}";
-                    if (force || none != lastEmittedMediaJson)
+                    string noneSig = "none";
+                    if (force || noneSig != lastEmittedMetaSig)
                     {
-                        lastEmittedMediaJson = none;
-                        WriteLineSafe("MEDIA " + none);
+                        lastEmittedMetaSig = noneSig;
+                        lastSentArtUrl = "";
+                        lastEmittedPlaying = false;
+                        lastEmittedPos = -1;
+                        WriteLineSafe("MEDIA {\"active\":false,\"playing\":false,\"title\":\"\",\"artist\":\"\",\"app\":\"\",\"art\":\"\",\"pos\":0,\"dur\":0,\"canSeek\":false,\"posAt\":0,\"sessions\":[]}");
                     }
                     return;
                 }
@@ -1543,7 +1717,7 @@ namespace MacDeskSysCtrl
                         {
                             using (var st = WaitOp(props.Thumbnail.OpenReadAsync(), 1500))
                             {
-                                if (st != null && st.Size > 0 && st.Size < 1024 * 1024)
+                                if (st != null && st.Size > 0 && st.Size <= 8UL * 1024UL * 1024UL)
                                 {
                                     using (var dr = new DataReader(st.GetInputStreamAt(0)))
                                     {
@@ -1552,8 +1726,7 @@ namespace MacDeskSysCtrl
                                         {
                                             byte[] buf = new byte[loaded];
                                             dr.ReadBytes(buf);
-                                            string mime = (st.ContentType ?? "").ToLowerInvariant().Contains("png") ? "image/png" : "image/jpeg";
-                                            art = "data:" + mime + ";base64," + Convert.ToBase64String(buf);
+                                            art = DownscaleSmtcArt(buf, st.ContentType);
                                         }
                                     }
                                 }
@@ -1562,6 +1735,11 @@ namespace MacDeskSysCtrl
                     }
                     catch { }
                     lastArtDataUrl = art;
+                    // If player attached metadata before cover art finished loading, schedule a one-shot delayed retry!
+                    if (active && string.IsNullOrEmpty(art) && artRetryCount < 3)
+                    {
+                        ScheduleMediaEmit(false, artRetryCount == 0 ? 550 : 1200);
+                    }
                 }
 
                 // Collect multi-session list for quick source switching in Dynamic Island
@@ -1586,27 +1764,47 @@ namespace MacDeskSysCtrl
                     catch { }
                 }
                 sessSb.Append(']');
+                string sessJson = sessSb.ToString();
 
+                // Deduplicate WITHOUT posAtMs so normal playback timeline heartbeats do NOT spam IPC!
                 string posStr = posSec.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 string durStr = durSec.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                string json = "{\"active\":" + (active ? "true" : "false")
-                    + ",\"playing\":" + (playing ? "true" : "false")
-                    + ",\"title\":\"" + JsonEsc(title) + "\""
-                    + ",\"artist\":\"" + JsonEsc(artist) + "\""
-                    + ",\"app\":\"" + JsonEsc(appId) + "\""
-                    + ",\"art\":\"" + JsonEsc(art) + "\""
-                    + ",\"pos\":" + posStr
-                    + ",\"dur\":" + durStr
-                    + ",\"canSeek\":" + (canSeek ? "true" : "false")
-                    + ",\"posAt\":" + posAtMs
-                    + ",\"sessions\":" + sessSb.ToString() + "}";
-                if (force || json != lastEmittedMediaJson)
+                string metaSig = (active ? "1" : "0") + "|" + (playing ? "1" : "0") + "|" + mediaKey + "|" + (art.Length) + ":" + (art.Length > 32 ? art.Substring(art.Length - 24) : art) + "|" + durStr + "|" + (canSeek ? "1" : "0") + "|" + sessJson;
+                bool posJumped = false;
+                if (lastEmittedPos >= 0 && durSec > 0)
                 {
-                    lastEmittedMediaJson = json;
-                    WriteLineSafe("MEDIA " + json);
+                    double expectedPos = lastEmittedPlaying
+                        ? Math.Min(durSec, lastEmittedPos + Math.Max(0, (posAtMs - lastEmittedPosAtMs) / 1000.0))
+                        : lastEmittedPos;
+                    if (Math.Abs(posSec - expectedPos) > 1.8) posJumped = true;
                 }
+                if (!force && metaSig == lastEmittedMetaSig && !posJumped) return;
+
+                bool artUnchanged = !force && !string.IsNullOrEmpty(art) && art == lastSentArtUrl;
+                string wireArt = artUnchanged ? "@same" : art;
+                lastEmittedMetaSig = metaSig;
+                lastSentArtUrl = art;
+                lastEmittedPos = posSec;
+                lastEmittedPosAtMs = posAtMs;
+                lastEmittedPlaying = playing;
+
+                // Pure base64 / "@same" never needs JsonEsc -> eliminates multi-MB char-by-char string allocation!
+                var sb = new StringBuilder(wireArt.Length + sessJson.Length + 256);
+                sb.Append("MEDIA {\"active\":").Append(active ? "true" : "false")
+                  .Append(",\"playing\":").Append(playing ? "true" : "false")
+                  .Append(",\"title\":\"").Append(JsonEsc(title))
+                  .Append("\",\"artist\":\"").Append(JsonEsc(artist))
+                  .Append("\",\"app\":\"").Append(JsonEsc(appId))
+                  .Append("\",\"art\":\"").Append(wireArt)
+                  .Append("\",\"pos\":").Append(posStr)
+                  .Append(",\"dur\":").Append(durStr)
+                  .Append(",\"canSeek\":").Append(canSeek ? "true" : "false")
+                  .Append(",\"posAt\":").Append(posAtMs)
+                  .Append(",\"sessions\":").Append(sessJson).Append('}');
+                WriteLineSafe(sb.ToString());
             }
             catch { }
+            }
         }
 
         private static void HookSmtcSession()
@@ -1640,17 +1838,17 @@ namespace MacDeskSysCtrl
 
         private static void OnSmtcMediaChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
         {
-            ThreadPool.QueueUserWorkItem(_ => EmitMediaSnapshot(false));
+            ScheduleMediaEmit(false, 60);
         }
 
         private static void OnSmtcPlaybackChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
         {
-            ThreadPool.QueueUserWorkItem(_ => EmitMediaSnapshot(false));
+            ScheduleMediaEmit(false, 50);
         }
 
         private static void OnSmtcTimelineChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
         {
-            ThreadPool.QueueUserWorkItem(_ => EmitMediaSnapshot(false));
+            ScheduleMediaEmit(false, 120);
         }
 
         private static void InitSmtcBackground()
@@ -1848,9 +2046,12 @@ namespace MacDeskSysCtrl
 
         private static volatile bool hideNativeOsd = false;
         private static readonly object osdHwndLock = new object();
+        private static readonly object osdThreadLock = new object();
         private static readonly HashSet<IntPtr> hiddenOsdHwnds = new HashSet<IntPtr>();
         private static WinEventDelegate osdWinEventDelegate = null;
-        private static uint osdHookThreadId = 0;
+        private static volatile uint osdHookThreadId = 0;
+        private static Thread osdHookThread = null;
+        private static readonly StringBuilder osdClassBuf = new StringBuilder(32);
 
         private static bool IsNativeOsdHost(IntPtr h)
         {
@@ -1945,8 +2146,8 @@ namespace MacDeskSysCtrl
             if (!hideNativeOsd || idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero) return;
             try
             {
-                var sb = new StringBuilder(32);
-                if (GetClassName(hwnd, sb, sb.Capacity) == 14 && sb.ToString() == "NativeHWNDHost")
+                osdClassBuf.Clear();
+                if (GetClassName(hwnd, osdClassBuf, osdClassBuf.Capacity) == 14 && osdClassBuf.ToString() == "NativeHWNDHost")
                 {
                     if (IsNativeOsdHost(hwnd)) SuppressNativeOsdWindow(hwnd);
                 }
@@ -1956,30 +2157,43 @@ namespace MacDeskSysCtrl
 
         private static void StartOsdHookThread()
         {
-            var t = new Thread(() =>
+            lock (osdThreadLock)
             {
-                MSG pm;
-                PeekMessage(out pm, IntPtr.Zero, 0x0400, 0x0400, 0);
-                osdHookThreadId = GetCurrentThreadId();
-                osdWinEventDelegate = OnWinEventShow;
-                IntPtr hHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, osdWinEventDelegate, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-                MSG msg;
-                while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                if (osdHookThread != null && osdHookThread.IsAlive) return;
+                var t = new Thread(() =>
                 {
-                    TranslateMessage(ref msg);
-                    DispatchMessage(ref msg);
-                }
-                if (hHook != IntPtr.Zero) try { UnhookWinEvent(hHook); } catch { }
-            });
-            t.IsBackground = true;
-            t.Start();
+                    MSG pm;
+                    PeekMessage(out pm, IntPtr.Zero, 0x0400, 0x0400, 0);
+                    uint myTid = GetCurrentThreadId();
+                    osdHookThreadId = myTid;
+                    osdWinEventDelegate = OnWinEventShow;
+                    IntPtr hHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, osdWinEventDelegate, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                    MSG msg;
+                    while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                    {
+                        TranslateMessage(ref msg);
+                        DispatchMessage(ref msg);
+                    }
+                    if (hHook != IntPtr.Zero) try { UnhookWinEvent(hHook); } catch { }
+                    if (osdHookThreadId == myTid) osdHookThreadId = 0;
+                });
+                t.IsBackground = true;
+                osdHookThread = t;
+                t.Start();
+            }
         }
 
         private static void StopOsdHookThread()
         {
-            if (osdHookThreadId != 0)
+            lock (osdThreadLock)
             {
-                try { PostThreadMessage(osdHookThreadId, 0x0012, UIntPtr.Zero, IntPtr.Zero); } catch { }
+                uint tid = osdHookThreadId;
+                osdHookThreadId = 0;
+                osdHookThread = null;
+                if (tid != 0)
+                {
+                    try { PostThreadMessage(tid, 0x0012, UIntPtr.Zero, IntPtr.Zero); } catch { }
+                }
             }
         }
 
@@ -2147,7 +2361,7 @@ namespace MacDeskSysCtrl
             return 0;
         }
 
-        [STAThread]
+        [MTAThread]
         private static int Main()
         {
             var utf8NoBom = new UTF8Encoding(false);
@@ -2165,7 +2379,6 @@ namespace MacDeskSysCtrl
             worker.Start();
 
             InitAudioCallbacks();
-            StartOsdHookThread();
             EmitState(true);
 
             // Probe DDC/CI + WMI displays on a background thread so audio/net/GUARD/HIDEOSD respond in <40ms!
@@ -2216,19 +2429,30 @@ namespace MacDeskSysCtrl
                         );
                     }
                 }
-                else if (line == "TRIM")
+                else if (line == "TRIM" || line == "TRIM DEEP")
                 {
+                    bool deep = (line == "TRIM DEEP") || !EmbeddedKeyHook.IsActive;
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
                         bool ok = false;
                         try
                         {
-                            GC.Collect(2, GCCollectionMode.Forced, true, true);
-                            GC.WaitForPendingFinalizers();
-                            GC.Collect(2, GCCollectionMode.Forced, true, true);
-                            IntPtr self = GetCurrentProcess();
-                            try { ok = K32EmptyWorkingSet(self); } catch { }
-                            if (!ok) ok = SetProcessWorkingSetSize(self, new IntPtr(-1), new IntPtr(-1));
+                            if (deep)
+                            {
+                                // Safe full working-set trim (screen locked/suspended OR keyhook inactive)
+                                GC.Collect(2, GCCollectionMode.Forced, true, true);
+                                GC.WaitForPendingFinalizers();
+                                GC.Collect(2, GCCollectionMode.Forced, true, true);
+                                IntPtr self = GetCurrentProcess();
+                                try { ok = K32EmptyWorkingSet(self); } catch { }
+                                if (!ok) ok = SetProcessWorkingSetSize(self, new IntPtr(-1), new IntPtr(-1));
+                            }
+                            else
+                            {
+                                // Non-blocking background GC while WH_KEYBOARD_LL is active (never risks 300ms hook timeout!)
+                                GC.Collect(2, GCCollectionMode.Optimized, false);
+                                ok = true;
+                            }
                         }
                         catch { }
                         WriteLineSafe(ok ? "TRIMMED 1" : "TRIMMED 0");
@@ -2283,8 +2507,16 @@ namespace MacDeskSysCtrl
                 {
                     bool on = line.Substring(8).Trim() == "1";
                     hideNativeOsd = on;
-                    if (on) ScanAndSuppressNativeOsd();
-                    else RestoreNativeOsd();
+                    if (on)
+                    {
+                        StartOsdHookThread();
+                        ScanAndSuppressNativeOsd();
+                    }
+                    else
+                    {
+                        StopOsdHookThread();
+                        RestoreNativeOsd();
+                    }
                 }
                 else if (line == "GETMEDIA")
                 {
@@ -2531,16 +2763,28 @@ namespace MacDeskSysCtrl
             outSignal.Set();
         }
 
+        private static readonly INPUT[] maskOnlyBuf = new INPUT[2];
+        private static readonly INPUT[] maskWinUpBuf = new INPUT[3];
+        private static readonly int INPUT_SIZE = Marshal.SizeOf(typeof(INPUT));
+
         private static void SendMaskOnly()
         {
-            INPUT[] inputs = new INPUT[] { KeyInput(VK_MASK, false), KeyInput(VK_MASK, true) };
-            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            maskOnlyBuf[0] = KeyInput(VK_MASK, false);
+            maskOnlyBuf[1] = KeyInput(VK_MASK, true);
+            SendInput(2, maskOnlyBuf, INPUT_SIZE);
         }
 
         private static void SendMaskAndWinUp(ushort winVk)
         {
-            INPUT[] inputs = new INPUT[] { KeyInput(VK_MASK, false), KeyInput(VK_MASK, true), KeyInput(winVk, true) };
-            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            maskWinUpBuf[0] = KeyInput(VK_MASK, false);
+            maskWinUpBuf[1] = KeyInput(VK_MASK, true);
+            maskWinUpBuf[2] = KeyInput(winVk, true);
+            SendInput(3, maskWinUpBuf, INPUT_SIZE);
+        }
+
+        public static bool IsActive
+        {
+            get { return active && hookId != IntPtr.Zero; }
         }
 
         public static void Ping()
@@ -2560,40 +2804,59 @@ namespace MacDeskSysCtrl
             bool any = winTap || winS || winA || volKeys || mediaObs;
             if (!any) { Stop(); return; }
 
+            bool alreadyRunning = false;
             lock (stateLock)
             {
                 if (active && hookThread != null && hookThread.IsAlive)
                 {
-                    EnqueueAction(ACT_READY);
-                    return;
+                    alreadyRunning = true;
                 }
-                active = true;
-                writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "KeyHookWriter", Priority = ThreadPriority.AboveNormal };
-                writerThread.Start();
-                hookThread = new Thread(HookLoop) { IsBackground = true, Name = "KeyHookPump", Priority = ThreadPriority.Highest };
-                hookThread.Start();
+                else
+                {
+                    active = true;
+                    Thread.VolatileWrite(ref ringHead, 0);
+                    Thread.VolatileWrite(ref ringTail, 0);
+                    writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "KeyHookWriter", Priority = ThreadPriority.Highest };
+                    writerThread.Start();
+                    hookThread = new Thread(HookLoop) { IsBackground = true, Name = "KeyHookPump", Priority = ThreadPriority.Highest };
+                    hookThread.Start();
+                }
+            }
+            // Emit READY directly from Main without touching SPSC ringTail (HookLoop stays sole producer!)
+            if (alreadyRunning && emitFn != null)
+            {
+                try { emitFn("READY"); } catch { }
             }
         }
 
         public static void Stop()
         {
+            Thread oldHook = null;
+            Thread oldWriter = null;
             lock (stateLock)
             {
                 active = false;
                 uint tid = hookThreadId;
+                hookThreadId = 0;
+                oldHook = hookThread;
+                oldWriter = writerThread;
+                hookThread = null;
+                writerThread = null;
                 if (tid != 0)
                 {
                     try { PostThreadMessage(tid, WM_QUIT, UIntPtr.Zero, IntPtr.Zero); } catch { }
                 }
                 outSignal.Set();
             }
+            try { if (oldHook != null && oldHook.IsAlive && oldHook != Thread.CurrentThread) oldHook.Join(400); } catch { }
+            try { if (oldWriter != null && oldWriter.IsAlive && oldWriter != Thread.CurrentThread) oldWriter.Join(400); } catch { }
         }
 
         private static void WriterLoop()
         {
             while (active)
             {
-                outSignal.WaitOne(250);
+                outSignal.WaitOne();
                 int head;
                 while ((head = Thread.VolatileRead(ref ringHead)) != Thread.VolatileRead(ref ringTail))
                 {
@@ -2624,21 +2887,28 @@ namespace MacDeskSysCtrl
 
         private static void HookLoop()
         {
-            hookThreadId = GetCurrentThreadId();
+            uint myTid = GetCurrentThreadId();
+            hookThreadId = myTid;
             MSG peekMsg;
             PeekMessage(out peekMsg, IntPtr.Zero, WM_USER, WM_USER, PM_NOREMOVE);
             hookDelegate = HookCallback;
+            IntPtr localHook = IntPtr.Zero;
             try
             {
                 using (Process curProc = Process.GetCurrentProcess())
                 using (ProcessModule curMod = curProc.MainModule)
                 {
-                    hookId = SetWindowsHookEx(WH_KEYBOARD_LL, hookDelegate, GetModuleHandle(curMod.ModuleName), 0);
+                    localHook = SetWindowsHookEx(WH_KEYBOARD_LL, hookDelegate, GetModuleHandle(curMod.ModuleName), 0);
                 }
             }
-            catch { hookId = IntPtr.Zero; }
+            catch { localHook = IntPtr.Zero; }
 
-            if (hookId == IntPtr.Zero) { active = false; hookThreadId = 0; return; }
+            if (localHook == IntPtr.Zero)
+            {
+                if (hookThreadId == myTid) { active = false; hookThreadId = 0; }
+                return;
+            }
+            hookId = localHook;
             EnqueueAction(ACT_READY);
             MSG msg;
             while (active && GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
@@ -2646,9 +2916,9 @@ namespace MacDeskSysCtrl
                 TranslateMessage(ref msg);
                 DispatchMessage(ref msg);
             }
-            try { if (hookId != IntPtr.Zero) UnhookWindowsHookEx(hookId); } catch { }
-            hookId = IntPtr.Zero;
-            hookThreadId = 0;
+            try { UnhookWindowsHookEx(localHook); } catch { }
+            if (hookId == localHook) hookId = IntPtr.Zero;
+            if (hookThreadId == myTid) hookThreadId = 0;
         }
 
         // Ultra-fast, zero-allocation, zero-SendInput-reentrancy low-level keyboard hook (<5us/key!)
@@ -2718,7 +2988,7 @@ namespace MacDeskSysCtrl
                         return CallNextHookEx(hookId, nCode, wParam, lParam);
                     }
 
-                    if (winDown && !IsKeyDown(VK_LWIN) && !IsKeyDown(VK_RWIN)) { winDown = false; otherKey = false; }
+                    if (winDown && !IsKeyDown(VK_LWIN) && !IsKeyDown(VK_RWIN)) { winDown = false; otherKey = false; swallowedKey = 0; }
                     if (isUp && swallowedKey != 0 && vk == swallowedKey) { swallowedKey = 0; return (IntPtr)1; }
                     if (winDown && isDown)
                     {
