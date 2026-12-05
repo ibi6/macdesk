@@ -217,6 +217,7 @@
     .foot-btn.accent { color: var(--accent); }
     .foot-btn.accent:hover { background: rgba(0, 122, 255, 0.12); }
     .foot-btn svg { width: 13px; height: 13px; stroke: currentColor; fill: none; }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   </style>
 </head>
 <body>
@@ -435,7 +436,9 @@
       fitSize();
     }
 
+    window.addEventListener('blur', clearArmed);
     window.addEventListener('keydown', (e) => {
+      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
       if (e.key === 'Escape') {
         if (armedAct) clearArmed();
         else window.macdesk.hideMe();
@@ -455,7 +458,7 @@
 
     window.macdesk.onPowerMenuOpen(applyOpen);
     window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
-    applyOpen();
+    userSubEl.textContent = greetingText();
   </script>
 </body>
 </html>

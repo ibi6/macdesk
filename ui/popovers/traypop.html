@@ -133,7 +133,6 @@
     html.dark .r-ic { background: rgba(255, 255, 255, 0.07); }
     .r-ic img {
       width: 26px; height: 26px; object-fit: contain;
-      filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.2));
     }
     .r-ic .fallback {
       width: 26px; height: 26px; border-radius: 7px;
@@ -227,7 +226,8 @@
       background: rgba(128, 128, 138, 0.1); position: relative;
     }
     html.dark .t-ic { background: rgba(255, 255, 255, 0.08); }
-    .t-ic img { width: 30px; height: 30px; object-fit: contain; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.22)); }
+    .app-row.kb-sel { background: rgba(0, 122, 255, 0.14); border-color: rgba(0, 122, 255, 0.42); }
+    .t-ic img { width: 30px; height: 30px; object-fit: contain; }
     .t-ic .fallback {
       width: 30px; height: 30px; border-radius: 8px;
       color: #fff; font-size: 13px; font-weight: 700;
@@ -331,9 +331,13 @@
     }
 
     let items = [];
+    let shownItems = [];
+    let kbIdx = -1;
     let viewMode = 'list';
     let footTimer = null;
     let activeMenuKey = '';
+    let loadSeq = 0;
+    let openReceived = false;
 
     function flashHint(msg) {
       footMsg.textContent = msg;
@@ -414,6 +418,8 @@
       const shown = q
         ? items.filter((it) => `${it.title || ''} ${it.status || ''} ${it.exe || ''} ${it.tip || ''}`.toLowerCase().includes(q))
         : items;
+      shownItems = shown;
+      if (kbIdx >= shown.length) kbIdx = shown.length - 1;
 
       if (!items.length) {
         filterWrap.classList.remove('show');
@@ -535,18 +541,25 @@
       drawItems();
     }
 
-    filterInp.addEventListener('input', drawItems);
+    function updateKbSel() {
+      const rows = listEl.querySelectorAll('.app-row');
+      rows.forEach((r, i) => {
+        r.classList.toggle('kb-sel', i === kbIdx);
+        if (i === kbIdx) r.scrollIntoView({ block: 'nearest' });
+      });
+    }
+
+    filterInp.addEventListener('input', () => { kbIdx = -1; drawItems(); });
     filterInp.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
-        const q = (filterInp.value || '').trim().toLowerCase();
-        const hit = q
-          ? items.find((it) => `${it.title || ''} ${it.status || ''} ${it.exe || ''}`.toLowerCase().includes(q))
-          : items[0];
+        const hit = (kbIdx >= 0 && shownItems[kbIdx]) ? shownItems[kbIdx] : shownItems[0];
         if (hit) window.macdesk.trayClick(hit, 'left');
       }
     });
 
     async function load(payload, keepFilter = false) {
+      const seq = ++loadSeq;
+      if (!keepFilter) { filterInp.value = ''; kbIdx = -1; }
       if (payload) {
         if (payload.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(payload.themeDark));
         if (payload.viewMode) {
@@ -555,14 +568,13 @@
         }
         // Instant 0ms paint from warm cache before live refresh finishes!
         if (Array.isArray(payload.cachedItems) && payload.cachedItems.length) {
-          if (!keepFilter) filterInp.value = '';
           render(payload.cachedItems);
         }
       }
-      if (!keepFilter && !payload) filterInp.value = '';
       btnRef.classList.add('spin');
       try {
         const res = await window.macdesk.trayList();
+        if (seq !== loadSeq) return;
         if (res) {
           if (res.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(res.themeDark));
           if (res.viewMode) {
@@ -571,8 +583,9 @@
           }
           render(res.items || []);
         }
+      } catch (e) {
       } finally {
-        btnRef.classList.remove('spin');
+        if (seq === loadSeq) btnRef.classList.remove('spin');
       }
     }
 
@@ -581,8 +594,34 @@
       window.macdesk.hideMe();
       window.macdesk.runCommand('toggle-taskbar');
     };
-    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.macdesk.hideMe(); });
-    window.macdesk.onTrayOpen(load);
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (filterInp.value) {
+          e.preventDefault();
+          filterInp.value = '';
+          kbIdx = -1;
+          drawItems();
+          return;
+        }
+        window.macdesk.hideMe();
+      } else if (viewMode === 'list' && shownItems.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        kbIdx = e.key === 'ArrowDown'
+          ? (kbIdx + 1) % shownItems.length
+          : (kbIdx <= 0 ? shownItems.length - 1 : kbIdx - 1);
+        updateKbSel();
+      } else if (e.key === 'Enter' && document.activeElement !== filterInp && kbIdx >= 0 && shownItems[kbIdx]) {
+        e.preventDefault();
+        window.macdesk.trayClick(shownItems[kbIdx], 'left');
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && !activeMenuKey) {
+        listEl.innerHTML = '';
+        gridEl.innerHTML = '';
+      }
+    });
+    window.macdesk.onTrayOpen((p) => { openReceived = true; load(p, false); });
     window.macdesk.onTrayMenuState((st) => {
       activeMenuKey = (st && st.open && st.key) ? String(st.key) : '';
       document.querySelectorAll('.menu-open').forEach((n) => n.classList.remove('menu-open'));
@@ -592,7 +631,7 @@
       }
     });
     window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
-    load();
+    setTimeout(() => { if (!openReceived) load(null, false); }, 60);
   </script>
 </body>
 </html>

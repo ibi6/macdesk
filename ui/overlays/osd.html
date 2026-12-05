@@ -98,11 +98,13 @@
     }
     .eq {
       display: inline-flex; align-items: center; gap: 1.8px; height: 10px; flex-shrink: 0;
+      contain: layout paint style;
     }
     .eq span {
-      width: 2px; height: 3px; border-radius: 99px;
+      width: 2px; height: 10px; border-radius: 99px;
       background: linear-gradient(180deg, #ff375f, #bf5af2, #0a84ff);
-      animation: eqPulse 0.85s ease-in-out infinite;
+      transform: scaleY(0.3); transform-origin: center;
+      animation: eqPulse 0.85s steps(8, end) infinite;
       animation-play-state: paused;
     }
     .eq.playing span { animation-play-state: running; }
@@ -111,8 +113,8 @@
     .eq span:nth-child(3) { animation-delay: 0.38s; }
     .eq span:nth-child(4) { animation-delay: 0.14s; }
     @keyframes eqPulse {
-      0%, 100% { height: 3px; opacity: 0.65; }
-      50% { height: 10px; opacity: 1; }
+      0%, 100% { transform: scaleY(0.3); opacity: 0.65; }
+      50% { transform: scaleY(1); opacity: 1; }
     }
 
     .rm-btns {
@@ -282,12 +284,16 @@
 
     let hideTimer = null;
     let hideMeTimer = null;
+    let bumpTimer = null;
     let hoverPaused = false;
+    let isDragging = false;
     let isInteractive = false;
     let currentKind = 'volume';
+    let currentVol = 50;
     let lastDuration = 1450;
     let lastArtKey = null;
     let lastSeq = 0;
+    let lastWheelAt = 0;
 
     function friendlySource(appId) {
       const a = (appId || '').toLowerCase();
@@ -316,15 +322,25 @@
       }
     }
 
+    function clearRichArt() {
+      if (lastArtKey !== '') {
+        lastArtKey = '';
+        rmArt.innerHTML = `<svg viewBox="0 0 24 24"><path d="${PATHS.media}"/></svg>`;
+      }
+    }
+
     function scheduleHide(ms) {
       clearTimeout(hideTimer);
       clearTimeout(hideMeTimer);
-      if (hoverPaused) return;
+      if (hoverPaused || isDragging) return;
       const mySeq = lastSeq;
       hideTimer = setTimeout(() => {
+        if (hoverPaused || isDragging) return;
         hud.classList.remove('show');
+        rmEq.classList.remove('playing');
         hideMeTimer = setTimeout(() => {
           if (mySeq !== lastSeq) return;
+          clearRichArt();
           if (typeof window.macdesk.hideOsd === 'function') window.macdesk.hideOsd(mySeq);
           else window.macdesk.hideMe();
         }, 190);
@@ -335,11 +351,12 @@
       let lastSend = 0;
       const calc = (e) => {
         const r = el.getBoundingClientRect();
-        return Math.max(0, Math.min(100, Math.round(((e.clientX - r.left) / r.width) * 100)));
+        return Math.max(0, Math.min(100, Math.round(((e.clientX - r.left) / Math.max(1, r.width)) * 100)));
       };
       const apply = (e, force) => {
         if (!isInteractive || currentKind === 'brightness' || currentKind === 'toast') return;
         const pct = calc(e);
+        currentVol = pct;
         paintSegments(fills, pct, false);
         rvPct.textContent = `${pct}%`;
         lbl.textContent = `音量 ${pct}%`;
@@ -354,24 +371,31 @@
         }
       };
       el.addEventListener('pointerdown', (e) => {
-        if (!isInteractive) return;
+        if (!isInteractive || currentKind === 'brightness' || currentKind === 'toast') return;
+        isDragging = true;
+        clearTimeout(hideTimer);
+        clearTimeout(hideMeTimer);
         el.classList.add('dragging');
-        el.setPointerCapture(e.pointerId);
+        try { el.setPointerCapture(e.pointerId); } catch (err) {}
         apply(e, true);
       });
       el.addEventListener('pointermove', (e) => {
-        if (!el.hasPointerCapture(e.pointerId)) return;
+        if (!isDragging) return;
         apply(e, false);
       });
       const done = (e) => {
-        if (el.hasPointerCapture(e.pointerId)) {
+        if (!isDragging) return;
+        if (e && e.pointerId !== undefined && el.hasPointerCapture(e.pointerId)) {
           apply(e, true);
-          el.releasePointerCapture(e.pointerId);
+          try { el.releasePointerCapture(e.pointerId); } catch (err) {}
         }
+        isDragging = false;
         el.classList.remove('dragging');
+        if (!hoverPaused) scheduleHide(900);
       };
       el.addEventListener('pointerup', done);
       el.addEventListener('pointercancel', done);
+      el.addEventListener('lostpointercapture', done);
     }
 
     bindInteractiveSegs(segsSqEl, fillsSq);
@@ -386,12 +410,21 @@
     hud.addEventListener('mouseleave', () => {
       if (!hoverPaused) return;
       hoverPaused = false;
-      scheduleHide(900);
+      if (!isDragging) scheduleHide(900);
     });
+    hud.addEventListener('wheel', (e) => {
+      if (!isInteractive || currentKind === 'brightness' || currentKind === 'toast') return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelAt < 32) return;
+      lastWheelAt = now;
+      currentVol = Math.max(0, Math.min(100, currentVol + (e.deltaY < 0 ? 4 : -4)));
+      window.macdesk.sysCtrlSetVolume(currentVol);
+    }, { passive: false });
 
-    rvMute.onclick = () => window.macdesk.sysCtrlToggleMute();
+    rvMute.onclick = () => { if (isInteractive) window.macdesk.sysCtrlToggleMute(); };
     document.querySelectorAll('[data-media]').forEach((b) => {
-      b.onclick = () => window.macdesk.islandMedia(b.dataset.media);
+      b.onclick = () => { if (isInteractive) window.macdesk.islandMedia(b.dataset.media); };
     });
 
     window.macdesk.onOsdShow((p) => {
@@ -402,13 +435,14 @@
       clearTimeout(hideMeTimer);
       document.documentElement.classList.toggle('dark', Boolean(p.themeDark));
       isInteractive = Boolean(p.interactive);
-      if (!isInteractive) hoverPaused = false;
+      if (!isInteractive) { hoverPaused = false; isDragging = false; }
       hud.classList.toggle('non-interactive', !isInteractive);
       currentKind = p.kind || 'volume';
       const rich = Boolean(p.hasRichMedia && p.media && p.media.active && p.media.title);
       hud.classList.toggle('is-rich', rich);
 
       const val = Math.max(0, Math.min(100, Math.round(p.value || 0)));
+      currentVol = val;
       const muted = Boolean(p.muted);
 
       if (rich) {
@@ -419,6 +453,7 @@
           if (artKey) {
             const img = document.createElement('img');
             img.alt = '';
+            img.onerror = () => { img.onerror = null; clearRichArt(); };
             img.src = artKey;
             rmArt.replaceChildren(img);
           } else {
@@ -439,12 +474,16 @@
         rvPct.textContent = muted ? '静音' : `${val}%`;
         lastDuration = p.duration || 1850;
       } else if (p.kind === 'toast') {
+        rmEq.classList.remove('playing');
+        clearRichArt();
         icPath.setAttribute('d', PATHS[p.icon || 'check'] || PATHS.check);
         lbl.textContent = p.text || '';
         sqDev.style.display = 'none';
         segsSqEl.style.display = 'none';
         lastDuration = p.duration || 1400;
       } else {
+        rmEq.classList.remove('playing');
+        clearRichArt();
         const isBri = p.kind === 'brightness';
         segsSqEl.style.display = 'grid';
         segsSqEl.classList.toggle('bri', isBri);
@@ -466,6 +505,8 @@
         sqIcWrap.classList.remove('bump');
         void sqIcWrap.offsetWidth;
         sqIcWrap.classList.add('bump');
+        clearTimeout(bumpTimer);
+        bumpTimer = setTimeout(() => sqIcWrap.classList.remove('bump'), 150);
         lastDuration = p.duration || 1350;
       }
 

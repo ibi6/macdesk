@@ -340,16 +340,28 @@
       return diff > 0 ? { num: diff, mode: '还有' } : { num: Math.abs(diff), mode: '已经' };
     }
 
+    let sidebarBuilt = false;
     function renderSidebar() {
-      catList.innerHTML = CATALOG.map((c) => `
-        <button class="cat-item ${c.type === selectedType ? 'active' : ''}" data-type="${c.type}">
-          <span class="cat-ic" style="background:${c.bg}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${c.svg}</svg></span>
-          <span>${c.name}</span>
-          <span class="cat-sz">${c.sz}</span>
-        </button>
-      `).join('');
+      if (!sidebarBuilt) {
+        sidebarBuilt = true;
+        catList.innerHTML = CATALOG.map((c) => `
+          <button class="cat-item ${c.type === selectedType ? 'active' : ''}" data-type="${c.type}">
+            <span class="cat-ic" style="background:${c.bg}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${c.svg}</svg></span>
+            <span>${c.name}</span>
+            <span class="cat-sz">${c.sz}</span>
+          </button>
+        `).join('');
+        catList.querySelectorAll('.cat-item').forEach((b) => {
+          b.onclick = () => {
+            if (selectedType === b.dataset.type) return;
+            selectedType = b.dataset.type;
+            renderAll();
+          };
+        });
+        return;
+      }
       catList.querySelectorAll('.cat-item').forEach((b) => {
-        b.onclick = () => { selectedType = b.dataset.type; renderAll(); };
+        b.classList.toggle('active', b.dataset.type === selectedType);
       });
     }
 
@@ -499,7 +511,7 @@
             </div>
           </div>`;
         document.getElementById('f-cd-title').oninput = (e) => { draft.cdTitle = e.target.value; renderPreview(); };
-        document.getElementById('f-cd-date').onchange = (e) => { draft.cdDate = e.target.value; renderPreview(); };
+        document.getElementById('f-cd-date').onchange = (e) => { draft.cdDate = e.target.value || todayPlus(30); renderPreview(); };
         formCard.querySelectorAll('.sw').forEach((b) => {
           b.onclick = () => {
             draft.cdColor = b.dataset.col;
@@ -525,16 +537,22 @@
             <div class="flbl"><strong>相框角标文字（可选）</strong><span>留空则纯净无文字展示</span></div>
             <input class="finput" id="f-photo-title" value="${esc(draft.photoTitle)}" placeholder="例如：旅行回忆" maxlength="16" />
           </div>`;
-        document.getElementById('f-pick-img').onclick = async () => {
+        const pickBtn = document.getElementById('f-pick-img');
+        pickBtn.onclick = async () => {
           const r = await window.macdesk.widgetsPickImage();
           if (r && r.ok) {
             draft.photoUrl = r.fileUrl;
-            renderForm();
+            pickBtn.textContent = '更换图片…';
             renderPreview();
           }
         };
-        document.getElementById('f-photo-sz').querySelectorAll('button').forEach((b) => {
-          b.onclick = () => { draft.photoSize = b.dataset.val; renderForm(); renderPreview(); };
+        const szBtns = [...document.getElementById('f-photo-sz').querySelectorAll('button')];
+        szBtns.forEach((b) => {
+          b.onclick = () => {
+            draft.photoSize = b.dataset.val;
+            szBtns.forEach((x) => x.classList.toggle('active', x === b));
+            renderPreview();
+          };
         });
         document.getElementById('f-photo-title').oninput = (e) => { draft.photoTitle = e.target.value; renderPreview(); };
       } else if (selectedType === 'note') {
@@ -569,43 +587,65 @@
       renderForm();
     }
 
-    document.getElementById('btn-add-widget').onclick = async () => {
-      const meta = CATALOG.find((x) => x.type === selectedType);
-      let spec = { type: selectedType, size: meta.size };
-      if (selectedType === 'weather') {
-        spec.city = (draft.weatherCity || '北京').trim() || '北京';
-      } else if (selectedType === 'countdown') {
-        spec.title = (draft.cdTitle || '重要倒计时').trim() || '重要倒计时';
-        spec.targetDate = draft.cdDate || todayPlus(30);
-        spec.color = draft.cdColor || 'rose';
-      } else if (selectedType === 'photo') {
-        if (!draft.photoUrl) {
-          const r = await window.macdesk.widgetsPickImage();
-          if (!r || !r.ok) return showToast('请先选择一张本地图片');
-          draft.photoUrl = r.fileUrl;
-          renderPreview();
+    let addingWidget = false;
+    const btnAddWidget = document.getElementById('btn-add-widget');
+    btnAddWidget.onclick = async () => {
+      if (addingWidget) return;
+      addingWidget = true;
+      btnAddWidget.disabled = true;
+      try {
+        const meta = CATALOG.find((x) => x.type === selectedType);
+        let spec = { type: selectedType, size: meta.size };
+        if (selectedType === 'weather') {
+          spec.city = (draft.weatherCity || '北京').trim() || '北京';
+        } else if (selectedType === 'countdown') {
+          spec.title = (draft.cdTitle || '重要倒计时').trim() || '重要倒计时';
+          spec.targetDate = draft.cdDate || todayPlus(30);
+          spec.color = draft.cdColor || 'rose';
+        } else if (selectedType === 'photo') {
+          if (!draft.photoUrl) {
+            const r = await window.macdesk.widgetsPickImage();
+            if (!r || !r.ok) { showToast('请先选择一张本地图片'); return; }
+            draft.photoUrl = r.fileUrl;
+            const pb = document.getElementById('f-pick-img');
+            if (pb) pb.textContent = '更换图片…';
+            renderPreview();
+          }
+          spec.size = draft.photoSize;
+          spec.imageUrl = draft.photoUrl;
+          spec.title = (draft.photoTitle || '').trim();
+        } else if (selectedType === 'note') {
+          spec.title = (draft.noteTitle || '备忘录').trim() || '备忘录';
+          spec.text = '';
+        } else if (selectedType === 'todo') {
+          spec.title = (draft.todoTitle || '今日待办').trim() || '今日待办';
+          spec.todos = [
+            { text: '点击左侧圆圈即可勾选完成', done: false },
+            { text: '在下方输入框回车添加新待办', done: false },
+          ];
         }
-        spec.size = draft.photoSize;
-        spec.imageUrl = draft.photoUrl;
-        spec.title = (draft.photoTitle || '').trim();
-      } else if (selectedType === 'note') {
-        spec.title = (draft.noteTitle || '备忘录').trim() || '备忘录';
-        spec.text = '';
-      } else if (selectedType === 'todo') {
-        spec.title = (draft.todoTitle || '今日待办').trim() || '今日待办';
-        spec.todos = [
-          { text: '点击左侧圆圈即可勾选完成', done: false },
-          { text: '在下方输入框回车添加新待办', done: false },
-        ];
+        await window.macdesk.widgetsAdd(spec);
+        showToast(`已将「${meta.name}」添加到桌面`);
+      } finally {
+        addingWidget = false;
+        btnAddWidget.disabled = false;
       }
-      await window.macdesk.widgetsAdd(spec);
-      showToast(`已将「${meta.name}」添加到桌面`);
     };
 
     const closeMe = () => window.macdesk.winControl('close');
     document.getElementById('btn-close').onclick = closeMe;
     document.getElementById('btn-done').onclick = closeMe;
-    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMe(); });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { closeMe(); return; }
+      if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA')) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const curIdx = CATALOG.findIndex((c) => c.type === selectedType);
+        const nextIdx = (curIdx + (e.key === 'ArrowDown' ? 1 : -1) + CATALOG.length) % CATALOG.length;
+        selectedType = CATALOG[nextIdx].type;
+        renderAll();
+      }
+    });
 
     window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
     window.macdesk.getSystemState().then((s) => {

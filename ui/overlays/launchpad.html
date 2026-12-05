@@ -33,7 +33,6 @@
       flex-direction: column;
       opacity: 0;
       transform: translate3d(0, 12px, 0) scale(0.968);
-      will-change: transform, opacity;
       contain: layout paint style;
       transition:
         opacity 0.18s cubic-bezier(0.2, 0.92, 0.28, 1),
@@ -89,24 +88,14 @@
         inset 0 -18px 28px -18px rgba(255, 255, 255, 0.16);
     }
 
-    /* Layer 3: Razor-crisp optical Liquid-Glass specular rim */
+    /* Layer 3: Lightweight optical specular rim (avoids full-panel XOR mask compositing pass) */
     .lg-border {
       position: absolute; inset: 0;
       border-radius: 26px;
-      padding: 1.25px;
       pointer-events: none;
       z-index: 4;
-      background: linear-gradient(
-        152deg,
-        rgba(255, 255, 255, 0.82) 0%,
-        rgba(255, 255, 255, 0.26) 24%,
-        rgba(255, 255, 255, 0.08) 50%,
-        rgba(255, 255, 255, 0.22) 78%,
-        rgba(255, 255, 255, 0.6) 100%
-      );
-      -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-      -webkit-mask-composite: xor;
-      mask-composite: exclude;
+      border: 1.25px solid rgba(255, 255, 255, 0.36);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
     }
 
     /* Foreground UI content */
@@ -404,12 +393,38 @@
     const toastEl = document.getElementById('toast');
 
     let allApps = [];
+    let catalogLoaded = false;
     let filtered = [];
     let page = 0;
     let focusIdx = -1; // keyboard tile index within current page (0..slice.length-1), -1 = none
     let hideAppNames = false;
     const iconMap = new Map();
+    const MAX_ICON_CACHE = 63; // 3 full pages LRU
     let toastTimer = null;
+
+    const LETTER_GRADS = [
+      'linear-gradient(145deg,#38a8ff,#0062e6)', 'linear-gradient(145deg,#7c78f5,#4b47d6)',
+      'linear-gradient(145deg,#c066ff,#8b30e0)', 'linear-gradient(145deg,#ff6482,#d91c5c)',
+      'linear-gradient(145deg,#ff9f40,#f05a1a)', 'linear-gradient(145deg,#42d97c,#18a34a)',
+      'linear-gradient(145deg,#38d2e6,#0a89b5)', 'linear-gradient(145deg,#f472b6,#be185d)',
+    ];
+    function makeLetterFallback(name) {
+      const lt = document.createElement('div');
+      lt.className = 'letter';
+      let h = 0;
+      for (let i = 0; i < (name || '').length; i++) h = ((h * 31) + name.charCodeAt(i)) | 0;
+      lt.style.background = LETTER_GRADS[Math.abs(h) % LETTER_GRADS.length];
+      lt.textContent = (name || '?').trim().charAt(0).toUpperCase();
+      return lt;
+    }
+    function putIconCache(k, val) {
+      if (iconMap.has(k)) iconMap.delete(k);
+      iconMap.set(k, val);
+      while (iconMap.size > MAX_ICON_CACHE) {
+        const oldest = iconMap.keys().next().value;
+        iconMap.delete(oldest);
+      }
+    }
 
     function applyHideAppNames(on) {
       hideAppNames = Boolean(on);
@@ -454,7 +469,10 @@
       grid.innerHTML = '';
 
       if (!slice.length) {
-        grid.innerHTML = `<div class="empty-state"><div>${allApps.length ? '未找到匹配的应用' : '正在加载应用列表…'}</div></div>`;
+        const msg = !catalogLoaded
+          ? '正在加载应用列表…'
+          : (allApps.length ? '未找到匹配的应用' : '暂无可显示的应用');
+        grid.innerHTML = `<div class="empty-state"><div>${msg}</div></div>`;
       } else {
         slice.forEach((a, idx) => {
           const tile = document.createElement('div');
@@ -462,27 +480,16 @@
           tile.dataset.key = a.iconKey;
           tile.title = `${a.name}\n左键启动 · 右键更多操作`;
           const ic = iconMap.get(a.iconKey);
-          const ch = (a.name || '?').trim().charAt(0).toUpperCase();
           const icBox = document.createElement('div');
           icBox.className = 'app-ic';
           if (ic) {
             const im = document.createElement('img');
-            im.src = ic; im.alt = '';
+            im.alt = '';
+            im.onerror = () => { im.onerror = null; icBox.replaceChildren(makeLetterFallback(a.name)); };
+            im.src = ic;
             icBox.appendChild(im);
           } else {
-            const lt = document.createElement('div');
-            lt.className = 'letter';
-            const grads = [
-              'linear-gradient(145deg,#38a8ff,#0062e6)', 'linear-gradient(145deg,#7c78f5,#4b47d6)',
-              'linear-gradient(145deg,#c066ff,#8b30e0)', 'linear-gradient(145deg,#ff6482,#d91c5c)',
-              'linear-gradient(145deg,#ff9f40,#f05a1a)', 'linear-gradient(145deg,#42d97c,#18a34a)',
-              'linear-gradient(145deg,#38d2e6,#0a89b5)', 'linear-gradient(145deg,#f472b6,#be185d)',
-            ];
-            let h = 0;
-            for (let i = 0; i < (a.name || '').length; i++) h = ((h * 31) + a.name.charCodeAt(i)) | 0;
-            lt.style.background = grads[Math.abs(h) % grads.length];
-            lt.textContent = ch;
-            icBox.appendChild(lt);
+            icBox.appendChild(makeLetterFallback(a.name));
           }
           const nm = document.createElement('div');
           nm.className = 'app-name';
@@ -509,7 +516,7 @@
       }
 
       // Update pagination bar (dots + 1 / N)
-      pgNum.textContent = `${page + 1} / ${pages}`;
+      pgNum.textContent = q ? `共 ${filtered.length} 项 · ${page + 1} / ${pages}` : `${page + 1} / ${pages}`;
       pgPrev.disabled = page <= 0;
       pgNext.disabled = page >= pages - 1;
       pgDots.innerHTML = '';
@@ -523,24 +530,29 @@
         }
       }
 
-      // Lazy fetch HD icons for current page
+      // Lazy fetch HD icons for current page (cache misses as '' so we never re-fetch!)
       const missing = slice.map((a) => a.iconKey).filter((k) => k && !iconMap.has(k));
       if (missing.length) {
         window.macdesk.getIcons(missing).then((res) => {
           if (!res) return;
           missing.forEach((k, i) => {
-            if (res[i] && res[i].icon) {
-              iconMap.set(k, res[i].icon);
-              const t = grid.querySelector(`[data-key="${CSS.escape(k)}"] .app-ic`);
+            const url = (res[i] && res[i].icon) ? res[i].icon : '';
+            putIconCache(k, url);
+            if (url) {
+              const tile = grid.querySelector(`[data-key="${CSS.escape(k)}"]`);
+              const t = tile && tile.querySelector('.app-ic');
               if (t) {
-                t.innerHTML = '';
+                const nameEl = tile.querySelector('.app-name');
+                const appName = nameEl ? nameEl.textContent : '';
                 const im = document.createElement('img');
-                im.src = res[i].icon; im.alt = '';
-                t.appendChild(im);
+                im.alt = '';
+                im.onerror = () => { im.onerror = null; t.replaceChildren(makeLetterFallback(appName)); };
+                im.src = url;
+                t.replaceChildren(im);
               }
             }
           });
-        });
+        }).catch(() => {});
       }
     }
 
@@ -596,7 +608,19 @@
 
     window.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') { window.macdesk.hideMe(); return; }
+      if (e.key === 'Escape') {
+        if (input.value) {
+          e.preventDefault();
+          input.value = '';
+          page = 0;
+          focusIdx = -1;
+          render();
+          input.focus();
+          return;
+        }
+        window.macdesk.hideMe();
+        return;
+      }
       const sliceLen = Math.min(PER_PAGE, Math.max(0, filtered.length - page * PER_PAGE));
       if (e.key === 'PageDown') { e.preventDefault(); setPage(page + 1); return; }
       if (e.key === 'PageUp') { e.preventDefault(); setPage(page - 1); return; }
@@ -656,13 +680,15 @@
       }
       bakedWallKey = srcUrl;
       const tmp = new Image();
+      const cleanupTmp = () => { tmp.onload = null; tmp.onerror = null; tmp.src = ''; };
       tmp.onload = () => {
-        if (bakedWallKey !== srcUrl) return;
+        if (bakedWallKey !== srcUrl) { cleanupTmp(); return; }
+        let c1 = null, c2 = null;
         try {
           // Bake blurred glass layer + bright refraction bevel ONCE onto tiny offscreen canvases (0ms live blur!)
           const cw = Math.min(360, Math.max(120, tmp.naturalWidth || 360));
           const ch = Math.max(80, Math.round(cw * ((tmp.naturalHeight || 220) / Math.max(1, tmp.naturalWidth || 360))));
-          const c1 = document.createElement('canvas');
+          c1 = document.createElement('canvas');
           c1.width = cw; c1.height = ch;
           const x1 = c1.getContext('2d');
           x1.imageSmoothingEnabled = true;
@@ -671,7 +697,7 @@
           x1.drawImage(tmp, -6, -6, cw + 12, ch + 12);
           wallImg.src = c1.toDataURL('image/jpeg', 0.82);
 
-          const c2 = document.createElement('canvas');
+          c2 = document.createElement('canvas');
           c2.width = cw; c2.height = ch;
           const x2 = c2.getContext('2d');
           x2.imageSmoothingEnabled = true;
@@ -682,9 +708,13 @@
         } catch (e) {
           wallImg.src = srcUrl;
           lensImg.src = srcUrl;
+        } finally {
+          if (c1) { c1.width = 0; c1.height = 0; }
+          if (c2) { c2.width = 0; c2.height = 0; }
+          cleanupTmp();
         }
       };
-      tmp.onerror = () => panel.classList.remove('has-wall');
+      tmp.onerror = () => { panel.classList.remove('has-wall'); cleanupTmp(); };
       tmp.src = srcUrl;
     }
 
@@ -725,8 +755,13 @@
       page = 0;
       focusIdx = -1;
       setTimeout(() => input.focus(), 30);
-      if (!allApps.length) {
-        allApps = (await window.macdesk.getCatalog(false)) || [];
+      if (!catalogLoaded) {
+        try {
+          allApps = (await window.macdesk.getCatalog(false)) || [];
+        } catch (e) {
+          allApps = [];
+        }
+        catalogLoaded = true;
       }
       render();
     }
@@ -737,7 +772,6 @@
         applyHideAppNames(Boolean(c.launchpad.hideAppNames));
       }
     });
-    openLaunchpad();
   </script>
 </body>
 </html>

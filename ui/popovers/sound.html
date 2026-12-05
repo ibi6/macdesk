@@ -310,6 +310,9 @@
     let draggingMaster = false;
     let draggingAppKey = null;
     let soundFeedbackOn = false;
+    let refreshSeq = 0;
+    let mediaRefreshTimer = null;
+    let openReceived = false;
 
     const panel = document.getElementById('panel');
     const sldMaster = document.getElementById('sld-master');
@@ -348,19 +351,32 @@
 
     function renderMedia(m) {
       const sec = document.getElementById('sec-media');
+      const art = document.getElementById('np-art');
       if (!m || !m.active || !m.title) {
         sec.style.display = 'none';
+        if (art._artKey !== '') {
+          art._artKey = '';
+          art.innerHTML = `<svg viewBox="0 0 24 24"><path d="${PATHS.music}"/></svg>`;
+        }
         return;
       }
       sec.style.display = '';
-      const art = document.getElementById('np-art');
-      if (m.art) {
-        const img = document.createElement('img');
-        img.alt = '';
-        img.src = m.art;
-        art.replaceChildren(img);
-      } else {
-        art.innerHTML = `<svg viewBox="0 0 24 24"><path d="${PATHS.music}"/></svg>`;
+      const nextArt = m.art || '';
+      if (art._artKey !== nextArt) {
+        art._artKey = nextArt;
+        if (nextArt) {
+          const img = document.createElement('img');
+          img.alt = '';
+          img.onerror = () => {
+            img.onerror = null;
+            art._artKey = '';
+            art.innerHTML = `<svg viewBox="0 0 24 24"><path d="${PATHS.music}"/></svg>`;
+          };
+          img.src = nextArt;
+          art.replaceChildren(img);
+        } else {
+          art.innerHTML = `<svg viewBox="0 0 24 24"><path d="${PATHS.music}"/></svg>`;
+        }
       }
       document.getElementById('np-title').textContent = m.title;
       document.getElementById('np-sub').textContent = (m.artist || (m.playing ? '正在播放' : '已暂停'));
@@ -399,9 +415,10 @@
 
     function bindSlider(el, onUpdate, onDragChange, ignoreSelector) {
       let lastSend = 0;
+      let active = false;
       const calc = (e) => {
         const r = el.getBoundingClientRect();
-        return Math.max(0, Math.min(100, Math.round(((e.clientX - r.left) / r.width) * 100)));
+        return Math.max(0, Math.min(100, Math.round(((e.clientX - r.left) / Math.max(1, r.width)) * 100)));
       };
       const apply = (e, force) => {
         const pct = calc(e);
@@ -412,25 +429,29 @@
       };
       el.addEventListener('pointerdown', (e) => {
         if (ignoreSelector && e.target.closest(ignoreSelector)) return;
+        active = true;
         onDragChange(true);
         el.classList.add('dragging');
-        el.setPointerCapture(e.pointerId);
+        try { el.setPointerCapture(e.pointerId); } catch (err) {}
         apply(e, true);
       });
       el.addEventListener('pointermove', (e) => {
-        if (!el.hasPointerCapture(e.pointerId)) return;
+        if (!active) return;
         apply(e, false);
       });
       const done = (e) => {
-        if (el.hasPointerCapture(e.pointerId)) {
+        if (!active) return;
+        active = false;
+        if (e && e.pointerId !== undefined && el.hasPointerCapture(e.pointerId)) {
           apply(e, true);
-          el.releasePointerCapture(e.pointerId);
+          try { el.releasePointerCapture(e.pointerId); } catch (err) {}
         }
         el.classList.remove('dragging');
         onDragChange(false);
       };
       el.addEventListener('pointerup', done);
       el.addEventListener('pointercancel', done);
+      el.addEventListener('lostpointercapture', done);
     }
 
     function renderSessions(sessions) {
@@ -454,17 +475,23 @@
 
         const ic = document.createElement('span');
         ic.className = 'app-ic';
+        const setAppFallback = () => {
+          if (s.isSystem) {
+            ic.style.background = 'linear-gradient(135deg,#64748b,#334155)';
+            ic.innerHTML = `<svg viewBox="0 0 24 24"><path d="${PATHS.bell}"/></svg>`;
+          } else {
+            ic.style.background = hashGrad(s.name);
+            ic.textContent = (s.name || 'A').trim().slice(0, 1).toUpperCase();
+          }
+        };
         if (s.icon) {
           const img = document.createElement('img');
           img.alt = '';
+          img.onerror = () => { img.onerror = null; setAppFallback(); };
           img.src = s.icon;
           ic.appendChild(img);
-        } else if (s.isSystem) {
-          ic.style.background = 'linear-gradient(135deg,#64748b,#334155)';
-          ic.innerHTML = `<svg viewBox="0 0 24 24"><path d="${PATHS.bell}"/></svg>`;
         } else {
-          ic.style.background = hashGrad(s.name);
-          ic.textContent = (s.name || 'A').trim().slice(0, 1).toUpperCase();
+          setAppFallback();
         }
 
         const nameEl = document.createElement('div');
@@ -525,6 +552,19 @@
           muteBtn.querySelector('path').setAttribute('d', volIconPath(pct, curMuted));
           if (send) window.macdesk.audioSetAppVolume(s.key, pct);
         }, (d) => { draggingAppKey = d ? s.key : null; });
+        sld.addEventListener('wheel', (e) => {
+          e.preventDefault();
+          curVol = Math.max(0, Math.min(100, curVol + (e.deltaY < 0 ? 5 : -5)));
+          if (curVol > 0 && curMuted) {
+            curMuted = false;
+            muteBtn.classList.remove('muted');
+            sld.classList.remove('muted');
+          }
+          fill.style.width = curVol + '%';
+          pctEl.textContent = curMuted ? '静音' : `${curVol}%`;
+          muteBtn.querySelector('path').setAttribute('d', volIconPath(curVol, curMuted));
+          window.macdesk.audioSetAppVolume(s.key, curVol);
+        }, { passive: false });
 
         ctrl.append(muteBtn, sld);
         row.append(top, ctrl);
@@ -548,11 +588,29 @@
     }
 
     async function refresh() {
-      const d = await window.macdesk.audioGetDetail();
-      applyDetail(d);
+      const seq = ++refreshSeq;
+      try {
+        const d = await window.macdesk.audioGetDetail();
+        if (seq !== refreshSeq) return;
+        applyDetail(d);
+      } catch (e) {}
     }
 
+    function clearImagesOnHide() {
+      clearTimeout(mediaRefreshTimer);
+      mediaRefreshTimer = null;
+      const art = document.getElementById('np-art');
+      if (art) { art._artKey = ''; art.innerHTML = ''; }
+      const appList = document.getElementById('app-list');
+      if (appList) appList.innerHTML = '';
+    }
+    window.addEventListener('blur', clearImagesOnHide);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) clearImagesOnHide();
+    });
+
     bindSlider(sldMaster, (pct, send) => {
+      if (detail) { detail.volume = pct; detail.muted = false; }
       fillMaster.style.width = pct + '%';
       valVol.textContent = `${pct}%`;
       sldMaster.classList.remove('muted');
@@ -581,7 +639,8 @@
     document.querySelectorAll('[data-media]').forEach((b) => {
       b.onclick = async () => {
         await window.macdesk.islandMedia(b.dataset.media);
-        setTimeout(refresh, 240);
+        clearTimeout(mediaRefreshTimer);
+        mediaRefreshTimer = setTimeout(refresh, 240);
       };
     });
 
@@ -597,6 +656,7 @@
     };
 
     window.macdesk.onSoundOpen((p) => {
+      openReceived = true;
       if (p && p.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(p.themeDark));
       refresh();
     });
@@ -614,6 +674,7 @@
           if (ic) {
             const img = document.createElement('img');
             img.alt = '';
+            img.onerror = () => { img.onerror = null; img.remove(); };
             img.src = map[exe];
             ic.style.background = 'transparent';
             ic.replaceChildren(img);
@@ -622,8 +683,17 @@
       });
     });
     window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
-    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.macdesk.hideMe(); });
-    refresh();
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') window.macdesk.hideMe();
+      else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); document.getElementById('btn-master-mute').click(); }
+      else if (e.key === ' ' && detail && detail.media && detail.media.active) {
+        e.preventDefault();
+        window.macdesk.islandMedia('playpause');
+        clearTimeout(mediaRefreshTimer);
+        mediaRefreshTimer = setTimeout(refresh, 240);
+      }
+    });
+    setTimeout(() => { if (!openReceived) refresh(); }, 60);
   </script>
 </body>
 </html>

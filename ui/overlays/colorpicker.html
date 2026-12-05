@@ -65,7 +65,7 @@
         <span class="fmt-pill" id="fmt-pill">HEX</span>
       </div>
       <div class="rgb" id="rgb">RGB(0, 0, 0) · HSL(0°, 0%, 0%)</div>
-      <div class="hint">左键复制 · Tab 切格式 · 方向键微调 1px · ESC 退出</div>
+      <div class="hint" id="hint">左键复制 · Shift=RGB · Alt=HSL · Tab 切格式 · 方向键 1px · ESC</div>
     </div>
   </div>
   <script>
@@ -84,9 +84,25 @@
     let hasFrame = false;
     let imgW = 0, imgH = 0;
     let curX = 0, curY = 0;
+    let curPx = 0, curPy = 0;
+    let curR = 0, curG = 0, curB = 0;
     let curHex = '#000000';
     let curRgb = 'rgb(0, 0, 0)';
     let curHsl = 'hsl(0, 0%, 0%)';
+    let moveRaf = 0;
+    let pendingClientX = 0, pendingClientY = 0;
+
+    function releaseCanvases() {
+      if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; }
+      hasFrame = false;
+      screenCanvas.width = 0; screenCanvas.height = 0;
+      zoomCanvas.width = 0; zoomCanvas.height = 0;
+    }
+    function commitColor(val) {
+      releaseCanvases();
+      window.macdesk.colorPickCommit(val);
+    }
+    window.addEventListener('pagehide', releaseCanvases);
 
     function rgbToHsl(r, g, b) {
       const rn = r / 255, gn = g / 255, bn = b / 255;
@@ -112,15 +128,18 @@
     }
 
     function positionLoupe(x, y) {
+      const lw = loupe.offsetWidth || 320;
+      const lh = loupe.offsetHeight || 96;
       let lx = x + 22;
       let ly = y + 22;
-      if (lx + 312 > window.innerWidth) lx = x - 318;
-      if (ly + 92 > window.innerHeight) ly = y - 100;
+      if (lx + lw + 12 > window.innerWidth) lx = Math.max(8, x - lw - 22);
+      if (ly + lh + 12 > window.innerHeight) ly = Math.max(8, y - lh - 22);
       loupe.style.left = Math.round(lx) + 'px';
       loupe.style.top = Math.round(ly) + 'px';
     }
 
-    function updateReadout(r, g, b) {
+    function updateReadout(r, g, b, coordText = '') {
+      curR = r; curG = g; curB = b;
       curHex = '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('').toUpperCase();
       curRgb = `rgb(${r}, ${g}, ${b})`;
       const [h, s, l] = rgbToHsl(r, g, b);
@@ -128,39 +147,41 @@
       sw.style.background = curHex;
       hexEl.textContent = FORMATS[fmtIdx] === 'HEX' ? curHex : (FORMATS[fmtIdx] === 'RGB' ? curRgb : curHsl);
       fmtPill.textContent = FORMATS[fmtIdx];
-      rgbEl.textContent = `RGB(${r}, ${g}, ${b}) · HSL(${h}°, ${s}%, ${l}%)`;
+      rgbEl.textContent = `RGB(${r}, ${g}, ${b}) · HSL(${h}°, ${s}%, ${l}%)${coordText ? ` · ${coordText}` : ''}`;
     }
 
-    function sampleFromCanvas(clientX, clientY) {
+    function renderAtPhysicalPixel(px, py, loupeX, loupeY) {
       if (!hasFrame || !imgW || !imgH) return;
-      curX = Math.max(0, Math.min(window.innerWidth - 1, clientX));
-      curY = Math.max(0, Math.min(window.innerHeight - 1, clientY));
-      const px = Math.max(0, Math.min(imgW - 1, Math.round((curX / window.innerWidth) * imgW)));
-      const py = Math.max(0, Math.min(imgH - 1, Math.round((curY / window.innerHeight) * imgH)));
-      const data = sCtx.getImageData(px, py, 1, 1).data;
-      updateReadout(data[0], data[1], data[2]);
+      curPx = Math.max(0, Math.min(imgW - 1, Math.round(px)));
+      curPy = Math.max(0, Math.min(imgH - 1, Math.round(py)));
+      curX = loupeX !== undefined ? loupeX : (curPx / Math.max(1, imgW)) * window.innerWidth;
+      curY = loupeY !== undefined ? loupeY : (curPy / Math.max(1, imgH)) * window.innerHeight;
+      const data = sCtx.getImageData(curPx, curPy, 1, 1).data;
+      updateReadout(data[0], data[1], data[2], `${curPx},${curPy}`);
 
       // Draw crisp 9x9 pixel zoomed grid (each cell 11x11 in 99x99 canvas)
       const grid = 9, half = 4, cell = 11;
       zCtx.imageSmoothingEnabled = false;
       zCtx.fillStyle = '#111';
       zCtx.fillRect(0, 0, 99, 99);
-      const sx = Math.max(0, px - half);
-      const sy = Math.max(0, py - half);
-      const swSrc = Math.min(imgW - sx, grid - Math.max(0, half - px));
-      const shSrc = Math.min(imgH - sy, grid - Math.max(0, half - py));
-      const dx = Math.max(0, half - px) * cell;
-      const dy = Math.max(0, half - py) * cell;
+      const sx = Math.max(0, curPx - half);
+      const sy = Math.max(0, curPy - half);
+      const swSrc = Math.min(imgW - sx, grid - Math.max(0, half - curPx));
+      const shSrc = Math.min(imgH - sy, grid - Math.max(0, half - curPy));
+      const dx = Math.max(0, half - curPx) * cell;
+      const dy = Math.max(0, half - curPy) * cell;
       if (swSrc > 0 && shSrc > 0) {
         zCtx.drawImage(screenCanvas, sx, sy, swSrc, shSrc, dx, dy, swSrc * cell, shSrc * cell);
       }
-      // Subtle pixel grid lines
+      // Subtle pixel grid lines batched into a single path stroke
       zCtx.strokeStyle = 'rgba(255,255,255,0.16)';
       zCtx.lineWidth = 0.5;
+      zCtx.beginPath();
       for (let i = 1; i < grid; i++) {
-        zCtx.beginPath(); zCtx.moveTo(i * cell, 0); zCtx.lineTo(i * cell, 99); zCtx.stroke();
-        zCtx.beginPath(); zCtx.moveTo(0, i * cell); zCtx.lineTo(99, i * cell); zCtx.stroke();
+        zCtx.moveTo(i * cell, 0); zCtx.lineTo(i * cell, 99);
+        zCtx.moveTo(0, i * cell); zCtx.lineTo(99, i * cell);
       }
+      zCtx.stroke();
       // Center target pixel box
       zCtx.strokeStyle = '#000';
       zCtx.lineWidth = 2.5;
@@ -169,29 +190,52 @@
       zCtx.lineWidth = 1.3;
       zCtx.strokeRect(half * cell + 0.5, half * cell + 0.5, cell - 1, cell - 1);
 
-      positionLoupe(clientX, clientY);
+      positionLoupe(curX, curY);
+    }
+
+    function sampleFromCanvas(clientX, clientY) {
+      if (!hasFrame || !imgW || !imgH) return;
+      const cx = Math.max(0, Math.min(window.innerWidth - 1, clientX));
+      const cy = Math.max(0, Math.min(window.innerHeight - 1, clientY));
+      const px = Math.round((cx / Math.max(1, window.innerWidth)) * (imgW - 1));
+      const py = Math.round((cy / Math.max(1, window.innerHeight)) * (imgH - 1));
+      renderAtPhysicalPixel(px, py, cx, cy);
     }
 
     window.macdesk.onColorInit((cfg) => {
       if (!cfg) return;
       if (cfg.dataUrl) {
         const img = new Image();
+        const url = cfg.dataUrl;
+        cfg.dataUrl = null;
         img.onload = () => {
           imgW = img.naturalWidth;
           imgH = img.naturalHeight;
           screenCanvas.width = imgW;
           screenCanvas.height = imgH;
           sCtx.drawImage(img, 0, 0);
+          img.onload = null; img.onerror = null; img.src = '';
           screenCanvas.style.display = 'block';
           hasFrame = true;
           sampleFromCanvas(cfg.initX ?? window.innerWidth / 2, cfg.initY ?? window.innerHeight / 2);
         };
-        img.src = cfg.dataUrl;
+        img.onerror = () => {
+          img.onload = null; img.onerror = null; img.src = '';
+        };
+        img.src = url;
       }
     });
 
     window.addEventListener('mousemove', (e) => {
-      if (hasFrame) sampleFromCanvas(e.clientX, e.clientY);
+      if (!hasFrame) return;
+      pendingClientX = e.clientX;
+      pendingClientY = e.clientY;
+      if (!moveRaf) {
+        moveRaf = requestAnimationFrame(() => {
+          moveRaf = 0;
+          sampleFromCanvas(pendingClientX, pendingClientY);
+        });
+      }
     });
 
     // Fallback path if desktopCapturer wasn't available
@@ -204,21 +248,21 @@
     });
 
     window.addEventListener('mousedown', (e) => {
-      if (e.button === 0) window.macdesk.colorPickCommit(activeValue(e.shiftKey, e.altKey));
-      else window.macdesk.colorPickCommit(null);
+      if (e.button === 0) commitColor(activeValue(e.shiftKey, e.altKey));
+      else commitColor(null);
     });
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { window.macdesk.colorPickCommit(null); return; }
+      if (e.key === 'Escape') { commitColor(null); return; }
       if (e.key === 'Tab') {
         e.preventDefault();
         fmtIdx = (fmtIdx + 1) % FORMATS.length;
-        if (hasFrame) sampleFromCanvas(curX, curY);
-        else fmtPill.textContent = FORMATS[fmtIdx];
+        if (hasFrame) renderAtPhysicalPixel(curPx, curPy, curX, curY);
+        else updateReadout(curR, curG, curB);
         return;
       }
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        window.macdesk.colorPickCommit(activeValue(e.shiftKey, e.altKey));
+        commitColor(activeValue(e.shiftKey, e.altKey));
         return;
       }
       if (hasFrame && (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
@@ -226,7 +270,7 @@
         const step = e.shiftKey ? 5 : 1;
         const dx = e.key === 'ArrowLeft' ? -step : (e.key === 'ArrowRight' ? step : 0);
         const dy = e.key === 'ArrowUp' ? -step : (e.key === 'ArrowDown' ? step : 0);
-        sampleFromCanvas(curX + dx, curY + dy);
+        renderAtPhysicalPixel(curPx + dx, curPy + dy);
       }
     });
   </script>

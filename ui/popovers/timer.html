@@ -48,12 +48,10 @@
     html.dark .r-bg { stroke: rgba(255, 255, 255, 0.11); }
     .r-fg {
       fill: none; stroke: url(#grad-focus); stroke-width: 8; stroke-linecap: round;
-      filter: drop-shadow(0 0 6px rgba(255, 69, 58, 0.38));
       transition: stroke-dashoffset 0.35s linear;
     }
     .r-fg.break {
       stroke: url(#grad-break);
-      filter: drop-shadow(0 0 6px rgba(52, 199, 89, 0.38));
     }
     .time-txt {
       position: absolute; display: flex; flex-direction: column; align-items: center; gap: 2px;
@@ -132,12 +130,19 @@
     const tMode = document.getElementById('t-mode');
     const btnToggle = document.getElementById('btn-toggle');
     const doneCnt = document.getElementById('done-cnt');
+    const presetBtns = [...document.querySelectorAll('.presets button')];
+    let pendingState = null;
 
     // Completion chime is played by the always-alive menu bar (ui/menubar.js),
     // since this popover is usually destroyed when the timer finishes.
 
-    function apply(s) {
+    function apply(s, force = false) {
       if (!s) return;
+      if (!force && (document.hidden || !document.hasFocus())) {
+        pendingState = s;
+        return;
+      }
+      pendingState = null;
       if (s.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(s.themeDark));
       const rem = Math.max(0, s.remaining || 0);
       const tot = Math.max(1, s.total || 1500);
@@ -149,26 +154,39 @@
       fg.classList.toggle('break', isBreak);
       hdrIc.classList.toggle('break', isBreak);
       fg.style.strokeDashoffset = (CIRC * (1 - rem / tot)).toFixed(1);
-      btnToggle.textContent = s.running ? '暂停' : (rem < tot ? '继续' : (isBreak ? '开始休息' : '开始专注'));
+      btnToggle.textContent = s.running
+        ? '暂停'
+        : (rem === 0 ? '再来一轮' : (rem < tot ? '继续' : (isBreak ? '开始休息' : '开始专注')));
       doneCnt.textContent = `完成 ${s.completed || 0} 轮`;
-      document.querySelectorAll('.presets button').forEach((b) => {
+      presetBtns.forEach((b) => {
         b.classList.toggle('active', Number(b.dataset.min) * 60 === tot && b.dataset.mode === s.mode);
       });
     }
 
-    document.querySelectorAll('.presets button').forEach((b) => {
-      b.onclick = () => window.macdesk.timerControl('preset', { minutes: Number(b.dataset.min), mode: b.dataset.mode }).then(apply);
+    presetBtns.forEach((b) => {
+      b.onclick = () => window.macdesk.timerControl('preset', { minutes: Number(b.dataset.min), mode: b.dataset.mode }).then((s) => apply(s, true));
     });
-    btnToggle.onclick = () => window.macdesk.timerControl('toggle').then(apply);
-    document.getElementById('btn-reset').onclick = () => window.macdesk.timerControl('reset').then(apply);
+    btnToggle.onclick = () => window.macdesk.timerControl('toggle').then((s) => apply(s, true));
+    document.getElementById('btn-reset').onclick = () => window.macdesk.timerControl('reset').then((s) => apply(s, true));
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') window.macdesk.hideMe();
-      else if (e.key === ' ') { e.preventDefault(); window.macdesk.timerControl('toggle').then(apply); }
+      else if (e.key === ' ') { e.preventDefault(); window.macdesk.timerControl('toggle').then((s) => apply(s, true)); }
+      else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); window.macdesk.timerControl('reset').then((s) => apply(s, true)); }
+      else if (e.key >= '1' && e.key <= '4' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const b = presetBtns[Number(e.key) - 1];
+        if (b) { e.preventDefault(); b.click(); }
+      }
+    });
+    window.addEventListener('focus', () => {
+      if (pendingState) apply(pendingState, true);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && pendingState) apply(pendingState, true);
     });
 
-    window.macdesk.onTimerUpdate(apply);
+    window.macdesk.onTimerUpdate((s) => apply(s, false));
     window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
-    window.macdesk.timerControl('state').then(apply);
+    window.macdesk.timerControl('state').then((s) => apply(s, true));
   </script>
 </body>
 </html>

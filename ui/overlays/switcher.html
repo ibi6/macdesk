@@ -27,7 +27,7 @@
     .bar.open { opacity: 1; transform: scale(1); }
     .icons.empty { display: none; }
     .icons {
-      display: flex; align-items: center; justify-content: center; gap: 8px;
+      display: flex; align-items: center; justify-content: safe center; gap: 8px;
       overflow-x: auto; overflow-y: hidden; padding: 10px 10px 14px;
       max-width: calc(100vw - 96px);
     }
@@ -48,7 +48,6 @@
     html.dark .tile.active { background: rgba(10, 132, 255, 0.22); }
     .tile img {
       width: 60px; height: 60px; object-fit: contain; border-radius: 14px;
-      filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.28));
     }
     .tile .fallback {
       width: 56px; height: 56px; border-radius: 14px;
@@ -104,6 +103,38 @@
 
     let apps = [];
     let sel = 0;
+    let pointerMoved = false;
+
+    const GRADS = [
+      'linear-gradient(145deg,#38a8ff,#0062e6)', 'linear-gradient(145deg,#7c78f5,#4b47d6)',
+      'linear-gradient(145deg,#c066ff,#8b30e0)', 'linear-gradient(145deg,#ff6482,#d91c5c)',
+      'linear-gradient(145deg,#ff9f40,#f05a1a)', 'linear-gradient(145deg,#42d97c,#18a34a)',
+    ];
+    function makeFallback(name) {
+      const fb = document.createElement('div');
+      fb.className = 'fallback';
+      let h = 0;
+      for (let i = 0; i < (name || '').length; i++) h = ((h * 31) + name.charCodeAt(i)) | 0;
+      fb.style.background = GRADS[Math.abs(h) % GRADS.length];
+      fb.textContent = (name || 'A').trim().charAt(0).toUpperCase();
+      return fb;
+    }
+    function setTileIcon(div, a) {
+      const prev = div.querySelector('img, .fallback');
+      if (a.icon) {
+        const im = document.createElement('img');
+        im.alt = '';
+        im.onerror = () => {
+          im.onerror = null;
+          im.replaceWith(makeFallback(a.name));
+        };
+        im.src = a.icon;
+        if (prev) prev.replaceWith(im);
+        else div.prepend(im);
+      } else if (!prev) {
+        div.prepend(makeFallback(a.name));
+      }
+    }
 
     function render() {
       iconsEl.innerHTML = '';
@@ -120,36 +151,30 @@
       apps.forEach((a, idx) => {
         const div = document.createElement('div');
         div.className = 'tile' + (idx === sel ? ' active' : '');
-        const ch = (a.name || 'A').trim().charAt(0).toUpperCase();
-        if (a.icon) {
-          const im = document.createElement('img');
-          im.src = a.icon; im.alt = '';
-          div.appendChild(im);
-        } else {
-          const fb = document.createElement('div');
-          fb.className = 'fallback';
-          const grads = [
-            'linear-gradient(145deg,#38a8ff,#0062e6)', 'linear-gradient(145deg,#7c78f5,#4b47d6)',
-            'linear-gradient(145deg,#c066ff,#8b30e0)', 'linear-gradient(145deg,#ff6482,#d91c5c)',
-            'linear-gradient(145deg,#ff9f40,#f05a1a)', 'linear-gradient(145deg,#42d97c,#18a34a)',
-          ];
-          let h = 0;
-          for (let i = 0; i < (a.name || '').length; i++) h = ((h * 31) + a.name.charCodeAt(i)) | 0;
-          fb.style.background = grads[Math.abs(h) % grads.length];
-          fb.textContent = ch;
-          div.appendChild(fb);
-        }
+        div.dataset.hwnd = String(a.hwnd || '');
+        setTileIcon(div, a);
         if (a.minimized) {
           const mb = document.createElement('span');
           mb.className = 'min-badge'; mb.title = '已最小化';
           div.appendChild(mb);
         }
-        div.onmouseenter = () => { sel = idx; updateSelection(); };
+        div.onmouseenter = () => { if (!pointerMoved) return; sel = idx; updateSelection(); };
         div.onclick = () => switchTo(idx);
         iconsEl.appendChild(div);
       });
       updateSelection();
     }
+
+    function clearCacheOnHide() {
+      barEl.classList.remove('open');
+      iconsEl.innerHTML = '';
+      apps = [];
+    }
+    window.addEventListener('mousemove', () => { pointerMoved = true; }, { passive: true });
+    window.addEventListener('blur', clearCacheOnHide);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) clearCacheOnHide();
+    });
 
     function updateSelection() {
       const a = apps[sel];
@@ -173,6 +198,12 @@
       if (e.key === 'Escape') { window.macdesk.hideMe(); }
       else if (e.key === 'ArrowRight' || (e.key === 'Tab' && !e.shiftKey) || e.key === '`') { e.preventDefault(); sel = (sel + 1) % Math.max(1, apps.length); updateSelection(); }
       else if (e.key === 'ArrowLeft' || (e.key === 'Tab' && e.shiftKey)) { e.preventDefault(); sel = (sel - 1 + apps.length) % Math.max(1, apps.length); updateSelection(); }
+      else if (e.key === 'Home' && apps.length) { e.preventDefault(); sel = 0; updateSelection(); }
+      else if (e.key === 'End' && apps.length) { e.preventDefault(); sel = apps.length - 1; updateSelection(); }
+      else if (e.key >= '1' && e.key <= '9' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const idx = Number(e.key) - 1;
+        if (idx < apps.length) { e.preventDefault(); switchTo(idx); }
+      }
       else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); switchTo(sel); }
       else if ((e.key === 'q' || e.key === 'Q' || e.key === 'w' || e.key === 'W') && apps[sel]) {
         e.preventDefault();
@@ -185,7 +216,13 @@
         e.preventDefault();
         apps[sel].minimized = true;
         window.macdesk.switcherAction('minimize', apps[sel].hwnd);
-        render();
+        const tile = iconsEl.children[sel];
+        if (tile && !tile.querySelector('.min-badge')) {
+          const mb = document.createElement('span');
+          mb.className = 'min-badge'; mb.title = '已最小化';
+          tile.appendChild(mb);
+        }
+        updateSelection();
       }
     });
     window.addEventListener('wheel', (e) => {
@@ -198,6 +235,7 @@
       if (!payload) return;
       document.documentElement.classList.toggle('dark', Boolean(payload.themeDark));
       apps = payload.apps || [];
+      pointerMoved = false;
       // Pre-select the 2nd app (most recently previous window) just like macOS Cmd+Tab!
       sel = apps.length > 1 ? 1 : 0;
       barEl.classList.remove('open');
@@ -212,11 +250,13 @@
     });
     window.macdesk.onSwitcherIcons((map) => {
       if (!map || !apps.length) return;
-      let changed = false;
-      for (const a of apps) {
-        if (!a.icon && a.path && map[a.path]) { a.icon = map[a.path]; changed = true; }
-      }
-      if (changed) render();
+      apps.forEach((a, idx) => {
+        if (!a.icon && a.path && map[a.path]) {
+          a.icon = map[a.path];
+          const tile = iconsEl.children[idx];
+          if (tile) setTileIcon(tile, a);
+        }
+      });
     });
     window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
   </script>

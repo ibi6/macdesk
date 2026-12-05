@@ -141,22 +141,35 @@
     const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
     const DOW_HEADERS = ['一', '二', '三', '四', '五', '六', '日'];
     const calBox = document.querySelector('.cal-box');
+    const clkHm = document.getElementById('clk-hm');
+    const clkS = document.getElementById('clk-s');
+    const clkDate = document.getElementById('clk-date');
+    const clkLunar = document.getElementById('clk-lunar');
+    const monthTitle = document.getElementById('month-title');
+    const gridEl = document.getElementById('grid');
+    const weekNumEl = document.getElementById('week-num');
     const nowInit = new Date();
     let viewYear = nowInit.getFullYear();
     let viewMonth = nowInit.getMonth();
     let pickedDate = null;
     let showLunar = false;
+    let lastDateKey = '';
+    let lastHmText = '';
+    let openDelivered = false;
 
-    function applyLunarMode(on) {
+    function applyLunarMode(on, forceResize = false) {
       const next = Boolean(on);
-      if (showLunar === next && calBox.classList.contains('with-lunar') === next) return;
+      const changed = showLunar !== next || calBox.classList.contains('with-lunar') !== next;
       showLunar = next;
       calBox.classList.toggle('with-lunar', showLunar);
-      if (window.macdesk && window.macdesk.resizeMe) {
+      if ((changed || forceResize) && window.macdesk && window.macdesk.resizeMe) {
         window.macdesk.resizeMe(324, showLunar ? 454 : 398);
       }
-      updateClock();
-      renderCal();
+      if (changed) {
+        lastDateKey = '';
+        updateClock();
+        renderCal();
+      }
     }
 
     function getISOWeek(d) {
@@ -172,37 +185,42 @@
       today.setHours(0, 0, 0, 0);
       if (pickedDate) {
         const diff = Math.round((pickedDate.getTime() - today.getTime()) / 86400000);
-        if (diff === 0) document.getElementById('week-num').textContent = `今天 · 第 ${getISOWeek(today)} 周`;
-        else if (diff > 0) document.getElementById('week-num').textContent = `${diff} 天后 · 第 ${getISOWeek(pickedDate)} 周`;
-        else document.getElementById('week-num').textContent = `${Math.abs(diff)} 天前 · 第 ${getISOWeek(pickedDate)} 周`;
+        if (diff === 0) weekNumEl.textContent = `今天 · 第 ${getISOWeek(today)} 周`;
+        else if (diff > 0) weekNumEl.textContent = `${diff} 天后 · 第 ${getISOWeek(pickedDate)} 周`;
+        else weekNumEl.textContent = `${Math.abs(diff)} 天前 · 第 ${getISOWeek(pickedDate)} 周`;
       } else {
-        document.getElementById('week-num').textContent = `第 ${getISOWeek(today)} 周`;
+        weekNumEl.textContent = `第 ${getISOWeek(today)} 周`;
       }
     }
 
     function updateLunarHeader() {
-      const el = document.getElementById('clk-lunar');
-      if (!el) return;
-      if (!showLunar || !window.MacDeskLunar) { el.textContent = ''; return; }
+      if (!clkLunar) return;
+      if (!showLunar || !window.MacDeskLunar) { clkLunar.textContent = ''; return; }
       const target = pickedDate || new Date();
       const info = window.MacDeskLunar.getLunarInfo(target.getFullYear(), target.getMonth() + 1, target.getDate());
-      el.textContent = info.fullText;
+      clkLunar.textContent = info.fullText;
     }
 
     function updateClock() {
       const d = new Date();
       const pad = (n) => String(n).padStart(2, '0');
-      document.getElementById('clk-hm').textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-      document.getElementById('clk-s').textContent = `:${pad(d.getSeconds())}`;
-      document.getElementById('clk-date').textContent = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS[d.getDay()]}`;
-      updateLunarHeader();
-      if (!pickedDate) updateFooterInfo();
+      const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      if (hm !== lastHmText) { lastHmText = hm; clkHm.textContent = hm; }
+      clkS.textContent = `:${pad(d.getSeconds())}`;
+      const dk = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      if (dk !== lastDateKey) {
+        const crossedMidnight = Boolean(lastDateKey);
+        lastDateKey = dk;
+        clkDate.textContent = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS[d.getDay()]}`;
+        updateLunarHeader();
+        if (!pickedDate) updateFooterInfo();
+        if (crossedMidnight) renderCal();
+      }
     }
 
     function renderCal() {
       const today = new Date();
-      document.getElementById('month-title').textContent = `${viewYear}年 ${viewMonth + 1}月`;
-      const grid = document.getElementById('grid');
+      monthTitle.textContent = `${viewYear}年 ${viewMonth + 1}月`;
       let html = DOW_HEADERS.map((h, i) => `<div class="dow ${i >= 5 ? 'wknd' : ''}">${h}</div>`).join('');
 
       const first = new Date(viewYear, viewMonth, 1);
@@ -234,8 +252,8 @@
           html += `<div class="${cls}" data-y="${y}" data-m="${m}" data-d="${dayNum}">${dayNum}</div>`;
         }
       }
-      grid.innerHTML = html;
-      grid.querySelectorAll('.day').forEach((el) => {
+      gridEl.innerHTML = html;
+      gridEl.querySelectorAll('.day').forEach((el) => {
         el.onclick = () => {
           pickedDate = new Date(Number(el.dataset.y), Number(el.dataset.m), Number(el.dataset.d));
           viewYear = pickedDate.getFullYear();
@@ -247,25 +265,41 @@
       });
     }
 
-    document.getElementById('btn-prev').onclick = () => { viewMonth--; if (viewMonth < 0) { viewMonth = 11; viewYear--; } renderCal(); };
-    document.getElementById('btn-next').onclick = () => { viewMonth++; if (viewMonth > 11) { viewMonth = 0; viewYear++; } renderCal(); };
-    document.getElementById('btn-today').onclick = () => { const d = new Date(); viewYear = d.getFullYear(); viewMonth = d.getMonth(); pickedDate = null; renderCal(); updateFooterInfo(); };
-    document.getElementById('btn-dt-settings').onclick = () => { window.macdesk.openExternal('ms-settings:dateandtime'); window.macdesk.hideMe(); };
-    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.macdesk.hideMe(); });
-
-    async function syncTheme(resetMonth = false) {
-      const [s, c] = await Promise.all([
-        window.macdesk.getSystemState().catch(() => null),
-        window.macdesk.getConfig().catch(() => null),
-      ]);
-      if (s && s.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(s.themeDark));
-      if (c && c.calendar) applyLunarMode(Boolean(c.calendar.showLunar));
-      if (resetMonth) {
-        const d = new Date(); viewYear = d.getFullYear(); viewMonth = d.getMonth(); pickedDate = null;
-      }
-      updateClock();
+    function shiftMonth(delta) {
+      viewMonth += delta;
+      if (viewMonth < 0) { viewMonth = 11; viewYear--; }
+      else if (viewMonth > 11) { viewMonth = 0; viewYear++; }
       renderCal();
     }
+    function jumpToday() {
+      const d = new Date();
+      viewYear = d.getFullYear();
+      viewMonth = d.getMonth();
+      pickedDate = null;
+      renderCal();
+      updateLunarHeader();
+      updateFooterInfo();
+    }
+
+    document.getElementById('btn-prev').onclick = () => shiftMonth(-1);
+    document.getElementById('btn-next').onclick = () => shiftMonth(1);
+    document.getElementById('btn-today').onclick = jumpToday;
+    document.getElementById('btn-dt-settings').onclick = () => { window.macdesk.openExternal('ms-settings:dateandtime'); window.macdesk.hideMe(); };
+    let lastWheelAt = 0;
+    gridEl.addEventListener('wheel', (e) => {
+      if (Math.abs(e.deltaY) < 8) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelAt < 180) return;
+      lastWheelAt = now;
+      shiftMonth(e.deltaY > 0 ? 1 : -1);
+    }, { passive: false });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') window.macdesk.hideMe();
+      else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); shiftMonth(-1); }
+      else if (e.key === 'ArrowRight' || e.key === 'PageDown') { e.preventDefault(); shiftMonth(1); }
+      else if (e.key === 't' || e.key === 'T') { e.preventDefault(); jumpToday(); }
+    });
 
     // Clock only ticks while the popover is visible/focused.
     let clockTimer = null;
@@ -289,8 +323,9 @@
     if (window.macdesk.onCalendarOpen) {
       window.macdesk.onCalendarOpen((p) => {
         if (!p) return;
+        openDelivered = true;
         if (p.themeDark !== undefined) document.documentElement.classList.toggle('dark', Boolean(p.themeDark));
-        if (p.showLunar !== undefined) applyLunarMode(Boolean(p.showLunar));
+        if (p.showLunar !== undefined) applyLunarMode(Boolean(p.showLunar), true);
       });
     }
     window.macdesk.onConfigUpdate((c) => {
@@ -304,16 +339,21 @@
       else if (document.hasFocus()) startClock();
     });
     window.addEventListener('focus', () => {
-      // Keep the month the user navigated to unless this is the first open or the
-      // popover has been hidden for more than 60s.
       const resetMonth = !everFocused || (hiddenAt > 0 && Date.now() - hiddenAt > RESET_AFTER_MS);
       everFocused = true;
       hiddenAt = 0;
+      if (resetMonth) jumpToday();
+      else updateClock();
       startClock();
-      syncTheme(resetMonth);
     });
+    updateClock();
+    renderCal();
+    if (!openDelivered) {
+      window.macdesk.getConfig().then((c) => {
+        if (!openDelivered && c && c.calendar) applyLunarMode(Boolean(c.calendar.showLunar), true);
+      }).catch(() => {});
+    }
     if (document.visibilityState !== 'hidden') startClock();
-    syncTheme(true);
   </script>
 </body>
 </html>
