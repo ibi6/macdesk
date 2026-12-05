@@ -43,6 +43,7 @@ contextBridge.exposeInMainWorld('macdesk', {
   setIgnoreMouse: (ignore, forward = true) => ipcRenderer.send('win:setIgnoreMouse', ignore, forward),
   setDockRect: (rect) => ipcRenderer.send('dock:hitRect', rect),
   hideMe: () => ipcRenderer.send('win:hideMe'),
+  hideOsd: (seq) => ipcRenderer.send('osd:hide', seq),
   winControl: (act) => ipcRenderer.send('win:control', act),
   resizeMe: (w, h) => ipcRenderer.send('win:resizeMe', w, h),
   getPathForFile: (file) => {
@@ -179,6 +180,7 @@ contextBridge.exposeInMainWorld('macdesk', {
   onDockVisibility: (cb) => on('dock:visibility', cb),
   onDockPreviewShow: (cb) => on('dockPreview:show', cb),
   onDockPreviewThumbs: (cb) => on('dockPreview:thumbs', cb),
+  onDockPreviewClosed: (cb) => on('dockPreview:closed', cb),
   onMenuBarUpdate: (cb) => on('menubar:update', cb),
   onMenuBarPopover: (cb) => on('menubar:popover', cb),
   onConfigUpdate: (cb) => on('config:update', cb),

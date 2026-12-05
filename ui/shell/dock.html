@@ -137,10 +137,10 @@
       transform-origin: 50% 100%;
       transition: transform 0.2s cubic-bezier(0.22, 1.24, 0.36, 1), opacity 0.09s ease;
     }
-    #dock-bar.hover-lift .dock-item:hover .dock-img-slot {
+    #dock-bar.hover-lift .dock-item.is-hovered .dock-img-slot {
       transform: translateY(-7px) scale(1.09);
     }
-    #dock-bar.hover-none .dock-item:hover .dock-img-slot {
+    #dock-bar.hover-none .dock-item.is-hovered .dock-img-slot {
       transform: none;
     }
 
@@ -165,7 +165,7 @@
       pointer-events: none;
     }
 
-    .dock-item:active .dock-img-slot {
+    #dock-bar .dock-item:active .dock-img-slot {
       opacity: 0.82;
       transform: translateY(1.5px) scale(0.91);
       transition-duration: 0.07s;

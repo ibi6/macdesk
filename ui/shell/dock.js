@@ -20,8 +20,12 @@
   let lastShelfScale = 1;
   let structKey = '';
   let mouseX = null;
+  let mouseY = null;
   let smoothMouseX = null;
   let insideBar = false;
+  let hoveredItemEl = null;
+  let lastWinW = window.innerWidth;
+  let lastWinH = window.innerHeight;
   let targetProx = 0;   // [0..1] soft vertical/side proximity blend from outer aura
   let curProx = 0;
   let proxVel = 0;
@@ -230,7 +234,7 @@
 
   function baseSize(itemCount) {
     const count = Math.max(1, itemCount || items.length || 1);
-    const maxW = window.innerWidth - 64;
+    const maxW = Math.max(320, window.innerWidth - 112);
     const desired = cfg.iconSize || 50;
     const gap = effectiveGap();
     const perSlot = desired + gap + 2;
@@ -298,14 +302,18 @@
     const bottom = Math.round(window.innerHeight - effectiveBottomOffset());
     const hs = effectiveHoverStyle();
     const usesMag = hs === 'wave' || hs === 'pop';
+    const maxSz = maxIconSize(base);
+    const magPadX = usesMag ? Math.min(72, Math.max(12, Math.round((maxSz - base) * 1.35))) : 4;
     const rect = {
       left: Math.round(cx - w / 2),
       right: Math.round(cx + w / 2),
       top: Math.round(bottom - trayH),
       bottom,
-      magTop: Math.round(bottom - Math.max(trayH, (usesMag ? (cfg.magnifySize || 84) : base) + 26)),
+      magTop: Math.round(bottom - Math.max(trayH, (usesMag ? maxSz + 18 : base + (hs === 'lift' ? 24 : 16)))),
+      magPadX,
+      usesMag,
     };
-    const key = `${rect.left},${rect.right},${rect.top},${rect.bottom},${rect.magTop}`;
+    const key = `${rect.left},${rect.right},${rect.top},${rect.bottom},${rect.magTop},${rect.magPadX},${rect.usesMag ? 1 : 0}`;
     if (!force && key === lastReportedRectKey) return;
     lastReportedRectKey = key;
     window.macdesk.setDockRect(rect);
@@ -356,6 +364,10 @@
       const layoutKey = `${items.length}|${cfg.iconSize}|${effectiveGap()}|${effectiveBottomOffset()}|${effectiveHoverStyle()}|${cfg.magnifySize || 84}|${window.innerWidth}`;
       if (layoutKey !== lastLayoutKey) {
         lastLayoutKey = layoutKey;
+        const usesMagNow = hs === 'wave' || hs === 'pop';
+        if (!usesMagNow) {
+          for (const it of items) { it.curScale = 1; it.targetScale = 1; it.vel = 0; }
+        }
         computeRestCenters();
         if (!rafId) applySizesImmediate();
         reportHitRect();
@@ -365,6 +377,7 @@
 
     // Structural change: rebuild DOM cleanly while preserving current scale
     structKey = nextStruct;
+    hoveredItemEl = null;
     const prevScales = new Map(items.map((it) => [it.uid, it.curScale]));
     itemsEl.innerHTML = '';
     items = [];
@@ -734,9 +747,15 @@
     // 2) Zero-reflow compositor transform pass (0 layout passes, 0 shadow re-blurs, native-sharp 180Hz!)
     const totalW = applyWaveTransforms(base, gap);
 
-    // 3) Zero-DOM-traversal pure-math hover hit & silky gliding tooltip (only when truly inside Dock!)
+    // 3) Zero-DOM-traversal pure-math hover hit & silky gliding tooltip (only when truly over Dock!)
     let hoveredSlot = null;
-    if (insideBar && mouseX !== null) {
+    const bottomY = window.innerHeight - effectiveBottomOffset();
+    const trayTopY = bottomY - (base + 19);
+    const activeTopY = usesMag
+      ? Math.min(trayTopY, bottomY - maxIconSize(base) - 18)
+      : (hs === 'lift' ? trayTopY - 10 : trayTopY - 2);
+    const withinY = mouseY === null || (mouseY >= activeTopY && mouseY <= window.innerHeight + 2);
+    if (insideBar && mouseX !== null && withinY) {
       const nLen = layoutNodes.length;
       let curX = centerX - totalW / 2;
       for (let j = 0; j < nLen; j++) {
@@ -751,9 +770,16 @@
       }
     }
 
+    const nextHoverEl = hoveredSlot ? items[hoveredSlot.idx].el : null;
+    if (hoveredItemEl !== nextHoverEl) {
+      if (hoveredItemEl) hoveredItemEl.classList.remove('is-hovered');
+      hoveredItemEl = nextHoverEl;
+      if (hoveredItemEl) hoveredItemEl.classList.add('is-hovered');
+    }
+
     if (hoveredSlot) {
       const target = items[hoveredSlot.idx];
-      const sz = base * target.curScale;
+      const sz = base * target.curScale + (hs === 'lift' ? 9 : 0);
       const canPreview = Boolean(cfg.showPreview !== false && target.running && target.windows && target.windows.length > 0 && !dragPinId);
       if (lastHoveredUid !== target.uid || tooltip.textContent !== target.name) {
         const changedItem = lastHoveredUid !== target.uid;
@@ -769,6 +795,8 @@
               previewUid = target.uid;
               tipVisible = false;
               tooltip.classList.remove('visible');
+              const r = target.el.getBoundingClientRect();
+              const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : anchorCx;
               window.macdesk.dockPreviewShow({
                 uid: target.uid,
                 kind: target.kind,
@@ -778,7 +806,7 @@
                 raw: target.raw || null,
                 windows: target.windows || [],
                 activeHwnd: state.activeHwnd,
-                anchorX: anchorCx,
+                anchorX: liveCx,
               });
             }, delay);
           } else if (previewUid) {
@@ -841,21 +869,33 @@
     }
   }
 
+  function clearHoverState(hidePreviewImmediate = false) {
+    if (hoveredItemEl) {
+      hoveredItemEl.classList.remove('is-hovered');
+      hoveredItemEl = null;
+    }
+    lastHoveredUid = '';
+    clearTimeout(previewTimer);
+    if (tipVisible && tipX !== null && tipY !== null) {
+      tooltip.style.transform = `translate3d(${tipX.toFixed(1)}px, ${(tipY + 5).toFixed(1)}px, 0) translateX(-50%) scale(0.95)`;
+    }
+    tipVisible = false;
+    tooltip.classList.remove('visible');
+    if (previewUid) {
+      previewUid = '';
+      window.macdesk.dockPreviewHide(hidePreviewImmediate);
+    }
+  }
+
   // ---------- Main-process cursor & proximity aura driver (silky approach + departure!) ----------
   window.macdesk.onDockCursor((ev) => {
     if (!ev) return;
     if (!ev.inside && !ev.aura) {
-      if (insideBar || targetProx > 0) {
+      mouseY = null;
+      if (insideBar || targetProx > 0 || hoveredItemEl) {
         insideBar = false;
         targetProx = 0;
-        lastHoveredUid = '';
-        clearTimeout(previewTimer);
-        if (tipVisible && tipX !== null && tipY !== null) {
-          tooltip.style.transform = `translate3d(${tipX.toFixed(1)}px, ${(tipY + 5).toFixed(1)}px, 0) translateX(-50%) scale(0.95)`;
-        }
-        tipVisible = false;
-        tooltip.classList.remove('visible');
-        if (previewUid) { previewUid = ''; window.macdesk.dockPreviewHide(false); }
+        clearHoverState(false);
         startAnim();
       }
       return;
@@ -864,17 +904,11 @@
     insideBar = Boolean(ev.inside);
     targetProx = insideBar ? 1 : Math.max(0, Math.min(1, Number(ev.prox || 0)));
     if (prevInside && !insideBar) {
-      lastHoveredUid = '';
-      clearTimeout(previewTimer);
-      if (tipVisible && tipX !== null && tipY !== null) {
-        tooltip.style.transform = `translate3d(${tipX.toFixed(1)}px, ${(tipY + 5).toFixed(1)}px, 0) translateX(-50%) scale(0.95)`;
-      }
-      tipVisible = false;
-      tooltip.classList.remove('visible');
-      if (previewUid) { previewUid = ''; window.macdesk.dockPreviewHide(false); }
+      clearHoverState(false);
     }
     if (performance.now() - lastLocalMoveTs > 65 || mouseX === null) {
       mouseX = ev.x;
+      mouseY = typeof ev.y === 'number' ? ev.y : null;
     }
     startAnim();
   });
@@ -885,6 +919,7 @@
     insideBar = true;
     targetProx = 1;
     mouseX = e.clientX;
+    mouseY = e.clientY;
     startAnim();
   });
 
@@ -949,11 +984,8 @@
       insideBar = false;
       targetProx = 0;
       mouseX = null;
-      lastHoveredUid = '';
-      tipVisible = false;
-      clearTimeout(previewTimer);
-      tooltip.classList.remove('visible');
-      if (previewUid) { previewUid = ''; window.macdesk.dockPreviewHide(true); }
+      mouseY = null;
+      clearHoverState(true);
       startAnim();
       reportHitRect(true);
     } else {
@@ -962,8 +994,23 @@
     }
   });
 
+  if (typeof window.macdesk.onDockPreviewClosed === 'function') {
+    window.macdesk.onDockPreviewClosed(() => { previewUid = ''; });
+  }
+
   window.macdesk.onThemeUpdate((isDark) => applyTheme(isDark));
-  window.addEventListener('resize', () => { lastLayoutKey = ''; computeRestCenters(); applySizesImmediate(); reportHitRect(); });
+  window.addEventListener('resize', () => {
+    const nw = window.innerWidth;
+    const nh = window.innerHeight;
+    // Ignore 1px vertical DWM surface-commit nudges so hover/wave animations never snap!
+    if (nw === lastWinW && Math.abs(nh - lastWinH) <= 2) return;
+    lastWinW = nw;
+    lastWinH = nh;
+    lastLayoutKey = '';
+    computeRestCenters();
+    applySizesImmediate();
+    reportHitRect();
+  });
 
   const fetchInitialDock = (tries = 0) => {
     window.macdesk.getDockState()

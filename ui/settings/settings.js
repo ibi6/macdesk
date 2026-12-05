@@ -35,6 +35,10 @@
     b.onclick = () => switchTab(b.dataset.tab);
   });
 
+  const GITHUB_REPO_URL = 'https://github.com/ibi6/macdesk';
+  const GITHUB_RELEASES_URL = 'https://github.com/ibi6/macdesk/releases/latest';
+  const GITHUB_ISSUES_URL = 'https://github.com/ibi6/macdesk/issues';
+
   // Topbar, Traffic lights & Sidebar actions
   document.getElementById('tl-close').onclick = () => window.macdesk.winControl('close');
   document.getElementById('tl-min').onclick = () => window.macdesk.winControl('minimize');
@@ -42,6 +46,26 @@
   document.getElementById('btn-launchpad').onclick = () => window.macdesk.openLaunchpad();
   document.getElementById('btn-relaunch').onclick = () => window.macdesk.relaunch();
   document.getElementById('btn-quit').onclick = () => window.macdesk.quit();
+
+  const openGitHub = (url) => window.macdesk.openExternal(url || GITHUB_REPO_URL);
+  const bindClick = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
+  bindClick('btn-github-side', () => openGitHub(GITHUB_REPO_URL));
+  bindClick('btn-github-url', () => openGitHub(GITHUB_REPO_URL));
+  bindClick('btn-github-open', () => openGitHub(GITHUB_REPO_URL));
+  bindClick('btn-github-releases', () => openGitHub(GITHUB_RELEASES_URL));
+  bindClick('btn-github-issues', () => openGitHub(GITHUB_ISSUES_URL));
+  bindClick('btn-github-copy', async () => {
+    try {
+      await navigator.clipboard.writeText(GITHUB_REPO_URL);
+      toast('已复制 GitHub 地址：' + GITHUB_REPO_URL);
+    } catch (e) {
+      toast(GITHUB_REPO_URL);
+    }
+  });
+  window.macdesk.getHealth().then((h) => {
+    const verEl = document.getElementById('about-version');
+    if (verEl && h && h.version) verEl.textContent = 'v' + h.version;
+  }).catch(() => {});
 
   const doRestore = async () => {
     await window.macdesk.restoreOriginal();

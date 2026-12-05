@@ -389,6 +389,7 @@ namespace MacDeskSysCtrl
         private static IMMDeviceEnumerator liveEnum = null;
         private static IMMDevice liveDev = null;
         private static IAudioEndpointVolume liveVol = null;
+        private static string liveDeviceId = "";
         private static VolumeCallbackImpl volCbObj = null;
         private static IntPtr volCbPtr = IntPtr.Zero;
         private static DeviceNotifyCallbackImpl devCbObj = null;
@@ -421,7 +422,7 @@ namespace MacDeskSysCtrl
             public int OnPropertyValueChanged(string pwstrDeviceId, PROPERTYKEY key) { return 0; }
             public int OnDefaultDeviceChanged(int flow, int role, string defaultDeviceId)
             {
-                if (flow == 0 && role == 1) // eRender + eMultimedia
+                if (flow == 0 && (role == 0 || role == 1)) // eRender + (eConsole | eMultimedia)
                 {
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
@@ -440,37 +441,46 @@ namespace MacDeskSysCtrl
         {
             lock (audioHookLock)
             {
-                if (liveVol != null && volCbPtr != IntPtr.Zero)
-                {
-                    try { liveVol.UnregisterControlChangeNotify(volCbPtr); } catch { }
-                }
-                if (liveVol != null) { try { Marshal.ReleaseComObject(liveVol); } catch { } liveVol = null; }
-                if (liveDev != null) { try { Marshal.ReleaseComObject(liveDev); } catch { } liveDev = null; }
-
                 if (liveEnum == null) return;
                 try
                 {
                     IMMDevice dev;
-                    if (liveEnum.GetDefaultAudioEndpoint(0, 1, out dev) == 0 && dev != null)
+                    if (liveEnum.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null)
                     {
-                        liveDev = dev;
-                        string fn = ReadDeviceProp(dev, PKEY_Device_FriendlyName);
-                        string dd = ReadDeviceProp(dev, PKEY_Device_DeviceDesc);
-                        currentDeviceShortName = ShortDeviceName(fn, dd);
-                        Guid iid = typeof(IAudioEndpointVolume).GUID;
-                        object obj;
-                        if (dev.Activate(ref iid, 23, IntPtr.Zero, out obj) == 0 && obj != null)
-                        {
-                            liveVol = (IAudioEndpointVolume)obj;
-                            if (volCbObj == null) volCbObj = new VolumeCallbackImpl();
-                            if (volCbPtr == IntPtr.Zero) volCbPtr = Marshal.GetComInterfaceForObject(volCbObj, typeof(IAudioEndpointVolumeCallback));
-                            liveVol.RegisterControlChangeNotify(volCbPtr);
-                        }
-                        if (emitChanged)
-                        {
-                            WriteLineSafe("DEVCHANGED " + currentDeviceShortName);
-                            EmitState(false);
-                        }
+                        if (liveEnum.GetDefaultAudioEndpoint(0, 0, out dev) != 0 || dev == null) return;
+                    }
+                    string devId = "";
+                    try { dev.GetId(out devId); } catch { }
+                    if (emitChanged && !string.IsNullOrEmpty(devId) && devId == liveDeviceId && liveVol != null)
+                    {
+                        try { Marshal.ReleaseComObject(dev); } catch { }
+                        return;
+                    }
+                    if (liveVol != null && volCbPtr != IntPtr.Zero)
+                    {
+                        try { liveVol.UnregisterControlChangeNotify(volCbPtr); } catch { }
+                    }
+                    if (liveVol != null) { try { Marshal.ReleaseComObject(liveVol); } catch { } liveVol = null; }
+                    if (liveDev != null) { try { Marshal.ReleaseComObject(liveDev); } catch { } liveDev = null; }
+
+                    liveDev = dev;
+                    liveDeviceId = devId ?? "";
+                    string fn = ReadDeviceProp(dev, PKEY_Device_FriendlyName);
+                    string dd = ReadDeviceProp(dev, PKEY_Device_DeviceDesc);
+                    currentDeviceShortName = ShortDeviceName(fn, dd);
+                    Guid iid = typeof(IAudioEndpointVolume).GUID;
+                    object obj;
+                    if (dev.Activate(ref iid, 23, IntPtr.Zero, out obj) == 0 && obj != null)
+                    {
+                        liveVol = (IAudioEndpointVolume)obj;
+                        if (volCbObj == null) volCbObj = new VolumeCallbackImpl();
+                        if (volCbPtr == IntPtr.Zero) volCbPtr = Marshal.GetComInterfaceForObject(volCbObj, typeof(IAudioEndpointVolumeCallback));
+                        liveVol.RegisterControlChangeNotify(volCbPtr);
+                    }
+                    if (emitChanged)
+                    {
+                        WriteLineSafe("DEVCHANGED " + currentDeviceShortName);
+                        EmitState(false);
                     }
                 }
                 catch { }

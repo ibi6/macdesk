@@ -403,7 +403,7 @@ function abd(hwnd) {
     rc: { left: 0, top: 0, right: 0, bottom: 0 }, lParam: 0,
   };
 }
-function appBarSet(hwnd, edge, rect) {
+function appBarSet(hwnd, edge, rect, onDone) {
   if (!hwnd) return rect;
   const targetRect = { ...rect };
   appBars.add(hwnd);
@@ -420,6 +420,9 @@ function appBarSet(hwnd, edge, rect) {
     await callAsync(fn.SHAppBarMessage, ABM_QUERYPOS, d);
     if (edge === 1) d.rc.bottom = d.rc.top + h; else d.rc.top = d.rc.bottom - h;
     await callAsync(fn.SHAppBarMessage, ABM_SETPOS, d);
+    if (typeof onDone === 'function') {
+      try { onDone(); } catch (e) {}
+    }
   });
   return targetRect;
 }

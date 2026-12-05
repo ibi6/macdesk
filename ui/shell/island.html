@@ -230,6 +230,7 @@
     .act-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .act-art svg { width: 13px; height: 13px; fill: #fff; }
     .act-txt-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .view-activity.has-bar .act-txt-wrap { flex: 0 1 auto; max-width: 108px; }
     .act-text {
       font-size: 12px; font-weight: 600; color: rgba(255, 255, 255, 0.96);
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -417,9 +418,32 @@
     .m-btn.primary:hover { background: #f0f2f7; }
     .m-btn svg { width: 15px; height: 15px; fill: currentColor; }
 
-    .vol-mini { flex: 1; display: flex; align-items: center; gap: 7px; margin-left: 4px; }
-    .vol-mini svg { width: 14px; height: 14px; fill: rgba(255, 255, 255, 0.65); flex-shrink: 0; cursor: pointer; }
+    .vol-mini { flex: 1; display: flex; align-items: center; gap: 6px; margin-left: 4px; min-width: 0; }
+    .vol-mini svg { width: 14px; height: 14px; fill: rgba(255, 255, 255, 0.72); flex-shrink: 0; cursor: pointer; transition: fill 0.14s ease; }
     .vol-mini svg:hover { fill: #fff; }
+    .vol-mini svg.muted { fill: #ff453a; }
+    .vol-mini-val { font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, 0.78); min-width: 28px; text-align: right; flex-shrink: 0; }
+
+    /* Inline floating HUD pill when volume/brightness changes while Island is expanded */
+    .exp-hud-pill {
+      position: absolute; left: 50%; bottom: 10px; z-index: 20;
+      transform: translate3d(-50%, 8px, 0) scale(0.95);
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 12px; border-radius: 999px;
+      background: rgba(18, 20, 26, 0.94);
+      border: 0.5px solid rgba(255, 255, 255, 0.24);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+      opacity: 0; pointer-events: none;
+      transition: opacity 0.15s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+      min-width: 220px; max-width: 360px;
+    }
+    .exp-hud-pill.show { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1); }
+    .exp-hud-pill svg { width: 14px; height: 14px; fill: currentColor; flex-shrink: 0; }
+    .exp-hud-pill .eh-lbl { font-size: 11px; font-weight: 600; color: rgba(255, 255, 255, 0.92); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
+    .exp-hud-pill .eh-bar { flex: 1; min-width: 72px; height: 5px; border-radius: 99px; background: rgba(255, 255, 255, 0.18); overflow: hidden; }
+    .exp-hud-pill .eh-fill { height: 100%; border-radius: 99px; background: #fff; transition: width 0.06s linear; }
+    .exp-hud-pill .eh-fill.bri { background: linear-gradient(90deg, #ffd60a, #ff9f0a); }
+    .exp-hud-pill .eh-val { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, 0.92); min-width: 30px; text-align: right; flex-shrink: 0; }
     .vol-track {
       flex: 1; height: 6px; border-radius: 99px;
       background: rgba(255, 255, 255, 0.18); cursor: pointer; position: relative; overflow: hidden;
@@ -743,6 +767,7 @@
             <div class="vol-mini">
               <svg id="m-mute" viewBox="0 0 24 24" title="静音"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg>
               <div class="vol-track" id="m-vol-track"><div class="vol-fill" id="m-vol-fill" style="width:50%"></div></div>
+              <span class="vol-mini-val" id="m-vol-val">50%</span>
             </div>
             <button class="m-btn" id="btn-open-mixer" title="打开独立混音器与音频设备">
               <svg viewBox="0 0 24 24"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
@@ -872,6 +897,12 @@
             <span id="iq-bat-wrap">电量<b id="iq-bat">100%</b></span>
           </div>
         </div>
+        <div class="exp-hud-pill" id="exp-hud-pill">
+          <svg id="eh-ic" viewBox="0 0 24 24"><path d=""/></svg>
+          <span class="eh-lbl" id="eh-lbl">音量</span>
+          <div class="eh-bar" id="eh-bar"><div class="eh-fill" id="eh-fill" style="width:50%"></div></div>
+          <span class="eh-val" id="eh-val">50%</span>
+        </div>
       </div>
     </div>
 
@@ -945,6 +976,8 @@
     let typingNote = false;
     let draggingFiles = false;
     let activityTimer = null;
+    let expHudTimer = null;
+    let volWheelUntil = 0;
     let activeNotifClickItem = null;
     let hoverCloseTimer = null;
     let progTicker = null;
@@ -1750,6 +1783,14 @@
       const vol = state.audio ? Math.max(0, Math.min(100, Math.round(state.audio.volume || 0))) : 50;
       const volVis = isMuted ? 0 : vol;
       document.getElementById('m-vol-fill').style.width = volVis + '%';
+      const mVolVal = document.getElementById('m-vol-val');
+      if (mVolVal) mVolVal.textContent = isMuted ? '静音' : `${vol}%`;
+      const mMuteEl = document.getElementById('m-mute');
+      if (mMuteEl) {
+        mMuteEl.classList.toggle('muted', isMuted);
+        const mp = mMuteEl.querySelector('path');
+        if (mp) mp.setAttribute('d', isMuted ? PATHS.volMute : (vol < 50 ? PATHS.volLow : PATHS.volHigh));
+      }
       document.getElementById('q-vol-fill').style.width = volVis + '%';
       document.getElementById('q-vol-val').textContent = isMuted ? '静音' : `${vol}%`;
       const bri = (state.audio && typeof state.audio.brightness === 'number' && state.audio.brightness >= 0)
@@ -1802,8 +1843,79 @@
       positionTabPill(false);
     }
 
+    function showExpandedHud(p) {
+      const pill = document.getElementById('exp-hud-pill');
+      if (!pill || !p) return;
+      const icEl = document.getElementById('eh-ic');
+      const icPath = icEl && icEl.querySelector('path');
+      const lblEl = document.getElementById('eh-lbl');
+      const barEl = document.getElementById('eh-bar');
+      const fillEl = document.getElementById('eh-fill');
+      const valEl = document.getElementById('eh-val');
+      fillEl.className = 'eh-fill';
+      icEl.style.color = '#64d2ff';
+
+      if (p.kind === 'toast') {
+        const ic = p.icon || 'check';
+        if (icPath) icPath.setAttribute('d', PATHS[ic] || PATHS.check);
+        lblEl.textContent = p.text || '';
+        lblEl.style.maxWidth = '260px';
+        barEl.style.display = 'none';
+        valEl.style.display = 'none';
+      } else if (p.kind === 'media' && p.media && p.media.title) {
+        if (icPath) icPath.setAttribute('d', PATHS.media);
+        lblEl.textContent = p.media.title;
+        lblEl.style.maxWidth = '200px';
+        barEl.style.display = 'none';
+        valEl.style.display = 'block';
+        valEl.textContent = p.mediaAction === 'next' ? '下一曲'
+          : (p.mediaAction === 'prev' ? '上一曲' : (p.media.playing ? '播放中' : '已暂停'));
+      } else {
+        const val = Math.max(0, Math.min(100, Math.round(p.value || 0)));
+        const isBri = p.kind === 'brightness';
+        const isBat = p.kind === 'battery';
+        const muted = Boolean(p.muted);
+        if (isBri) {
+          if (icPath) icPath.setAttribute('d', PATHS.bri);
+          icEl.style.color = '#ffd60a';
+          fillEl.classList.add('bri');
+          lblEl.textContent = '亮度';
+        } else if (isBat) {
+          if (icPath) icPath.setAttribute('d', p.charging ? PATHS.bolt : PATHS.battery);
+          icEl.style.color = p.low ? '#ff453a' : '#30d158';
+          lblEl.textContent = p.text || '电量';
+        } else {
+          if (icPath) icPath.setAttribute('d', (muted || val === 0) ? PATHS.volMute : (val < 50 ? PATHS.volLow : PATHS.volHigh));
+          icEl.style.color = muted ? '#ff453a' : '#64d2ff';
+          lblEl.textContent = muted ? '已静音' : (p.deviceName ? String(p.deviceName) : '音量');
+          // Keep Media & Quick tab sliders immediately in sync while expanded!
+          state.audio = { ...(state.audio || {}), volume: val, muted };
+          if (!draggingSlider) {
+            const vis = muted ? 0 : val;
+            document.getElementById('m-vol-fill').style.width = vis + '%';
+            const mv = document.getElementById('m-vol-val');
+            if (mv) mv.textContent = muted ? '静音' : `${val}%`;
+            document.getElementById('q-vol-fill').style.width = vis + '%';
+            document.getElementById('q-vol-val').textContent = muted ? '静音' : `${val}%`;
+          }
+        }
+        lblEl.style.maxWidth = '110px';
+        barEl.style.display = 'block';
+        fillEl.style.width = (muted && !isBri && !isBat ? 0 : val) + '%';
+        valEl.style.display = 'block';
+        valEl.textContent = (muted && !isBri && !isBat) ? '静音' : `${val}%`;
+      }
+      pill.classList.add('show');
+      clearTimeout(expHudTimer);
+      expHudTimer = setTimeout(() => pill.classList.remove('show'), p.duration || 1500);
+    }
+
     function showLiveActivity(p) {
-      if (!p || expanded) return;
+      if (!p) return;
+      if (expanded) {
+        showExpandedHud(p);
+        return;
+      }
       const actView = document.getElementById('v-activity');
       const icBox = document.getElementById('act-ic');
       const icPath = icBox.querySelector('path');
@@ -1821,7 +1933,7 @@
       subEl.textContent = '';
       fillEl.className = 'act-fill';
       activeNotifClickItem = null;
-      actView.classList.remove('clickable');
+      actView.classList.remove('clickable', 'has-bar');
       island.classList.remove('rich-activity');
 
       if (p.kind === 'media' && p.media && p.media.title) {
@@ -1838,6 +1950,7 @@
         icPath.setAttribute('d', p.charging ? PATHS.bolt : PATHS.battery);
         icBox.classList.add(p.low ? 'red' : (p.charging ? 'mint' : 'amber'));
         txtEl.textContent = p.text || (p.charging ? '正在充电' : '使用电池');
+        actView.classList.add('has-bar');
         barEl.style.display = 'block';
         fillEl.classList.add(p.low ? 'red' : 'mint');
         fillEl.style.width = val + '%';
@@ -1868,9 +1981,11 @@
         const volP = (p.muted || val === 0) ? PATHS.volMute : (val < 50 ? PATHS.volLow : PATHS.volHigh);
         icPath.setAttribute('d', isBri ? PATHS.bri : volP);
         if (isBri) icBox.classList.add('bri');
-        else if (!p.muted && val > 0) icBox.classList.add('blue');
+        else if (p.muted) icBox.classList.add('red');
+        else if (val > 0) icBox.classList.add('blue');
         const shortDev = !isBri && p.deviceName ? String(p.deviceName) : '';
         txtEl.textContent = isBri ? '亮度' : (p.muted ? '已静音' : (shortDev || '音量'));
+        actView.classList.add('has-bar');
         barEl.style.display = 'block';
         if (isBri) fillEl.classList.add('bri');
         fillEl.style.width = (p.muted ? 0 : val) + '%';
@@ -1881,6 +1996,7 @@
       peekHover = false;
       island.classList.remove('mode-peek');
       island.classList.add('mode-activity');
+      applyIslandVisual(getSpringTarget());
       syncEqPlayback();
       reportHitRect('activity');
       syncSpring(false);
@@ -1888,7 +2004,7 @@
       activityTimer = setTimeout(() => {
         island.classList.remove('mode-activity', 'rich-activity');
         activeNotifClickItem = null;
-        actView.classList.remove('clickable');
+        actView.classList.remove('clickable', 'has-bar');
         syncEqPlayback();
         reportHitRect('compact');
         syncSpring(false);
@@ -1896,7 +2012,8 @@
     }
 
     // Clickable Live Notification Toast -> opens target app immediately!
-    document.getElementById('v-activity').addEventListener('click', () => {
+    const actEl = document.getElementById('v-activity');
+    actEl.addEventListener('click', () => {
       if (activeNotifClickItem) {
         const item = activeNotifClickItem;
         activeNotifClickItem = null;
@@ -1907,6 +2024,21 @@
         setExpanded(true);
       }
     });
+    actEl.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      window.macdesk.islandMedia('playpause');
+    });
+    actEl.addEventListener('auxclick', (e) => {
+      if (e.button === 1) { e.preventDefault(); window.macdesk.sysCtrlToggleMute(); }
+    });
+    actEl.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      volWheelUntil = Date.now() + 750;
+      const cur = state.audio ? (state.audio.volume || 50) : 50;
+      const next = Math.max(0, Math.min(100, Math.round(cur + (e.deltaY < 0 ? 4 : -4))));
+      state.audio = { ...(state.audio || {}), volume: next, muted: false };
+      window.macdesk.sysCtrlSetVolume(next);
+    }, { passive: false });
 
     // Helper for silky pointer-captured slider tracks (locks Island open & disables lag transition during drag!)
     function bindSlider(trackEl, fillEl, valEl, onPct) {
@@ -1939,7 +2071,7 @@
       });
     }
 
-    bindSlider(document.getElementById('m-vol-track'), document.getElementById('m-vol-fill'), null, (pct) => window.macdesk.sysCtrlSetVolume(pct));
+    bindSlider(document.getElementById('m-vol-track'), document.getElementById('m-vol-fill'), document.getElementById('m-vol-val'), (pct) => window.macdesk.sysCtrlSetVolume(pct));
     bindSlider(document.getElementById('q-vol-track'), document.getElementById('q-vol-fill'), document.getElementById('q-vol-val'), (pct) => window.macdesk.sysCtrlSetVolume(pct));
     bindSlider(document.getElementById('q-bri-track'), document.getElementById('q-bri-fill'), document.getElementById('q-bri-val'), (pct) => window.macdesk.sysCtrlSetBrightness(pct));
 
@@ -2112,8 +2244,10 @@
     });
     compactEl.addEventListener('wheel', (e) => {
       e.preventDefault();
+      volWheelUntil = Date.now() + 750;
       const cur = state.audio ? (state.audio.volume || 50) : 50;
       const next = Math.max(0, Math.min(100, Math.round(cur + (e.deltaY < 0 ? 4 : -4))));
+      state.audio = { ...(state.audio || {}), volume: next, muted: false };
       window.macdesk.sysCtrlSetVolume(next);
     }, { passive: false });
 
@@ -2152,6 +2286,8 @@
       if (ev.inside) {
         clearTimeout(hoverCloseTimer);
         if (!expanded) {
+          // Do not interrupt active scroll-wheel volume adjustment on the capsule
+          if (Date.now() < volWheelUntil && island.classList.contains('mode-activity')) return;
           // Instant 0ms mid-flight reversal if pointer re-enters while Island is still closing!
           const midClose = spring.h > getCompactDims().h + 10 && !island.classList.contains('mode-activity');
           if (ev.openNow || midClose) setExpanded(true);

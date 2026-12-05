@@ -73,6 +73,9 @@ let menubarWin = null;
 let islandWin = null;
 let widgetsWin = null;
 let osdWin = null;
+let osdShowSeq = 0;
+let osdIgnoreTimer = null;
+let osdTopTimer = null;
 let switcherWin = null;
 let timerWin = null;
 let colorPickerWin = null;
@@ -117,6 +120,14 @@ let dockMouseInside = false;
 let dockInAura = false;
 let dockIgnoringMouse = true;
 let menubarIgnoringMouse = false;
+function setMenuBarPassThrough(ignore) {
+  const want = Boolean(ignore);
+  if (want === menubarIgnoringMouse) return;
+  menubarIgnoringMouse = want;
+  if (menubarWin && !menubarWin.isDestroyed()) {
+    try { menubarWin.setIgnoreMouseEvents(want); } catch (e) {}
+  }
+}
 let islandHitRect = null;
 let islandMouseInside = false;
 let islandIgnoringMouse = true;
@@ -191,6 +202,9 @@ function getRecycleCount(force = false) {
 }
 
 const PRELOAD = path.join(__dirname, 'preload.js');
+const GITHUB_REPO_URL = 'https://github.com/ibi6/macdesk';
+const GITHUB_RELEASES_URL = 'https://github.com/ibi6/macdesk/releases/latest';
+const GITHUB_ISSUES_URL = 'https://github.com/ibi6/macdesk/issues';
 const LEAN_WEB_PREFS = {
   preload: PRELOAD,
   contextIsolation: true,
@@ -704,7 +718,13 @@ function layoutShellWindows() {
             if (key !== lastTopBarKey) {
               lastTopBarKey = key;
               appBarEchoUntil = Date.now() + 500;
-              native.appBarSet(hwnd, 1, rect);
+              native.appBarSet(hwnd, 1, rect, () => {
+                if (menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
+                  const mh = native.hwndOf(menubarWin);
+                  native.keepOnTop(mh);
+                  native.setExactBounds(mh, targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
+                }
+              });
             }
           } else if (lastTopBarKey) {
             lastTopBarKey = '';
@@ -754,11 +774,19 @@ function layoutShellWindows() {
 
         // Never register AppBar or pin bounds on a still-hidden Dock HWND; show FIRST once dockReady!
         if (dockReady) {
-          if (!dockWin.isVisible()) dockWin.showInactive();
+          const wasDockVisible = dockWin.isVisible();
+          if (!wasDockVisible) {
+            if (dockIgnoringMouse) {
+              dockIgnoringMouse = false;
+              try { dockWin.setIgnoreMouseEvents(false); } catch (e) {}
+            }
+            dockWin.showInactive();
+          }
 
           const shouldReserve = cfg.dock.reserve && !cfg.dock.autoHide && !tbVisible && cfg.taskbar.mode === 'hidden';
           if (shouldReserve) {
-            const reserveH = Math.round(((cfg.dock.iconSize || 50) + 27) * sf);
+            const bottomOff = Math.max(0, Math.min(20, Number(cfg.dock.bottomOffset ?? 6)));
+            const reserveH = Math.round(((cfg.dock.iconSize || 50) + 21 + bottomOff) * sf);
             const rect = {
               left: Math.round(b.x * sf),
               top: Math.round((b.y + b.height) * sf) - reserveH,
@@ -769,7 +797,16 @@ function layoutShellWindows() {
             if (key !== lastBottomBarKey) {
               lastBottomBarKey = key;
               appBarEchoUntil = Date.now() + 500;
-              native.appBarSet(hwnd, 3, rect);
+              native.appBarSet(hwnd, 3, rect, () => {
+                if (dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
+                  const dh = native.hwndOf(dockWin);
+                  if (!dockWin.isVisible()) dockWin.showInactive();
+                  dockWin.setAlwaysOnTop(true, 'pop-up-menu');
+                  native.keepOnTop(dh);
+                  native.setExactBounds(dh, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
+                  cachedDockBounds = { x: b.x, y: dockY, width: b.width, height: dockWinH };
+                }
+              });
             }
           } else if (lastBottomBarKey) {
             lastBottomBarKey = '';
@@ -784,7 +821,16 @@ function layoutShellWindows() {
           dockWin.setAlwaysOnTop(true, 'pop-up-menu');
           native.keepOnTop(hwnd);
           native.setExactBounds(hwnd, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
-          if (!dockMouseInside && !dockIgnoringMouse) {
+          if (!wasDockVisible) {
+            try { dockWin.webContents.invalidate(); } catch (e) {}
+            scheduleDockBootCheck();
+            setTimeout(() => {
+              if (dockWin && !dockWin.isDestroyed() && !dockMouseInside && !dockIgnoringMouse) {
+                dockIgnoringMouse = true;
+                try { dockWin.setIgnoreMouseEvents(true); } catch (e) {}
+              }
+            }, 48);
+          } else if (!dockMouseInside && !dockIgnoringMouse) {
             dockIgnoringMouse = true;
             dockWin.setIgnoreMouseEvents(true);
           }
@@ -798,10 +844,13 @@ function layoutShellWindows() {
               dockWin.setAlwaysOnTop(true, 'pop-up-menu');
               native.keepOnTop(dh);
               native.setExactBounds(dh, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
+              cachedDockBounds = { x: b.x, y: dockY, width: b.width, height: dockWinH };
             }
-          }, 180);
+          }, 220);
 
           if (!cfg.dock.autoHide) {
+            clearTimeout(dockHideTimer);
+            dockHideTimer = null;
             dockAutoShown = true;
             try { dockWin.webContents.send('dock:visibility', true); } catch (e) {}
           }
@@ -1031,11 +1080,28 @@ function syncIslandWindow() {
     });
     islandWin.on('closed', () => { islandWin = null; });
   } else {
+    const wasVisible = islandWin.isVisible();
     islandWin.setBounds({ x: ix, y: iy, width: iw, height: ih });
-    if (!islandWin.isVisible()) islandWin.showInactive();
+    if (!wasVisible) {
+      // Temporarily clear WS_EX_TRANSPARENT before showInactive() so software-composited DWM commits cleanly!
+      if (islandIgnoringMouse) {
+        islandIgnoringMouse = false;
+        try { islandWin.setIgnoreMouseEvents(false); } catch (e) {}
+      }
+      islandWin.showInactive();
+      setTimeout(() => {
+        if (islandWin && !islandWin.isDestroyed() && !islandMouseInside && !islandIgnoringMouse) {
+          islandIgnoringMouse = true;
+          try { islandWin.setIgnoreMouseEvents(true); } catch (e) {}
+        }
+      }, 48);
+    }
     islandWin.setAlwaysOnTop(true, 'screen-saver');
-    native.setExactBounds(native.hwndOf(islandWin), targetIslandPhys.x, targetIslandPhys.y, targetIslandPhys.w, targetIslandPhys.h);
-    pushIslandUpdate();
+    const ih = native.hwndOf(islandWin);
+    native.keepOnTop(ih);
+    native.setExactBounds(ih, targetIslandPhys.x, targetIslandPhys.y, targetIslandPhys.w, targetIslandPhys.h);
+    try { islandWin.webContents.invalidate(); } catch (e) {}
+    pushIslandUpdate(true);
   }
 }
 
@@ -1254,7 +1320,7 @@ function pushWidgetsUpdate(force = false) {
   const hasMedia = items.some((x) => x.type === 'media');
   const stats = hasStats ? sys.getSystemStats() : null;
   const audio = hasStats ? sysctrl.peek() : null;
-  const media = hasMedia ? sysctrl.peekMedia() : null;
+  const media = hasMedia ? resolveEffectiveMedia() : null;
   const maxH = Math.max(320, b.height - 134);
   const dark = isDark();
   const hash = JSON.stringify([
@@ -1296,7 +1362,7 @@ function showOsd(kind, value, muted = false, extra = {}) {
   if (!islandTakesOver && (!cfg || !cfg.osd || !cfg.osd.enabled) && !extra.forceShow) return;
   const curAudio = sysctrl.peek() || {};
   const deviceName = extra.deviceName || curAudio.deviceName || '';
-  const media = kind === 'volume' || kind === 'media' ? sysctrl.peekMedia() : null;
+  const media = kind === 'volume' || kind === 'media' ? resolveEffectiveMedia() : null;
   if (kind === 'volume' && extra.playPip && !muted && value > 0) playVolumeFeedbackPip(value);
   showOsdPayload({
     kind,
@@ -1311,15 +1377,21 @@ function showOsd(kind, value, muted = false, extra = {}) {
 }
 
 function showOsdPayload(payload) {
-  // Route Live Activities cleanly into Dynamic Island when enabled!
+  // Route Live Activities cleanly into Dynamic Island when enabled & not in fullscreen!
   const ic = cfg && cfg.island;
   if (ic && ic.enabled !== false && ic.takeoverOsd !== false && !fullscreenActive && islandWin && !islandWin.isDestroyed() && islandWin.isVisible()) {
+    const ih = native.hwndOf(islandWin);
+    if (native.isWindowBuried(ih)) {
+      islandWin.setAlwaysOnTop(true, 'screen-saver');
+      native.keepOnTop(ih);
+    }
     islandWin.webContents.send('island:activity', payload);
     return;
   }
   const disp = primaryDisplay();
   const b = disp.bounds;
   const wa = disp.workArea;
+  const sf = disp.scaleFactor || 1;
   const hasRichMedia = Boolean(
     (payload.kind === 'volume' || payload.kind === 'media')
     && payload.media && payload.media.active && payload.media.title
@@ -1330,29 +1402,61 @@ function showOsdPayload(payload) {
   const bottomBase = (!fullscreenActive && effectiveTaskbarVisible())
     ? Math.min(b.y + b.height, wa.y + wa.height)
     : (b.y + b.height);
+  const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
   const dockClear = (!fullscreenActive && cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide)
-    ? ((cfg.dock.iconSize || 50) + 52)
+    ? ((cfg.dock.iconSize || 50) + 46 + bottomOff)
     : 56;
   const y = Math.max(b.y + 44, Math.round(bottomBase - dockClear - h));
   const interactive = !fullscreenActive && (payload.kind === 'volume' || payload.kind === 'media');
+  const seq = ++osdShowSeq;
+  const phys = { x: Math.round(x * sf), y: Math.round(y * sf), w: Math.round(w * sf), h: Math.round(h * sf) };
 
   osdWin = ensureWindow(osdWin, () => {
     const win = new BrowserWindow({
       x, y, width: w, height: h,
       frame: false, transparent: true, thickFrame: false,
-      resizable: false, movable: false, focusable: false,
+      resizable: true, movable: false, focusable: false,
       skipTaskbar: true, alwaysOnTop: true, hasShadow: false, show: false,
       webPreferences: LEAN_WEB_PREFS,
     });
     win.loadFile(UI('osd.html'));
-    win.setIgnoreMouseEvents(!interactive);
+    // Defer setIgnoreMouseEvents(true) until AFTER first visible showInactive() so
+    // Windows WS_EX_LAYERED | WS_EX_TRANSPARENT never prevents initial UpdateLayeredWindow commit!
     return win;
   }, (win) => {
-    win.setIgnoreMouseEvents(!interactive);
+    clearTimeout(osdIgnoreTimer);
+    clearTimeout(osdTopTimer);
+    const wasVisible = win.isVisible();
+    const hwnd = native.hwndOf(win);
+    if (!wasVisible && !interactive) {
+      try { win.setIgnoreMouseEvents(false); } catch (e) {}
+    }
     win.setBounds({ x, y, width: w, height: h });
+    native.setExactBounds(hwnd, phys.x, phys.y, phys.w, phys.h);
     win.setAlwaysOnTop(true, 'screen-saver');
-    if (!win.isVisible()) win.showInactive();
-    win.webContents.send('osd:show', { ...payload, interactive, hasRichMedia });
+    if (!wasVisible) win.showInactive();
+    native.keepOnTop(hwnd);
+    win.webContents.send('osd:show', { ...payload, seq, interactive, hasRichMedia });
+    try { win.webContents.invalidate(); } catch (e) {}
+    if (!wasVisible && !interactive) {
+      osdIgnoreTimer = setTimeout(() => {
+        if (osdWin && !osdWin.isDestroyed() && osdShowSeq === seq) {
+          try { osdWin.setIgnoreMouseEvents(true); } catch (e) {}
+        }
+      }, 36);
+    } else {
+      try { win.setIgnoreMouseEvents(!interactive); } catch (e) {}
+    }
+    // Re-assert HWND_TOPMOST after DWM commits so borderless fullscreen players never cover the OSD
+    osdTopTimer = setTimeout(() => {
+      if (osdWin && !osdWin.isDestroyed() && osdWin.isVisible() && osdShowSeq === seq) {
+        const oh = native.hwndOf(osdWin);
+        osdWin.setAlwaysOnTop(true, 'screen-saver');
+        native.keepOnTop(oh);
+        native.setExactBounds(oh, phys.x, phys.y, phys.w, phys.h);
+        try { osdWin.webContents.invalidate(); } catch (e) {}
+      }
+    }, 45);
   });
 }
 
@@ -1816,6 +1920,7 @@ function createDock() {
       const cur = dockWin.getBounds();
       if (Math.abs(cur.y - targetDockDipY) > 2) {
         native.setExactBounds(native.hwndOf(dockWin), targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
+        cachedDockBounds = { x: primaryDisplay().bounds.x, y: targetDockDipY, width: primaryDisplay().bounds.width, height: 192 };
       }
     });
   });
@@ -2270,16 +2375,23 @@ async function captureWindowThumbs(windows) {
 
 function hideDockPreview(immediate = false) {
   clearTimeout(dockPreviewHideTimer);
+  const doHide = () => {
+    cancelPendingShow(dockPreviewWin);
+    if (dockPreviewWin && !dockPreviewWin.isDestroyed() && dockPreviewWin.isVisible()) {
+      dockPreviewWin.hide();
+      if (dockWin && !dockWin.isDestroyed()) {
+        try { dockWin.webContents.send('dockPreview:closed'); } catch (e) {}
+      }
+    }
+  };
   if (immediate) {
     dockPreviewHovered = false;
-    cancelPendingShow(dockPreviewWin);
-    if (dockPreviewWin && !dockPreviewWin.isDestroyed() && dockPreviewWin.isVisible()) dockPreviewWin.hide();
+    doHide();
     return;
   }
   dockPreviewHideTimer = setTimeout(() => {
     if (dockPreviewHovered) return;
-    cancelPendingShow(dockPreviewWin);
-    if (dockPreviewWin && !dockPreviewWin.isDestroyed() && dockPreviewWin.isVisible()) dockPreviewWin.hide();
+    doHide();
   }, 210);
 }
 
@@ -2294,11 +2406,13 @@ function showDockPreview(info) {
   const wa = disp.workArea;
   const count = Math.min(4, Math.max(1, info.windows.length));
   const w = Math.min(b.width - 28, Math.max(296, count * 214 + 60));
-  const h = 242;
+  const h = 226;
   const bottomBase = effectiveTaskbarVisible() ? Math.min(b.y + b.height, wa.y + wa.height) : (b.y + b.height);
-  const dockTopClear = (cfg && cfg.dock && cfg.dock.magnify)
-    ? Math.max((cfg.dock.iconSize || 50) + 34, (cfg.dock.magnifySize || 84) + 22)
-    : ((cfg && cfg.dock && cfg.dock.iconSize) || 50) + 34;
+  const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
+  const usesMag = Boolean(cfg && cfg.dock && cfg.dock.magnify && (cfg.dock.hoverStyle === 'wave' || cfg.dock.hoverStyle === 'pop'));
+  const dockTopClear = usesMag
+    ? Math.max((cfg.dock.iconSize || 50) + 26 + bottomOff, (cfg.dock.magnifySize || 84) + 18 + bottomOff)
+    : ((cfg && cfg.dock && cfg.dock.iconSize) || 50) + 26 + bottomOff;
   const y = Math.max(b.y + 42, Math.round(bottomBase - dockTopClear - h + 6));
   let x = info.anchorX ? b.x + info.anchorX - w / 2 : b.x + (b.width - w) / 2;
   x = Math.max(b.x + 12, Math.min(b.x + b.width - w - 12, Math.round(x)));
@@ -2389,9 +2503,11 @@ function toggleDownloadsStack(anchorCenterX) {
   const wa = disp.workArea;
   const w = 380, h = 378;
   const bottomBase = effectiveTaskbarVisible() ? Math.min(b.y + b.height, wa.y + wa.height) : (b.y + b.height);
-  const dockTopClear = (cfg && cfg.dock && cfg.dock.magnify)
-    ? Math.max((cfg.dock.iconSize || 50) + 38, (cfg.dock.magnifySize || 84) + 22)
-    : ((cfg && cfg.dock && cfg.dock.iconSize) || 50) + 38;
+  const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
+  const usesMag = Boolean(cfg && cfg.dock && cfg.dock.magnify && (cfg.dock.hoverStyle === 'wave' || cfg.dock.hoverStyle === 'pop'));
+  const dockTopClear = usesMag
+    ? Math.max((cfg.dock.iconSize || 50) + 32 + bottomOff, (cfg.dock.magnifySize || 84) + 18 + bottomOff)
+    : ((cfg && cfg.dock && cfg.dock.iconSize) || 50) + 32 + bottomOff;
   const y = Math.max(b.y + 34, Math.round(bottomBase - dockTopClear - h));
   let x = anchorCenterX ? b.x + anchorCenterX - w / 2 : b.x + b.width - w - 20;
   x = Math.max(b.x + 10, Math.min(b.x + b.width - w - 10, x));
@@ -2466,7 +2582,8 @@ function toggleLaunchpad() {
   const h = panelH + pad * 2;
   const x = Math.round(b.x + (b.width - w) / 2);
   const bottomBase = effectiveTaskbarVisible() ? Math.min(b.y + b.height, wa.y + wa.height) : (b.y + b.height);
-  const dockReserve = (cfg && cfg.dock && cfg.dock.enabled) ? ((cfg.dock.iconSize || 50) + 34) : 18;
+  const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
+  const dockReserve = (cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide) ? ((cfg.dock.iconSize || 50) + 28 + bottomOff) : 18;
   const y = Math.max(b.y + 40, Math.round(bottomBase - dockReserve - panelH - pad - 10));
   const panelX = (x + pad) - b.x;
   const panelY = (y + pad) - b.y;
@@ -2518,8 +2635,9 @@ function togglePowerMenu() {
   const wa = disp.workArea;
   const w = 332, h = 377;
   const bottomBase = effectiveTaskbarVisible() ? Math.min(b.y + b.height, wa.y + wa.height) : (b.y + b.height);
-  const dockClear = (cfg && cfg.dock && cfg.dock.enabled)
-    ? ((cfg.dock.iconSize || 50) + 34)
+  const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
+  const dockClear = (cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide)
+    ? ((cfg.dock.iconSize || 50) + 28 + bottomOff)
     : 16;
   const x = Math.round(b.x + (b.width - w) / 2);
   const y = Math.max(b.y + 42, Math.round(bottomBase - dockClear - h));
@@ -2648,6 +2766,16 @@ function pinMatchSet(p) {
   }
   if (p.uri && BUILTIN_MATCH_EXES[p.uri]) {
     for (const alias of BUILTIN_MATCH_EXES[p.uri]) set.add(alias);
+  }
+  if (p.appId) {
+    // Match Start-Menu / UWP / Squirrel AppUserModelIDs (e.g. WorkBuddy.WorkBuddy -> workbuddy.exe)
+    const cleaned = String(p.appId).replace(/_[a-z0-9]{13}!.*$/i, '');
+    const tokens = cleaned.split(/[.!\\/\s]+/).map((t) => t.toLowerCase()).filter((t) => t.length >= 3 && t !== 'app' && t !== 'microsoft' && t !== 'windows' && t !== 'com' && t !== 'exe');
+    for (const tok of tokens) set.add(tok.endsWith('.exe') ? tok : `${tok}.exe`);
+  }
+  if (!p.path && p.name) {
+    const slug = String(p.name).trim().toLowerCase().replace(/\s+/g, '');
+    if (slug.length >= 3 && /^[a-z0-9_-]+$/.test(slug)) set.add(`${slug}.exe`);
   }
   return set;
 }
@@ -2789,15 +2917,6 @@ function startDockCursorLoop() {
   let prevPtY = -99999;
   let stillCount = 0;
 
-  const setMenuBarPassThrough = (ignore) => {
-    const want = Boolean(ignore);
-    if (want === menubarIgnoringMouse) return;
-    menubarIgnoringMouse = want;
-    if (menubarWin && !menubarWin.isDestroyed()) {
-      try { menubarWin.setIgnoreMouseEvents(want); } catch (e) {}
-    }
-  };
-
   const step = () => {
     // Auto-heal stuck systemPaused (Windows Modern Standby / missed unlock-screen events!)
     if (systemPaused) {
@@ -2863,6 +2982,7 @@ function startDockCursorLoop() {
               if (!dockHideTimer) {
                 dockHideTimer = setTimeout(() => {
                   dockHideTimer = null;
+                  if (!cfg || !cfg.dock.autoHide) return;
                   dockAutoShown = false;
                   dockMouseInside = false;
                   if (!dockIgnoringMouse) {
@@ -2883,23 +3003,30 @@ function startDockCursorLoop() {
           }
         }
 
-        // 2) Exact pill hit-test (with safe fallback rect + buried Z-order self-heal!)
+        // 2) Tight, exact pill hit-test (never swallows clicks above/beside Dock + buried Z-order self-heal!)
         const localX = pt.x - wb.x;
         const localY = pt.y - wb.y;
         const hr = dockHitRect || (!cfg.dock.autoHide || dockAutoShown
           ? {
             left: Math.round(wb.width * 0.2),
             right: Math.round(wb.width * 0.8),
-            top: Math.max(0, wb.height - 86),
+            top: Math.max(0, wb.height - 80),
             bottom: wb.height,
-            magTop: Math.max(0, wb.height - 122),
+            magTop: Math.max(0, wb.height - 110),
+            magPadX: cfg.dock.magnify ? 48 : 4,
+            usesMag: Boolean(cfg.dock.magnify),
           }
           : null);
-        const padX = dockMouseInside ? (cfg.dock.magnify ? 96 : 24) : 16;
-        const topEdge = hr ? (dockMouseInside ? Math.min(hr.top, hr.magTop) - 16 : hr.top - 16) : 0;
+        const usesMag = hr && hr.usesMag !== undefined
+          ? Boolean(hr.usesMag)
+          : Boolean(cfg.dock.magnify && (cfg.dock.hoverStyle === 'wave' || cfg.dock.hoverStyle === 'pop'));
+        const padX = dockMouseInside ? (hr && typeof hr.magPadX === 'number' ? hr.magPadX : (usesMag ? 48 : 4)) : 4;
+        const topEdge = hr
+          ? (dockMouseInside ? Math.min(hr.top, hr.magTop) - (usesMag ? 6 : 4) : hr.top - 4)
+          : 0;
         const hit = Boolean(hr) && (!cfg.dock.autoHide || dockAutoShown)
           && localX >= hr.left - padX && localX <= hr.right + padX
-          && localY >= topEdge && localY <= hr.bottom + 12;
+          && localY >= topEdge && localY <= hr.bottom + 8;
 
         if (hit !== !dockIgnoringMouse) {
           dockIgnoringMouse = !hit;
@@ -2923,9 +3050,9 @@ function startDockCursorLoop() {
             dockWin.webContents.send('dock:cursor', { inside: true, aura: true, x: localX, y: localY, prox: 1 });
           }
         } else {
-          // Soft Proximity Aura (+72px above, +64px sides): click-through stays ON, while wave gently blooms/recedes!
+          // Soft Proximity Aura (+72px above, +64px sides) ONLY in wave/pop magnification modes!
           let prox = 0;
-          if (hr && (!cfg.dock.autoHide || dockAutoShown) && localY <= hr.bottom + 18) {
+          if (usesMag && hr && (!cfg.dock.autoHide || dockAutoShown) && localY <= hr.bottom + 14) {
             const dy = Math.max(0, topEdge - localY);
             const dx = localX < hr.left - padX
               ? (hr.left - padX - localX)
@@ -3143,7 +3270,7 @@ function startLoops() {
       if (isDock && cfg && !cfg.dock.autoHide) {
         dockAutoShown = true;
         try { win.webContents.send('dock:visibility', true); } catch (e) {}
-        nudgeDockSurface();
+        if (!dockMouseInside) nudgeDockSurface();
       }
       try { win.webContents.invalidate(); } catch (e) {}
       return;
@@ -3177,8 +3304,13 @@ function startLoops() {
     if (tickCount % 2 === 0) {
       sysctrl.getState().then((st) => {
         if (prevAudioSnapshot && st) {
-          // Volume/mute is now push-driven (<5ms via IAudioEndpointVolumeCallback); still sync external brightness changes!
-          if (st.brightness >= 0 && prevAudioSnapshot.brightness >= 0 && st.brightness !== prevAudioSnapshot.brightness) {
+          // Fallback sync if CoreAudio callback ever missed an external volume/mute change + external brightness changes!
+          if (st.volume !== prevAudioSnapshot.volume || Boolean(st.muted) !== Boolean(prevAudioSnapshot.muted)) {
+            pushMenuBarUpdate();
+            pushIslandUpdate();
+            pushAudioVolToPopovers(st);
+            showOsd('volume', st.volume, Boolean(st.muted), { deviceName: st.deviceName, playPip: true });
+          } else if (st.brightness >= 0 && prevAudioSnapshot.brightness >= 0 && st.brightness !== prevAudioSnapshot.brightness) {
             showOsd('brightness', st.brightness, false);
           }
         }
@@ -3387,6 +3519,7 @@ function showMenuBarPopup(menuId, x, y) {
     const isClassic = cfg && cfg.brandStyle === 'classic';
     template = [
       { label: isClassic ? '关于本机 (MacDesk)' : '关于 MacDesk', click: () => openSettings('overview') },
+      { label: 'GitHub 开源主页 (github.com/ibi6/macdesk)', click: () => shell.openExternal(GITHUB_REPO_URL) },
       { type: 'separator' },
       { label: isClassic ? '系统设置…' : '偏好设置…', click: () => openSettings('overview') },
       { label: '壁纸与主题…', click: () => openSettings('wallpapers') },
@@ -3479,6 +3612,10 @@ function showMenuBarPopup(menuId, x, y) {
       { type: 'separator' },
       { label: 'MacDesk 偏好设置', click: () => openSettings('overview') },
       { label: '推荐的开源生态工具', click: () => openSettings('ecosystem') },
+      { type: 'separator' },
+      { label: 'GitHub 开源主页 (github.com/ibi6/macdesk)', click: () => shell.openExternal(GITHUB_REPO_URL) },
+      { label: '检查更新 (GitHub Releases)', click: () => shell.openExternal(GITHUB_RELEASES_URL) },
+      { label: '反馈问题 / 提交建议 (Issues)', click: () => shell.openExternal(GITHUB_ISSUES_URL) },
     ];
   }
 
@@ -3510,6 +3647,7 @@ function showDockContextMenu({ kind, raw }) {
       { label: '运行中的应用（后台托盘）', click: () => toggleTrayPop() },
       { label: '声音与独立混音器', click: () => toggleSoundPop() },
       { label: '壁纸与主题…', click: () => openSettings('wallpapers') },
+      { label: 'GitHub 开源主页', click: () => shell.openExternal(GITHUB_REPO_URL) },
       { type: 'separator' },
       { label: '显示 / 隐藏 Windows 任务栏 (Alt+T)', click: () => toggleTaskbarPeek() },
       { label: '重新启动 MacDesk', click: () => relaunchCleanly() },
@@ -3526,7 +3664,16 @@ function showDockContextMenu({ kind, raw }) {
     tpl.push(
       { label: '添加固定程序到程序坞…', click: () => openSettings('dock') },
       { type: 'separator' },
-      { label: cfg.dock.magnify ? '关闭悬停放大动效' : '开启悬停放大动效', click: () => { config.set('dock.magnify', !cfg.dock.magnify); pushDockUpdate(true); broadcast('config:update', cfg); } },
+      {
+        label: cfg.dock.magnify ? '关闭悬停放大动效' : '开启悬停放大动效',
+        click: () => {
+          const nextMag = !cfg.dock.magnify;
+          config.set('dock.magnify', nextMag);
+          config.set('dock.hoverStyle', nextMag ? 'wave' : 'lift');
+          pushDockUpdate(true);
+          broadcast('config:update', cfg);
+        },
+      },
       { label: cfg.dock.autoHide ? '关闭自动隐藏程序坞' : '开启自动隐藏程序坞', click: () => { config.set('dock.autoHide', !cfg.dock.autoHide); layoutShellWindows(); pushDockUpdate(true); broadcast('config:update', cfg); } },
       { label: '切换深色 / 浅色模式', click: () => executeCommand('toggle-dark') },
     );
@@ -3643,6 +3790,7 @@ function setupTray() {
     { label: '隐藏 / 显示桌面图标', click: () => executeCommand('toggle-icons') },
     { label: '恢复 Windows 原生任务栏', click: () => { taskbarPeeked = false; config.set('taskbar.mode', 'normal'); sys.applyTaskbarMode('normal'); layoutShellWindows(); } },
     { type: 'separator' },
+    { label: 'GitHub 开源主页 (github.com/ibi6/macdesk)', click: () => shell.openExternal(GITHUB_REPO_URL) },
     { label: '重新启动 MacDesk', click: () => relaunchCleanly() },
     { label: '退出 MacDesk (自动恢复任务栏)', click: () => quitCleanly() },
   ]));
@@ -3672,7 +3820,7 @@ function handleHardwareMediaKey(act) {
   mediaKeyTimer = setTimeout(() => {
     sysctrl.refreshMedia();
     setTimeout(() => {
-      const m = sysctrl.peekMedia();
+      const m = resolveEffectiveMedia();
       const s = sysctrl.peek() || { volume: 50, muted: false, deviceName: '' };
       if (m && m.active && m.title) {
         showOsd('media', s.volume, s.muted, { mediaAction: act, deviceName: s.deviceName, duration: 1900, forceShow: true });
@@ -3742,7 +3890,7 @@ function applyLaunchpadHotkey() {
 function setupIpc() {
   ipcMain.handle('config:get', () => cfg);
   const LAYOUT_KEYS = new Set([
-    'dock.enabled', 'dock.autoHide', 'dock.reserve', 'dock.iconSize',
+    'dock.enabled', 'dock.autoHide', 'dock.reserve', 'dock.iconSize', 'dock.bottomOffset',
     'menubar.enabled', 'menubar.reserve', 'menubar.blur',
     'island.enabled', 'island.placement', 'island.style',
     'widgets.enabled', 'taskbar.mode',
@@ -3825,6 +3973,7 @@ function setupIpc() {
       config.set('dock.autoHide', false);
       config.set('dock.reserve', true);
       config.set('dock.magnify', true);
+      config.set('dock.hoverStyle', 'wave');
       config.set('menubar.enabled', true);
       config.set('menubar.blur', true);
       config.set('menubar.reserve', true);
@@ -3836,6 +3985,7 @@ function setupIpc() {
       config.set('dock.autoHide', false);
       config.set('dock.reserve', false);
       config.set('dock.magnify', true);
+      config.set('dock.hoverStyle', 'wave');
       config.set('menubar.enabled', true);
       config.set('menubar.blur', true);
       config.set('menubar.reserve', true);
@@ -3870,6 +4020,10 @@ function setupIpc() {
     const win = BrowserWindow.fromWebContents(e.sender);
     if (win && !win.isDestroyed()) win.hide();
   });
+  ipcMain.on('osd:hide', (_e, seq) => {
+    if (typeof seq === 'number' && seq !== osdShowSeq) return;
+    if (osdWin && !osdWin.isDestroyed() && osdWin.isVisible()) osdWin.hide();
+  });
   ipcMain.on('win:control', (e, act) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     if (!win || win.isDestroyed()) return;
@@ -3900,15 +4054,16 @@ function setupIpc() {
   });
   ipcMain.handle('dock:click', (_e, item, newWindow) => {
     if (!item) return;
-    const wins = item.windows || [];
+    const wins = (item.windows || []).filter((w) => w && w.hwnd && native.fn.IsWindow(w.hwnd));
     if (newWindow || wins.length === 0) { launchAppItem(item); return; }
     const activeIdx = wins.findIndex((w) => w.hwnd === lastNonSelfHwnd);
-    if (activeIdx >= 0 && !wins[activeIdx].minimized) {
+    if (activeIdx >= 0 && !native.isIconic(wins[activeIdx].hwnd)) {
       if (wins.length === 1) native.minimize(wins[0].hwnd);
       else native.forceForeground(wins[(activeIdx + 1) % wins.length].hwnd);
     } else {
       native.forceForeground(wins[0].hwnd);
     }
+    setTimeout(() => pushDockUpdate(true), 120);
   });
   ipcMain.handle('dock:cycleWindow', (_e, item, delta = 1) => {
     const wins = (item && item.windows) || [];
@@ -4014,12 +4169,13 @@ function setupIpc() {
     const wins = native.listAppWindows(selfPids()).filter((w) => w.cls === 'CabinetWClass');
     if (wins.length === 0) { spawn('explorer.exe', [], { detached: true }).unref(); return; }
     const activeIdx = wins.findIndex((w) => w.hwnd === lastNonSelfHwnd);
-    if (activeIdx >= 0 && !wins[activeIdx].minimized) {
+    if (activeIdx >= 0 && !native.isIconic(wins[activeIdx].hwnd)) {
       if (wins.length === 1) native.minimize(wins[0].hwnd);
       else native.forceForeground(wins[(activeIdx + 1) % wins.length].hwnd);
     } else {
       native.forceForeground(wins[0].hwnd);
     }
+    setTimeout(() => pushDockUpdate(true), 120);
   });
   ipcMain.on('dock:previewShow', (_e, info) => showDockPreview(info));
   ipcMain.on('dock:previewHide', (_e, immediate) => hideDockPreview(Boolean(immediate)));
@@ -4256,7 +4412,7 @@ function setupIpc() {
     return {
       ...data,
       sessions,
-      media: sysctrl.peekMedia(),
+      media: resolveEffectiveMedia(),
       soundFeedback: Boolean(cfg && cfg.osd && cfg.osd.soundFeedback),
       replaceNative: Boolean(!cfg || !cfg.osd || cfg.osd.replaceNative !== false),
       themeDark: isDark(),
@@ -4642,9 +4798,9 @@ function setupIpc() {
     if (action === 'bluetooth') return shell.openExternal('ms-settings:bluetooth');
     if (action === 'sound') return shell.openExternal('ms-settings:sound');
     if (action === 'power') return shell.openExternal('ms-settings:powersleep');
-    if (action === 'media:mute') return sysctrl.toggleMute();
-    if (action === 'media:voldown') return sysctrl.stepVolume(-(Number(cfg && cfg.osd && cfg.osd.volumeStep) || 2));
-    if (action === 'media:volup') return sysctrl.stepVolume(Number(cfg && cfg.osd && cfg.osd.volumeStep) || 2);
+    if (action === 'media:mute') return handleHardwareVolKey('mute', false);
+    if (action === 'media:voldown') return handleHardwareVolKey('down', false);
+    if (action === 'media:volup') return handleHardwareVolKey('up', false);
     if (action === 'media:prev' || action === 'media:playpause' || action === 'media:next') {
       const sub = action.slice(6);
       const m = sysctrl.peekMedia();

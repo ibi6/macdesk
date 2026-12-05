@@ -37,6 +37,9 @@
     }
     .hud.is-rich .mode-square { display: none; }
     .hud:not(.is-rich) .mode-rich { display: none; }
+    .hud.non-interactive .rm-btns { display: none; }
+    .hud.non-interactive .segs,
+    .hud.non-interactive .rv-mute { cursor: default; }
 
     .sq-icon-wrap {
       width: 66px; height: 66px;
@@ -284,6 +287,7 @@
     let currentKind = 'volume';
     let lastDuration = 1450;
     let lastArtKey = null;
+    let lastSeq = 0;
 
     function friendlySource(appId) {
       const a = (appId || '').toLowerCase();
@@ -316,9 +320,14 @@
       clearTimeout(hideTimer);
       clearTimeout(hideMeTimer);
       if (hoverPaused) return;
+      const mySeq = lastSeq;
       hideTimer = setTimeout(() => {
         hud.classList.remove('show');
-        hideMeTimer = setTimeout(() => window.macdesk.hideMe(), 190);
+        hideMeTimer = setTimeout(() => {
+          if (mySeq !== lastSeq) return;
+          if (typeof window.macdesk.hideOsd === 'function') window.macdesk.hideOsd(mySeq);
+          else window.macdesk.hideMe();
+        }, 190);
       }, ms || lastDuration);
     }
 
@@ -387,8 +396,14 @@
 
     window.macdesk.onOsdShow((p) => {
       if (!p) return;
+      if (typeof p.seq === 'number') lastSeq = p.seq;
+      else lastSeq++;
+      clearTimeout(hideTimer);
+      clearTimeout(hideMeTimer);
       document.documentElement.classList.toggle('dark', Boolean(p.themeDark));
       isInteractive = Boolean(p.interactive);
+      if (!isInteractive) hoverPaused = false;
+      hud.classList.toggle('non-interactive', !isInteractive);
       currentKind = p.kind || 'volume';
       const rich = Boolean(p.hasRichMedia && p.media && p.media.active && p.media.title);
       hud.classList.toggle('is-rich', rich);
@@ -454,7 +469,10 @@
         lastDuration = p.duration || 1350;
       }
 
-      hud.classList.add('show');
+      if (!hud.classList.contains('show')) {
+        void hud.offsetWidth;
+        hud.classList.add('show');
+      }
       scheduleHide(lastDuration);
     });
   </script>
