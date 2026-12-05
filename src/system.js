@@ -10,7 +10,7 @@ const PERSONALIZE_KEY = 'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\The
 
 function regReadDword(key, name) {
   return new Promise((resolve) => {
-    execFile('reg.exe', ['query', key, '/v', name], { windowsHide: true }, (err, stdout) => {
+    execFile('reg.exe', ['query', key, '/v', name], { windowsHide: true, timeout: 5000 }, (err, stdout) => {
       if (err || !stdout) return resolve(null);
       const m = /REG_DWORD\s+0x([0-9a-f]+)/i.exec(stdout);
       resolve(m ? parseInt(m[1], 16) : null);
@@ -21,24 +21,26 @@ function regReadDword(key, name) {
 function regWriteDword(key, name, val) {
   return new Promise((resolve) => {
     execFile('reg.exe', ['add', key, '/v', name, '/t', 'REG_DWORD', '/d', String(val ? 1 : 0), '/f'],
-      { windowsHide: true }, (err) => resolve(!err));
+      { windowsHide: true, timeout: 5000 }, (err) => resolve(!err));
   });
 }
 
 let cachedWinTheme = null;
 let cachedWinThemeAt = 0;
+let themeInFlight = null;
 
 function invalidateThemeCache() {
   cachedWinTheme = null;
   cachedWinThemeAt = 0;
 }
 
-// Single reg.exe call + 15s TTL cache (eliminates 3x process spawns every 1.5s while Control Center is open!)
+// Single reg.exe call + 15s TTL cache + single-flight dedup (eliminates duplicate reg.exe spawns!)
 async function getWindowsTheme(force = false) {
   const now = Date.now();
   if (!force && cachedWinTheme && now - cachedWinThemeAt < 15000) return cachedWinTheme;
-  const res = await new Promise((resolve) => {
-    execFile('reg.exe', ['query', PERSONALIZE_KEY], { windowsHide: true }, (err, stdout) => {
+  if (!force && themeInFlight) return themeInFlight;
+  const req = new Promise((resolve) => {
+    execFile('reg.exe', ['query', PERSONALIZE_KEY], { windowsHide: true, timeout: 5000 }, (err, stdout) => {
       if (err || !stdout) return resolve({ dark: false, appsLight: true, sysLight: true, transparency: true });
       const readVal = (name) => {
         const re = new RegExp(name + '\\s+REG_DWORD\\s+0x([0-9a-f]+)', 'i');
@@ -56,6 +58,9 @@ async function getWindowsTheme(force = false) {
       });
     });
   });
+  themeInFlight = req;
+  const res = await req;
+  if (themeInFlight === req) themeInFlight = null;
   cachedWinTheme = res;
   cachedWinThemeAt = Date.now();
   return res;
@@ -318,34 +323,38 @@ async function restoreOriginalState(orig) {
 
 // ---------- Default Dock pins discovery ----------
 function discoverDefaultPins() {
+  const winDir = process.env.SystemRoot || 'C:\\Windows';
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const localApp = process.env.LOCALAPPDATA || '';
   const candidates = [
     {
       name: 'Microsoft Edge',
       paths: [
-        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+        path.join(pf86, 'Microsoft\\Edge\\Application\\msedge.exe'),
+        path.join(pf, 'Microsoft\\Edge\\Application\\msedge.exe'),
       ],
     },
     {
       name: 'Google Chrome',
       paths: [
-        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-        path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+        path.join(pf, 'Google\\Chrome\\Application\\chrome.exe'),
+        path.join(pf86, 'Google\\Chrome\\Application\\chrome.exe'),
+        path.join(localApp, 'Google\\Chrome\\Application\\chrome.exe'),
       ],
     },
     {
       name: 'Visual Studio Code',
       paths: [
-        path.join(process.env.LOCALAPPDATA || '', 'Programs\\Microsoft VS Code\\Code.exe'),
-        'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+        path.join(localApp, 'Programs\\Microsoft VS Code\\Code.exe'),
+        path.join(pf, 'Microsoft VS Code\\Code.exe'),
       ],
     },
     {
       name: '微信',
       paths: [
-        'C:\\Program Files\\Tencent\\WeChat\\WeChat.exe',
-        'C:\\Program Files (x86)\\Tencent\\WeChat\\WeChat.exe',
+        path.join(pf, 'Tencent\\WeChat\\WeChat.exe'),
+        path.join(pf86, 'Tencent\\WeChat\\WeChat.exe'),
         'D:\\Program Files\\Tencent\\WeChat\\WeChat.exe',
       ],
     },
@@ -353,25 +362,25 @@ function discoverDefaultPins() {
       name: '终端',
       matchExes: ['wt.exe', 'windowsterminal.exe', 'powershell.exe', 'pwsh.exe', 'cmd.exe'],
       paths: [
-        path.join(process.env.LOCALAPPDATA || '', 'Microsoft\\WindowsApps\\wt.exe'),
-        'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+        path.join(localApp, 'Microsoft\\WindowsApps\\wt.exe'),
+        path.join(winDir, 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'),
       ],
     },
     {
       name: '记事本',
       matchExes: ['notepad.exe'],
-      paths: ['C:\\Windows\\notepad.exe'],
+      paths: [path.join(winDir, 'notepad.exe')],
     },
     {
       name: '计算器',
       appId: 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App',
       matchExes: ['calc.exe', 'calculator.exe', 'calculatorapp.exe'],
-      paths: ['C:\\Windows\\System32\\calc.exe'],
+      paths: [path.join(winDir, 'System32\\calc.exe')],
     },
     {
       name: '画图',
       matchExes: ['mspaint.exe'],
-      paths: ['C:\\Windows\\System32\\mspaint.exe'],
+      paths: [path.join(winDir, 'System32\\mspaint.exe')],
     },
     {
       name: '系统设置',
@@ -411,8 +420,10 @@ function wallpaperDir() {
 }
 
 async function saveAndApplyWallpaper(id, dataUrl, apply = true) {
-  const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
-  const file = path.join(wallpaperDir(), `${id}.png`);
+  const safeId = String(id || 'wallpaper').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const isJpeg = /^data:image\/jpe?g;base64,/i.test(dataUrl);
+  const base64 = String(dataUrl || '').replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '');
+  const file = path.join(wallpaperDir(), `${safeId}.${isJpeg ? 'jpg' : 'png'}`);
   await fs.promises.writeFile(file, Buffer.from(base64, 'base64'));
   const ok = apply ? native.setWallpaper(file) : true;
   return { ok, file };
@@ -426,7 +437,7 @@ async function getRecentDownloads(limit = 16) {
     const filtered = rawEntries.filter((e) => !e.name.startsWith('.') && e.name.toLowerCase() !== 'desktop.ini');
     const items = new Array(filtered.length);
     let cursor = 0;
-    const workerCount = Math.min(48, Math.max(1, filtered.length));
+    const workerCount = Math.min(12, Math.max(1, filtered.length));
     await Promise.all(Array.from({ length: workerCount }, async () => {
       while (cursor < filtered.length) {
         const idx = cursor++;
@@ -501,8 +512,17 @@ const ECOSYSTEM_TOOLS = [
   },
 ];
 
-function checkInstalledTools() {
-  return new Promise((resolve) => {
+let cachedInstalledTools = null;
+let cachedInstalledToolsAt = 0;
+let toolsCheckInFlight = null;
+
+function checkInstalledTools(force = false) {
+  const now = Date.now();
+  if (!force && cachedInstalledTools && now - cachedInstalledToolsAt < 30000) {
+    return Promise.resolve(cachedInstalledTools);
+  }
+  if (!force && toolsCheckInFlight) return toolsCheckInFlight;
+  const req = new Promise((resolve) => {
     execFile('winget', ['list', '--accept-source-agreements'], { windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8', timeout: 30000 },
       (err, stdout) => {
         const text = (stdout || '').toLowerCase();
@@ -510,9 +530,16 @@ function checkInstalledTools() {
         for (const t of ECOSYSTEM_TOOLS) {
           res[t.id] = !err && (text.includes(t.id.toLowerCase()) || text.includes(t.name.toLowerCase()));
         }
+        if (!err) {
+          cachedInstalledTools = res;
+          cachedInstalledToolsAt = Date.now();
+        }
+        if (toolsCheckInFlight === req) toolsCheckInFlight = null;
         resolve(res);
       });
   });
+  toolsCheckInFlight = req;
+  return req;
 }
 
 function installTool(id, onLog) {
@@ -526,7 +553,11 @@ function installTool(id, onLog) {
     child.stdout.on('data', (d) => onLog && onLog(d.toString('utf8')));
     child.stderr.on('data', (d) => onLog && onLog(d.toString('utf8')));
     child.on('error', (e) => resolve({ ok: false, error: e.message }));
-    child.on('close', (code) => resolve({ ok: code === 0, code }));
+    child.on('close', (code) => {
+      cachedInstalledTools = null;
+      cachedInstalledToolsAt = 0;
+      resolve({ ok: code === 0, code });
+    });
   });
 }
 

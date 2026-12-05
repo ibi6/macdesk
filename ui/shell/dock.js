@@ -36,6 +36,9 @@
   let lastHoveredUid = '';
   let previewTimer = null;
   let previewUid = '';
+  let previewWinSig = '';
+  let dockVisible = true;
+  let dragWatchTimer = null;
   let lastLocalMoveTs = 0;
   let lastReportedRectKey = '';
   let lastLayoutKey = '';
@@ -368,15 +371,19 @@
         if (e.kind === 'trash' && e.trashFull !== lastTrashFull) {
           lastTrashFull = e.trashFull;
           it.slot.innerHTML = e.svg;
-        } else if (e.icon && e.icon !== it.icon) {
-          it.icon = e.icon;
+        } else if (e.isApp && (e.icon || null) !== (it.icon || null)) {
+          it.icon = e.icon || null;
           it.slot.innerHTML = '';
-          const img = document.createElement('img');
-          img.decoding = 'sync';
-          img.src = e.icon;
-          img.draggable = false;
-          img.onerror = () => { it.slot.innerHTML = svgFallbackApp(e.name); };
-          it.slot.appendChild(img);
+          if (e.icon) {
+            const img = document.createElement('img');
+            img.decoding = 'sync';
+            img.src = e.icon;
+            img.draggable = false;
+            img.onerror = () => { it.slot.innerHTML = svgFallbackApp(it.baseName || it.name); };
+            it.slot.appendChild(img);
+          } else {
+            it.slot.innerHTML = svgFallbackApp(it.baseName || it.name);
+          }
         }
       }
       const layoutKey = `${items.length}|${cfg.iconSize}|${effectiveGap()}|${effectiveBottomOffset()}|${effectiveHoverStyle()}|${cfg.magnifySize || 84}|${cfg.magnifyRange ?? 1.95}|${window.innerWidth}`;
@@ -501,10 +508,11 @@
           e.dataTransfer.dropEffect = 'move';
           el.classList.add('trash-drop');
           bar.classList.remove('drag-over');
+          armDragWatchdog();
         });
         el.addEventListener('dragleave', () => el.classList.remove('trash-drop'));
         el.addEventListener('drop', (e) => {
-          el.classList.remove('trash-drop');
+          clearDragHighlights();
           if (dragPinId) return;
           e.preventDefault();
           e.stopPropagation();
@@ -543,8 +551,9 @@
           el.classList.remove('dragging');
           bar.classList.remove('drag-over');
           bar.querySelectorAll('.drop-left, .drop-right').forEach((n) => n.classList.remove('drop-left', 'drop-right'));
-          // macOS Dock gesture: dragging a pinned icon far upward off the Dock unpins it!
-          if (endedId && e && typeof e.clientY === 'number' && e.clientY < 8 && e.dataTransfer && e.dataTransfer.dropEffect === 'none') {
+          // macOS Dock gesture: dragging a pinned icon clearly above the Dock window unpins it!
+          // (-24px guards compact 132px Dock windows from accidental unpins during horizontal reorder)
+          if (endedId && e && typeof e.clientY === 'number' && e.clientY < -24 && e.dataTransfer && e.dataTransfer.dropEffect === 'none') {
             window.macdesk.dockUnpin(endedId);
           }
           startAnim();
@@ -806,6 +815,9 @@
       const target = items[hoveredSlot.idx];
       const sz = base * target.curScale + (hs === 'lift' ? 9 : 0);
       const canPreview = Boolean(cfg.showPreview !== false && target.running && target.windows && target.windows.length > 0 && !dragPinId && !pointerDown);
+      const curWinSig = canPreview
+        ? `${target.uid}:${state.activeHwnd}:${target.windows.map((w) => w.hwnd).join(',')}`
+        : '';
       if (lastHoveredUid !== target.uid || tooltip.textContent !== target.name) {
         const changedItem = lastHoveredUid !== target.uid;
         lastHoveredUid = target.uid;
@@ -814,6 +826,7 @@
           clearTimeout(previewTimer);
           if (canPreview && previewUid === target.uid) {
             // Re-entered the exact icon whose preview card is still open: keep card alive with 0ms flicker!
+            previewWinSig = curWinSig;
             const r = target.el.getBoundingClientRect();
             const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : Math.round(hoveredSlot.cx);
             window.macdesk.dockPreviewShow({
@@ -833,6 +846,7 @@
             previewTimer = setTimeout(() => {
               if (lastHoveredUid !== target.uid || !insideBar || dragPinId || pointerDown) return;
               previewUid = target.uid;
+              previewWinSig = `${target.uid}:${state.activeHwnd}:${(target.windows || []).map((w) => w.hwnd).join(',')}`;
               tipVisible = false;
               tooltip.classList.remove('visible');
               const r = target.el.getBoundingClientRect();
@@ -853,6 +867,22 @@
             window.macdesk.dockPreviewHide(false);
           }
         }
+      } else if (canPreview && previewUid === target.uid && curWinSig !== previewWinSig) {
+        // Keep an already-open preview card live-synced if windows open/close or focus switches!
+        previewWinSig = curWinSig;
+        const r = target.el.getBoundingClientRect();
+        const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : Math.round(hoveredSlot.cx);
+        window.macdesk.dockPreviewShow({
+          uid: target.uid,
+          kind: target.kind,
+          name: target.baseName || target.name,
+          icon: target.icon || null,
+          path: (target.raw && target.raw.path) || '',
+          raw: target.raw || null,
+          windows: target.windows || [],
+          activeHwnd: state.activeHwnd,
+          anchorX: liveCx,
+        });
       }
       if (previewUid === target.uid || cfg.showTooltip === false) {
         if (tipVisible) { tipVisible = false; tooltip.classList.remove('visible'); }
@@ -987,17 +1017,28 @@
   });
 
   // ---------- External file drop onto Dock to pin ----------
+  function clearDragHighlights() {
+    clearTimeout(dragWatchTimer);
+    dragWatchTimer = null;
+    bar.classList.remove('drag-over');
+    for (const it of items) it.el.classList.remove('trash-drop');
+  }
+  function armDragWatchdog() {
+    clearTimeout(dragWatchTimer);
+    dragWatchTimer = setTimeout(clearDragHighlights, 650);
+  }
   bar.addEventListener('dragover', (e) => {
     if (dragPinId) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
     bar.classList.add('drag-over');
+    armDragWatchdog();
   });
   bar.addEventListener('dragleave', (e) => {
-    if (!e.relatedTarget || !bar.contains(e.relatedTarget)) bar.classList.remove('drag-over');
+    if (!e.relatedTarget || !bar.contains(e.relatedTarget)) clearDragHighlights();
   });
   bar.addEventListener('drop', (e) => {
-    bar.classList.remove('drag-over');
+    clearDragHighlights();
     if (dragPinId) return;
     e.preventDefault();
     const files = [...(e.dataTransfer.files || [])];
@@ -1017,7 +1058,7 @@
         lastDockAlpha = alphaStr;
         document.documentElement.style.setProperty('--dock-alpha', alphaStr);
       }
-      if (!cfg.autoHide) bar.classList.remove('hidden');
+      if (!cfg.autoHide && dockVisible) bar.classList.remove('hidden');
     }
     if (payload.themeDark !== undefined) applyTheme(payload.themeDark);
     state = {
@@ -1036,12 +1077,14 @@
   window.macdesk.onDockUpdate(applyPayload);
 
   window.macdesk.onDockVisibility((visible) => {
-    bar.classList.toggle('hidden', !visible);
-    if (!visible) {
+    dockVisible = Boolean(visible);
+    bar.classList.toggle('hidden', !dockVisible);
+    if (!dockVisible) {
       insideBar = false;
       targetProx = 0;
       mouseX = null;
       mouseY = null;
+      clearDragHighlights();
       clearHoverState(true);
       startAnim();
       reportHitRect(true);
@@ -1052,7 +1095,7 @@
   });
 
   if (typeof window.macdesk.onDockPreviewClosed === 'function') {
-    window.macdesk.onDockPreviewClosed(() => { previewUid = ''; });
+    window.macdesk.onDockPreviewClosed(() => { previewUid = ''; previewWinSig = ''; });
   }
 
   window.macdesk.onThemeUpdate((isDark) => applyTheme(isDark));

@@ -219,13 +219,18 @@ function createAiQuotaTracker(opts = {}) {
         }
       }
     }
-    // Keep alertedWindowKeys bounded across long uptimes (prune keys whose reset time passed)
+    // Keep alertedWindowKeys bounded across long uptimes (prune keys whose reset time passed, plus hard cap)
     const now = nowFn();
     for (const k of [...alertedWindowKeys]) {
       const tsPart = Number(k.split(':')[1]);
       if (Number.isFinite(tsPart) && tsPart > 0 && tsPart < now - 60000) {
         alertedWindowKeys.delete(k);
       }
+    }
+    while (alertedWindowKeys.size > 64) {
+      const oldest = alertedWindowKeys.values().next().value;
+      if (oldest === undefined) break;
+      alertedWindowKeys.delete(oldest);
     }
     for (const alert of triggered) {
       try { onLowQuota(alert, snap); } catch (e) {}
@@ -271,6 +276,11 @@ function createAiQuotaTracker(opts = {}) {
     const mtimeKey = `${chosenPath}|${chosenStat.mtimeMs}|${chosenStat.size}`;
     if (!force && mtimeKey === lastMtimeKey) return snapshot;
     lastMtimeKey = mtimeKey;
+
+    if (chosenStat.size > 512 * 1024) {
+      applyParsed(emptyQuotaSnapshot(config.source), chosenPath);
+      return snapshot;
+    }
 
     try {
       const rawText = fsImpl.readFileSync(chosenPath, 'utf8');

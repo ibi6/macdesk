@@ -859,7 +859,7 @@ function layoutShellWindows() {
         }
       } else {
         targetMenuBarPhys = null;
-        if (lastTopBarKey) { lastTopBarKey = ''; appBarEchoUntil = Date.now() + 500; native.appBarRemove(hwnd); }
+        if (lastTopBarKey) { lastTopBarKey = ''; appBarEchoUntil = Date.now() + 500; cachedPrimaryMonInfo = null; native.appBarRemove(hwnd); }
         if (menubarWin.isVisible()) menubarWin.hide();
       }
     }
@@ -959,13 +959,19 @@ function layoutShellWindows() {
         dockHideTimer = null;
         for (const t of dockBootTimers) clearTimeout(t);
         dockBootTimers = [];
+        const wasHovering = dockMouseInside || dockInAura;
         dockMouseInside = false;
         dockInAura = false;
+        lastDockCursorX = -9999;
+        lastDockCursorY = -9999;
+        if (wasHovering) {
+          try { dockWin.webContents.send('dock:cursor', { inside: false, aura: false, prox: 0 }); } catch (e) {}
+        }
         if (!dockIgnoringMouse) {
           dockIgnoringMouse = true;
           try { dockWin.setIgnoreMouseEvents(true); } catch (e) {}
         }
-        if (lastBottomBarKey) { lastBottomBarKey = ''; appBarEchoUntil = Date.now() + 500; native.appBarRemove(hwnd); }
+        if (lastBottomBarKey) { lastBottomBarKey = ''; appBarEchoUntil = Date.now() + 500; cachedPrimaryMonInfo = null; native.appBarRemove(hwnd); }
         hideDockPreview(true);
         if (downloadsWin && !downloadsWin.isDestroyed() && downloadsWin.isVisible()) downloadsWin.hide();
         if (dockWin.isVisible()) dockWin.hide();

@@ -36,6 +36,15 @@ namespace MacDeskIcons
         [DllImport("gdi32.dll")]
         private static extern bool DeleteObject(IntPtr hObject);
 
+        private static byte[] _argbBuf;
+        private static byte[] _normBuf;
+
+        private static byte[] EnsureBuffer(ref byte[] buf, int needed)
+        {
+            if (buf == null || buf.Length < needed) buf = new byte[needed];
+            return buf;
+        }
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -99,8 +108,8 @@ namespace MacDeskIcons
             s.cy = size;
             IntPtr hbm;
             int hr = factory.GetImage(s, 0x4, out hbm); // SIIGBF_ICONONLY
-            if (hr != 0) hr = factory.GetImage(s, 0x0, out hbm);
-            if (hr != 0)
+            if (hr != 0 || hbm == IntPtr.Zero) hr = factory.GetImage(s, 0x0, out hbm);
+            if (hr != 0 || hbm == IntPtr.Zero)
             {
                 Marshal.ReleaseComObject(factory);
                 throw new Exception("GetImage failed: " + hr);
@@ -170,7 +179,7 @@ namespace MacDeskIcons
                 {
                     bool anyAlpha = false;
                     int bytes = Math.Abs(bd.Stride) * bd.Height;
-                    byte[] raw = new byte[bytes];
+                    byte[] raw = EnsureBuffer(ref _argbBuf, bytes);
                     IntPtr start = bd.Stride < 0
                         ? new IntPtr(bd.Scan0.ToInt64() + (long)bd.Stride * (bd.Height - 1))
                         : bd.Scan0;
@@ -203,12 +212,19 @@ namespace MacDeskIcons
             int bw = b.Width, bh = b.Height;
             BitmapData d = b.LockBits(new Rectangle(0, 0, bw, bh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             int stride = Math.Abs(d.Stride);
-            byte[] px = new byte[stride * bh];
-            IntPtr start = d.Stride < 0
-                ? new IntPtr(d.Scan0.ToInt64() + (long)d.Stride * (bh - 1))
-                : d.Scan0;
-            Marshal.Copy(start, px, 0, px.Length);
-            b.UnlockBits(d);
+            int bytes = stride * bh;
+            byte[] px = EnsureBuffer(ref _normBuf, bytes);
+            try
+            {
+                IntPtr start = d.Stride < 0
+                    ? new IntPtr(d.Scan0.ToInt64() + (long)d.Stride * (bh - 1))
+                    : d.Scan0;
+                Marshal.Copy(start, px, 0, bytes);
+            }
+            finally
+            {
+                b.UnlockBits(d);
+            }
 
             int minX = bw, minY = bh, maxX = -1, maxY = -1;
             for (int y = 0; y < bh; y++)
