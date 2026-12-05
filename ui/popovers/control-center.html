@@ -102,7 +102,7 @@
       border: 1.5px solid transparent; transition: transform 0.12s ease, border-color 0.15s ease;
     }
     .wp-dot:hover { transform: scale(1.06); border-color: var(--accent); }
-    .wp-dot canvas { width: 100%; height: 100%; display: block; }
+    .wp-dot canvas, .wp-dot img { width: 100%; height: 100%; display: block; object-fit: cover; }
 
     .meters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .meter-bar { height: 5px; border-radius: 99px; background: rgba(128,128,138,0.22); overflow: hidden; margin-top: 4px; }
@@ -345,9 +345,10 @@
 
     function bindPillSlider(el, onSet, onDragFlag) {
       let lastSend = 0;
+      let active = false;
       const calcPct = (e) => {
         const r = el.getBoundingClientRect();
-        return Math.max(0, Math.min(100, Math.round(((e.clientX - r.left) / r.width) * 100)));
+        return Math.max(0, Math.min(100, Math.round(((e.clientX - r.left) / Math.max(1, r.width)) * 100)));
       };
       const apply = (e, force) => {
         const pct = calcPct(e);
@@ -357,40 +358,65 @@
       };
       el.addEventListener('pointerdown', (e) => {
         if (e.target.closest('#btn-mute-icon')) return;
+        active = true;
         onDragFlag(true);
         el.classList.add('dragging');
-        el.setPointerCapture(e.pointerId);
+        try { el.setPointerCapture(e.pointerId); } catch (err) {}
         apply(e, true);
       });
       el.addEventListener('pointermove', (e) => {
-        if (!el.hasPointerCapture(e.pointerId)) return;
+        if (!active) return;
         apply(e, false);
       });
       const done = (e) => {
-        if (el.hasPointerCapture(e.pointerId)) {
+        if (!active) return;
+        active = false;
+        if (e && e.pointerId !== undefined && el.hasPointerCapture(e.pointerId)) {
           apply(e, true);
-          el.releasePointerCapture(e.pointerId);
+          try { el.releasePointerCapture(e.pointerId); } catch (err) {}
         }
         el.classList.remove('dragging');
         onDragFlag(false);
       };
       el.addEventListener('pointerup', done);
       el.addEventListener('pointercancel', done);
+      el.addEventListener('lostpointercapture', done);
     }
 
-    bindPillSlider(document.getElementById('sld-vol'), (pct, send) => {
+    const sldVolEl = document.getElementById('sld-vol');
+    const sldBriEl = document.getElementById('sld-bri');
+    bindPillSlider(sldVolEl, (pct, send) => {
+      if (sys.audio) { sys.audio.volume = pct; sys.audio.muted = false; }
       document.getElementById('fill-vol').style.width = pct + '%';
       document.getElementById('val-vol').textContent = `${pct}%`;
-      document.getElementById('sld-vol').classList.remove('muted');
+      sldVolEl.classList.remove('muted');
       document.getElementById('path-vol').setAttribute('d', pct === 0 ? VOL_MUTE : VOL_ON);
       if (send) window.macdesk.sysCtrlSetVolume(pct);
     }, (d) => { draggingVol = d; });
+    sldVolEl.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const cur = (sys.audio && typeof sys.audio.volume === 'number') ? sys.audio.volume : 50;
+      const next = Math.max(0, Math.min(100, cur + (e.deltaY < 0 ? 4 : -4)));
+      if (sys.audio) { sys.audio.volume = next; sys.audio.muted = false; }
+      renderSliders({ ...(sys.audio || {}), volume: next, muted: false });
+      window.macdesk.sysCtrlSetVolume(next);
+    }, { passive: false });
 
-    bindPillSlider(document.getElementById('sld-bri'), (pct, send) => {
+    bindPillSlider(sldBriEl, (pct, send) => {
+      if (sys.audio) sys.audio.brightness = pct;
       document.getElementById('fill-bri').style.width = pct + '%';
       document.getElementById('val-bri').textContent = `${pct}%`;
       if (send) window.macdesk.sysCtrlSetBrightness(pct);
     }, (d) => { draggingBri = d; });
+    sldBriEl.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const cur = (sys.audio && typeof sys.audio.brightness === 'number' && sys.audio.brightness >= 0) ? sys.audio.brightness : 80;
+      const next = Math.max(0, Math.min(100, cur + (e.deltaY < 0 ? 5 : -5)));
+      if (sys.audio) sys.audio.brightness = next;
+      document.getElementById('fill-bri').style.width = next + '%';
+      document.getElementById('val-bri').textContent = `${next}%`;
+      window.macdesk.sysCtrlSetBrightness(next);
+    }, { passive: false });
 
     function renderNightShift(enabled, warmth) {
       nsEnabled = Boolean(enabled);
@@ -480,30 +506,47 @@
     document.getElementById('btn-lock').onclick = () => { window.macdesk.hideMe(); window.macdesk.runCommand('lock'); };
 
     const wpStrip = document.getElementById('wp-strip');
-    for (const wp of window.MacDeskWallpapers.list) {
-      const d = document.createElement('div');
-      d.className = 'wp-dot';
-      d.title = `点击应用：${wp.name}`;
-      const c = document.createElement('canvas');
-      window.MacDeskWallpapers.render(wp.id, c, 140, 88);
-      d.appendChild(c);
-      d.onclick = async () => {
-        const stEl = document.getElementById('wp-status');
-        stEl.textContent = '应用中…';
-        wpStrip.querySelectorAll('.wp-dot').forEach((el) => { el.style.borderColor = 'transparent'; });
-        d.style.borderColor = 'var(--accent)';
-        try {
-          const sw = Math.max(1920, Math.round(window.screen.width * (window.devicePixelRatio || 1)));
-          const sh = Math.max(1080, Math.round(window.screen.height * (window.devicePixelRatio || 1)));
-          const { dataUrl } = await window.MacDeskWallpapers.renderToDataUrlAsync(wp.id, Math.min(sw, 2560), Math.min(sh, 1440));
-          const r = await window.macdesk.saveAndApplyWallpaper(wp.id, dataUrl, true);
-          stEl.textContent = r && r.ok ? `已应用 ${wp.name}` : '应用失败';
-        } catch (e) {
-          stEl.textContent = '应用失败';
+    let wpBusy = false;
+    let wpStatusTimer = null;
+    {
+      const tmp = document.createElement('canvas');
+      try {
+        for (const wp of window.MacDeskWallpapers.list) {
+          const d = document.createElement('div');
+          d.className = 'wp-dot';
+          d.title = `点击应用：${wp.name}`;
+          window.MacDeskWallpapers.render(wp.id, tmp, 140, 88);
+          const img = document.createElement('img');
+          img.alt = wp.name;
+          img.src = tmp.toDataURL('image/jpeg', 0.85);
+          d.appendChild(img);
+          d.onclick = async () => {
+            if (wpBusy) return;
+            wpBusy = true;
+            const stEl = document.getElementById('wp-status');
+            clearTimeout(wpStatusTimer);
+            stEl.textContent = '应用中…';
+            wpStrip.querySelectorAll('.wp-dot').forEach((el) => { el.style.borderColor = 'transparent'; });
+            d.style.borderColor = 'var(--accent)';
+            try {
+              const sw = Math.max(1920, Math.round(window.screen.width * (window.devicePixelRatio || 1)));
+              const sh = Math.max(1080, Math.round(window.screen.height * (window.devicePixelRatio || 1)));
+              const { dataUrl } = await window.MacDeskWallpapers.renderToDataUrlAsync(wp.id, Math.min(sw, 2560), Math.min(sh, 1440));
+              const r = await window.macdesk.saveAndApplyWallpaper(wp.id, dataUrl, true);
+              stEl.textContent = r && r.ok ? `已应用 ${wp.name}` : '应用失败';
+            } catch (e) {
+              stEl.textContent = '应用失败';
+            } finally {
+              wpBusy = false;
+            }
+            wpStatusTimer = setTimeout(() => { stEl.textContent = ''; }, 2000);
+          };
+          wpStrip.appendChild(d);
         }
-        setTimeout(() => { if (stEl.textContent.includes(wp.name) || stEl.textContent === '应用失败') stEl.textContent = ''; }, 2000);
-      };
-      wpStrip.appendChild(d);
+      } finally {
+        tmp.width = 0;
+        tmp.height = 0;
+      }
     }
 
     let pollTimer = null;

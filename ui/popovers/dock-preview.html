@@ -137,7 +137,6 @@
       width: 38px; height: 38px; border-radius: 10px;
       display: flex; align-items: center; justify-content: center;
       font-size: 18px; font-weight: 700; color: #fff;
-      filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.24));
     }
     .w-thumb .ph-ic img { width: 38px; height: 38px; object-fit: contain; }
     .w-thumb .ph-tag {
@@ -196,35 +195,57 @@
     const strip = document.getElementById('strip');
 
     let curData = null;
+    let renderGen = 0;
 
     function fillIcon(container, iconSrc, name) {
       container.innerHTML = '';
+      const setLetter = () => {
+        container.innerHTML = '';
+        container.style.background = gradFor(name);
+        container.textContent = (name || 'A').trim().slice(0, 1).toUpperCase();
+      };
       if (iconSrc) {
         container.style.background = 'transparent';
         const img = document.createElement('img');
-        img.src = iconSrc; img.alt = '';
+        img.alt = '';
+        img.onerror = () => { img.onerror = null; setLetter(); };
+        img.src = iconSrc;
         container.appendChild(img);
       } else {
-        container.style.background = gradFor(name);
-        container.textContent = (name || 'A').trim().slice(0, 1).toUpperCase();
+        setLetter();
       }
+    }
+
+    function renderPlaceholder(thumbEl, w, iconSrc, appName) {
+      thumbEl.innerHTML = '';
+      const ph = document.createElement('div');
+      ph.className = 'ph-ic';
+      fillIcon(ph, iconSrc, appName);
+      const tag = document.createElement('span');
+      tag.className = 'ph-tag';
+      tag.textContent = w.minimized ? '已最小化 · 点击恢复' : '加载预览中…';
+      thumbEl.append(ph, tag);
     }
 
     function renderThumbBox(thumbEl, w, iconSrc, appName, activeHwnd) {
       thumbEl.innerHTML = '';
       if (w.thumb && !w.minimized) {
         const img = document.createElement('img');
-        img.src = w.thumb;
         img.alt = '';
+        img.onerror = () => {
+          img.onerror = null;
+          renderPlaceholder(thumbEl, w, iconSrc, appName);
+          if (w.hwnd === activeHwnd && !w.minimized) {
+            const badge = document.createElement('span');
+            badge.className = 'live-badge';
+            badge.textContent = '当前活动';
+            thumbEl.appendChild(badge);
+          }
+        };
+        img.src = w.thumb;
         thumbEl.appendChild(img);
       } else {
-        const ph = document.createElement('div');
-        ph.className = 'ph-ic';
-        fillIcon(ph, iconSrc, appName);
-        const tag = document.createElement('span');
-        tag.className = 'ph-tag';
-        tag.textContent = w.minimized ? '已最小化 · 点击恢复' : '加载预览中…';
-        thumbEl.append(ph, tag);
+        renderPlaceholder(thumbEl, w, iconSrc, appName);
       }
       if (w.hwnd === activeHwnd && !w.minimized) {
         const badge = document.createElement('span');
@@ -236,6 +257,7 @@
 
     function render(data) {
       if (!data) return;
+      const myGen = ++renderGen;
       curData = data;
       document.documentElement.classList.toggle('dark', Boolean(data.themeDark));
       const wins = data.windows || [];
@@ -276,6 +298,7 @@
           el.style.pointerEvents = 'none';
           window.macdesk.dockPreviewAction('close', { hwnd: w.hwnd });
           setTimeout(() => {
+            if (myGen !== renderGen) return;
             el.remove();
             if (curData && Array.isArray(curData.windows)) {
               curData.windows = curData.windows.filter((x) => x.hwnd !== w.hwnd);
@@ -331,10 +354,21 @@
 
     card.addEventListener('mouseenter', () => window.macdesk.dockPreviewHover(true));
     card.addEventListener('mouseleave', () => window.macdesk.dockPreviewHover(false));
+    strip.addEventListener('wheel', (e) => {
+      if (!strip.classList.contains('scrollable')) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        strip.scrollLeft += e.deltaY;
+      }
+    }, { passive: false });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') window.macdesk.dockPreviewHide(true);
+    });
 
     window.macdesk.onDockPreviewShow(render);
     if (typeof window.macdesk.onDockPreviewClosed === 'function') {
       window.macdesk.onDockPreviewClosed(() => {
+        renderGen++;
         curData = null;
         strip.innerHTML = '';
         hdrIc.innerHTML = '';

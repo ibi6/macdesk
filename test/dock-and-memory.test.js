@@ -8,6 +8,7 @@ const { execFileSync, spawn } = require('child_process');
 
 const dockMetrics = require('../src/dock-metrics');
 const native = require('../src/native');
+const icons = require('../src/icons');
 const { createSysCtrl } = require('../src/sysctrl');
 
 function findBundledHelper(prefix) {
@@ -294,4 +295,20 @@ test('macdesk-tray supports correlated REQ/RES protocol and blocks closing prote
   } finally {
     try { if (child.exitCode === null) child.kill(); } catch (e) {}
   }
+});
+
+test('icons.pruneIndexObject evicts failed entries first, then oldest entries, and unlinks evicted PNGs only', () => {
+  const idx = {
+    a_ok_old: { png: 'a.png', t: 100, v: 4 },
+    b_ok_mid: { png: 'b.png', t: 200, v: 4 },
+    c_ok_new: { png: 'c.png', t: 300, v: 4 },
+    d_fail_new: { png: null, fail: true, t: 999, v: 4 },
+    e_fail_old: { png: 'stale-fail.png', fail: true, t: 50, v: 4 },
+  };
+  const unlinked = [];
+  const removed = icons.pruneIndexObject(idx, 2, (p) => unlinked.push(p));
+  assert.equal(removed, 3);
+  assert.deepEqual(Object.keys(idx).sort(), ['b_ok_mid', 'c_ok_new']);
+  assert.deepEqual(unlinked.sort(), ['a.png', 'stale-fail.png']);
+  assert.equal(icons.pruneIndexObject(idx, 2, () => { throw new Error('must not unlink when within cap'); }), 0);
 });

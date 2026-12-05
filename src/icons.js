@@ -5,16 +5,19 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execFile, execFileSync } = require('child_process');
-const { app } = require('electron');
+let electronApp = null;
+try { ({ app: electronApp } = require('electron')); } catch (e) {}
 const { pathToFileURL } = require('url');
 const helperPaths = require('./helper-paths');
 
 const ICON_CACHE_VER = 4; // 256px Shell extract + normalize, supersampled to crisp 128x128 PNG (4x lower Blink RGBA RAM!)
 const CS_SRC = path.join(__dirname, 'native-helpers', 'icon-extractor.cs');
+const WIN_ROOT = process.env.SystemRoot || 'C:\\Windows';
 const CSC_PATHS = [
-  'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
-  'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe',
+  path.join(WIN_ROOT, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+  path.join(WIN_ROOT, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
 ];
+const MAX_INDEX_ENTRIES = 600;
 
 let dir, indexFile, catalogFile;
 let extractorExe = null;
@@ -113,11 +116,33 @@ function isUsable(entry) {
   return Date.now() < retryAt;
 }
 
+function pruneIndexObject(idxObj, maxEntries = MAX_INDEX_ENTRIES, unlinkPng = null) {
+  const entries = Object.entries(idxObj || {});
+  if (entries.length <= maxEntries) return 0;
+  // Evict failed entries first, then oldest timestamps so active apps stay cached
+  entries.sort((a, b) => {
+    const af = a[1] && a[1].fail ? 0 : 1;
+    const bf = b[1] && b[1].fail ? 0 : 1;
+    if (af !== bf) return af - bf;
+    return ((a[1] && a[1].t) || 0) - ((b[1] && b[1].t) || 0);
+  });
+  const toRemove = entries.length - maxEntries;
+  for (let i = 0; i < toRemove; i++) {
+    const [k, v] = entries[i];
+    delete idxObj[k];
+    if (unlinkPng && v && v.png) {
+      try { unlinkPng(v.png); } catch (e) {}
+    }
+  }
+  return toRemove;
+}
+
 function init() {
-  dir = path.join(app.getPath('userData'), 'icons');
+  if (!electronApp) throw new Error('icons.init() requires Electron app');
+  dir = path.join(electronApp.getPath('userData'), 'icons');
   fs.mkdirSync(dir, { recursive: true });
   indexFile = path.join(dir, 'index.json');
-  catalogFile = path.join(app.getPath('userData'), 'catalog.json');
+  catalogFile = path.join(electronApp.getPath('userData'), 'catalog.json');
   try {
     const raw = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
     index = {};
@@ -138,6 +163,7 @@ function init() {
           dirty = true;
         }
       }
+      if (pruneIndexObject(index, MAX_INDEX_ENTRIES, (p) => fs.unlinkSync(p)) > 0) dirty = true;
       if (dirty) writeIndexAtomic();
     } catch (e) {}
   }, 9000);
@@ -248,7 +274,12 @@ function flush() {
       for (const fnr of pending.get(k) || []) fnr(stale ? null : toInfo(index[k]));
       pending.delete(k);
     }
-    if (!stale) writeIndexAtomic();
+    if (!stale) {
+      if (Object.keys(index).length > MAX_INDEX_ENTRIES + 50) {
+        pruneIndexObject(index, MAX_INDEX_ENTRIES, (p) => fs.unlinkSync(p));
+      }
+      writeIndexAtomic();
+    }
     running = false;
     if (queue.size) flush();
   });
@@ -334,7 +365,15 @@ function loadCatalog(force = false) {
         apps.sort((x, y) => x.name.localeCompare(y.name, 'zh-CN'));
         catalog = apps;
         catalogPromise = null;
-        try { if (catalogFile && apps.length) fs.writeFileSync(catalogFile, JSON.stringify(apps), 'utf8'); } catch (e) {}
+        try {
+          if (catalogFile && apps.length) {
+            const tmp = catalogFile + '.tmp';
+            fs.writeFileSync(tmp, JSON.stringify(apps), 'utf8');
+            fs.renameSync(tmp, catalogFile);
+          }
+        } catch (e) {
+          try { if (catalogFile && apps.length) fs.writeFileSync(catalogFile, JSON.stringify(apps), 'utf8'); } catch (e2) {}
+        }
         resolve(apps);
       });
   });
@@ -351,4 +390,4 @@ function isCatalogFresh(maxAgeMs = 6 * 60 * 60 * 1000) {
   }
 }
 
-module.exports = { init, ensureExtractor, get, getMany, peek, clearCache, loadCatalog, isCatalogFresh, resolveAppIdPath, keyOf };
+module.exports = { init, ensureExtractor, get, getMany, peek, clearCache, loadCatalog, isCatalogFresh, resolveAppIdPath, keyOf, pruneIndexObject };
