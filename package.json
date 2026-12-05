@@ -1,7 +1,7 @@
 {
   "name": "macdesk",
   "version": "1.0.0",
-  "description": "Lightweight, 180Hz macOS-inspired desktop shell for Windows 10/11 (Zero-Reflow Dock, 5-Tab OLED Dynamic Island, Menu Bar, Launchpad, Desktop Widgets & Hardware Tweaks)",
+  "description": "Lightweight liquid-glass desktop shell & productivity suite for Windows 10/11 (Dock, Dynamic Island, Menu Bar, Launchpad & Desktop Widgets)",
   "main": "src/main.js",
   "os": [
     "win32"
