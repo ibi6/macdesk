@@ -53,7 +53,6 @@
       contain: layout paint style;
       /* Width, height & radius are driven at native 180Hz by JS damped-spring physics (100% continuous mid-flight reversal!) */
       transition: border-color 0.2s ease;
-      will-change: width, height;
     }
 
     #island-shell.mode-notch #island {
@@ -118,7 +117,6 @@
       padding: 0 11px; gap: 7px;
       cursor: pointer;
       opacity: 1;
-      will-change: opacity, transform;
     }
     #island.mode-expanded .view-compact,
     #island.mode-activity .view-compact { pointer-events: none; }
@@ -296,7 +294,7 @@
       z-index: 0;
       transition: transform 0.24s cubic-bezier(0.22, 1.08, 0.36, 1), width 0.24s cubic-bezier(0.22, 1.08, 0.36, 1);
     }
-    #island.mode-expanded .tab-pill { will-change: transform, width; }
+    #island.mode-expanded .tab-pill { will-change: transform; }
     .tab-pill.instant { transition: none; }
     .exp-tab {
       position: relative; z-index: 1;
@@ -558,6 +556,9 @@
       font-family: var(--font); font-size: 10px; cursor: pointer;
     }
     .pomo-presets button:hover { background: rgba(255, 255, 255, 0.2); color: #fff; }
+    .pomo-presets button.active { background: rgba(255, 69, 58, 0.3); color: #fff; box-shadow: inset 0 0 0 0.5px rgba(255, 105, 97, 0.55); }
+    .pomo-presets button.active.break { background: rgba(48, 209, 88, 0.26); color: #63e686; box-shadow: inset 0 0 0 0.5px rgba(99, 230, 134, 0.5); }
+    .note-len { font-size: 9.5px; color: rgba(255, 255, 255, 0.36); font-variant-numeric: tabular-nums; margin-right: 2px; }
     .pomo-btns { display: flex; gap: 6px; }
     .pomo-btns button {
       flex: 1; border: none; border-radius: 9px; padding: 6px 0;
@@ -899,12 +900,13 @@
           <div class="focus-card" id="focus-card-note">
             <div class="pomo-head">
               <span>灵动速记（自动保存）</span>
-              <div style="display:flex;gap:5px">
+              <div style="display:flex;align-items:center;gap:5px">
+                <span class="note-len" id="note-len"></span>
                 <button class="mini-link-btn" id="btn-note-copy" style="padding:1.5px 7px;font-size:10px">复制</button>
                 <button class="mini-link-btn danger" id="btn-note-clear" style="padding:1.5px 7px;font-size:10px">清空</button>
               </div>
             </div>
-            <textarea class="note-box" id="island-note" placeholder="随手记待办、命令、号码或灵感…"></textarea>
+            <textarea class="note-box" id="island-note" maxlength="2000" placeholder="随手记待办、命令、号码或灵感…"></textarea>
           </div>
         </div>
 
@@ -1108,6 +1110,10 @@
     let hoverCloseTimer = null;
     let progTicker = null;
     let noteSaveTimer = null;
+    let dragWatchdogTimer = null;
+    let noteCopyTimer = null;
+    let aiCopyTimer = null;
+    let lastWheelVolAt = 0;
 
     function syncLock() {
       window.macdesk.islandSetLocked(Boolean(pinned || draggingSlider || typingNote || draggingFiles));
@@ -1312,7 +1318,16 @@
         spring.vw = 0; spring.vh = 0; spring.vr = 0;
         spring.raf = null;
         applyIslandVisual(t);
-        if (!expanded && !island.classList.contains('mode-activity')) reportHitRect('compact');
+        if (!expanded && !island.classList.contains('mode-activity')) {
+          reportHitRect('compact');
+          // Release transient expanded DOM / decoded image thumbnails once settled into compact capsule
+          if (recentDownloads.length) recentDownloads = [];
+          const shelfListEl = document.getElementById('shelf-list');
+          if (shelfListEl && shelfListEl.childElementCount) {
+            shelfListEl.innerHTML = '';
+            shelfSig = null;
+          }
+        }
       } else {
         applyIslandVisual(t);
         spring.raf = requestAnimationFrame(tickSpring);
@@ -1388,12 +1403,17 @@
       island.classList.remove('mode-peek');
       island.classList.toggle('mode-expanded', on);
       if (on) {
+        clearTimeout(activityTimer);
+        activityTimer = null;
+        activeNotifClickItem = null;
         island.classList.remove('mode-activity', 'rich-activity');
+        const actArtEl = document.getElementById('act-art');
+        if (actArtEl) setArt(actArtEl, '', false);
         reportHitRect('expanded');
-        renderExpanded();
+        renderExpanded(activeTab);
         requestAnimationFrame(() => positionTabPill(true));
         syncEqPlayback();
-        startProgressTicker();
+        syncProgressTicker();
         if (activeTab === 'shelf' && shelfMode === 'downloads') loadRecentDownloads();
       } else {
         stopProgressTicker();
@@ -1433,6 +1453,7 @@
           }
         }
         expTabsEl.classList.toggle('dense', tabs.length >= 6);
+        if (expanded) requestAnimationFrame(() => positionTabPill(false));
       }
       if (tabs.length && !tabs.some((t) => t.id === activeTab)) {
         switchTab(tabs[0].id);
@@ -1460,7 +1481,11 @@
       activeTab = tab;
       document.querySelectorAll('.exp-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
       document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'p-' + tab));
-      positionTabPill(false);
+      if (expanded) {
+        renderExpanded(tab);
+        positionTabPill(false);
+        syncProgressTicker();
+      }
       syncEqPlayback();
       if (tab === 'shelf' && shelfMode === 'downloads') loadRecentDownloads();
       if (tab === 'notif') {
@@ -1469,6 +1494,7 @@
             state.notifs = res.items;
             state.notifUnread = 0;
             state.importantDot = { active: false, count: 0, apps: [], latest: null };
+            renderHeaderBadges();
             renderNotifs();
           }
         }).catch(() => {});
@@ -1494,6 +1520,11 @@
       if (src) {
         const img = document.createElement('img');
         img.alt = '';
+        img.onerror = () => {
+          img.onerror = null;
+          if (el._artKey !== key) return;
+          el.innerHTML = SVG_MUSIC + (withJump ? '<div class="np-art-jump">定位</div>' : '');
+        };
         img.src = src;
         if (withJump) {
           const ov = document.createElement('div');
@@ -1561,13 +1592,17 @@
     function startProgressTicker() {
       if (progTicker) return;
       progTicker = setInterval(() => {
-        if (expanded && state.media && state.media.active && state.media.playing && state.media.dur > 1) {
+        if (expanded && activeTab === 'media' && !draggingSlider && state.media && state.media.active && state.media.playing && state.media.dur > 1) {
           updateProgressUI();
         }
       }, 1000);
     }
     function stopProgressTicker() {
       if (progTicker) { clearInterval(progTicker); progTicker = null; }
+    }
+    function syncProgressTicker() {
+      if (expanded && activeTab === 'media') startProgressTicker();
+      else stopProgressTicker();
     }
 
     let shelfSig = null;
@@ -1631,8 +1666,9 @@
         ic.className = 'shelf-ic ' + cls;
         if (f.thumb) {
           const im = document.createElement('img');
-          im.src = f.thumb;
           im.alt = '';
+          im.onerror = () => { im.onerror = null; ic.innerHTML = svg; };
+          im.src = f.thumb;
           ic.appendChild(im);
         } else {
           ic.innerHTML = svg;
@@ -1675,8 +1711,15 @@
           bDel.title = '移除';
           bDel.onclick = async (e) => {
             e.stopPropagation();
-            state.shelf = await window.macdesk.islandShelfRemove(idx);
-            renderShelf();
+            if (bDel.disabled) return;
+            bDel.disabled = true;
+            try {
+              state.shelf = await window.macdesk.islandShelfRemove(idx);
+              renderHeaderBadges();
+              renderShelf();
+            } finally {
+              bDel.disabled = false;
+            }
           };
           acts.append(bDel);
         }
@@ -1720,12 +1763,14 @@
           : '暂无新通知 · Windows / 微信 / QQ 通知实时同步';
         emptyEl.style.display = 'flex';
         listEl.style.display = 'none';
+        if (listEl.childElementCount) listEl.innerHTML = '';
         notifSig = '';
         return;
       }
       emptyEl.style.display = 'none';
       listEl.style.display = 'flex';
-      const sig = JSON.stringify(list.map((n) => [n.id, n.title]));
+      const minBucket = Math.floor(Date.now() / 60000);
+      const sig = minBucket + '|' + JSON.stringify(list.map((n) => [n.id, n.title, n.body || '', n.time || 0]));
       if (sig === notifSig) return;
       notifSig = sig;
       listEl.innerHTML = '';
@@ -1825,7 +1870,7 @@
       listEl.style.display = 'flex';
 
       const thr = aiCfg.lowThreshold || 20;
-      const sig = JSON.stringify([wins, q.contextWindow, thr]);
+      const sig = Math.floor(Date.now() / 60000) + '|' + JSON.stringify([wins, q.contextWindow, thr]);
       if (sig === aiSig) return;
       aiSig = sig;
       listEl.innerHTML = '';
@@ -2069,8 +2114,8 @@
         cLens.style.display = '';
       }
 
-      // Skip all 25+ hidden expanded-panel DOM updates while collapsed (hydrated instantly on setExpanded(true)!)
-      if (expanded) renderExpanded();
+      // Skip all hidden expanded-panel DOM updates while collapsed (hydrated instantly on setExpanded(true)!)
+      if (expanded) renderExpanded(activeTab);
       syncEqPlayback();
       syncSpring(!spring.initialized);
       if (!expanded && !island.classList.contains('mode-activity')) {
@@ -2078,42 +2123,75 @@
       }
     }
 
-    function renderExpanded() {
-      const m = state.media || {};
-      const t = state.timer || {};
-      const hasMedia = Boolean(m.active && m.title);
-      const isMuted = Boolean(state.audio && (state.audio.muted || state.audio.volume === 0));
+    function renderHeaderBadges() {
+      const shelfCnt = (state.shelf || []).length;
+      const cntEl = document.getElementById('shelf-cnt');
+      if (cntEl) {
+        cntEl.style.display = shelfCnt ? '' : 'none';
+        cntEl.textContent = String(shelfCnt);
+      }
+      const tabCnt = document.getElementById('notif-tab-cnt');
+      if (tabCnt) {
+        const uc = state.notifUnread || 0;
+        tabCnt.style.display = (uc > 0 && !state.notifDnd) ? '' : 'none';
+        tabCnt.textContent = uc > 99 ? '99+' : String(uc);
+      }
+    }
 
-      // Lazily pre-blur ambient glow ONCE onto a tiny 28x28 offscreen canvas only when expanded & media module is enabled!
+    function updateNoteLenUI() {
+      const noteEl = document.getElementById('island-note');
+      const lenEl = document.getElementById('note-len');
+      if (!noteEl || !lenEl) return;
+      const n = noteEl.value.length;
+      lenEl.textContent = n > 0 ? `${n}/2000` : '';
+    }
+
+    function renderAmbientBg() {
+      const m = state.media || {};
+      const hasMedia = Boolean(m.active && m.title);
       const mediaModOn = !(state.islandCfg && state.islandCfg.modules && state.islandCfg.modules.media && state.islandCfg.modules.media.enabled === false);
       const ambientKey = (mediaModOn && hasMedia && m.art) ? m.art : '';
       if (!mediaModOn) island.classList.remove('has-art');
-      if (ambientBg._artKey !== ambientKey) {
-        ambientBg._artKey = ambientKey;
-        if (!ambientKey) {
-          ambientBg.style.backgroundImage = 'none';
-        } else {
-          const im = new Image();
-          im.onload = () => {
-            if (ambientBg._artKey !== ambientKey) return;
-            try {
-              const cv = document.createElement('canvas');
-              cv.width = 28; cv.height = 28;
-              const cx = cv.getContext('2d');
-              cx.imageSmoothingEnabled = true;
-              cx.imageSmoothingQuality = 'high';
-              try { cx.filter = 'blur(3px) saturate(2.1)'; } catch (e) {}
-              cx.drawImage(im, -3, -3, 34, 34);
-              ambientBg.style.backgroundImage = `url("${cv.toDataURL('image/png')}")`;
-            } catch (e) {
-              ambientBg.style.backgroundImage = `url("${ambientKey}")`;
-            }
-          };
-          im.src = ambientKey;
-        }
+      if (ambientBg._artKey === ambientKey) return;
+      ambientBg._artKey = ambientKey;
+      if (!ambientKey) {
+        ambientBg.style.backgroundImage = 'none';
+        return;
       }
+      const im = new Image();
+      const cleanup = () => { im.onload = null; im.onerror = null; im.src = ''; };
+      im.onload = () => {
+        if (ambientBg._artKey !== ambientKey) { cleanup(); return; }
+        let cv = null;
+        try {
+          cv = document.createElement('canvas');
+          cv.width = 28; cv.height = 28;
+          const cx = cv.getContext('2d');
+          cx.imageSmoothingEnabled = true;
+          cx.imageSmoothingQuality = 'high';
+          try { cx.filter = 'blur(3px) saturate(2.1)'; } catch (e) {}
+          cx.drawImage(im, -3, -3, 34, 34);
+          ambientBg.style.backgroundImage = `url("${cv.toDataURL('image/png')}")`;
+        } catch (e) {
+          const safeUrl = String(ambientKey).replace(/["\\\n\r]/g, (c) => encodeURIComponent(c));
+          ambientBg.style.backgroundImage = `url("${safeUrl}")`;
+        } finally {
+          if (cv) { cv.width = 0; cv.height = 0; }
+          cleanup();
+        }
+      };
+      im.onerror = () => {
+        if (ambientBg._artKey === ambientKey) ambientBg.style.backgroundImage = 'none';
+        cleanup();
+      };
+      im.src = ambientKey;
+    }
 
-      // Tab 1: Media Center
+    function renderMediaTab() {
+      const m = state.media || {};
+      const hasMedia = Boolean(m.active && m.title);
+      const isMuted = Boolean(state.audio && (state.audio.muted || state.audio.volume === 0));
+
       setArt(document.getElementById('np-art'), (hasMedia && m.art) ? m.art : '', hasMedia);
       document.getElementById('np-title').textContent = hasMedia ? m.title : '暂无正在播放的媒体';
       document.getElementById('np-artist').textContent = hasMedia
@@ -2125,7 +2203,6 @@
         : '网易云 · QQ音乐 · 酷狗 · 汽水 · B站 · 抖音';
       document.querySelector('#ic-play path').setAttribute('d', (hasMedia && m.playing) ? PATHS.pause : PATHS.play);
 
-      // Multi-session source switcher pills (shown when >= 2 SMTC media sessions exist!)
       const spBox = document.getElementById('sess-pills');
       const sessList = Array.isArray(m.sessions) ? m.sessions : [];
       if (sessList.length >= 2) {
@@ -2146,28 +2223,25 @@
         spBox._sig = '';
         spBox.innerHTML = '';
       }
-      updateProgressUI();
+      if (!draggingSlider) updateProgressUI();
 
-      // Volume & Brightness Sliders
-      const vol = state.audio ? Math.max(0, Math.min(100, Math.round(state.audio.volume || 0))) : 50;
-      const volVis = isMuted ? 0 : vol;
-      document.getElementById('m-vol-fill').style.width = volVis + '%';
-      const mVolVal = document.getElementById('m-vol-val');
-      if (mVolVal) mVolVal.textContent = isMuted ? '静音' : `${vol}%`;
-      const mMuteEl = document.getElementById('m-mute');
-      if (mMuteEl) {
-        mMuteEl.classList.toggle('muted', isMuted);
-        const mp = mMuteEl.querySelector('path');
-        if (mp) mp.setAttribute('d', isMuted ? PATHS.volMute : (vol < 50 ? PATHS.volLow : PATHS.volHigh));
+      if (!draggingSlider) {
+        const vol = state.audio ? Math.max(0, Math.min(100, Math.round(state.audio.volume || 0))) : 50;
+        const volVis = isMuted ? 0 : vol;
+        document.getElementById('m-vol-fill').style.width = volVis + '%';
+        const mVolVal = document.getElementById('m-vol-val');
+        if (mVolVal) mVolVal.textContent = isMuted ? '静音' : `${vol}%`;
+        const mMuteEl = document.getElementById('m-mute');
+        if (mMuteEl) {
+          mMuteEl.classList.toggle('muted', isMuted);
+          const mp = mMuteEl.querySelector('path');
+          if (mp) mp.setAttribute('d', isMuted ? PATHS.volMute : (vol < 50 ? PATHS.volLow : PATHS.volHigh));
+        }
       }
-      document.getElementById('q-vol-fill').style.width = volVis + '%';
-      document.getElementById('q-vol-val').textContent = isMuted ? '静音' : `${vol}%`;
-      const bri = (state.audio && typeof state.audio.brightness === 'number' && state.audio.brightness >= 0)
-        ? Math.max(0, Math.min(100, Math.round(state.audio.brightness))) : 80;
-      document.getElementById('q-bri-fill').style.width = bri + '%';
-      document.getElementById('q-bri-val').textContent = `${bri}%`;
+    }
 
-      // Tab 3: Pomodoro + Quick Note (each card independently hideable!)
+    function renderFocusTab() {
+      const t = state.timer || {};
       const mods = (state.islandCfg && state.islandCfg.modules) || {};
       const timerCardEl = document.getElementById('focus-card-timer');
       const noteCardEl = document.getElementById('focus-card-note');
@@ -2175,6 +2249,7 @@
       if (noteCardEl) noteCardEl.classList.toggle('hidden-card', Boolean(mods.note && mods.note.enabled === false));
 
       const rem = t.remaining ?? 1500;
+      const tot = t.total || 1500;
       const pmm = String(Math.floor(rem / 60)).padStart(2, '0');
       const pss = String(rem % 60).padStart(2, '0');
       document.getElementById('pomo-time').textContent = `${pmm}:${pss}`;
@@ -2183,14 +2258,35 @@
       badge.classList.toggle('break', t.mode === 'break');
       document.getElementById('pomo-done').textContent = `今日完成 ${t.completed || 0} 轮`;
       const pBtn = document.getElementById('btn-pomo-toggle');
-      pBtn.textContent = t.running ? '暂停' : (t.mode === 'break' ? '开始休息' : '开始专注');
+      pBtn.textContent = t.running
+        ? '暂停'
+        : (rem === 0 ? '再来一轮' : (rem < tot ? '继续' : (t.mode === 'break' ? '开始休息' : '开始专注')));
       pBtn.classList.toggle('break', t.mode === 'break');
+      document.querySelectorAll('[data-pomo-m]').forEach((b) => {
+        const match = Number(b.dataset.pomoM) * 60 === tot && (b.dataset.pomoMode || 'focus') === (t.mode || 'focus');
+        b.classList.toggle('active', match);
+        b.classList.toggle('break', match && b.dataset.pomoMode === 'break');
+      });
       const noteEl = document.getElementById('island-note');
       if (!typingNote && typeof state.note === 'string' && noteEl.value !== state.note) {
         noteEl.value = state.note;
       }
+      updateNoteLenUI();
+    }
 
-      // Tab 5: Customizable Quick Deck & Telemetry
+    function renderQuickTab() {
+      const isMuted = Boolean(state.audio && (state.audio.muted || state.audio.volume === 0));
+      const vol = state.audio ? Math.max(0, Math.min(100, Math.round(state.audio.volume || 0))) : 50;
+      const volVis = isMuted ? 0 : vol;
+      if (!draggingSlider) {
+        document.getElementById('q-vol-fill').style.width = volVis + '%';
+        document.getElementById('q-vol-val').textContent = isMuted ? '静音' : `${vol}%`;
+        const bri = (state.audio && typeof state.audio.brightness === 'number' && state.audio.brightness >= 0)
+          ? Math.max(0, Math.min(100, Math.round(state.audio.brightness))) : 80;
+        document.getElementById('q-bri-fill').style.width = bri + '%';
+        document.getElementById('q-bri-val').textContent = `${bri}%`;
+      }
+
       const qGrid = document.getElementById('q-grid');
       const visQa = Array.isArray(state.visibleQuickActions)
         ? state.visibleQuickActions
@@ -2232,11 +2328,17 @@
           batWrap.innerHTML = batHtml;
         }
       }
+    }
 
-      renderShelf();
-      renderNotifs();
-      renderAiQuota();
-      positionTabPill(false);
+    function renderExpanded(onlyTab = activeTab) {
+      renderHeaderBadges();
+      renderAmbientBg();
+      if (onlyTab === 'media') renderMediaTab();
+      else if (onlyTab === 'shelf') renderShelf();
+      else if (onlyTab === 'focus') renderFocusTab();
+      else if (onlyTab === 'notif') renderNotifs();
+      else if (onlyTab === 'ai') renderAiQuota();
+      else if (onlyTab === 'quick') renderQuickTab();
     }
 
     function showExpandedHud(p) {
@@ -2399,9 +2501,12 @@
       syncSpring(false);
       clearTimeout(activityTimer);
       activityTimer = setTimeout(() => {
+        activityTimer = null;
+        if (expanded || !island.classList.contains('mode-activity')) return;
         island.classList.remove('mode-activity', 'rich-activity');
         activeNotifClickItem = null;
         actView.classList.remove('clickable', 'has-bar');
+        setArt(artBox, '', false);
         syncEqPlayback();
         reportHitRect('compact');
         syncSpring(false);
@@ -2411,10 +2516,15 @@
     // Clickable Live Notification Toast -> opens target app immediately!
     const actEl = document.getElementById('v-activity');
     actEl.addEventListener('click', () => {
+      clearTimeout(activityTimer);
+      activityTimer = null;
       if (activeNotifClickItem) {
         const item = activeNotifClickItem;
         activeNotifClickItem = null;
         island.classList.remove('mode-activity', 'rich-activity');
+        actEl.classList.remove('clickable', 'has-bar');
+        setArt(document.getElementById('act-art'), '', false);
+        reportHitRect('compact');
         syncSpring(false);
         window.macdesk.notifOpen(item);
       } else {
@@ -2428,43 +2538,63 @@
     actEl.addEventListener('auxclick', (e) => {
       if (e.button === 1) { e.preventDefault(); window.macdesk.sysCtrlToggleMute(); }
     });
-    actEl.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      volWheelUntil = Date.now() + 750;
+    function adjustVolumeByWheel(deltaY) {
+      const now = Date.now();
+      volWheelUntil = now + 750;
+      if (now - lastWheelVolAt < 32) return;
+      lastWheelVolAt = now;
       const cur = state.audio ? (state.audio.volume || 50) : 50;
-      const next = Math.max(0, Math.min(100, Math.round(cur + (e.deltaY < 0 ? 4 : -4))));
+      const next = Math.max(0, Math.min(100, Math.round(cur + (deltaY < 0 ? 4 : -4))));
       state.audio = { ...(state.audio || {}), volume: next, muted: false };
       window.macdesk.sysCtrlSetVolume(next);
+    }
+    actEl.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      adjustVolumeByWheel(e.deltaY);
     }, { passive: false });
 
-    // Helper for silky pointer-captured slider tracks (locks Island open & disables lag transition during drag!)
+    // Helper for silky pointer-captured slider tracks (throttled IPC + lostpointercapture safety!)
     function bindSlider(trackEl, fillEl, valEl, onPct) {
       trackEl.addEventListener('pointerdown', (e) => {
         draggingSlider = true;
         trackEl.classList.add('dragging');
         syncLock();
-        const apply = (ev) => {
+        let lastSentAt = 0;
+        let lastPct = -1;
+        let lastSentPct = -1;
+        const apply = (ev, forceSend = false) => {
           const r = trackEl.getBoundingClientRect();
           const pct = Math.max(0, Math.min(100, Math.round(((ev.clientX - r.left) / Math.max(1, r.width)) * 100)));
           fillEl.style.width = pct + '%';
           if (valEl) valEl.textContent = `${pct}%`;
-          onPct(pct);
+          lastPct = pct;
+          const now = Date.now();
+          if (forceSend || (pct !== lastSentPct && now - lastSentAt >= 28)) {
+            lastSentAt = now;
+            lastSentPct = pct;
+            onPct(pct);
+          }
         };
-        trackEl.setPointerCapture(e.pointerId);
-        apply(e);
-        const mv = (ev) => { if (trackEl.hasPointerCapture(ev.pointerId)) apply(ev); };
+        try { trackEl.setPointerCapture(e.pointerId); } catch (err) {}
+        apply(e, true);
+        const mv = (ev) => { if (draggingSlider) apply(ev, false); };
         const up = (ev) => {
-          if (trackEl.hasPointerCapture(ev.pointerId)) trackEl.releasePointerCapture(ev.pointerId);
+          if (ev && ev.pointerId !== undefined && trackEl.hasPointerCapture(ev.pointerId)) {
+            try { trackEl.releasePointerCapture(ev.pointerId); } catch (err) {}
+          }
           trackEl.removeEventListener('pointermove', mv);
           trackEl.removeEventListener('pointerup', up);
           trackEl.removeEventListener('pointercancel', up);
+          trackEl.removeEventListener('lostpointercapture', up);
           trackEl.classList.remove('dragging');
           draggingSlider = false;
+          if (lastPct >= 0 && lastPct !== lastSentPct) onPct(lastPct);
           syncLock();
         };
         trackEl.addEventListener('pointermove', mv);
         trackEl.addEventListener('pointerup', up);
         trackEl.addEventListener('pointercancel', up);
+        trackEl.addEventListener('lostpointercapture', up);
       });
     }
 
@@ -2481,6 +2611,7 @@
       progTrack.classList.add('dragging');
       syncLock();
       let lastSec = 0;
+      let committed = false;
       const calc = (ev) => {
         const r = progTrack.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width)));
@@ -2488,14 +2619,19 @@
         document.getElementById('np-prog-fill').style.width = (ratio * 100).toFixed(1) + '%';
         document.getElementById('np-cur').textContent = fmtTime(lastSec);
       };
-      progTrack.setPointerCapture(e.pointerId);
+      try { progTrack.setPointerCapture(e.pointerId); } catch (err) {}
       calc(e);
-      const mv = (ev) => { if (progTrack.hasPointerCapture(ev.pointerId)) calc(ev); };
+      const mv = (ev) => { if (draggingSlider) calc(ev); };
       const up = (ev) => {
-        if (progTrack.hasPointerCapture(ev.pointerId)) progTrack.releasePointerCapture(ev.pointerId);
+        if (committed) return;
+        committed = true;
+        if (ev && ev.pointerId !== undefined && progTrack.hasPointerCapture(ev.pointerId)) {
+          try { progTrack.releasePointerCapture(ev.pointerId); } catch (err) {}
+        }
         progTrack.removeEventListener('pointermove', mv);
         progTrack.removeEventListener('pointerup', up);
         progTrack.removeEventListener('pointercancel', up);
+        progTrack.removeEventListener('lostpointercapture', up);
         progTrack.classList.remove('dragging');
         draggingSlider = false;
         syncLock();
@@ -2504,6 +2640,7 @@
       progTrack.addEventListener('pointermove', mv);
       progTrack.addEventListener('pointerup', up);
       progTrack.addEventListener('pointercancel', up);
+      progTrack.addEventListener('lostpointercapture', up);
     });
 
     // Header & Tabs (click or scroll wheel over tab strip to glide cleanly across tabs!)
@@ -2580,6 +2717,7 @@
       clearTimeout(noteSaveTimer);
       const val = noteEl.value;
       state.note = val;
+      updateNoteLenUI();
       noteSaveTimer = setTimeout(() => window.macdesk.islandSetNote(val), 280);
     });
     document.getElementById('btn-note-copy').onclick = () => {
@@ -2595,11 +2733,14 @@
       }
       const btn = document.getElementById('btn-note-copy');
       btn.textContent = '已复制';
-      setTimeout(() => { btn.textContent = '复制'; }, 1000);
+      clearTimeout(noteCopyTimer);
+      noteCopyTimer = setTimeout(() => { btn.textContent = '复制'; }, 1000);
     };
     document.getElementById('btn-note-clear').onclick = () => {
+      clearTimeout(noteSaveTimer);
       noteEl.value = '';
       state.note = '';
+      updateNoteLenUI();
       window.macdesk.islandSetNote('');
     };
 
@@ -2639,7 +2780,8 @@
         if (info && info.snippet && navigator.clipboard && navigator.clipboard.writeText) {
           await navigator.clipboard.writeText(info.snippet);
           btn.textContent = '已复制配置';
-          setTimeout(() => { btn.textContent = '复制配置命令'; }, 1400);
+          clearTimeout(aiCopyTimer);
+          aiCopyTimer = setTimeout(() => { btn.textContent = '复制配置命令'; }, 1400);
         }
       } catch (e) {}
     };
@@ -2693,45 +2835,69 @@
     });
     compactEl.addEventListener('wheel', (e) => {
       e.preventDefault();
-      volWheelUntil = Date.now() + 750;
-      const cur = state.audio ? (state.audio.volume || 50) : 50;
-      const next = Math.max(0, Math.min(100, Math.round(cur + (e.deltaY < 0 ? 4 : -4))));
-      state.audio = { ...(state.audio || {}), volume: next, muted: false };
-      window.macdesk.sysCtrlSetVolume(next);
+      adjustVolumeByWheel(e.deltaY);
     }, { passive: false });
 
     // Drag files from Desktop / Explorer directly onto Dynamic Island (only when Shelf module is enabled)!
     function isShelfEnabled() {
       return getActiveTabList().some((t) => t.id === 'shelf');
     }
+    function resetDragLock() {
+      clearTimeout(dragWatchdogTimer);
+      dragWatchdogTimer = null;
+      island.classList.remove('drag-over');
+      if (draggingFiles) {
+        draggingFiles = false;
+        syncLock();
+      }
+    }
     island.addEventListener('dragover', (e) => {
       if (!isShelfEnabled()) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
-      draggingFiles = true;
-      syncLock();
+      if (!draggingFiles) {
+        draggingFiles = true;
+        syncLock();
+      }
+      clearTimeout(dragWatchdogTimer);
+      dragWatchdogTimer = setTimeout(resetDragLock, 600);
       island.classList.add('drag-over');
       if (shelfMode !== 'shelf') subShelfBtn.click();
       setExpanded(true, 'shelf');
     });
     island.addEventListener('dragleave', (e) => {
-      if (!island.contains(e.relatedTarget)) {
-        island.classList.remove('drag-over');
-        draggingFiles = false;
-        syncLock();
-      }
+      if (!island.contains(e.relatedTarget)) resetDragLock();
     });
     island.addEventListener('drop', async (e) => {
       if (!isShelfEnabled()) return;
       e.preventDefault();
-      island.classList.remove('drag-over');
-      draggingFiles = false;
-      syncLock();
+      resetDragLock();
       const files = [...(e.dataTransfer.files || [])];
       const paths = files.map((f) => window.macdesk.getPathForFile(f)).filter(Boolean);
       if (paths.length) {
         state.shelf = await window.macdesk.islandShelfAdd(paths);
+        renderHeaderBadges();
         renderShelf();
+      }
+    });
+
+    // Keyboard shortcuts when Island has focus (Escape collapses / 1-6 switch visible tabs)
+    window.addEventListener('keydown', (e) => {
+      if (!expanded) return;
+      if (e.key === 'Escape') {
+        if (document.activeElement === noteEl) {
+          noteEl.blur();
+          return;
+        }
+        e.preventDefault();
+        setExpanded(false, null, true);
+        return;
+      }
+      if (typingNote || document.activeElement === noteEl) return;
+      if (e.key >= '1' && e.key <= '6' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const tabs = getActiveTabList();
+        const hit = tabs[Number(e.key) - 1];
+        if (hit) { e.preventDefault(); switchTab(hit.id); }
       }
     });
 

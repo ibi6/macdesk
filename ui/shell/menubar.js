@@ -44,6 +44,7 @@
     if (style === 'custom' && custom) {
       const img = document.createElement('img');
       img.alt = '';
+      img.onerror = () => { img.onerror = null; btnBrand.innerHTML = BRAND_SVGS.macdesk; };
       img.src = custom;
       if (mono) img.className = 'logo-mono';
       btnBrand.replaceChildren(img);
@@ -64,7 +65,11 @@
     window.macdesk.setConfig('menubar.collapsed', next);
   });
 
+  let lastThemeKey = '';
   function applyTheme(isDark, acrylic) {
+    const k = `${isDark ? 1 : 0}|${acrylic ? 1 : 0}`;
+    if (k === lastThemeKey) return;
+    lastThemeKey = k;
     document.documentElement.classList.toggle('dark', Boolean(isDark));
     document.documentElement.classList.toggle('acrylic', Boolean(acrylic));
   }
@@ -88,6 +93,10 @@
     const r = btnTimer.getBoundingClientRect();
     window.macdesk.toggleTimer(Math.round(r.right));
   });
+  btnTimer.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    window.macdesk.timerControl('toggle');
+  });
   document.getElementById('btn-tray').addEventListener('click', (e) => {
     const r = e.currentTarget.getBoundingClientRect();
     window.macdesk.toggleTrayPop(Math.round(r.left + r.width / 2));
@@ -102,15 +111,22 @@
   };
   let curVol = 50;
   let curMuted = false;
+  let lastWheelAt = 0;
   btnVol.addEventListener('click', () => {
     const r = btnVol.getBoundingClientRect();
     window.macdesk.toggleSoundPop(Math.round(r.right));
   });
   btnVol.addEventListener('contextmenu', (e) => { e.preventDefault(); window.macdesk.sysCtrlToggleMute(); });
+  btnVol.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); window.macdesk.sysCtrlToggleMute(); } });
   btnVol.addEventListener('wheel', (e) => {
     e.preventDefault();
+    const now = Date.now();
+    if (now - lastWheelAt < 35) return;
+    lastWheelAt = now;
     const delta = e.deltaY < 0 ? 4 : -4;
     curVol = Math.max(0, Math.min(100, curVol + delta));
+    curMuted = false;
+    updateVolumeIcon(curVol, false);
     window.macdesk.sysCtrlSetVolume(curVol);
   }, { passive: false });
 
@@ -165,6 +181,9 @@
   }
   updateClock();
   scheduleClockTick();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { updateClock(); scheduleClockTick(); }
+  });
 
   const WIFI_ON_PATH = 'M12 18.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zm-4.24-2.83a6 6 0 0 1 8.48 0l1.42-1.41a8 8 0 0 0-11.32 0l1.42 1.41zm-2.83-2.83a10 10 0 0 1 14.14 0l1.41-1.41a12 12 0 0 0-16.96 0l1.41 1.41zM2.1 10a14 14 0 0 1 19.8 0l1.41-1.41a16 16 0 0 0-22.62 0L2.1 10z';
   const WIFI_OFF_PATH = 'M2.28 3L1 4.27l2.47 2.47C2.1 7.62.9 8.7 0 10l12 12 4.35-4.35 3.38 3.38L21 19.73 2.28 3zM12 4c-2.6 0-5.04.7-7.14 1.9l1.56 1.56A11.9 11.9 0 0 1 12 6c3.82 0 7.26 1.68 9.6 4.34l-3.04 3.04 1.44 1.44L24 10C20.98 6.32 16.72 4 12 4z';
@@ -180,6 +199,7 @@
   const batBoltEl = document.getElementById('bat-bolt');
   let lastRxTxt = '', lastTxTxt = '', lastCpuTxt = '', lastMemTxt = '', lastAppTxt = '';
   let lastOnline = null, lastBatKey = '', lastTrayKey = '', lastNotifKey = '', lastTimerKey = '';
+  let lastSplitBar = null, lastKeepAwake = null;
 
   function updateVolumeIcon(vol, muted, devName) {
     curVol = vol;
@@ -219,13 +239,22 @@
       if (Boolean(cfg.showSeconds) !== prevShowSec) scheduleClockTick();
     }
     if (s.splitBar !== undefined) {
-      document.documentElement.classList.toggle('split-bar', Boolean(s.splitBar));
+      const nextSplit = Boolean(s.splitBar);
+      if (nextSplit !== lastSplitBar) {
+        lastSplitBar = nextSplit;
+        document.documentElement.classList.toggle('split-bar', nextSplit);
+      }
     }
     if (s.themeDark !== undefined) applyTheme(s.themeDark, cfg.blur && !s.splitBar);
     if (s.activeApp && s.activeApp !== lastAppTxt) {
       lastAppTxt = s.activeApp;
       btnApp.textContent = s.activeApp;
+      btnApp.title = s.activeApp;
     }
+    // Keep clock synced instantaneously after OS sleep/wake without waiting up to 59s!
+    const prevClock = lastClockTxt;
+    updateClock();
+    if (!cfg.showSeconds && lastClockTxt !== prevClock) scheduleClockTick();
     if (s.audio) {
       updateVolumeIcon(s.audio.volume, s.audio.muted, s.audio.deviceName);
       const rxT = `↓${fmtSpeed(s.audio.rxBps)}`;
@@ -257,8 +286,12 @@
       }
     }
     if (s.keepAwake !== undefined) {
-      btnAwake.classList.toggle('awake-on', Boolean(s.keepAwake));
-      btnAwake.title = s.keepAwake ? '屏幕常亮：已开启（点击关闭）' : '屏幕常亮 / 防休眠（点击开启）';
+      const nextAwake = Boolean(s.keepAwake);
+      if (nextAwake !== lastKeepAwake) {
+        lastKeepAwake = nextAwake;
+        btnAwake.classList.toggle('awake-on', nextAwake);
+        btnAwake.title = nextAwake ? '屏幕常亮：已开启（点击关闭）' : '屏幕常亮 / 防休眠（点击开启）';
+      }
     }
     if (s.timer) {
       const tmKey = s.timer.running ? `1|${s.timer.remaining}|${s.timer.mode}` : '0';
@@ -320,44 +353,66 @@
   });
   window.macdesk.getMenuBarState().then(applyState);
 
-  // Pomodoro completion chime. Lives here because the menu bar window is always
-  // alive (the timer popover is usually destroyed when the session ends).
-  // One lazily-created AudioContext is reused and auto-suspended 4s after last sound
-  // so Chromium releases the idle WASAPI audio thread when not adjusting volume or chiming.
+  // Pomodoro completion chime & volume feedback pip.
+  // Reuses one lazily-created AudioContext, suspends after 4s idle, and closes completely
+  // after 60s idle so Chromium releases WebAudio buffers and WASAPI threads!
   let chimeCtx = null;
+  let chimeResuming = null;
   let chimeSuspendTimer = null;
+  let chimeCloseTimer = null;
   function scheduleAudioSuspend() {
     clearTimeout(chimeSuspendTimer);
+    clearTimeout(chimeCloseTimer);
     chimeSuspendTimer = setTimeout(() => {
       if (chimeCtx && chimeCtx.state === 'running') chimeCtx.suspend().catch(() => {});
     }, 4000);
+    chimeCloseTimer = setTimeout(() => {
+      if (chimeCtx && chimeCtx.state !== 'closed') {
+        const ctx = chimeCtx;
+        chimeCtx = null;
+        chimeResuming = null;
+        ctx.close().catch(() => {});
+      }
+    }, 60000);
+  }
+  function withAudioContext(fn) {
+    try {
+      clearTimeout(chimeCloseTimer);
+      if (!chimeCtx || chimeCtx.state === 'closed') {
+        chimeCtx = new AudioContext();
+        chimeResuming = null;
+      }
+      const ctx = chimeCtx;
+      if (ctx.state === 'suspended') {
+        if (!chimeResuming) {
+          chimeResuming = ctx.resume().catch(() => {}).finally(() => { chimeResuming = null; });
+        }
+        chimeResuming.then(() => { if (chimeCtx === ctx && ctx.state !== 'closed') fn(ctx); });
+      } else {
+        fn(ctx);
+      }
+    } catch (e) {}
   }
   function playChime() {
-    try {
-      if (!chimeCtx || chimeCtx.state === 'closed') chimeCtx = new AudioContext();
-      const ctx = chimeCtx;
-      const schedule = () => {
-        const t0 = ctx.currentTime + 0.02;
-        const notes = [523.25, 659.25, 783.99, 1046.5];
-        notes.forEach((f, i) => {
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.value = f;
-          gain.gain.setValueAtTime(0.001, t0 + i * 0.14);
-          gain.gain.exponentialRampToValueAtTime(0.14, t0 + i * 0.14 + 0.03);
-          gain.gain.exponentialRampToValueAtTime(0.001, t0 + i * 0.14 + 0.55);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start(t0 + i * 0.14);
-          osc.stop(t0 + i * 0.14 + 0.6);
-          osc.onended = () => { try { osc.disconnect(); gain.disconnect(); } catch (e) {} };
-        });
-        scheduleAudioSuspend();
-      };
-      if (ctx.state === 'suspended') ctx.resume().then(schedule, schedule);
-      else schedule();
-    } catch (e) {}
+    withAudioContext((ctx) => {
+      const t0 = ctx.currentTime + 0.02;
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((f, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = f;
+        gain.gain.setValueAtTime(0.001, t0 + i * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.14, t0 + i * 0.14 + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, t0 + i * 0.14 + 0.55);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0 + i * 0.14);
+        osc.stop(t0 + i * 0.14 + 0.6);
+        osc.onended = () => { try { osc.disconnect(); gain.disconnect(); } catch (e) {} };
+      });
+      scheduleAudioSuspend();
+    });
   }
   window.macdesk.onTimerUpdate((s) => { if (s && s.justFinished) playChime(); });
 
@@ -367,30 +422,24 @@
     const now = Date.now();
     if (now - lastPipAt < 68) return;
     lastPipAt = now;
-    try {
-      if (!chimeCtx || chimeCtx.state === 'closed') chimeCtx = new AudioContext();
-      const ctx = chimeCtx;
-      const fire = () => {
-        const t0 = ctx.currentTime + 0.005;
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        const baseFreq = 520 + Math.max(0, Math.min(100, Number(vol) || 50)) * 1.4;
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(baseFreq, t0);
-        osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.24, t0 + 0.045);
-        gain.gain.setValueAtTime(0.001, t0);
-        gain.gain.linearRampToValueAtTime(0.09, t0 + 0.01);
-        gain.gain.exponentialRampToValueAtTime(0.0008, t0 + 0.072);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(t0);
-        osc.stop(t0 + 0.08);
-        osc.onended = () => { try { osc.disconnect(); gain.disconnect(); } catch (e) {} };
-        scheduleAudioSuspend();
-      };
-      if (ctx.state === 'suspended') ctx.resume().then(fire, fire);
-      else fire();
-    } catch (e) {}
+    withAudioContext((ctx) => {
+      const t0 = ctx.currentTime + 0.005;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const baseFreq = 520 + Math.max(0, Math.min(100, Number(vol) || 50)) * 1.4;
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(baseFreq, t0);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.24, t0 + 0.045);
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(0.09, t0 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0008, t0 + 0.072);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.08);
+      osc.onended = () => { try { osc.disconnect(); gain.disconnect(); } catch (e) {} };
+      scheduleAudioSuspend();
+    });
   }
   window.macdesk.onSoundFeedback((ev) => { if (ev) playVolumePip(ev.volume); });
 })();

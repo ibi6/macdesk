@@ -227,6 +227,21 @@
       -webkit-user-select: text; user-select: text;
     }
     .todo-add input::placeholder { color: inherit; opacity: 0.45; }
+    .todo-hdr-r { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+    .todo-clear {
+      border: none; border-radius: 99px; padding: 2px 7px;
+      background: rgba(255, 59, 48, 0.14); color: #ff3b30;
+      font-family: var(--font); font-size: 10px; font-weight: 600;
+      cursor: pointer; display: none;
+    }
+    html.dark .todo-clear { background: rgba(255, 69, 58, 0.22); color: #ff6961; }
+    .todo-clear:hover { background: #ff3b30; color: #fff; }
+    .photo-fallback {
+      width: 100%; height: 100%; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 4px;
+      color: rgba(255, 255, 255, 0.55); font-size: 11px;
+      background: linear-gradient(145deg, #1d2436, #111520);
+    }
 
     /* 6. Now Playing Media Widget */
     .w-media {
@@ -335,10 +350,32 @@
     let lastStructSig = '';
     let editing = false;
     const weatherMap = new Map();
-    const noteTimers = new Map();
+    const weatherInFlight = new Set();
+    const noteTimers = new Map(); // id -> { timer, flush }
+    let weatherInterval = null;
+    let lastSentH = 0;
+    let calCards = [];
+    let statCards = [];
+    let mediaCards = [];
 
     const gridEl = document.getElementById('grid');
     const btnEdit = document.getElementById('btn-edit');
+
+    function flushPendingNotes() {
+      for (const [id, entry] of noteTimers.entries()) {
+        clearTimeout(entry.timer);
+        noteTimers.delete(id);
+        try { entry.flush(); } catch (e) {}
+      }
+    }
+    window.addEventListener('blur', () => {
+      flushPendingNotes();
+      if (editing) toggleEditMode(false);
+    });
+    window.addEventListener('beforeunload', flushPendingNotes);
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && editing) toggleEditMode(false);
+    });
 
     function esc(s) {
       return String(s || '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
@@ -414,8 +451,11 @@
       if (card._todoSig === sig) return false;
       card._todoSig = sig;
       const wid = it.id;
+      const doneCnt = todos.filter((t) => t.done).length;
       const pill = card.querySelector('.todo-left');
-      if (pill) pill.textContent = `${todos.filter((t) => !t.done).length} 项待完成`;
+      if (pill) pill.textContent = `${todos.length - doneCnt} 项待完成`;
+      const clrBtn = card.querySelector('.todo-clear');
+      if (clrBtn) clrBtn.style.display = doneCnt > 0 ? '' : 'none';
       const listEl = card.querySelector('.todo-list');
       if (!listEl) return false;
       const keepScroll = listEl.scrollTop;
@@ -427,12 +467,16 @@
         row.querySelector('.todo-txt').textContent = td.text || '';
         const toggle = () => {
           const next = currentTodos(wid).map((x, k) => (k === ti ? { ...x, done: !x.done } : x));
+          const cur = items.find((x) => x.id === wid);
+          if (cur) { cur.todos = next; renderTodos(card, cur); }
           window.macdesk.widgetsUpdateItem(wid, { todos: next });
         };
         row.querySelector('.todo-chk').onclick = toggle;
         row.querySelector('.todo-txt').onclick = toggle;
         row.querySelector('.todo-del').onclick = () => {
           const next = currentTodos(wid).filter((_, k) => k !== ti);
+          const cur = items.find((x) => x.id === wid);
+          if (cur) { cur.todos = next; renderTodos(card, cur); fitHeight(); }
           window.macdesk.widgetsUpdateItem(wid, { todos: next });
         };
         listEl.appendChild(row);
@@ -441,8 +485,37 @@
       return true;
     }
 
+    function syncWeatherTimer() {
+      const hasWx = items.some((x) => x.type === 'weather');
+      if (hasWx && !weatherInterval) {
+        weatherInterval = setInterval(() => {
+          const seenCities = new Set();
+          items.forEach((it) => {
+            if (it.type === 'weather') {
+              const c = it.city || '北京';
+              if (!seenCities.has(c)) { seenCities.add(c); refreshWeather(c, true); }
+            }
+          });
+        }, 30 * 60 * 1000);
+      } else if (!hasWx && weatherInterval) {
+        clearInterval(weatherInterval);
+        weatherInterval = null;
+      }
+    }
+
     function renderGrid() {
       const dark = document.documentElement.classList.contains('dark');
+      const liveIds = new Set(items.map((x) => x.id));
+      for (const [id, entry] of noteTimers.entries()) {
+        if (!liveIds.has(id)) {
+          clearTimeout(entry.timer);
+          noteTimers.delete(id);
+        }
+      }
+      const liveCities = new Set(items.filter((x) => x.type === 'weather').map((x) => x.city || '北京'));
+      for (const c of weatherMap.keys()) {
+        if (!liveCities.has(c)) weatherMap.delete(c);
+      }
       gridEl.innerHTML = '';
 
       items.forEach((it, idx) => {
@@ -501,31 +574,59 @@
           const ta = card.querySelector('.note-area');
           const badge = card.querySelector('.note-badge');
           ta.value = it.text || '';
+          const commitNote = () => {
+            const val = ta.value;
+            window.macdesk.widgetsUpdateItem(it.id, { text: val }).then(() => {
+              if (badge.isConnected) badge.textContent = '已保存';
+            }).catch(() => {});
+          };
           ta.addEventListener('input', () => {
             it.text = ta.value;
             badge.textContent = '保存中…';
-            clearTimeout(noteTimers.get(it.id));
-            noteTimers.set(it.id, setTimeout(async () => {
-              await window.macdesk.widgetsUpdateItem(it.id, { text: ta.value });
-              badge.textContent = '已保存';
-            }, 420));
+            const prev = noteTimers.get(it.id);
+            if (prev) clearTimeout(prev.timer);
+            const timer = setTimeout(() => {
+              noteTimers.delete(it.id);
+              commitNote();
+            }, 420);
+            noteTimers.set(it.id, { timer, flush: commitNote });
+          });
+          ta.addEventListener('blur', () => {
+            const prev = noteTimers.get(it.id);
+            if (prev) {
+              clearTimeout(prev.timer);
+              noteTimers.delete(it.id);
+              commitNote();
+            }
           });
         } else if (it.type === 'todo') {
           card.innerHTML = `${overlay}
             <div class="w-hdr">
               <span class="w-hdr-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg><span class="w-hdr-t">${esc(it.title || '今日待办')}</span></span>
-              <span class="w-hdr-pill todo-left"></span>
+              <span class="todo-hdr-r"><button class="todo-clear" title="清除已完成项">清除已完成</button><span class="w-hdr-pill todo-left"></span></span>
             </div>
             <div class="todo-list"></div>
             <div class="todo-add"><input type="text" placeholder="+ 输入新待办并按回车…" /></div>`;
           renderTodos(card, it);
           const wid = it.id;
+          const clrBtn = card.querySelector('.todo-clear');
+          if (clrBtn) {
+            clrBtn.onclick = (e) => {
+              e.stopPropagation();
+              const next = currentTodos(wid).filter((x) => !x.done);
+              const cur = items.find((x) => x.id === wid);
+              if (cur) { cur.todos = next; renderTodos(card, cur); fitHeight(); }
+              window.macdesk.widgetsUpdateItem(wid, { todos: next });
+            };
+          }
           const inp = card.querySelector('.todo-add input');
           inp.addEventListener('keydown', (e) => {
             if (e.isComposing || e.keyCode === 229) return;
             if (e.key === 'Enter' && inp.value.trim()) {
               const next = [...currentTodos(wid), { text: inp.value.trim(), done: false }];
               inp.value = '';
+              const cur = items.find((x) => x.id === wid);
+              if (cur) { cur.todos = next; renderTodos(card, cur); fitHeight(); }
               window.macdesk.widgetsUpdateItem(wid, { todos: next });
             }
           });
@@ -553,7 +654,26 @@
             <div class="cd-main"><span class="cd-num">${info.num}</span><span class="cd-unit">天</span></div>
             <div class="cd-foot"><span>${info.mode}</span><span>${esc(it.targetDate || '')}</span></div>`;
         } else if (it.type === 'photo') {
-          card.innerHTML = `${overlay}${it.imageUrl ? `<img src="${esc(it.imageUrl)}" alt=""/>` : ''}${it.title ? `<span class="photo-cap">${esc(it.title)}</span>` : ''}`;
+          card.innerHTML = `${overlay}${it.title ? `<span class="photo-cap">${esc(it.title)}</span>` : ''}`;
+          if (it.imageUrl) {
+            const im = document.createElement('img');
+            im.alt = '';
+            im.onerror = () => {
+              im.onerror = null;
+              im.remove();
+              const fb = document.createElement('div');
+              fb.className = 'photo-fallback';
+              fb.textContent = '图片已移动或失效';
+              card.insertBefore(fb, card.querySelector('.photo-cap'));
+            };
+            im.src = it.imageUrl;
+            card.insertBefore(im, card.querySelector('.photo-cap'));
+          } else {
+            const fb = document.createElement('div');
+            fb.className = 'photo-fallback';
+            fb.textContent = '未选择照片';
+            card.insertBefore(fb, card.querySelector('.photo-cap'));
+          }
         } else if (it.type === 'weather') {
           const city = it.city || '北京';
           const wx = weatherMap.get(city);
@@ -577,14 +697,40 @@
         b.onclick = (e) => { e.stopPropagation(); window.macdesk.widgetsMoveItem(b.dataset.mv, Number(b.dataset.dir)); };
       });
 
-      // Cache analog clock hand nodes once per rebuild so 1s ticks do zero DOM queries
+      // Cache dynamic card node references once per rebuild so 1s/2s ticks do zero DOM queries
       clockHands = [...gridEl.querySelectorAll('.w-clock')].map((card) => ({
         h: card.querySelector('.hand-h'),
         m: card.querySelector('.hand-m'),
         s: card.querySelector('.hand-s'),
         lastHmKey: '',
       }));
+      calCards = [...gridEl.querySelectorAll('.w-cal')].map((card) => ({
+        month: card.querySelector('.cal-month'),
+        day: card.querySelector('.cal-day'),
+        week: card.querySelector('.cal-week'),
+        time: card.querySelector('.cal-time'),
+      }));
+      statCards = [...gridEl.querySelectorAll('.w-stats')].map((card) => ({
+        card,
+        rCpu: card.querySelector('.r-cpu'),
+        vCpu: card.querySelector('.v-cpu'),
+        rMem: card.querySelector('.r-mem'),
+        vMem: card.querySelector('.v-mem'),
+        memDet: card.querySelector('.st-mem-det'),
+        rBat: card.querySelector('.r-bat'),
+        vBat: card.querySelector('.v-bat'),
+        lBat: card.querySelector('.l-bat'),
+      }));
+      mediaCards = [...gridEl.querySelectorAll('.w-media')].map((card) => ({
+        card,
+        bg: card.querySelector('.m-bg'),
+        art: card.querySelector('.m-art'),
+        title: card.querySelector('.m-title'),
+        artist: card.querySelector('.m-artist'),
+        playIc: card.querySelector('.m-play-ic'),
+      }));
 
+      syncWeatherTimer();
       updateLiveClocks(true);
       scheduleClockTick();
       updateLiveStats();
@@ -593,19 +739,26 @@
     }
 
     async function refreshWeather(city, force) {
-      const data = await window.macdesk.widgetsFetchWeather(city, force);
-      if (!data) return;
-      weatherMap.set(city, data);
-      gridEl.querySelectorAll('.w-weather').forEach((card) => {
-        const it = items.find((x) => x.id === card.dataset.wid);
-        if (!it || (it.city || '北京') !== city) return;
-        card.style.background = WX_GRADS[data.kind || 'clear-day'];
-        card.querySelector('.wx-city').textContent = data.city || city;
-        card.querySelector('.wx-ic').innerHTML = wxSvg(data.kind || 'clear-day');
-        card.querySelector('.wx-temp').textContent = data.ok ? `${data.temp}°` : '--°';
-        card.querySelector('.wx-lbl').textContent = data.ok ? data.label : (data.error || '离线');
-        card.querySelector('.wx-hl').textContent = data.ok && data.low !== null ? `${data.low}°/${data.high}°` : '';
-      });
+      if (weatherInFlight.has(city)) return;
+      weatherInFlight.add(city);
+      try {
+        const data = await window.macdesk.widgetsFetchWeather(city, force);
+        if (!data) return;
+        weatherMap.set(city, data);
+        gridEl.querySelectorAll('.w-weather').forEach((card) => {
+          const it = items.find((x) => x.id === card.dataset.wid);
+          if (!it || (it.city || '北京') !== city) return;
+          card.style.background = WX_GRADS[data.kind || 'clear-day'];
+          card.querySelector('.wx-city').textContent = data.city || city;
+          card.querySelector('.wx-ic').innerHTML = wxSvg(data.kind || 'clear-day');
+          card.querySelector('.wx-temp').textContent = data.ok ? `${data.temp}°` : '--°';
+          card.querySelector('.wx-lbl').textContent = data.ok ? data.label : (data.error || '离线');
+          card.querySelector('.wx-hl').textContent = data.ok && data.low !== null ? `${data.low}°/${data.high}°` : '';
+        });
+      } catch (e) {
+      } finally {
+        weatherInFlight.delete(city);
+      }
     }
 
     let clockHands = [];
@@ -633,12 +786,12 @@
       const calKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}-${hhmm}`;
       if (forceCal || calKey !== lastCalKey) {
         lastCalKey = calKey;
-        gridEl.querySelectorAll('.w-cal').forEach((card) => {
-          card.querySelector('.cal-month').textContent = MONTHS[d.getMonth()];
-          card.querySelector('.cal-day').textContent = d.getDate();
-          card.querySelector('.cal-week').textContent = WEEKS[d.getDay()];
-          card.querySelector('.cal-time').textContent = hhmm;
-        });
+        for (const c of calCards) {
+          if (c.month) c.month.textContent = MONTHS[d.getMonth()];
+          if (c.day) c.day.textContent = d.getDate();
+          if (c.week) c.week.textContent = WEEKS[d.getDay()];
+          if (c.time) c.time.textContent = hhmm;
+        }
       }
       // Auto-refresh Countdown cards cleanly when crossing midnight!
       const dk = d.toDateString();
@@ -668,16 +821,9 @@
       }, delay);
     }
     scheduleClockTick();
-    // Auto-refresh Weather cards every 30 minutes
-    setInterval(() => {
-      const seenCities = new Set();
-      items.forEach((it) => {
-        if (it.type === 'weather') {
-          const c = it.city || '北京';
-          if (!seenCities.has(c)) { seenCities.add(c); refreshWeather(c, true); }
-        }
-      });
-    }, 30 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) { updateLiveClocks(true); scheduleClockTick(); }
+    });
 
     function setRing(el, pct) {
       if (!el) return;
@@ -693,25 +839,25 @@
         ? `b:${bat.percent}:${bat.charging ? 1 : 0}`
         : `v:${latestAudio ? latestAudio.volume : 50}`;
       const sig = `${st.cpu}|${st.mem}|${st.memUsedGB}|${st.memTotalGB}|${batKey}`;
-      gridEl.querySelectorAll('.w-stats').forEach((card) => {
-        if (card._statSig === sig) return;
-        card._statSig = sig;
-        setRing(card.querySelector('.r-cpu'), st.cpu);
-        card.querySelector('.v-cpu').textContent = `${st.cpu}%`;
-        setRing(card.querySelector('.r-mem'), st.mem);
-        card.querySelector('.v-mem').textContent = `${st.mem}%`;
-        card.querySelector('.st-mem-det').textContent = `${st.memUsedGB} / ${st.memTotalGB} GB`;
+      for (const s of statCards) {
+        if (s.card._statSig === sig) continue;
+        s.card._statSig = sig;
+        setRing(s.rCpu, st.cpu);
+        if (s.vCpu) s.vCpu.textContent = `${st.cpu}%`;
+        setRing(s.rMem, st.mem);
+        if (s.vMem) s.vMem.textContent = `${st.mem}%`;
+        if (s.memDet) s.memDet.textContent = `${st.memUsedGB} / ${st.memTotalGB} GB`;
         if (bat && bat.hasBattery) {
-          setRing(card.querySelector('.r-bat'), bat.percent);
-          card.querySelector('.v-bat').textContent = `${bat.percent}%`;
-          card.querySelector('.l-bat').textContent = bat.charging ? '充电中' : '电量';
+          setRing(s.rBat, bat.percent);
+          if (s.vBat) s.vBat.textContent = `${bat.percent}%`;
+          if (s.lBat) s.lBat.textContent = bat.charging ? '充电中' : '电量';
         } else {
           const vol = latestAudio ? latestAudio.volume : 50;
-          setRing(card.querySelector('.r-bat'), vol);
-          card.querySelector('.v-bat').textContent = `${vol}%`;
-          card.querySelector('.l-bat').textContent = '音量';
+          setRing(s.rBat, vol);
+          if (s.vBat) s.vBat.textContent = `${vol}%`;
+          if (s.lBat) s.lBat.textContent = '音量';
         }
-      });
+      }
     }
 
     const MEDIA_ART_DEFAULT = '<svg width="24" height="24" viewBox="0 0 24 24" fill="#fff"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>';
@@ -722,9 +868,11 @@
         const img = document.createElement('img');
         img.alt = '';
         img.onload = () => {
+          img.onload = null;
           if (art._artKey !== src) return;
+          let cv = null;
           try {
-            const cv = document.createElement('canvas');
+            cv = document.createElement('canvas');
             cv.width = 24; cv.height = 24;
             const cx = cv.getContext('2d');
             cx.imageSmoothingEnabled = true;
@@ -734,7 +882,15 @@
             bg.style.backgroundImage = `url("${cv.toDataURL('image/png')}")`;
           } catch (e) {
             bg.style.backgroundImage = `url("${String(src).replace(/["\\\n\r]/g, (c) => encodeURIComponent(c))}")`;
+          } finally {
+            if (cv) { cv.width = 0; cv.height = 0; }
           }
+        };
+        img.onerror = () => {
+          img.onload = null; img.onerror = null;
+          if (art._artKey !== src) return;
+          bg.style.backgroundImage = 'none';
+          art.innerHTML = MEDIA_ART_DEFAULT;
         };
         img.src = src;
         art.replaceChildren(img);
@@ -748,28 +904,23 @@
       const m = latestMedia;
       const hasM = Boolean(m && m.active && m.title);
       const sig = hasM ? `1|${m.title}|${m.artist || ''}|${m.app || ''}|${m.playing ? 1 : 0}|${m.art || ''}` : '0';
-      gridEl.querySelectorAll('.w-media').forEach((card) => {
-        if (card._mediaSig === sig) return;
-        card._mediaSig = sig;
-        const bg = card.querySelector('.m-bg');
-        const art = card.querySelector('.m-art');
-        const title = card.querySelector('.m-title');
-        const artist = card.querySelector('.m-artist');
-        const playIc = card.querySelector('.m-play-ic');
+      for (const mc of mediaCards) {
+        if (mc.card._mediaSig === sig) continue;
+        mc.card._mediaSig = sig;
         if (hasM) {
-          title.textContent = m.title;
-          artist.textContent = m.artist || (m.app ? m.app.replace(/\.exe$/i, '') : '系统媒体');
-          setMediaArt(bg, art, m.art || '');
-          playIc.innerHTML = m.playing
+          mc.title.textContent = m.title;
+          mc.artist.textContent = m.artist || (m.app ? m.app.replace(/\.exe$/i, '') : '系统媒体');
+          setMediaArt(mc.bg, mc.art, m.art || '');
+          mc.playIc.innerHTML = m.playing
             ? '<path d="M6 5h4v14H6zm8 0h4v14h-4z"/>'
             : '<path d="M8 5v14l11-7z"/>';
         } else {
-          setMediaArt(bg, art, '');
-          title.textContent = '暂无媒体播放';
-          artist.textContent = '播放音乐或视频自动同步';
-          playIc.innerHTML = '<path d="M8 5v14l11-7z"/>';
+          setMediaArt(mc.bg, mc.art, '');
+          mc.title.textContent = '暂无媒体播放';
+          mc.artist.textContent = '播放音乐或视频自动同步';
+          mc.playIc.innerHTML = '<path d="M8 5v14l11-7z"/>';
         }
-      });
+      }
     }
 
     function fitHeight() {
@@ -777,7 +928,10 @@
         // +64px keeps ample clearance so the bottom widget card's drop shadow is never clipped
         const contentH = gridEl.offsetHeight + 64;
         const h = Math.max(204, Math.min(maxWinH, contentH));
-        window.macdesk.resizeMe(360, h);
+        if (h !== lastSentH) {
+          lastSentH = h;
+          window.macdesk.resizeMe(360, h);
+        }
       });
     }
 
