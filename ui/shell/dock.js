@@ -345,6 +345,7 @@
           it.icon = e.icon;
           it.slot.innerHTML = '';
           const img = document.createElement('img');
+          img.decoding = 'sync';
           img.src = e.icon;
           img.draggable = false;
           img.onerror = () => { it.slot.innerHTML = svgFallbackApp(e.name); };
@@ -393,6 +394,7 @@
         if (meta.kind === 'trash') lastTrashFull = meta.trashFull;
       } else if (meta.icon) {
         const img = document.createElement('img');
+        img.decoding = 'sync';
         img.src = meta.icon;
         img.draggable = false;
         img.onerror = () => { slot.innerHTML = svgFallbackApp(meta.name); };

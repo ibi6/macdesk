@@ -37,6 +37,10 @@ app.commandLine.appendSwitch('disable-component-update');
 app.commandLine.appendSwitch('disable-sync');
 app.commandLine.appendSwitch('disable-extensions');
 app.commandLine.appendSwitch('disable-spell-checking');
+// Keep Dock / Dynamic Island / MenuBar permanently hot & responsive (never throttled after sitting idle!)
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 // Run Chromium network service inside the Browser process (MacDesk only loads local file:// UI; saves 1 process / ~11MB)
 app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess2');
 app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,BackForwardCache,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,AudioServiceOutOfProcess');
@@ -194,46 +198,24 @@ const LEAN_WEB_PREFS = {
   spellcheck: false,
   enableWebSQL: false,
   v8CacheOptions: 'code',
+  backgroundThrottling: false,
 };
 
 let memTrimTimer = null;
-let memEmptyWsTimer = null;
-function emptyAllWorkingSets() {
-  try {
-    native.trimProcessMemory(0);
-    const metrics = app.getAppMetrics();
-    for (const m of metrics) {
-      if (m && m.pid && m.pid !== process.pid) native.trimProcessMemory(m.pid);
-    }
-    if (typeof sysctrl.trimMemory === 'function') sysctrl.trimMemory();
-    // Only OS-trim sysctrl working set if its embedded WH_KEYBOARD_LL hook is NOT active
-    // (avoids ever paging out HookCallback under memory pressure -> protects LowLevelHooksTimeout).
-    const spid = sysctrl.getPid();
-    const hookLive = typeof sysctrl.isKeyHookActive === 'function' && sysctrl.isKeyHookActive();
-    if (spid && !hookLive) native.trimProcessMemory(spid);
-  } catch (e) {}
-}
-function trimAllMemory(allowWorkingSet = false) {
+// Always-warm memory hygiene: light JS GC only — NEVER call K32EmptyWorkingSet or clearCache()
+// during runtime, so Dock / Dynamic Island / MenuBar stay 100% resident in RAM with 0ms wake-up lag!
+function trimAllMemory() {
   try {
     const hostWin = [menubarWin, dockWin, islandWin, widgetsWin].find((w) => w && !w.isDestroyed());
     if (hostWin) {
       try { hostWin.webContents.send('app:purge-mem'); } catch (e) {}
     }
     if (typeof global.gc === 'function') global.gc();
-    // Only clear disk/HTTP cache & evict OS working-set pages when truly idle or locked/suspended;
-    // doing K32EmptyWorkingSet during active use causes hard page-fault stutters on the very next Dock hover!
-    if (allowWorkingSet) {
-      if (session && session.defaultSession) {
-        session.defaultSession.clearCache().catch(() => {});
-      }
-      clearTimeout(memEmptyWsTimer);
-      memEmptyWsTimer = setTimeout(emptyAllWorkingSets, 260);
-    }
   } catch (e) {}
 }
-function scheduleMemoryTrim(delayMs = 600, allowWorkingSet = false) {
+function scheduleMemoryTrim(delayMs = 600) {
   clearTimeout(memTrimTimer);
-  memTrimTimer = setTimeout(() => trimAllMemory(allowWorkingSet), delayMs);
+  memTrimTimer = setTimeout(() => trimAllMemory(), delayMs);
 }
 
 // ---------- Crash Guard: tell the sysctrl helper what to undo if Electron is killed / crashes ----------
@@ -1887,9 +1869,9 @@ function cancelPendingShow(win) {
   if (win && !win.isDestroyed()) win._pendingShow = null;
 }
 
-// ---------- Lazy Popover & Settings Windows (kept warm 45s for instant reopen, auto-reaped to keep RAM ~100MB!) ----------
-function ensureWindow(current, createFn, onReadyShow, reapMs = 45000, menuBarKey = '') {
-  const effectiveReapMs = reapMs > 0 ? Math.min(Math.max(reapMs, 35000), 45000) : 0;
+// ---------- Warm Popover Windows (kept hot 3 min for instant reopen without cold-reload lag!) ----------
+function ensureWindow(current, createFn, onReadyShow, reapMs = 180000, menuBarKey = '') {
+  const effectiveReapMs = reapMs > 0 ? Math.min(Math.max(reapMs, 120000), 240000) : 0;
   if (current && !current.isDestroyed()) {
     if (current._reapTimer) { clearTimeout(current._reapTimer); current._reapTimer = null; }
     if (current._loaded) {
@@ -3039,8 +3021,8 @@ function startDockCursorLoop() {
         islandAimSince = 0;
       }
     } catch (e) {}
-    // Smart adaptive cursor cadence: 5ms (~180Hz sync!) near Dock/Island, 50ms moving mid-screen, 150ms when still!
-    const nextMs = fast ? 5 : (stillCount >= 12 ? 150 : 50);
+    // Always-responsive cursor cadence: 5ms near Dock/Island, 16ms moving mid-screen, 24ms when still (0 idle wake lag!)
+    const nextMs = fast ? 5 : (stillCount >= 16 ? 24 : 16);
     setTimeout(step, nextMs);
   };
   step();
@@ -5014,8 +4996,8 @@ app.whenReady().then(async () => {
   bootStageTrigger = finishBootStage;
   bootStageTimer = setTimeout(finishBootStage, 240);
 
-  // 24/7 Resilience: pause polling while locked/suspended (0% idle CPU) + trim working set only while away
-  const pauseShell = () => { systemPaused = true; scheduleMemoryTrim(400, true); };
+  // 24/7 Resilience: pause polling only while OS is locked/suspended — NEVER evict working set so unlock is 0ms instant!
+  const pauseShell = () => { systemPaused = true; };
   const recoverShell = () => {
     systemPaused = false;
     setTimeout(() => {
@@ -5031,7 +5013,7 @@ app.whenReady().then(async () => {
         pushMenuBarUpdate();
         scheduleDockBootCheck();
       } catch (e) {}
-    }, 600);
+    }, 180);
   };
   powerMonitor.on('suspend', pauseShell);
   powerMonitor.on('lock-screen', pauseShell);
@@ -5068,21 +5050,7 @@ app.whenReady().then(async () => {
     } catch (e) {}
   }, 3200);
   setTimeout(() => checkDynamicWallpaper(false).catch(() => {}), 2800);
-  // One-shot post-boot cold-page eviction (only when user isn't hovering Dock/Island; keeps warm pages hot during active use!)
-  const tryPostBootTrim = (attempt = 0) => {
-    if (dockMouseInside || islandMouseInside || dockInAura || powerMonitor.getSystemIdleTime() < 2) {
-      if (attempt < 8) setTimeout(() => tryPostBootTrim(attempt + 1), 3000);
-      return;
-    }
-    trimAllMemory(true);
-  };
-  setTimeout(() => tryPostBootTrim(0), 12000);
-  // Deep-idle-only working-set trim (only after >= 3 min true AFK -> zero stutter while reading/watching videos!)
-  setInterval(() => {
-    if (!systemPaused && !dockMouseInside && !islandMouseInside && powerMonitor.getSystemIdleTime() >= 180) {
-      trimAllMemory(true);
-    }
-  }, 120000);
+  // Keep Dock / Island / MenuBar permanently warm in RAM (no OS working-set eviction -> zero stutter after idle!)
   setInterval(() => {
     if (systemPaused) return;
     checkDynamicWallpaper(false).catch(() => {});

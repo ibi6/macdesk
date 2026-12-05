@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer, webUtils, webFrame } = require('electron');
 
 // Allow main process memory trimmer to flush Blink decoded image cache + V8 heap inside the shared renderer
 ipcRenderer.on('app:purge-mem', () => {
-  try { webFrame.clearCache(); } catch (e) {}
+  // Never call webFrame.clearCache() — keep Dock icons, fonts & CSS decoded hot in Blink memory!
   try { if (typeof globalThis.gc === 'function') globalThis.gc(); } catch (e) {}
 });
 
