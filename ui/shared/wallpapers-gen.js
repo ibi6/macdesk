@@ -413,6 +413,8 @@
       ctx.fillStyle = ctx.createPattern(tile, 'repeat');
       ctx.fillRect(0, 0, w, h);
       ctx.restore();
+      tile.width = 0;
+      tile.height = 0;
     }
   }
 
@@ -433,17 +435,27 @@
     let blob;
     if (typeof OffscreenCanvas !== 'undefined') {
       const oc = new OffscreenCanvas(w, h);
-      const ctx = oc.getContext('2d');
-      wp.render(ctx, w, h);
-      blob = await oc.convertToBlob({ type: 'image/png' });
+      try {
+        const ctx = oc.getContext('2d');
+        wp.render(ctx, w, h);
+        blob = await oc.convertToBlob({ type: 'image/png' });
+      } finally {
+        oc.width = 0;
+        oc.height = 0;
+      }
     } else {
       const c = document.createElement('canvas');
       c.width = w;
       c.height = h;
-      wp.render(c.getContext('2d'), w, h);
-      blob = await new Promise((resolve, reject) => {
-        c.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/png');
-      });
+      try {
+        wp.render(c.getContext('2d'), w, h);
+        blob = await new Promise((resolve, reject) => {
+          c.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/png');
+        });
+      } finally {
+        c.width = 0;
+        c.height = 0;
+      }
     }
     const dataUrl = await new Promise((resolve, reject) => {
       const fr = new FileReader();

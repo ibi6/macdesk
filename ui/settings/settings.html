@@ -122,8 +122,57 @@
       border-bottom: 0.5px solid var(--border);
       -webkit-app-region: drag;
     }
-    .topbar h1 { font-size: 15px; font-weight: 700; }
+    .topbar h1 { font-size: 15px; font-weight: 700; white-space: nowrap; }
     .topbar-actions { display: flex; align-items: center; gap: 8px; -webkit-app-region: no-drag; }
+    .top-search {
+      width: 176px; height: 28px; padding: 0 10px; border-radius: 8px;
+      border: 0.5px solid var(--border-strong); background: var(--bg-input);
+      color: var(--text); font-family: var(--font); font-size: 12px; outline: none;
+      transition: width 0.16s ease, border-color 0.14s ease;
+    }
+    .top-search:focus { width: 214px; border-color: var(--accent); }
+    .top-search::placeholder { color: var(--text-secondary); }
+    .search-pane { display: none; flex-direction: column; gap: 10px; max-width: 720px; }
+    .search-pane.active { display: flex; }
+    .sr-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 14px; border-bottom: 0.5px solid var(--border);
+      cursor: pointer; transition: background 0.12s ease;
+    }
+    .sr-row:last-child { border-bottom: none; }
+    .sr-row:hover { background: var(--bg-card-hover); }
+    .sr-tag {
+      font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 99px;
+      background: rgba(0, 122, 255, 0.12); color: var(--accent); flex-shrink: 0;
+    }
+    @keyframes rowFlash {
+      0% { background: rgba(0, 122, 255, 0.22); }
+      100% { background: transparent; }
+    }
+    .row.flash-hit { animation: rowFlash 1.2s ease-out; }
+
+    /* Live Health & Memory Diagnostics Card */
+    .health-grid {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+      padding: 12px 15px; border-bottom: 0.5px solid var(--border);
+    }
+    .health-metric {
+      background: var(--bg-input); border: 0.5px solid var(--border);
+      border-radius: 10px; padding: 9px 10px;
+      display: flex; flex-direction: column; gap: 3px;
+    }
+    .health-metric span { font-size: 10.5px; color: var(--text-secondary); }
+    .health-metric strong { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .health-badges {
+      display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 15px;
+      border-bottom: 0.5px solid var(--border);
+    }
+    .h-pill {
+      font-size: 11px; font-weight: 600; padding: 2.5px 9px; border-radius: 99px;
+      background: rgba(128, 128, 138, 0.14); color: var(--text-secondary);
+    }
+    .h-pill.on { background: rgba(52, 199, 89, 0.14); color: var(--success); }
+    .btn.armed-danger { background: var(--danger) !important; color: #fff !important; border-color: transparent !important; }
 
     .content {
       flex: 1; overflow-y: auto;
@@ -187,7 +236,7 @@
       transition: transform 0.15s ease, border-color 0.15s ease;
     }
     .wp-card:hover { transform: translateY(-2px); border-color: var(--accent); }
-    .wp-card canvas { width: 100%; aspect-ratio: 16/10; display: block; }
+    .wp-card canvas, .wp-card img { width: 100%; aspect-ratio: 16/10; display: block; object-fit: cover; }
     .wp-meta {
       padding: 8px 10px;
       display: flex; align-items: center; justify-content: space-between;
@@ -228,7 +277,8 @@
       border-radius: 6px; min-width: 26px; height: 24px; padding: 0 6px; cursor: pointer; font-size: 11px;
       transition: background 0.12s ease, border-color 0.12s ease;
     }
-    .pin-actions button:hover { background: var(--bg-card-hover); }
+    .pin-actions button:hover:not(:disabled) { background: var(--bg-card-hover); }
+    .pin-actions button:disabled { opacity: 0.3; cursor: default; }
 
     /* Inline searchable app picker drawer */
     .picker-drawer {
@@ -436,7 +486,10 @@
     }
     .logo-opt .lo-ic svg { width: 19px; height: 19px; fill: currentColor; }
     .logo-opt .lo-ic img { width: 20px; height: 20px; object-fit: contain; border-radius: 4px; }
+    .logo-opt .lo-ic img.logo-mono { filter: brightness(0); }
+    html.dark .logo-opt .lo-ic img.logo-mono { filter: brightness(0) invert(1); }
     .brand-ic img { width: 20px; height: 20px; object-fit: contain; border-radius: 4px; }
+    .brand-ic img.logo-mono { filter: brightness(0) invert(1); }
     #toast.show { opacity: 1; transform: translateY(0); }
   </style>
 </head>
@@ -501,12 +554,17 @@
       <header class="topbar">
         <h1 id="page-title">概览与一键美化</h1>
         <div class="topbar-actions">
+          <input class="top-search" id="settings-search" type="text" placeholder="搜索设置项 (Ctrl+F)…" autocomplete="off" spellcheck="false" />
           <button class="btn" id="btn-launchpad">启动台</button>
           <button class="btn" id="btn-restore-top">恢复默认</button>
         </div>
       </header>
 
-      <div class="content">
+      <div class="content" id="settings-content">
+        <section class="search-pane" id="search-results-pane">
+          <div class="section-title" id="search-results-title">搜索结果</div>
+          <div class="card" id="search-results-list"></div>
+        </section>
         <!-- TAB 1: OVERVIEW -->
         <section class="tab-pane active" id="tab-overview">
           <div class="section-title">一键应用方案</div>
@@ -618,6 +676,34 @@
             <div class="row">
               <div class="row-info"><strong>快速显示 / 隐藏 Windows 任务栏</strong><span>沉浸模式下随时呼出任务栏查看微信/QQ 托盘图标，再按隐藏</span></div>
               <span class="kbd-pill">Alt + T</span>
+            </div>
+          </div>
+
+          <div class="section-title">运行状态与实时内存诊断</div>
+          <div class="card">
+            <div class="health-grid">
+              <div class="health-metric"><span>Electron 总占用</span><strong id="hm-total">-- MB</strong></div>
+              <div class="health-metric"><span>主进程内存</span><strong id="hm-browser">-- MB</strong></div>
+              <div class="health-metric"><span>共享渲染内存</span><strong id="hm-renderer">-- MB</strong></div>
+              <div class="health-metric"><span>存活窗口数</span><strong id="hm-wins">--</strong></div>
+            </div>
+            <div class="health-badges" id="health-badges">
+              <span class="h-pill" data-h="dock">程序坞</span>
+              <span class="h-pill" data-h="menubar">菜单栏</span>
+              <span class="h-pill" data-h="island">灵动岛</span>
+              <span class="h-pill" data-h="widgets">小组件</span>
+              <span class="h-pill" data-h="sysctrl">系统控制服务</span>
+              <span class="h-pill" data-h="keyhook">按键接管</span>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>安全释放空闲内存（不中断动画与热缓存）</strong>
+                <span>清理空闲 V8 堆、原生路径缓存与窗口缩略图缓存，保持 Dock 与灵动岛 0ms 瞬开响应</span>
+              </div>
+              <div style="display:flex;gap:8px;flex-shrink:0;">
+                <button class="btn" id="btn-health-refresh">刷新</button>
+                <button class="btn primary" id="btn-health-trim">释放空闲内存</button>
+              </div>
             </div>
           </div>
 
@@ -1073,9 +1159,9 @@
             </div>
             <div class="row">
               <div class="row-info"><strong>暖色温强度</strong><span>数值越高画面越偏暖琥珀色（推荐 35%–55%）</span></div>
-              <div class="range-wrap">
+              <div class="slider-ctrl">
                 <input type="range" class="mac-range" id="rng-ns-warmth" min="10" max="95" value="45" />
-                <span class="range-val" id="val-ns-warmth">45%</span>
+                <span class="slider-val" id="val-ns-warmth">45%</span>
               </div>
             </div>
             <div class="row">

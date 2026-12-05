@@ -13,6 +13,14 @@
   let cfg = null;
   let sys = null;
   let toastTimer = null;
+  let activeTabId = 'overview';
+  let wallpapersInited = false;
+  let wpBusy = false;
+  const contentEl = document.getElementById('settings-content');
+  const searchInput = document.getElementById('settings-search');
+  const searchPane = document.getElementById('search-results-pane');
+  const searchTitle = document.getElementById('search-results-title');
+  const searchList = document.getElementById('search-results-list');
 
   function toast(msg) {
     const el = document.getElementById('toast');
@@ -22,10 +30,55 @@
     toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
   }
 
+  // Reusable inline 2-step confirmation for destructive buttons (avoids accidental clicks!)
+  function bindTwoStepConfirm(btn, confirmLabel, onConfirm) {
+    if (!btn) return;
+    let timer = null;
+    let origText = '';
+    const reset = () => {
+      clearTimeout(timer);
+      timer = null;
+      if (btn.dataset.armed === '1') {
+        btn.dataset.armed = '';
+        btn.classList.remove('armed-danger');
+        if (origText) btn.textContent = origText;
+      }
+    };
+    btn.addEventListener('blur', reset);
+    btn.onclick = async (e) => {
+      if (e) e.stopPropagation();
+      if (btn.dataset.armed === '1') {
+        reset();
+        await onConfirm();
+        return;
+      }
+      origText = btn.textContent;
+      btn.dataset.armed = '1';
+      btn.classList.add('armed-danger');
+      btn.textContent = confirmLabel;
+      clearTimeout(timer);
+      timer = setTimeout(reset, 3500);
+    };
+  }
+
+  function clearSettingsSearch() {
+    if (searchInput && searchInput.value) searchInput.value = '';
+    if (searchPane) searchPane.classList.remove('active');
+    document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + activeTabId));
+    document.getElementById('page-title').textContent = PAGE_TITLES[activeTabId] || '';
+  }
+
   function switchTab(id) {
+    if (!PAGE_TITLES[id]) return;
+    activeTabId = id;
+    if (searchInput && searchInput.value) searchInput.value = '';
+    if (searchPane) searchPane.classList.remove('active');
     document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === id));
     document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + id));
     document.getElementById('page-title').textContent = PAGE_TITLES[id] || '';
+    if (contentEl) contentEl.scrollTop = 0;
+    if (id === 'overview') refreshHealth();
+    if (id === 'wallpapers' && !wallpapersInited) initWallpapers();
     if (id === 'ecosystem') loadEcosystem();
     if (id === 'dock') renderPins();
     if (id === 'system') refreshSystem(false);
@@ -34,6 +87,66 @@
   document.querySelectorAll('.nav-item').forEach((b) => {
     b.onclick = () => switchTab(b.dataset.tab);
   });
+
+  // Live Settings Quick Search across all 7 tabs
+  if (searchInput && searchPane && searchList) {
+    searchInput.addEventListener('input', () => {
+      const q = searchInput.value.trim().toLowerCase();
+      if (!q) {
+        clearSettingsSearch();
+        return;
+      }
+      document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+      searchPane.classList.add('active');
+      document.getElementById('page-title').textContent = '搜索设置';
+      const hits = [];
+      for (const tabId of Object.keys(PAGE_TITLES)) {
+        const pane = document.getElementById('tab-' + tabId);
+        if (!pane) continue;
+        pane.querySelectorAll('.row').forEach((row) => {
+          const titleEl = row.querySelector('.row-info strong');
+          const descEl = row.querySelector('.row-info span');
+          if (!titleEl) return;
+          const title = titleEl.textContent.trim();
+          const desc = descEl ? descEl.textContent.trim() : '';
+          if (`${title} ${desc} ${PAGE_TITLES[tabId]}`.toLowerCase().includes(q)) {
+            hits.push({ tabId, tabName: PAGE_TITLES[tabId], title, desc, row });
+          }
+        });
+      }
+      searchTitle.textContent = `找到 ${hits.length} 项匹配设置`;
+      searchList.innerHTML = '';
+      if (!hits.length) {
+        searchList.innerHTML = '<div class="row"><div class="row-info"><span>未找到相关设置项，可尝试其他关键词（如 灵动岛、任务栏、快捷键、农历、内存）</span></div></div>';
+        return;
+      }
+      for (const h of hits.slice(0, 30)) {
+        const item = document.createElement('div');
+        item.className = 'sr-row';
+        const info = document.createElement('div');
+        info.className = 'row-info';
+        const st = document.createElement('strong');
+        st.textContent = h.title;
+        const sp = document.createElement('span');
+        sp.textContent = h.desc;
+        info.append(st, sp);
+        const tag = document.createElement('span');
+        tag.className = 'sr-tag';
+        tag.textContent = h.tabName;
+        item.append(info, tag);
+        item.onclick = () => {
+          switchTab(h.tabId);
+          requestAnimationFrame(() => {
+            h.row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            h.row.classList.remove('flash-hit');
+            void h.row.offsetWidth;
+            h.row.classList.add('flash-hit');
+          });
+        };
+        searchList.appendChild(item);
+      }
+    });
+  }
 
   const GITHUB_REPO_URL = 'https://github.com/ibi6/macdesk';
   const GITHUB_RELEASES_URL = 'https://github.com/ibi6/macdesk/releases/latest';
@@ -45,7 +158,32 @@
   document.getElementById('tl-max').onclick = () => window.macdesk.winControl('maximize');
   document.getElementById('btn-launchpad').onclick = () => window.macdesk.openLaunchpad();
   document.getElementById('btn-relaunch').onclick = () => window.macdesk.relaunch();
-  document.getElementById('btn-quit').onclick = () => window.macdesk.quit();
+  bindTwoStepConfirm(document.getElementById('btn-quit'), '确认退出', () => window.macdesk.quit());
+
+  // Live Health & Memory Diagnostics Card
+  function renderHealth(h) {
+    if (!h) return;
+    const verEl = document.getElementById('about-version');
+    if (verEl && h.version) verEl.textContent = 'v' + h.version;
+    const mem = h.memory || {};
+    const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    setTxt('hm-total', typeof mem.totalElectronMB === 'number' ? `${mem.totalElectronMB.toFixed(1)} MB` : '-- MB');
+    setTxt('hm-browser', typeof mem.browserMB === 'number' ? `${mem.browserMB.toFixed(1)} MB` : '-- MB');
+    setTxt('hm-renderer', typeof mem.rendererMB === 'number' ? `${mem.rendererMB.toFixed(1)} MB` : '-- MB');
+    setTxt('hm-wins', typeof h.windowCount === 'number' ? `${h.visibleWindowCount || 0} / ${h.windowCount}` : '--');
+    const badges = document.getElementById('health-badges');
+    if (badges) {
+      badges.querySelectorAll('[data-h]').forEach((b) => {
+        b.classList.toggle('on', Boolean(h[b.dataset.h]));
+      });
+    }
+  }
+  async function refreshHealth() {
+    try {
+      const h = await window.macdesk.getHealth();
+      renderHealth(h);
+    } catch (e) {}
+  }
 
   const openGitHub = (url) => window.macdesk.openExternal(url || GITHUB_REPO_URL);
   const bindClick = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
@@ -62,27 +200,67 @@
       toast(GITHUB_REPO_URL);
     }
   });
-  window.macdesk.getHealth().then((h) => {
-    const verEl = document.getElementById('about-version');
-    if (verEl && h && h.version) verEl.textContent = 'v' + h.version;
-  }).catch(() => {});
+  bindClick('btn-health-refresh', async () => {
+    await refreshHealth();
+    toast('运行状态与内存数据已刷新');
+  });
+  let trimBusy = false;
+  bindClick('btn-health-trim', async () => {
+    if (trimBusy || typeof window.macdesk.trimMemoryNow !== 'function') return;
+    trimBusy = true;
+    const btn = document.getElementById('btn-health-trim');
+    if (btn) { btn.disabled = true; btn.textContent = '释放中…'; }
+    try {
+      const res = await window.macdesk.trimMemoryNow();
+      if (res && res.health) renderHealth(res.health);
+      if (res && typeof res.beforeMB === 'number' && typeof res.afterMB === 'number') {
+        const diff = Math.max(0, Math.round((res.beforeMB - res.afterMB) * 10) / 10);
+        toast(diff > 0.2 ? `已完成空闲内存释放，减少 ${diff} MB` : `已完成安全清理（当前 ${res.afterMB.toFixed(1)} MB）`);
+      } else {
+        toast('已完成安全内存释放');
+      }
+    } catch (e) {
+      toast('内存清理失败，请重试');
+    } finally {
+      trimBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = '释放空闲内存'; }
+    }
+  });
+  refreshHealth();
 
   const doRestore = async () => {
     await window.macdesk.restoreOriginal();
     toast('已恢复 Windows 原始默认设置');
     await loadAll();
   };
-  document.getElementById('btn-restore-top').onclick = doRestore;
-  document.getElementById('btn-restore-all').onclick = doRestore;
+  bindTwoStepConfirm(document.getElementById('btn-restore-top'), '再点确认', doRestore);
+  bindTwoStepConfirm(document.getElementById('btn-restore-all'), '再点确认还原', doRestore);
 
-  // Presets (guarded against double-click overlap)
+  // Presets (guarded against double-click overlap + 2-step confirm on restore preset)
   let presetBusy = false;
+  let restorePresetTimer = null;
   document.querySelectorAll('.preset').forEach((card) => {
     card.onclick = async () => {
       if (presetBusy) return;
+      const p = card.dataset.preset;
+      if (p === 'restore') {
+        const btn = card.querySelector('button');
+        if (card.dataset.armed !== '1') {
+          card.dataset.armed = '1';
+          if (btn) { btn.classList.add('armed-danger'); btn.textContent = '再次点击确认还原'; }
+          clearTimeout(restorePresetTimer);
+          restorePresetTimer = setTimeout(() => {
+            card.dataset.armed = '';
+            if (btn) { btn.classList.remove('armed-danger'); btn.textContent = '一键还原'; }
+          }, 3500);
+          return;
+        }
+        clearTimeout(restorePresetTimer);
+        card.dataset.armed = '';
+        if (btn) { btn.classList.remove('armed-danger'); btn.textContent = '一键还原'; }
+      }
       presetBusy = true;
       try {
-        const p = card.dataset.preset;
         if (p === 'restore') return await doRestore();
         await window.macdesk.applyPreset(p);
         if (p === 'immersive') {
@@ -544,7 +722,10 @@
   bindClick('btn-isl-imp-add', addImpApp);
   const inpImpApp = document.getElementById('inp-isl-imp-app');
   if (inpImpApp) {
-    inpImpApp.addEventListener('keydown', (e) => { if (e.key === 'Enter') addImpApp(); });
+    inpImpApp.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') addImpApp();
+    });
   }
   bindClick('btn-isl-screen-test', () => window.macdesk.runCommand('display-switch'));
   const segIslPl = document.getElementById('seg-isl-placement');
@@ -745,6 +926,8 @@
   const pickerGrid = document.getElementById('picker-grid');
   let pickerCatalog = [];
   let pickerIcons = new Map();
+  let pickerReqSeq = 0;
+  let pickerDebounce = null;
   let currentPins = [];
 
   function isAppPinned(appItem) {
@@ -755,30 +938,26 @@
     );
   }
 
+  function closePickerDrawer() {
+    pickerDrawer.classList.remove('open');
+    pickerGrid.innerHTML = '';
+    pickerIcons.clear();
+  }
+
   async function renderPickerGrid() {
+    const seq = ++pickerReqSeq;
     const q = (pickerSearch.value || '').trim().toLowerCase();
     const list = (q
       ? pickerCatalog.filter((a) => `${a.name || ''} ${a.path || ''}`.toLowerCase().includes(q))
       : pickerCatalog
     ).slice(0, 48);
 
-    const needKeys = list.map((a) => a.iconKey).filter((k) => k && !pickerIcons.has(k));
-    if (needKeys.length) {
-      window.macdesk.getIcons(needKeys.slice(0, 24)).then((res) => {
-        if (!Array.isArray(res)) return;
-        let updated = false;
-        needKeys.slice(0, 24).forEach((k, i) => {
-          if (res[i] && res[i].icon) { pickerIcons.set(k, res[i].icon); updated = true; }
-        });
-        if (updated && pickerDrawer.classList.contains('open')) renderPickerGrid();
-      }).catch(() => {});
-    }
-
     pickerGrid.innerHTML = '';
     if (!list.length) {
       pickerGrid.innerHTML = '<div style="grid-column:1/-1;padding:16px;text-align:center;font-size:12px;color:var(--text-secondary);">没有匹配的已安装应用</div>';
       return;
     }
+    const keyBtns = new Map();
     for (const a of list) {
       const pinned = isAppPinned(a);
       const btn = document.createElement('button');
@@ -813,25 +992,55 @@
           renderPickerGrid();
         }
       };
+      if (a.iconKey) {
+        if (!keyBtns.has(a.iconKey)) keyBtns.set(a.iconKey, []);
+        keyBtns.get(a.iconKey).push(btn);
+      }
       pickerGrid.appendChild(btn);
+    }
+
+    // Fetch missing icons once and patch <img> in-place (cache misses as '' to stop re-fetch loops!)
+    const needKeys = list.map((a) => a.iconKey).filter((k) => k && !pickerIcons.has(k));
+    if (needKeys.length) {
+      const batch = needKeys.slice(0, 24);
+      window.macdesk.getIcons(batch).then((res) => {
+        if (seq !== pickerReqSeq || !pickerDrawer.classList.contains('open') || !Array.isArray(res)) return;
+        batch.forEach((k, i) => {
+          const url = (res[i] && res[i].icon) ? res[i].icon : '';
+          pickerIcons.set(k, url);
+          if (!url) return;
+          for (const btn of keyBtns.get(k) || []) {
+            const first = btn.firstElementChild;
+            if (first && first.classList.contains('p-fb')) {
+              const im = document.createElement('img');
+              im.alt = '';
+              im.onerror = () => { im.onerror = null; im.replaceWith(first); };
+              im.src = url;
+              first.replaceWith(im);
+            }
+          }
+        });
+      }).catch(() => {});
     }
   }
 
   document.getElementById('btn-pick-app').onclick = async () => {
     const willOpen = !pickerDrawer.classList.contains('open');
-    pickerDrawer.classList.toggle('open', willOpen);
-    if (willOpen) {
-      pickerSearch.value = '';
-      pickerGrid.innerHTML = '<div style="grid-column:1/-1;padding:16px;text-align:center;font-size:12px;color:var(--text-secondary);">正在加载已安装应用列表…</div>';
-      pickerSearch.focus();
-      if (!pickerCatalog.length) {
-        pickerCatalog = (await window.macdesk.getCatalog(false)) || [];
-      }
-      renderPickerGrid();
+    if (!willOpen) { closePickerDrawer(); return; }
+    pickerDrawer.classList.add('open');
+    pickerSearch.value = '';
+    pickerGrid.innerHTML = '<div style="grid-column:1/-1;padding:16px;text-align:center;font-size:12px;color:var(--text-secondary);">正在加载已安装应用列表…</div>';
+    pickerSearch.focus();
+    if (!pickerCatalog.length) {
+      try { pickerCatalog = (await window.macdesk.getCatalog(false)) || []; } catch (e) { pickerCatalog = []; }
     }
+    renderPickerGrid();
   };
-  document.getElementById('btn-picker-close').onclick = () => pickerDrawer.classList.remove('open');
-  pickerSearch.addEventListener('input', () => renderPickerGrid());
+  document.getElementById('btn-picker-close').onclick = closePickerDrawer;
+  pickerSearch.addEventListener('input', () => {
+    clearTimeout(pickerDebounce);
+    pickerDebounce = setTimeout(renderPickerGrid, 80);
+  });
 
   document.getElementById('btn-add-pin').onclick = async () => {
     const added = await window.macdesk.dockPickFileToPin();
@@ -921,6 +1130,7 @@
 
       row.querySelector('[data-act="run"]').onclick = () => window.macdesk.launchApp(p);
       row.querySelector('[data-act="rename"]').onclick = () => {
+        row.draggable = false;
         const inp = document.createElement('input');
         inp.type = 'text';
         inp.className = 'pin-rename-inp';
@@ -932,6 +1142,7 @@
         const finish = async (save) => {
           if (done) return;
           done = true;
+          row.draggable = true;
           const next = inp.value.trim();
           if (save && next && next !== p.name) {
             await window.macdesk.dockUpdatePin(p.id, { name: next });
@@ -940,6 +1151,7 @@
           renderPins();
         };
         inp.onkeydown = (ev) => {
+          if (ev.isComposing || ev.keyCode === 229) return;
           if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
           else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
         };
@@ -957,14 +1169,18 @@
           renderPins();
         };
       }
-      row.querySelector('[data-act="up"]').onclick = async () => {
+      const upBtn = row.querySelector('[data-act="up"]');
+      const downBtn = row.querySelector('[data-act="down"]');
+      upBtn.disabled = idx === 0;
+      downBtn.disabled = idx === pins.length - 1;
+      upBtn.onclick = async () => {
         if (idx === 0) return;
         const ids = pins.map((x) => x.id);
         [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]];
         await window.macdesk.dockReorder(ids);
         renderPins();
       };
-      row.querySelector('[data-act="down"]').onclick = async () => {
+      downBtn.onclick = async () => {
         if (idx === pins.length - 1) return;
         const ids = pins.map((x) => x.id);
         [ids[idx + 1], ids[idx]] = [ids[idx], ids[idx + 1]];
@@ -981,8 +1197,10 @@
     });
   }
 
-  // Wallpapers gallery (non-blocking async OffscreenCanvas + PNG encoding)
+  // Wallpapers gallery (lazy-rendered onto 1 reusable canvas -> lightweight JPEG <img>, 0 lingering GPU surfaces!)
   async function generateAndApplyWallpaper(id, silent = false) {
+    if (wpBusy) return;
+    wpBusy = true;
     try {
       if (!silent) toast('正在渲染并应用壁纸…');
       const sw = Math.max(1920, Math.round(window.screen.width * (window.devicePixelRatio || 1)));
@@ -992,24 +1210,36 @@
       if (!silent) toast(res && res.ok ? `已应用壁纸：${wp.name}` : '壁纸应用失败');
     } catch (e) {
       if (!silent) toast('壁纸渲染失败，请重试');
+    } finally {
+      wpBusy = false;
     }
   }
 
   function initWallpapers() {
+    if (wallpapersInited) return;
+    wallpapersInited = true;
     const grid = document.getElementById('wp-grid');
     grid.innerHTML = '';
-    for (const wp of window.MacDeskWallpapers.list) {
-      const card = document.createElement('div');
-      card.className = 'wp-card';
-      const canvas = document.createElement('canvas');
-      window.MacDeskWallpapers.render(wp.id, canvas, 360, 225);
-      card.appendChild(canvas);
-      const meta = document.createElement('div');
-      meta.className = 'wp-meta';
-      meta.innerHTML = `<strong>${wp.name}</strong><span>${wp.tag}</span>`;
-      card.appendChild(meta);
-      card.onclick = () => generateAndApplyWallpaper(wp.id);
-      grid.appendChild(card);
+    const tmpCanvas = document.createElement('canvas');
+    try {
+      for (const wp of window.MacDeskWallpapers.list) {
+        const card = document.createElement('div');
+        card.className = 'wp-card';
+        window.MacDeskWallpapers.render(wp.id, tmpCanvas, 360, 225);
+        const img = document.createElement('img');
+        img.alt = wp.name;
+        img.src = tmpCanvas.toDataURL('image/jpeg', 0.86);
+        card.appendChild(img);
+        const meta = document.createElement('div');
+        meta.className = 'wp-meta';
+        meta.innerHTML = `<strong>${wp.name}</strong><span>${wp.tag}</span>`;
+        card.appendChild(meta);
+        card.onclick = () => generateAndApplyWallpaper(wp.id);
+        grid.appendChild(card);
+      }
+    } finally {
+      tmpCanvas.width = 0;
+      tmpCanvas.height = 0;
     }
   }
   document.getElementById('btn-pick-wp').onclick = async () => {
@@ -1070,18 +1300,28 @@
   }
   async function loadEcosystem(force = false) {
     if (ecoLoaded && !force) return;
+    let fallbackTools = [];
     try {
       const meta = await window.macdesk.getEcosystemMeta();
-      if (meta && meta.tools) renderEcoCards(meta.tools, null);
+      if (meta && meta.tools) {
+        fallbackTools = meta.tools;
+        renderEcoCards(meta.tools, null);
+      }
     } catch (e) {}
-    const data = await window.macdesk.getEcosystemTools();
-    ecoLoaded = true;
-    renderEcoCards((data && data.tools) || [], (data && data.installed) || {});
+    try {
+      const data = await window.macdesk.getEcosystemTools();
+      ecoLoaded = true;
+      renderEcoCards((data && data.tools) || fallbackTools, (data && data.installed) || {});
+    } catch (e) {
+      renderEcoCards(fallbackTools, {});
+      toast('检测 winget 生态状态失败，已展示推荐列表');
+    }
   }
   window.macdesk.onEcosystemLog((chunk) => {
     const logEl = document.getElementById('eco-log');
     logEl.style.display = 'block';
-    logEl.textContent += chunk;
+    const next = logEl.textContent + chunk;
+    logEl.textContent = next.length > 65536 ? next.slice(-65536) : next;
     logEl.scrollTop = logEl.scrollHeight;
   });
 
@@ -1197,8 +1437,9 @@
     const custPrev = document.getElementById('custom-logo-preview');
     const btnClearLogo = document.getElementById('btn-mb-clear-logo');
     const rowMono = document.getElementById('row-mb-logo-mono');
+    const isMono = Boolean(cfg.menubar.customLogoMono);
     if (customLogo) {
-      custPrev.innerHTML = `<img src="${customLogo}" alt="" />`;
+      custPrev.innerHTML = `<img src="${customLogo}" class="${isMono ? 'logo-mono' : ''}" alt="" />`;
       btnClearLogo.style.display = '';
       rowMono.style.display = '';
     } else {
@@ -1206,10 +1447,10 @@
       btnClearLogo.style.display = 'none';
       rowMono.style.display = 'none';
     }
-    document.getElementById('chk-mb-logo-mono').checked = Boolean(cfg.menubar.customLogoMono);
+    document.getElementById('chk-mb-logo-mono').checked = isMono;
     const sideIc = document.getElementById('sidebar-brand-ic');
     if (sideIc) {
-      if (mbLogo === 'custom' && customLogo) sideIc.innerHTML = `<img src="${customLogo}" alt="" />`;
+      if (mbLogo === 'custom' && customLogo) sideIc.innerHTML = `<img src="${customLogo}" class="${isMono ? 'logo-mono' : ''}" alt="" />`;
       else sideIc.innerHTML = BRAND_SVGS[mbLogo] || BRAND_SVGS.macdesk;
     }
 
@@ -1296,13 +1537,35 @@
     } else {
       loadAll(false);
     }
-    const sig = JSON.stringify((nextCfg && nextCfg.pins || []).map((p) => p.id));
-    if (sig !== lastPinsSig) { lastPinsSig = sig; renderPins(); }
+    const sig = JSON.stringify((nextCfg && nextCfg.pins || []).map((p) => [p.id, p.name, p.customIcon || '', p.customIconAt || 0, p.path || '']));
+    if (sig !== lastPinsSig) {
+      lastPinsSig = sig;
+      if (activeTabId === 'dock') renderPins();
+    }
   });
   window.macdesk.onSettingsTab((tab) => { if (tab) switchTab(tab); loadAll('throttled'); });
-  window.addEventListener('focus', () => { refreshSystem(false); });
+  window.addEventListener('focus', () => {
+    refreshSystem(false);
+    if (activeTabId === 'overview') refreshHealth();
+  });
 
-  initWallpapers();
+  // Keyboard shortcuts: Ctrl+F focuses search, Ctrl+1..7 switches tabs, Escape clears search or closes picker
+  const TAB_ORDER = Object.keys(PAGE_TITLES);
+  window.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+      if (searchInput) { e.preventDefault(); searchInput.focus(); searchInput.select(); }
+      return;
+    }
+    if (e.ctrlKey && !e.altKey && e.key >= '1' && e.key <= String(TAB_ORDER.length)) {
+      e.preventDefault();
+      switchTab(TAB_ORDER[Number(e.key) - 1]);
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (searchInput && searchInput.value) { clearSettingsSearch(); searchInput.blur(); }
+      else if (pickerDrawer && pickerDrawer.classList.contains('open')) closePickerDrawer();
+    }
+  });
+
   loadAll('force');
-  renderPins();
 })();
