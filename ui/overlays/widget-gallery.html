@@ -276,6 +276,12 @@
         svg: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>',
       },
       {
+        type: 'ai-quota', name: 'AI 额度监控', sz: '2×1', size: 'wide',
+        desc: '实时监控 Claude、Codex 额度窗口与 New API / One API 中转站余额，点击弹出双列监控面板',
+        bg: 'linear-gradient(145deg,#3b82f6,#6366f1)',
+        svg: '<circle cx="12" cy="12" r="9"/><path d="M12 12l4-3"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/>',
+      },
+      {
         type: 'media', name: '正在播放', sz: '2×1', size: 'wide',
         desc: '联动 Windows 原生媒体中心，展示专辑封面光晕与上一曲/播放/下一曲控制',
         bg: 'linear-gradient(145deg,#f43f5e,#9333ea)',
@@ -434,6 +440,24 @@
             <div><div style="width:60px;height:60px;margin:0 auto;border-radius:50%;border:6px solid #ff9500;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;">92%</div><div style="font-size:11px;margin-top:4px;opacity:0.7;">电量</div></div>
           </div>
         </div>`;
+      } else if (selectedType === 'ai-quota') {
+        pvMount.innerHTML = `<div class="pv-card pv-wide" style="justify-content:space-between;gap:8px;">
+          <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700;"><span>AI 额度监控</span><span style="font-size:10.5px;opacity:0.65;">已用 %</span></div>
+          <div style="display:flex;flex-direction:column;gap:7px;font-size:11.5px;font-variant-numeric:tabular-nums;">
+            <div>
+              <div style="display:flex;justify-content:space-between;margin-bottom:3px;font-weight:600;"><span>Claude</span><span>5h 49% / 周 64%</span></div>
+              <div style="height:5px;border-radius:99px;background:rgba(128,128,138,0.2);overflow:hidden;"><div style="width:49%;height:100%;background:linear-gradient(90deg,#28cd41,#34c759);"></div></div>
+            </div>
+            <div>
+              <div style="display:flex;justify-content:space-between;margin-bottom:3px;font-weight:600;"><span>Codex</span><span>5h 20% / 周 65%</span></div>
+              <div style="height:5px;border-radius:99px;background:rgba(128,128,138,0.2);overflow:hidden;"><div style="width:20%;height:100%;background:linear-gradient(90deg,#28cd41,#34c759);"></div></div>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;font-size:11px;font-weight:600;">
+            <span style="padding:2px 8px;border-radius:8px;background:rgba(255,59,48,0.16);color:#ff453a;">6688 ¥3.21</span>
+            <span style="padding:2px 8px;border-radius:8px;background:rgba(40,205,65,0.16);color:#28cd41;">wetoken $9.99</span>
+          </div>
+        </div>`;
       } else if (selectedType === 'media') {
         pvMount.innerHTML = `<div class="pv-card pv-wide" style="background:linear-gradient(145deg,#2a1638 0%,#12131c 100%);color:#fff;border-color:rgba(255,255,255,0.22);justify-content:space-between;">
           <div style="display:flex;gap:12px;align-items:center;">
@@ -571,6 +595,15 @@
             <input class="finput" id="f-todo-title" value="${esc(draft.todoTitle)}" maxlength="14" />
           </div>`;
         document.getElementById('f-todo-title').oninput = (e) => { draft.todoTitle = e.target.value; renderPreview(); };
+      } else if (selectedType === 'ai-quota') {
+        formCard.style.display = '';
+        formCard.innerHTML = `
+          <div class="frow">
+            <div class="flbl"><strong>数据源与中转站</strong><span>Claude Code、Codex CLI 与 New API / One API 站点可在设置中统一管理</span></div>
+            <button class="btn" id="f-open-aiq-set">打开 AI 额度设置</button>
+          </div>`;
+        const btnSet = document.getElementById('f-open-aiq-set');
+        if (btnSet) btnSet.onclick = () => window.macdesk.openSettings('aiquota');
       } else {
         formCard.style.display = '';
         formCard.innerHTML = `

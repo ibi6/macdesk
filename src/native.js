@@ -81,6 +81,7 @@ const fn = {
   CloseHandle: kernel32.func('int32 __stdcall CloseHandle(intptr h)'),
   QueryFullProcessImageNameW: kernel32.func('int32 __stdcall QueryFullProcessImageNameW(intptr h, uint32 flags, void *buf, void *size)'),
   GetSystemPowerStatus: kernel32.func('int32 __stdcall GetSystemPowerStatus(_Out_ MD_SYSTEM_POWER_STATUS *sps)'),
+  GetSystemPowerStatus_buf: kernel32.func('__stdcall', 'GetSystemPowerStatus', 'int32', ['void *']),
   DwmGetWindowAttribute: dwmapi.func('int32 __stdcall DwmGetWindowAttribute(intptr hwnd, uint32 attr, void *buf, uint32 size)'),
   DwmSetWindowAttribute: dwmapi.func('int32 __stdcall DwmSetWindowAttribute(intptr hwnd, uint32 attr, void *buf, uint32 size)'),
   SHAppBarMessage: shell32.func('uintptr __stdcall SHAppBarMessage(uint32 msg, _Inout_ MD_APPBARDATA *data)'),
@@ -132,6 +133,7 @@ const rectBuf = Buffer.alloc(16);
 const pathBuf = Buffer.alloc(2048);
 const pathSzBuf = Buffer.alloc(4);
 const qunsAsyncBuf = Buffer.alloc(4);
+const batteryAsyncBuf = Buffer.alloc(12);
 
 // Persistent single EnumWindows trampoline (eliminates per-call native callback alloc/free churn!)
 let activeEnumSink = null;
@@ -271,6 +273,7 @@ function flushNativeOps(timeoutMs = 450) {
 
 function getText(hwnd) {
   if (!hwnd || getPid(hwnd) === process.pid) return '';
+  if (fn.IsHungAppWindow(hwnd)) return '';
   const n = fn.GetWindowTextW(hwnd, textBuf, 511);
   return n > 0 ? textBuf.toString('utf16le', 0, n * 2) : '';
 }
@@ -768,17 +771,62 @@ function setDarkTitleBar(hwnd, dark) {
   });
 }
 
-function getBatteryStatus() {
-  const sps = {};
+// Non-blocking cached battery reader: GetSystemPowerStatus queries the laptop ACPI EC driver
+// synchronously (3-16ms+ normally, and can stall under EC contention). Refresh off-thread via Koffi .async()!
+let cachedBattery = undefined;
+let cachedBatteryAt = 0;
+let batteryNativeBusy = false;
+const BATTERY_CACHE_TTL_MS = 15000;
+
+function decodeBatteryBuf(buf) {
+  const acLine = buf[0];
+  const flag = buf[1];
+  const pct = buf[2];
+  if (flag === 128 || pct === 255) return { hasBattery: false };
+  return {
+    hasBattery: true,
+    percent: Math.min(100, Math.max(0, pct)),
+    charging: acLine === 1 || (flag & 8) !== 0,
+  };
+}
+
+function refreshBatteryStatusAsync() {
+  if (batteryNativeBusy) return false;
+  batteryNativeBusy = true;
   try {
-    if (!fn.GetSystemPowerStatus(sps)) return null;
-    if (sps.BatteryFlag === 128 || sps.BatteryLifePercent === 255) return { hasBattery: false };
-    return {
-      hasBattery: true,
-      percent: Math.min(100, Math.max(0, sps.BatteryLifePercent)),
-      charging: sps.ACLineStatus === 1 || (sps.BatteryFlag & 8) !== 0,
-    };
-  } catch (e) { return null; }
+    fn.GetSystemPowerStatus_buf.async(batteryAsyncBuf, (err, ok) => {
+      batteryNativeBusy = false;
+      cachedBatteryAt = Date.now();
+      if (!err && ok) {
+        cachedBattery = decodeBatteryBuf(batteryAsyncBuf);
+      }
+    });
+    return true;
+  } catch (e) {
+    batteryNativeBusy = false;
+    cachedBatteryAt = Date.now();
+    return false;
+  }
+}
+
+function getBatteryStatus(forceSync = false) {
+  const now = Date.now();
+  if (forceSync || cachedBattery === undefined) {
+    try {
+      const ok = fn.GetSystemPowerStatus_buf(batteryAsyncBuf);
+      cachedBatteryAt = now;
+      cachedBattery = ok ? decodeBatteryBuf(batteryAsyncBuf) : null;
+      return cachedBattery;
+    } catch (e) {
+      cachedBatteryAt = now;
+      cachedBattery = null;
+      return null;
+    }
+  }
+  if (!batteryNativeBusy && (now - cachedBatteryAt) >= BATTERY_CACHE_TTL_MS) {
+    refreshBatteryStatusAsync();
+  }
+  return cachedBattery;
 }
 
 const FULLSCREEN_IGNORED_CLASSES = new Set([
@@ -1211,11 +1259,14 @@ function isWindowBuried(hwnd) {
         // so screen recording & OSD overlays never waste DWM RPCs or trigger Z-order fights!
         const isOverlay = (pex & WS_EX_TRANSPARENT) !== 0
           || ((pex & WS_EX_LAYERED) !== 0 && ((pex & WS_EX_TOOLWINDOW) !== 0 || (pex & WS_EX_NOACTIVATE) !== 0));
-        if (!isOverlay && !isCloaked(prev)) {
+        if (!isOverlay) {
+          // Check fast in-kernel rect + class BEFORE cross-process DwmGetWindowAttribute(DWMWA_CLOAKED) ALPC!
           const cls = getClass(prev);
-          if (cls === 'WorkerW' || cls === 'Progman') return true;
-          const rc = windowRect(prev);
-          if (rc && (rc.right - rc.left) > 4 && (rc.bottom - rc.top) > 4) {
+          const isDesk = cls === 'WorkerW' || cls === 'Progman';
+          const rc = isDesk ? null : windowRect(prev);
+          const substantial = isDesk || Boolean(rc && (rc.right - rc.left) > 4 && (rc.bottom - rc.top) > 4);
+          if (substantial && !isCloaked(prev)) {
+            if (isDesk) return true;
             visibleSeen++;
             if ((pex & WS_EX_TOPMOST) === 0) return true;
           }
@@ -1489,9 +1540,10 @@ function listVisiblePidWindows(targetPid) {
       if (!fn.IsWindowVisible(hwnd)) continue;
       if (fn.IsIconic(hwnd)) continue;
       if (getPid(hwnd) !== pid) continue;
-      if (isCloaked(hwnd)) continue;
+      // Fast in-kernel rect check BEFORE cross-process DwmGetWindowAttribute(DWMWA_CLOAKED) ALPC!
       const rect = windowRect(hwnd);
       if (!rect || rect.right <= rect.left || rect.bottom <= rect.top) continue;
+      if (isCloaked(hwnd)) continue;
       out.push({ hwnd, rect, cls: getClass(hwnd) });
     } catch (e) {}
   }
@@ -1503,7 +1555,7 @@ module.exports = {
   extendedBounds, getProcessPath, getClass, sendKeys, winKey, appBarSet, appBarRemove, appBarRemoveAll, resetAppBars, appBarList,
   getTaskbarAutoHide, getTaskbarAutoHideAsync, setTaskbarAutoHide, setTaskbarVisible, isTaskbarVisible, hasTaskbarWindow, taskbarRect,
   desktopIconsVisible, setDesktopIcons, broadcastSetting, setWallpaper, getWallpaper, setBlur, setDarkTitleBar,
-  getBatteryStatus, getPrimaryMonitorInfo, isRectSmallerThanMonitor, evaluateFullscreenState,
+  getBatteryStatus, refreshBatteryStatusAsync, getPrimaryMonitorInfo, isRectSmallerThanMonitor, evaluateFullscreenState,
   inspectFullscreenCandidate, findFullscreenWindowOnPrimary, isWindowFullscreen, isWindowOnPrimaryMonitor,
   APPBAR_CALLBACK_MSG, ABN_POSCHANGED, ABN_FULLSCREENAPP,
   getNativePopupMenuRect, getNativePopupMenus, pollMouseButtons,

@@ -306,6 +306,33 @@
     .wx-ic svg { width: 22px; height: 22px; display: block; }
     .wx-temp { font-size: 44px; font-weight: 300; line-height: 1.05; margin-top: 4px; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
     .wx-foot { margin-top: auto; font-size: 11.5px; opacity: 0.9; display: flex; justify-content: space-between; }
+
+    /* 10. AI Quota Monitor Card */
+    .w-ai-quota { cursor: pointer; gap: 8px; }
+    .aiq-rows { display: flex; flex-direction: column; gap: 7px; }
+    .aiq-row { display: flex; flex-direction: column; gap: 3px; }
+    .aiq-row-top { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .aiq-name { display: inline-flex; align-items: center; gap: 5px; }
+    .aiq-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .aiq-dot.claude { background: #de7356; }
+    .aiq-dot.codex { background: #7b8dff; }
+    .aiq-bar { height: 5px; border-radius: 99px; background: rgba(128,128,138,0.18); overflow: hidden; }
+    html.dark .aiq-bar { background: rgba(255,255,255,0.12); }
+    .aiq-fill { height: 100%; border-radius: 99px; transition: width 0.35s ease; }
+    .aiq-fill.ok { background: linear-gradient(90deg, #28cd41, #34c759); }
+    .aiq-fill.warn { background: linear-gradient(90deg, #ff9f0a, #ffb340); }
+    .aiq-fill.bad { background: linear-gradient(90deg, #ff3b30, #ff6961); }
+    .aiq-relays { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
+    .aiq-rchip {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 8px; border-radius: 8px;
+      background: rgba(128,128,138,0.12);
+      font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
+    }
+    html.dark .aiq-rchip { background: rgba(255,255,255,0.09); }
+    .aiq-rchip.low { background: rgba(255,59,48,0.16); color: #ff453a; }
+    .aiq-rchip .bal-ok { color: #28cd41; }
+    .aiq-empty { font-size: 11.5px; opacity: 0.65; line-height: 1.45; }
   </style>
 </head>
 <body>
@@ -346,6 +373,8 @@
     let latestStats = null;
     let latestAudio = null;
     let latestMedia = null;
+    let latestAiQuota = null;
+    let latestAiQuotaCfg = {};
     let maxWinH = 920;
     let lastStructSig = '';
     let editing = false;
@@ -357,6 +386,7 @@
     let calCards = [];
     let statCards = [];
     let mediaCards = [];
+    let aiQuotaCards = [];
 
     const gridEl = document.getElementById('grid');
     const btnEdit = document.getElementById('btn-edit');
@@ -684,6 +714,14 @@
             <div class="wx-foot"><span class="wx-lbl">${esc(wx ? (wx.ok ? wx.label : (wx.error || '离线')) : '加载天气…')}</span><span class="wx-hl">${wx && wx.ok && wx.low !== null ? `${wx.low}°/${wx.high}°` : ''}</span></div>`;
           card.onclick = (e) => { if (!editing && !e.target.closest('.ed-btn')) refreshWeather(city, true); };
           if (!wx) refreshWeather(city, false);
+        } else if (it.type === 'ai-quota') {
+          card.innerHTML = `${overlay}
+            <div class="w-hdr">
+              <span class="w-hdr-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-3"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/></svg><span class="w-hdr-t">${esc(it.title || 'AI 额度监控')}</span></span>
+              <span class="w-hdr-pill aiq-pill">点击详情</span>
+            </div>
+            <div class="aiq-rows"></div>`;
+          card.onclick = (e) => { if (!editing && !e.target.closest('.ed-btn')) window.macdesk.toggleAiQuotaPop(); };
         }
 
         gridEl.appendChild(card);
@@ -729,12 +767,18 @@
         artist: card.querySelector('.m-artist'),
         playIc: card.querySelector('.m-play-ic'),
       }));
+      aiQuotaCards = [...gridEl.querySelectorAll('.w-ai-quota')].map((card) => ({
+        card,
+        pill: card.querySelector('.aiq-pill'),
+        rows: card.querySelector('.aiq-rows'),
+      }));
 
       syncWeatherTimer();
       updateLiveClocks(true);
       scheduleClockTick();
       updateLiveStats();
       updateLiveMedia();
+      updateLiveAiQuota();
       fitHeight();
     }
 
@@ -957,6 +1001,8 @@
       if (data.stats) latestStats = data.stats;
       if (data.audio) latestAudio = data.audio;
       if (data.media !== undefined) latestMedia = data.media;
+      if (data.aiQuota !== undefined) latestAiQuota = data.aiQuota;
+      if (data.aiQuotaCfg !== undefined) latestAiQuotaCfg = data.aiQuotaCfg || {};
 
       if (Array.isArray(data.items)) {
         const sig = JSON.stringify(data.items.map((x) => ({
@@ -982,11 +1028,58 @@
           if (todoChanged) fitHeight();
           updateLiveStats();
           updateLiveMedia();
+          updateLiveAiQuota();
         }
       } else {
         updateLiveStats();
         updateLiveMedia();
+        updateLiveAiQuota();
       }
+    }
+
+    function updateLiveAiQuota() {
+      if (!aiQuotaCards.length) return;
+      const snap = latestAiQuota || {};
+      const showUsed = latestAiQuotaCfg.showUsedPct !== false;
+      const providers = snap.providers || {};
+      const sig = JSON.stringify([snap.revision || 0, snap.updatedAtMs || 0, showUsed, Boolean(latestAiQuotaCfg.enabled !== false)]);
+      for (const ac of aiQuotaCards) {
+        if (ac.card._aiqSig === sig) continue;
+        ac.card._aiqSig = sig;
+        if (ac.pill) ac.pill.textContent = showUsed ? '已用 %' : '剩余 %';
+        const rowsHtml = [];
+        const addProv = (label, cls, p) => {
+          if (!p || !p.hasData || !Array.isArray(p.windows) || !p.windows.length) return;
+          const w5 = p.windows.find((w) => w.id === 'five_hour' || w.id === 'primary' || w.windowMinutes === 300) || p.windows[0];
+          const w7 = p.windows.find((w) => w !== w5 && (w.id === 'seven_day' || w.id === 'secondary' || w.windowMinutes === 10080)) || p.windows[1];
+          const used = w5.expired ? 0 : (typeof w5.usedPct === 'number' ? w5.usedPct : 0);
+          const tone = used >= 80 ? 'bad' : (used >= 55 ? 'warn' : 'ok');
+          const p5 = w5.expired ? '--' : `${showUsed ? w5.usedPct : w5.remainingPct}%`;
+          const p7 = w7 ? (w7.expired ? '--' : `${showUsed ? w7.usedPct : w7.remainingPct}%`) : '';
+          rowsHtml.push(`<div class="aiq-row">
+            <div class="aiq-row-top">
+              <span class="aiq-name"><span class="aiq-dot ${cls}"></span>${label}</span>
+              <span>${p7 ? `5h ${p5} / 周 ${p7}` : `5h ${p5}`}</span>
+            </div>
+            <div class="aiq-bar"><div class="aiq-fill ${tone}" style="width:${used}%"></div></div>
+          </div>`);
+        };
+        addProv('Claude', 'claude', providers.claude);
+        addProv('Codex', 'codex', providers.codex);
+        const relays = (providers.relays || []).filter((r) => r && r.enabled);
+        if (relays.length) {
+          const chips = relays.slice(0, 4).map((r) => {
+            const isLow = Boolean(r.isLow || r.status === 'error');
+            return `<span class="aiq-rchip${isLow ? ' low' : ''}"><span>${esc(r.name)}</span><span class="${isLow ? '' : 'bal-ok'}">${esc(r.formattedBalance)}</span></span>`;
+          }).join('');
+          rowsHtml.push(`<div class="aiq-relays">${chips}</div>`);
+        }
+        if (!rowsHtml.length) {
+          rowsHtml.push('<div class="aiq-empty">等待 Claude / Codex 或 New API 中转站数据，点击此卡片打开监控面板配置。</div>');
+        }
+        if (ac.rows) ac.rows.innerHTML = rowsHtml.join('');
+      }
+      fitHeight();
     }
 
     // Drag-to-reposition desktop widgets (double-click resets top-right)

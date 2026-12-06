@@ -5,9 +5,11 @@
     dock: '程序坞 (Dock)',
     menubar: '顶部菜单栏',
     extras: '灵动岛与效率工具',
+    aiquota: 'AI 额度监控与中转站',
     wallpapers: 'Mac 风格壁纸',
     system: '系统微调与还原',
     ecosystem: '生态增强工具',
+    about: '关于与软件更新',
   };
 
   let cfg = null;
@@ -81,6 +83,8 @@
     if (id === 'wallpapers' && !wallpapersInited) initWallpapers();
     if (id === 'ecosystem') loadEcosystem();
     if (id === 'dock') renderPins();
+    if (id === 'aiquota') { refreshAiDiagnostics(); renderRelayList(); }
+    if (id === 'about') { refreshAboutInfo(); refreshUpdateState(); }
     if (id === 'system') refreshSystem(false);
   }
 
@@ -190,8 +194,278 @@
   bindClick('btn-github-side', () => openGitHub(GITHUB_REPO_URL));
   bindClick('btn-github-url', () => openGitHub(GITHUB_REPO_URL));
   bindClick('btn-github-open', () => openGitHub(GITHUB_REPO_URL));
-  bindClick('btn-github-releases', () => openGitHub(GITHUB_RELEASES_URL));
+  bindClick('btn-github-releases', () => {
+    switchTab('about');
+    triggerUpdateCheck();
+  });
+  let aboutInfoCache = null;
+  let latestUpdateState = null;
+
   bindClick('btn-github-issues', () => openGitHub(GITHUB_ISSUES_URL));
+  bindClick('btn-about-github', () => openGitHub(GITHUB_REPO_URL));
+  bindClick('btn-about-issues', () => openGitHub(GITHUB_ISSUES_URL));
+  bindClick('btn-upd-web', () => openGitHub((latestUpdateState && latestUpdateState.releaseUrl) || GITHUB_RELEASES_URL));
+
+  // ---------- About, Software Update & Diagnostics ----------
+
+  function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v < 1024) return `${v} B`;
+    if (v < 1048576) return `${(v / 1024).toFixed(1)} KB`;
+    if (v < 1073741824) return `${(v / 1048576).toFixed(1)} MB`;
+    return `${(v / 1073741824).toFixed(2)} GB`;
+  }
+
+  async function refreshAboutInfo() {
+    if (typeof window.macdesk.getAboutInfo !== 'function') return;
+    try {
+      const info = await window.macdesk.getAboutInfo();
+      if (!info) return;
+      aboutInfoCache = info;
+      const setT = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+      setT('about-hero-ver', 'v' + (info.version || '1.0.0'));
+      setT('about-mode-badge', info.isPackaged ? '打包安装版' : '源码运行版');
+      setT('env-electron', info.electron ? `v${info.electron}` : '--');
+      setT('env-node', info.node ? `v${info.node}` : '--');
+      setT('env-os', `${info.osRelease || 'Windows'} (${info.arch || 'x64'})`);
+      setT('env-disp', `${info.display || '--'} / ${info.ramGB || '--'} GB`);
+    } catch (e) {}
+  }
+
+  function renderUpdateState(st) {
+    if (!st) return;
+    latestUpdateState = st;
+    const dot = document.getElementById('nav-update-dot');
+    const titleEl = document.getElementById('upd-title');
+    const subEl = document.getElementById('upd-sub');
+    const badgeEl = document.getElementById('upd-badge');
+    const boxEl = document.getElementById('upd-detail-box');
+    const selAsset = document.getElementById('sel-upd-asset');
+    const assetHint = document.getElementById('upd-asset-hint');
+    const btnCheck = document.getElementById('btn-upd-check');
+    const btnDl = document.getElementById('btn-upd-download');
+    const btnCancel = document.getElementById('btn-upd-cancel');
+    const btnInstall = document.getElementById('btn-upd-install');
+    const btnReveal = document.getElementById('btn-upd-reveal');
+    const btnSkip = document.getElementById('btn-upd-skip');
+    const progWrap = document.getElementById('upd-prog-wrap');
+    const progFill = document.getElementById('upd-prog-fill');
+    const progLeft = document.getElementById('upd-prog-left');
+    const progRight = document.getElementById('upd-prog-right');
+    const shaEl = document.getElementById('upd-sha-line');
+    const notesEl = document.getElementById('upd-notes');
+
+    if (dot) dot.style.display = (st.status === 'available' || st.status === 'downloaded') ? '' : 'none';
+    if (!titleEl) return;
+
+    const checkedTxt = st.checkedAtMs
+      ? `上次检查 ${new Date(st.checkedAtMs).toLocaleTimeString('zh-CN', { hour12: false })}`
+      : '';
+
+    if (btnCheck) {
+      btnCheck.disabled = st.status === 'checking' || st.status === 'downloading';
+      btnCheck.textContent = st.status === 'checking' ? '检查中…' : '检查更新';
+    }
+
+    if (st.status === 'idle') {
+      titleEl.textContent = `当前版本 v${st.currentVersion}`;
+      subEl.textContent = '点击右侧「检查更新」从 GitHub Releases 获取最新版本与下载包';
+      badgeEl.textContent = '待检查';
+      badgeEl.className = 'relay-tag';
+    } else if (st.status === 'checking') {
+      titleEl.textContent = '正在连接 GitHub Releases 检查更新…';
+      subEl.textContent = '正在比对最新正式版版本号与安装包资产';
+      badgeEl.textContent = '检查中';
+      badgeEl.className = 'relay-tag';
+    } else if (st.status === 'up-to-date') {
+      titleEl.textContent = `当前已是最新版本 (v${st.currentVersion})`;
+      subEl.textContent = [checkedTxt, st.latestVersion ? `线上最新 v${st.latestVersion}` : ''].filter(Boolean).join(' | ');
+      badgeEl.textContent = '已是最新';
+      badgeEl.className = 'relay-tag ok';
+    } else if (st.status === 'available') {
+      titleEl.textContent = `发现新版本 v${st.latestVersion}（当前 v${st.currentVersion}）`;
+      subEl.textContent = [st.publishedAt ? `发布于 ${st.publishedAt.slice(0, 10)}` : '', checkedTxt].filter(Boolean).join(' | ');
+      badgeEl.textContent = '可更新';
+      badgeEl.className = 'relay-tag ok';
+    } else if (st.status === 'downloading') {
+      titleEl.textContent = `正在下载 MacDesk v${st.latestVersion || st.currentVersion}…`;
+      subEl.textContent = st.selectedAssetName || '正在流式写入安装包并实时计算校验值';
+      badgeEl.textContent = `${(st.progress && st.progress.percent) || 0}%`;
+      badgeEl.className = 'relay-tag';
+    } else if (st.status === 'downloaded') {
+      titleEl.textContent = `v${st.latestVersion || st.currentVersion} 下载完成，随时可安装`;
+      subEl.textContent = st.downloadedFile || '';
+      badgeEl.textContent = '已就绪';
+      badgeEl.className = 'relay-tag ok';
+    } else if (st.status === 'error') {
+      titleEl.textContent = '更新检查或下载失败';
+      subEl.textContent = st.error || '请检查网络连接或配置下方镜像加速前缀后重试';
+      badgeEl.textContent = '异常';
+      badgeEl.className = 'relay-tag low';
+    }
+
+    const assets = Array.isArray(st.assets) ? st.assets : [];
+    const showBox = Boolean(assets.length || st.status === 'downloading' || st.status === 'downloaded' || st.notes);
+    if (boxEl) boxEl.classList.toggle('open', showBox);
+
+    if (selAsset && assets.length) {
+      const prevVal = selAsset.value;
+      const optSig = assets.map((a) => `${a.name}:${a.size}`).join('|');
+      if (selAsset._sig !== optSig) {
+        selAsset._sig = optSig;
+        selAsset.innerHTML = assets.map((a) => {
+          const sz = a.size ? ` (${fmtBytes(a.size)})` : '';
+          return `<option value="${a.name.replace(/"/g, '&quot;')}">${a.label}${sz}</option>`;
+        }).join('');
+      }
+      if (st.selectedAssetName && assets.some((a) => a.name === st.selectedAssetName)) {
+        selAsset.value = st.selectedAssetName;
+      } else if (prevVal && assets.some((a) => a.name === prevVal)) {
+        selAsset.value = prevVal;
+      }
+      selAsset.style.display = '';
+      selAsset.disabled = st.status === 'downloading';
+      const curAsset = assets.find((a) => a.name === selAsset.value) || assets[0];
+      if (assetHint) assetHint.textContent = curAsset ? curAsset.name : '';
+    } else if (selAsset) {
+      selAsset.style.display = 'none';
+      if (assetHint) assetHint.textContent = '';
+    }
+
+    const isDl = st.status === 'downloading';
+    const isDone = st.status === 'downloaded';
+    if (btnDl) {
+      btnDl.style.display = (!isDl && !isDone && assets.length > 0) ? '' : 'none';
+      btnDl.textContent = st.status === 'up-to-date' ? '重新下载当前版' : '立即下载';
+    }
+    if (btnCancel) btnCancel.style.display = isDl ? '' : 'none';
+    if (btnInstall) {
+      btnInstall.style.display = isDone ? '' : 'none';
+      btnInstall.textContent = st.downloadedAssetKind === 'portable' ? '定位便携版压缩包' : '立即安装并退出';
+    }
+    if (btnReveal) btnReveal.style.display = isDone ? '' : 'none';
+    if (btnSkip) btnSkip.style.display = (st.status === 'available' && st.latestVersion) ? '' : 'none';
+
+    if (progWrap) {
+      progWrap.classList.toggle('show', isDl || isDone);
+      const p = st.progress || {};
+      const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
+      if (progFill) progFill.style.width = `${pct}%`;
+      if (progLeft) {
+        if (isDone) {
+          progLeft.textContent = `已完成 ${fmtBytes(p.receivedBytes || p.totalBytes)}`;
+        } else {
+          const speed = p.speedBps ? `${fmtBytes(p.speedBps)}/s` : '计算速率…';
+          const eta = p.etaSec > 0 ? `剩余约 ${p.etaSec}s` : '';
+          progLeft.textContent = [`${fmtBytes(p.receivedBytes)} / ${p.totalBytes ? fmtBytes(p.totalBytes) : '--'}`, speed, eta].filter(Boolean).join(' | ');
+        }
+      }
+      if (progRight) progRight.textContent = `${pct.toFixed(pct >= 100 ? 0 : 1)}%`;
+    }
+
+    if (shaEl) {
+      if (isDone && st.downloadedSha256) {
+        const tag = st.sha256Verified === true ? '（已与官方校验值一致 ✓）' : '';
+        shaEl.textContent = `SHA-256: ${st.downloadedSha256} ${tag}`;
+        shaEl.style.display = '';
+      } else {
+        shaEl.style.display = 'none';
+      }
+    }
+
+    if (notesEl) {
+      if (st.notes) {
+        notesEl.textContent = st.notes;
+        notesEl.style.display = '';
+      } else {
+        notesEl.style.display = 'none';
+      }
+    }
+  }
+
+  async function refreshUpdateState() {
+    if (typeof window.macdesk.updateGetState !== 'function') return;
+    try {
+      const st = await window.macdesk.updateGetState();
+      if (st) renderUpdateState(st);
+    } catch (e) {}
+  }
+
+  async function triggerUpdateCheck() {
+    if (typeof window.macdesk.updateCheck !== 'function') return;
+    const mirror = (document.getElementById('inp-upd-mirror') && document.getElementById('inp-upd-mirror').value.trim()) || '';
+    const st = await window.macdesk.updateCheck({ silent: false, mirror });
+    if (st) renderUpdateState(st);
+  }
+
+  bindClick('btn-upd-check', () => triggerUpdateCheck());
+  bindClick('btn-upd-download', async () => {
+    const sel = document.getElementById('sel-upd-asset');
+    const assetName = sel ? sel.value : '';
+    const mirror = (document.getElementById('inp-upd-mirror') && document.getElementById('inp-upd-mirror').value.trim()) || '';
+    const st = await window.macdesk.updateDownload({ assetName, mirror });
+    if (st) renderUpdateState(st);
+  });
+  bindClick('btn-upd-cancel', async () => {
+    await window.macdesk.updateCancel();
+    toast('已取消下载并清理临时文件');
+  });
+  bindClick('btn-upd-install', async () => {
+    const res = await window.macdesk.updateInstall();
+    if (res && !res.ok && res.error) toast(res.error);
+  });
+  bindClick('btn-upd-reveal', () => {
+    if (latestUpdateState && latestUpdateState.downloadedFile) {
+      window.macdesk.showInFolder(latestUpdateState.downloadedFile);
+    }
+  });
+  bindClick('btn-upd-skip', async () => {
+    if (!latestUpdateState || !latestUpdateState.latestVersion) return;
+    await window.macdesk.updateSkip(latestUpdateState.latestVersion);
+    toast(`已跳过 v${latestUpdateState.latestVersion} 的自动更新提醒`);
+    const dot = document.getElementById('nav-update-dot');
+    if (dot) dot.style.display = 'none';
+  });
+  bindClick('btn-upd-save-mirror', async () => {
+    const inp = document.getElementById('inp-upd-mirror');
+    const val = (inp && inp.value || '').trim();
+    if (val && !/^https?:\/\//i.test(val)) {
+      toast('镜像前缀需以 https:// 或 http:// 开头');
+      return;
+    }
+    await window.macdesk.setConfig('updates.mirror', val);
+    toast(val ? '已保存下载加速镜像前缀' : '已切换为 GitHub 官方直连');
+  });
+  bindClick('btn-about-copy-env', async () => {
+    if (!aboutInfoCache) await refreshAboutInfo();
+    const i = aboutInfoCache || {};
+    const txt = [
+      `MacDesk: v${i.version || '1.0.0'} (${i.isPackaged ? 'Packaged' : 'Dev'})`,
+      `Electron: ${i.electron || '--'} | Node: ${i.node || '--'} | Chrome: ${i.chrome || '--'}`,
+      `OS: ${i.osRelease || 'Windows'} (${i.arch || 'x64'}) | CPUs: ${i.cpus || '--'} | RAM: ${i.ramGB || '--'} GB`,
+      `Display: ${i.display || '--'}`,
+    ].join('\n');
+    const ok = await copyTextFallback(txt);
+    toast(ok ? '已复制系统环境信息到剪贴板' : '复制失败');
+  });
+  bindClick('btn-about-diag', async () => {
+    const btn = document.getElementById('btn-about-diag');
+    if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
+    try {
+      const res = await window.macdesk.exportDiagnostics();
+      if (res && res.ok) toast('诊断报告已导出（已自动隐藏密钥）');
+      else if (res && res.error) toast('导出失败：' + res.error);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '导出诊断报告…'; }
+    }
+  });
+  bindClick('btn-about-userdata', () => window.macdesk.openUserDataDir());
+  bindClick('btn-about-logdir', () => window.macdesk.openLogsDir());
+  bindClick('btn-about-downloads', () => window.macdesk.openDownloadsDir());
+  if (typeof window.macdesk.onUpdateState === 'function') {
+    window.macdesk.onUpdateState(renderUpdateState);
+  }
+  refreshUpdateState();
   bindClick('btn-github-copy', async () => {
     try {
       await navigator.clipboard.writeText(GITHUB_REPO_URL);
@@ -534,14 +808,20 @@
   bindToggle('chk-cal-lunar', 'calendar.showLunar');
   bindToggle('chk-notif-enabled', 'notifications.enabled');
   bindToggle('chk-notif-island', 'notifications.islandAlert');
+  bindToggle('chk-notif-suppress-toast', 'notifications.suppressNativeToast');
   bindToggle('chk-notif-dnd', 'notifications.dnd');
+  bindToggle('chk-upd-auto', 'updates.autoCheck');
+
+  // AI Quota independent component controls
+  bindToggle('chk-aiq-enabled', 'aiQuota.enabled');
+  bindToggle('chk-aiq-menubar', 'aiQuota.showInMenuBar');
+  bindToggle('chk-isl-ai-alert', 'aiQuota.lowAlert');
 
   // Dynamic Island, Desktop Widgets, Hot Corners & OSD
   bindToggle('chk-isl-enabled', 'island.enabled');
   bindToggle('chk-isl-osd', 'island.takeoverOsd');
   bindToggle('chk-isl-collapse-all', 'island.collapseWhenAllOff');
   bindToggle('chk-isl-notif-badge', 'island.notifBadge');
-  bindToggle('chk-isl-ai-alert', 'island.ai.lowAlert');
   bindToggle('chk-isl-imp-enabled', 'island.importantDot.enabled');
   bindToggle('chk-lp-hide-names', 'launchpad.hideAppNames');
 
@@ -551,7 +831,6 @@
     { id: 'notif',   name: '通知',     desc: 'Windows 实时通知列表与麦克风/摄像头隐私指示', defaultEnabled: true, defaultDisplay: 'compact' },
     { id: 'shelf',   name: '暂存架',   desc: '拖入文件中转与最近下载速取卡片', defaultEnabled: true, defaultDisplay: 'expanded' },
     { id: 'note',    name: '速记',     desc: '自动保存的随手备忘录', defaultEnabled: true, defaultDisplay: 'expanded' },
-    { id: 'aiQuota', name: 'AI 额度',  desc: 'Claude Code / Codex CLI 用量窗口与重置时间（默认关闭，关闭后停止读取）', defaultEnabled: false, defaultDisplay: 'compact' },
     { id: 'quick',   name: '快捷操作', desc: '切换屏幕、取色、常亮、夜览与系统遥测', defaultEnabled: true, defaultDisplay: 'expanded' },
   ];
   const ISLAND_QA_DEFS = [
@@ -674,10 +953,6 @@
         const nextVal = chk.checked;
         try {
           await window.macdesk.setConfig(`island.modules.${id}.enabled`, nextVal);
-          if (id === 'aiQuota') {
-            toast(nextVal ? '已开启 AI 额度卡' : '已关闭 AI 额度卡并停止文件读取');
-            refreshAiDiagnostics();
-          }
         } catch (e) {
           chk.checked = !nextVal;
           toast('保存开关状态失败，已回滚');
@@ -847,8 +1122,8 @@
   if (selAiSource) {
     selAiSource.onchange = async () => {
       const val = selAiSource.value || 'auto';
-      await window.macdesk.setConfig('island.ai.source', val);
-      const labels = { auto: '自动检测（Claude / Codex）', codex: 'Codex CLI', 'claude-code': 'Claude Code' };
+      await window.macdesk.setConfig('aiQuota.source', val);
+      const labels = { auto: '自动检测（Claude + Codex）', codex: 'Codex CLI', 'claude-code': 'Claude Code' };
       toast(`AI 额度来源已切换为：${labels[val] || val}`);
       refreshAiDiagnostics();
     };
@@ -856,10 +1131,219 @@
   const selAiThr = document.getElementById('sel-isl-ai-thr');
   if (selAiThr) {
     selAiThr.onchange = async () => {
-      await window.macdesk.setConfig('island.ai.lowThreshold', Number(selAiThr.value) || 20);
+      await window.macdesk.setConfig('aiQuota.lowThreshold', Number(selAiThr.value) || 20);
       toast(`AI 额度低额提醒阈值已设为 ≤ ${selAiThr.value}%`);
     };
   }
+  const segAiqMode = document.getElementById('seg-aiq-mode');
+  if (segAiqMode) {
+    segAiqMode.querySelectorAll('button').forEach((b) => {
+      b.onclick = async () => {
+        const useUsed = b.dataset.val !== 'rem';
+        await window.macdesk.setConfig('aiQuota.showUsedPct', useUsed);
+        segAiqMode.querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b));
+      };
+    });
+  }
+  const inpAiqBudget = document.getElementById('inp-aiq-budget');
+  if (inpAiqBudget) {
+    inpAiqBudget.onchange = async () => {
+      const v = Math.max(0, Number(inpAiqBudget.value) || 0);
+      inpAiqBudget.value = v ? String(v) : '';
+      await window.macdesk.setConfig('aiQuota.dailyBudgetUsd', v);
+      toast(v > 0 ? `Claude 每日预算已设为 $${v}` : '已关闭每日预算对比');
+    };
+  }
+  const selAiqRefresh = document.getElementById('sel-aiq-refresh');
+  if (selAiqRefresh) {
+    selAiqRefresh.onchange = async () => {
+      const sec = Math.max(30, Math.min(300, Number(selAiqRefresh.value) || 60));
+      await window.macdesk.setConfig('aiQuota.refreshSec', sec);
+      toast(`中转站自动刷新间隔已设为 ${sec} 秒`);
+    };
+  }
+  bindClick('btn-aiq-open-pop', () => {
+    if (typeof window.macdesk.toggleAiQuotaPop === 'function') window.macdesk.toggleAiQuotaPop();
+  });
+  bindClick('btn-aiq-add-widget', async () => {
+    await window.macdesk.widgetsAdd({ type: 'ai-quota', size: 'wide', title: 'AI 额度监控' });
+    toast('已将「AI 额度监控」添加到桌面小组件');
+  });
+
+  // Relay Stations CRUD (New API / One API / OpenAI Billing)
+  let editingRelayId = null;
+  let lastRelaySnapshots = new Map();
+  const relayForm = document.getElementById('aiq-relay-form');
+  const rfName = document.getElementById('rf-name');
+  const rfType = document.getElementById('rf-type');
+  const rfUrl = document.getElementById('rf-url');
+  const rfToken = document.getElementById('rf-token');
+  const rfUid = document.getElementById('rf-uid');
+  const rfCurrency = document.getElementById('rf-currency');
+  const rfThreshold = document.getElementById('rf-threshold');
+  const rfMenuBar = document.getElementById('rf-menubar');
+  const rfMsg = document.getElementById('rf-test-msg');
+
+  function getConfiguredRelays() {
+    return (cfg && cfg.aiQuota && Array.isArray(cfg.aiQuota.relays)) ? cfg.aiQuota.relays : [];
+  }
+  function setRfMsg(text, kind = '') {
+    if (!rfMsg) return;
+    rfMsg.textContent = text;
+    rfMsg.className = 'rf-msg' + (kind ? ' ' + kind : '');
+  }
+  function openRelayForm(station = null) {
+    if (!relayForm) return;
+    editingRelayId = station ? station.id : null;
+    rfName.value = station ? (station.name || '') : '';
+    rfType.value = station ? (station.type || 'new-api-key') : 'new-api-key';
+    rfUrl.value = station ? (station.baseUrl || '') : '';
+    rfToken.value = station ? (station.token || '') : '';
+    rfUid.value = station ? (station.userId || '') : '';
+    rfCurrency.value = station ? (station.currency || '¥') : '¥';
+    rfThreshold.value = station ? String(station.lowThreshold ?? 5) : '5';
+    rfMenuBar.checked = station ? (station.showInMenuBar !== false) : true;
+    setRfMsg('填好后建议先点「测试连接」验证余额接口');
+    relayForm.classList.add('open');
+    rfName.focus();
+  }
+  function closeRelayForm() {
+    editingRelayId = null;
+    if (relayForm) relayForm.classList.remove('open');
+  }
+  function readRelayDraft() {
+    return {
+      id: editingRelayId || ('relay-' + Date.now() + '-' + Math.floor(Math.random() * 999)),
+      name: (rfName.value || '').trim(),
+      type: rfType.value || 'new-api-key',
+      baseUrl: (rfUrl.value || '').trim(),
+      token: (rfToken.value || '').trim(),
+      userId: (rfUid.value || '').trim(),
+      currency: rfCurrency.value === '$' ? '$' : '¥',
+      lowThreshold: Math.max(0, Number(rfThreshold.value) || 0),
+      showInMenuBar: Boolean(rfMenuBar.checked),
+      enabled: true,
+    };
+  }
+  function renderRelayList() {
+    const box = document.getElementById('aiq-relay-list');
+    if (!box) return;
+    const list = getConfiguredRelays();
+    if (!list.length) {
+      box.innerHTML = '<div class="relay-list-empty">尚未添加中转站，点击右上角「+ 添加中转站」接入 New API / One API 实时余额</div>';
+      return;
+    }
+    box.innerHTML = '';
+    const typeLabel = (t) => (t === 'one-api' ? 'One API' : (t === 'openai-billing' ? 'OpenAI' : 'New API'));
+    for (const r of list) {
+      const live = lastRelaySnapshots.get(r.id);
+      const row = document.createElement('div');
+      row.className = 'relay-row';
+      const statusHtml = live
+        ? (live.status === 'ok'
+          ? `<span class="relay-tag ${live.isLow ? 'low' : 'ok'}">${live.formattedBalance}</span>`
+          : (live.status === 'error' ? `<span class="relay-tag low">查询失败</span>` : ''))
+        : '';
+      row.innerHTML = `
+        <div class="relay-row-info">
+          <div class="relay-row-top">
+            <strong></strong>
+            <span class="relay-tag">${typeLabel(r.type)}</span>
+            ${statusHtml}
+            ${r.showInMenuBar !== false ? '<span class="relay-tag">顶栏</span>' : ''}
+          </div>
+          <div class="relay-row-sub"></div>
+        </div>
+        <div class="relay-row-acts">
+          <button class="btn" data-act="test">测试</button>
+          <button class="btn" data-act="edit">编辑</button>
+          <button class="btn danger" data-act="del">删除</button>
+        </div>`;
+      row.querySelector('.relay-row-top strong').textContent = r.name || '未命名站点';
+      const subParts = [r.baseUrl || '', `预警 <${r.currency || '¥'}${r.lowThreshold ?? 5}`];
+      if (live && live.status === 'error' && live.errorMsg) subParts.push(live.errorMsg);
+      row.querySelector('.relay-row-sub').textContent = subParts.filter(Boolean).join(' | ');
+      row.querySelector('[data-act="test"]').onclick = async (e) => {
+        const b = e.currentTarget;
+        b.disabled = true;
+        b.textContent = '测试中…';
+        try {
+          const res = await window.macdesk.aiQuotaTestRelay(r);
+          if (res) lastRelaySnapshots.set(r.id, res);
+          renderRelayList();
+          toast(res && res.status === 'ok' ? `${r.name} 连接成功：余额 ${res.formattedBalance}` : `${r.name} 查询失败：${(res && res.errorMsg) || '网络异常'}`);
+        } finally {
+          b.disabled = false;
+          b.textContent = '测试';
+        }
+      };
+      row.querySelector('[data-act="edit"]').onclick = () => openRelayForm(r);
+      row.querySelector('[data-act="del"]').onclick = async () => {
+        const next = getConfiguredRelays().filter((x) => x.id !== r.id);
+        await window.macdesk.setConfig('aiQuota.relays', next);
+        lastRelaySnapshots.delete(r.id);
+        renderRelayList();
+        toast(`已移除中转站「${r.name}」`);
+      };
+      box.appendChild(row);
+    }
+  }
+  bindClick('btn-relay-new', () => openRelayForm(null));
+  bindClick('btn-rf-cancel', () => closeRelayForm());
+  bindClick('btn-rf-test', async () => {
+    const draft = readRelayDraft();
+    if (!draft.baseUrl || !draft.token) {
+      setRfMsg('请先填写站点地址与 API Key / Token', 'err');
+      return;
+    }
+    const btn = document.getElementById('btn-rf-test');
+    if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+    setRfMsg('正在请求中转站余额接口…');
+    try {
+      const res = await window.macdesk.aiQuotaTestRelay(draft);
+      if (res && res.status === 'ok') {
+        setRfMsg(`连接成功！当前余额 ${res.formattedBalance}（已用 ${res.formattedUsed} / 总额 ${res.formattedTotal}）`, 'ok');
+      } else {
+        setRfMsg(`查询失败：${(res && res.errorMsg) || '请检查地址、Key 或用户 ID'}`, 'err');
+      }
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '测试连接'; }
+    }
+  });
+  bindClick('btn-rf-save', async () => {
+    const draft = readRelayDraft();
+    if (!draft.name) { setRfMsg('请填写站点名称（例如 6688 / wetoken）', 'err'); return; }
+    if (!draft.baseUrl || !/^https?:\/\//i.test(draft.baseUrl)) { setRfMsg('站点地址需以 https:// 或 http:// 开头', 'err'); return; }
+    if (!draft.token) { setRfMsg('请填写 API Key 或系统访问令牌', 'err'); return; }
+    const cur = [...getConfiguredRelays()];
+    const idx = cur.findIndex((x) => x.id === draft.id);
+    if (idx >= 0) cur[idx] = draft;
+    else cur.push(draft);
+    await window.macdesk.setConfig('aiQuota.relays', cur);
+    closeRelayForm();
+    renderRelayList();
+    toast(`已保存中转站「${draft.name}」，正在刷新余额…`);
+    const snap = await window.macdesk.aiQuotaRefresh();
+    if (snap && snap.providers && Array.isArray(snap.providers.relays)) {
+      for (const r of snap.providers.relays) lastRelaySnapshots.set(r.id, r);
+      renderRelayList();
+    }
+  });
+  bindClick('btn-aiq-refresh-all', async () => {
+    const btn = document.getElementById('btn-aiq-refresh-all');
+    if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+    try {
+      const snap = await window.macdesk.aiQuotaRefresh();
+      if (snap && snap.providers && Array.isArray(snap.providers.relays)) {
+        for (const r of snap.providers.relays) lastRelaySnapshots.set(r.id, r);
+      }
+      renderRelayList();
+      await refreshAiDiagnostics();
+      toast('已刷新全部 AI 额度与中转站余额');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '刷新全部'; }
+    }
+  });
   bindClick('btn-isl-ai-install', async () => {
     if (aiDiagBusy || typeof window.macdesk.aiQuotaClaudeInstall !== 'function') return;
     aiDiagBusy = true;
@@ -1116,6 +1600,7 @@
     countdown: { name: '倒数日', bg: 'linear-gradient(145deg,#ff5e7e,#d91c5c)', svg: '<path d="M12 21s-7-4.35-9.2-8.4A5.5 5.5 0 0 1 12 6.5a5.5 5.5 0 0 1 9.2 6.1C19 16.65 12 21 12 21z"/>' },
     photo: { name: '桌面相框', bg: 'linear-gradient(145deg,#f59e0b,#ea580c)', svg: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/>' },
     stats: { name: '系统性能环', bg: 'linear-gradient(145deg,#34c759,#00994d)', svg: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>' },
+    'ai-quota': { name: 'AI 额度监控', bg: 'linear-gradient(145deg,#3b82f6,#6366f1)', svg: '<circle cx="12" cy="12" r="9"/><path d="M12 12l4-3"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/>' },
     media: { name: '正在播放', bg: 'linear-gradient(145deg,#f43f5e,#9333ea)', svg: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>' },
     todo: { name: '待办清单', bg: 'linear-gradient(145deg,#38a8ff,#0066ff)', svg: '<polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>' },
     note: { name: '备忘录便签', bg: 'linear-gradient(145deg,#ffd60a,#f59e0b)', svg: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>' },
@@ -1711,10 +2196,33 @@
     document.getElementById('chk-mb-sec').checked = Boolean(cfg.menubar.showSeconds);
     const chkCalLunar = document.getElementById('chk-cal-lunar');
     if (chkCalLunar) chkCalLunar.checked = Boolean(cfg.calendar && cfg.calendar.showLunar);
-    const nf = cfg.notifications || { enabled: true, dnd: false, islandAlert: true };
+    const nf = cfg.notifications || { enabled: true, dnd: false, islandAlert: true, suppressNativeToast: true };
     document.getElementById('chk-notif-enabled').checked = nf.enabled !== false;
     document.getElementById('chk-notif-island').checked = nf.islandAlert !== false;
+    const chkSuppressToast = document.getElementById('chk-notif-suppress-toast');
+    if (chkSuppressToast) chkSuppressToast.checked = nf.suppressNativeToast !== false;
     document.getElementById('chk-notif-dnd').checked = Boolean(nf.dnd);
+
+    // AI Quota independent component
+    const aq = cfg.aiQuota || {};
+    const chkAiqEn = document.getElementById('chk-aiq-enabled');
+    if (chkAiqEn) chkAiqEn.checked = aq.enabled !== false;
+    const chkAiqMb = document.getElementById('chk-aiq-menubar');
+    if (chkAiqMb) chkAiqMb.checked = aq.showInMenuBar !== false;
+    if (segAiqMode) {
+      const mVal = aq.showUsedPct !== false ? 'used' : 'rem';
+      segAiqMode.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === mVal));
+    }
+    setSelect('sel-isl-ai-source', aq.source || 'auto');
+    const chkAiAlert = document.getElementById('chk-isl-ai-alert');
+    if (chkAiAlert) chkAiAlert.checked = aq.lowAlert !== false;
+    setSelect('sel-isl-ai-thr', String(aq.lowThreshold || 20));
+    if (inpAiqBudget && document.activeElement !== inpAiqBudget) {
+      inpAiqBudget.value = Number(aq.dailyBudgetUsd) > 0 ? String(aq.dailyBudgetUsd) : '';
+    }
+    setSelect('sel-aiq-refresh', String(aq.refreshSec || 60));
+    renderRelayList();
+    refreshAiDiagnostics();
 
     // Dynamic Island
     const isl = cfg.island || { enabled: true, placement: 'split', takeoverOsd: true };
@@ -1726,11 +2234,6 @@
     const chkNotifBadge = document.getElementById('chk-isl-notif-badge');
     if (chkNotifBadge) chkNotifBadge.checked = isl.notifBadge !== false;
     const islNorm = normalizedIslandFromCfg();
-    setSelect('sel-isl-ai-source', islNorm.ai.source || 'auto');
-    const chkAiAlert = document.getElementById('chk-isl-ai-alert');
-    if (chkAiAlert) chkAiAlert.checked = islNorm.ai.lowAlert !== false;
-    setSelect('sel-isl-ai-thr', String(islNorm.ai.lowThreshold || 20));
-    refreshAiDiagnostics();
     const chkImp = document.getElementById('chk-isl-imp-enabled');
     if (chkImp) chkImp.checked = Boolean(islNorm.importantDot.enabled);
     renderIslandModules();
@@ -1766,6 +2269,11 @@
     setRange('rng-ns-warmth', 'val-ns-warmth', ns.warmth || 45, '%');
     document.getElementById('chk-ns-auto').checked = Boolean(ns.autoSchedule);
     document.getElementById('chk-wp-dynamic').checked = Boolean(cfg.dynamicWallpaper && cfg.dynamicWallpaper.enabled);
+    const upd = cfg.updates || {};
+    const chkUpdAuto = document.getElementById('chk-upd-auto');
+    if (chkUpdAuto) chkUpdAuto.checked = upd.autoCheck !== false;
+    const inpUpdMirror = document.getElementById('inp-upd-mirror');
+    if (inpUpdMirror && document.activeElement !== inpUpdMirror) inpUpdMirror.value = upd.mirror || '';
   }
 
   window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));

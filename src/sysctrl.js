@@ -56,6 +56,7 @@ function createSysCtrl(deps = {}) {
 
   let guard = null;          // latest crash-guard object (re-sent after every respawn)
   let hideOsdFlag = false;   // latest Win10 native black OSD suppression flag (re-sent after respawn)
+  let hideToastFlag = false; // latest Win10/11 native Toast banner suppression flag (re-sent after respawn)
   let keyHookFlags = null;   // embedded low-level keyboard hook flags (shares sysctrl CLR -> -12MB RAM!)
   let keyHookCb = null;
   let keyHookReady = false;
@@ -401,6 +402,7 @@ function createSysCtrl(deps = {}) {
 
     sendGuard(p); // re-arm the crash guard on every (re)spawn
     if (hideOsdFlag) writeLine(p, 'HIDEOSD 1');
+    if (hideToastFlag) writeLine(p, 'HIDETOAST 1');
     if (keyHookFlags) sendKeyHookLine(p);
     return { ok: true, retryAt: 0 };
   }
@@ -624,6 +626,14 @@ function createSysCtrl(deps = {}) {
     if (proc) writeLine(proc, 'HIDEOSD ' + (hideOsdFlag ? 1 : 0));
     return hideOsdFlag;
   }
+  function setHideNativeToast(on) {
+    hideToastFlag = Boolean(on);
+    if (proc) writeLine(proc, 'HIDETOAST ' + (hideToastFlag ? 1 : 0));
+    return hideToastFlag;
+  }
+  function suppressToastNow() {
+    if (proc && hideToastFlag) writeLine(proc, 'SUPPRESSTOAST');
+  }
 
   /** Clean shutdown: sends QUIT (so the crash guard is NOT applied), then closes stdin. */
   function stop() {
@@ -654,7 +664,7 @@ function createSysCtrl(deps = {}) {
     mediaCommand, seekMedia, selectMediaSession, refreshMedia,
     queryRecycle, peekRecycle, captureThumbs,
     setVolume, stepVolume, setMute, toggleMute, setBrightness, refreshDisplays,
-    listAudio, setOutputDevice, setAppVolume, setAppMute, setHideNativeOsd,
+    listAudio, setOutputDevice, setAppVolume, setAppMute, setHideNativeOsd, setHideNativeToast, suppressToastNow,
     setKeyHook, isKeyHookActive, trimMemory,
     setGuard, getGuard,
     getNextAttemptAt,

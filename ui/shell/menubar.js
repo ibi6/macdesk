@@ -17,6 +17,7 @@
   const btnWifi = document.getElementById('btn-wifi');
   const btnTray = document.getElementById('btn-tray');
   const trayCnt = document.getElementById('tray-cnt');
+  const btnAiQuota = document.getElementById('btn-ai-quota');
   const btnCC = document.getElementById('btn-cc');
   const btnNotif = document.getElementById('btn-notif');
   const notifBadge = document.getElementById('notif-badge');
@@ -97,6 +98,12 @@
     e.preventDefault();
     window.macdesk.timerControl('toggle');
   });
+  if (btnAiQuota) {
+    btnAiQuota.addEventListener('click', () => {
+      const r = btnAiQuota.getBoundingClientRect();
+      window.macdesk.toggleAiQuotaPop(Math.round(r.right));
+    });
+  }
   document.getElementById('btn-tray').addEventListener('click', (e) => {
     const r = e.currentTarget.getBoundingClientRect();
     window.macdesk.toggleTrayPop(Math.round(r.left + r.width / 2));
@@ -198,8 +205,57 @@
   const svgWifiPath = document.querySelector('#svg-wifi path');
   const batBoltEl = document.getElementById('bat-bolt');
   let lastRxTxt = '', lastTxTxt = '', lastCpuTxt = '', lastMemTxt = '', lastAppTxt = '';
-  let lastOnline = null, lastBatKey = '', lastTrayKey = '', lastNotifKey = '', lastTimerKey = '';
+  let lastOnline = null, lastBatKey = '', lastTrayKey = '', lastNotifKey = '', lastTimerKey = '', lastAiQuotaKey = '';
   let lastSplitBar = null, lastKeepAwake = null;
+
+  const AI_ICONS = {
+    claude: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="3" x2="12" y2="21"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/><line x1="18.4" y1="5.6" x2="5.6" y2="18.4"/></svg>',
+    codex: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5c.45 4.2 1.6 6.2 3.2 7.5 1.5 1.25 3.3 1.9 6.3 2-3 .15-4.8.8-6.3 2-1.6 1.3-2.75 3.3-3.2 7.5-.45-4.2-1.6-6.2-3.2-7.5-1.5-1.2-3.3-1.85-6.3-2 3-.1 4.8-.75 6.3-2 1.6-1.3 2.75-3.3 3.2-7.5z"/></svg>',
+    relayOk: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 12.2l2 2.1 4.2-4.6"/></svg>',
+    relayLow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="7.8" x2="12" y2="12.6"/><circle cx="12" cy="16" r="1" fill="currentColor" stroke="none"/></svg>',
+    gauge: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-3"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/></svg>',
+  };
+
+  function escHtml(str) {
+    return String(str == null ? '' : str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function renderAiQuotaBar(aq) {
+    if (!btnAiQuota) return;
+    if (!aq || !aq.showInMenuBar) {
+      if (lastAiQuotaKey !== 'off') {
+        lastAiQuotaKey = 'off';
+        btnAiQuota.style.display = 'none';
+        btnAiQuota.innerHTML = '';
+      }
+      return;
+    }
+    const rawItems = Array.isArray(aq.menuBarItems) ? aq.menuBarItems : [];
+    const maxItems = (lastSplitBar && window.innerWidth <= 1480) ? 2 : 4;
+    const shown = rawItems.slice(0, maxItems);
+    const key = JSON.stringify([aq.showUsedPct, aq.isLow, shown]);
+    if (key === lastAiQuotaKey) return;
+    lastAiQuotaKey = key;
+    btnAiQuota.style.display = '';
+    if (!shown.length) {
+      btnAiQuota.innerHTML = `<span class="ai-seg placeholder">${AI_ICONS.gauge}<span>AI</span></span>`;
+      btnAiQuota.title = 'AI 额度监控（点击配置 Claude / Codex / 中转站）';
+      return;
+    }
+    const html = shown.map((it) => {
+      if (it.kind === 'claude') {
+        return `<span class="ai-seg claude${it.isLow ? ' is-low' : ''}">${AI_ICONS.claude}<span>${escHtml(it.text)}</span></span>`;
+      }
+      if (it.kind === 'codex') {
+        return `<span class="ai-seg codex${it.isLow ? ' is-low' : ''}">${AI_ICONS.codex}<span>${escHtml(it.text)}</span></span>`;
+      }
+      const cls = it.isLow ? 'relay-low' : 'relay-ok';
+      const ic = it.isLow ? AI_ICONS.relayLow : AI_ICONS.relayOk;
+      return `<span class="ai-seg ${cls}">${ic}<span>${escHtml(it.text)}</span></span>`;
+    }).join('');
+    btnAiQuota.innerHTML = html;
+    btnAiQuota.title = rawItems.map((it) => `${it.label}: ${it.text}`).join(' | ') + '（点击打开监控面板）';
+  }
 
   function updateVolumeIcon(vol, muted, devName) {
     curVol = vol;
@@ -285,6 +341,9 @@
           : (uc > 0 ? `通知中心（${uc} 条未读通知）` : '通知中心（同步 Windows 系统与应用通知）');
       }
     }
+    if (s.aiQuota !== undefined) {
+      renderAiQuotaBar(s.aiQuota);
+    }
     if (s.keepAwake !== undefined) {
       const nextAwake = Boolean(s.keepAwake);
       if (nextAwake !== lastKeepAwake) {
@@ -343,7 +402,7 @@
   window.macdesk.onMenuBarUpdate(applyState);
   window.macdesk.onMenuBarPopover((ev) => {
     if (!ev) return;
-    const map = { cc: btnCC, sound: btnVol, tray: btnTray, notif: btnNotif, timer: btnTimer, calendar: clockEl };
+    const map = { cc: btnCC, sound: btnVol, tray: btnTray, notif: btnNotif, timer: btnTimer, calendar: clockEl, aiquota: btnAiQuota };
     const el = map[ev.id];
     if (el) el.classList.toggle('active', Boolean(ev.open));
   });

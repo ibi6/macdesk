@@ -84,6 +84,7 @@ contextBridge.exposeInMainWorld('macdesk', {
   toggleCalendar: (anchorX) => ipcRenderer.invoke('win:toggleCalendar', anchorX),
   toggleTrayPop: (anchorX) => ipcRenderer.invoke('win:toggleTrayPop', anchorX),
   toggleNotifPop: (anchorX) => ipcRenderer.invoke('win:toggleNotifPop', anchorX),
+  toggleAiQuotaPop: (anchorX) => ipcRenderer.invoke('win:toggleAiQuotaPop', anchorX),
   notifList: () => ipcRenderer.invoke('notif:list'),
   notifDismiss: (id) => ipcRenderer.invoke('notif:dismiss', id),
   notifClear: () => ipcRenderer.invoke('notif:clear'),
@@ -132,6 +133,7 @@ contextBridge.exposeInMainWorld('macdesk', {
   islandClearImportantDot: () => ipcRenderer.invoke('island:clearImportantDot'),
   aiQuotaRefresh: () => ipcRenderer.invoke('aiQuota:refresh'),
   aiQuotaDiagnose: () => ipcRenderer.invoke('aiQuota:diagnose'),
+  aiQuotaTestRelay: (relayCfg) => ipcRenderer.invoke('aiQuota:testRelay', relayCfg),
   aiQuotaClaudeStatus: () => ipcRenderer.invoke('aiQuota:claudeStatus'),
   aiQuotaClaudeInstall: () => ipcRenderer.invoke('aiQuota:claudeInstall'),
   aiQuotaClaudeUninstall: () => ipcRenderer.invoke('aiQuota:claudeUninstall'),
@@ -190,6 +192,18 @@ contextBridge.exposeInMainWorld('macdesk', {
   clearLogs: () => ipcRenderer.invoke('logs:clear'),
   setLogDebug: (on) => ipcRenderer.invoke('logs:setDebug', on),
 
+  // Software updates, About & Diagnostics
+  updateGetState: () => ipcRenderer.invoke('update:state'),
+  updateCheck: (opts) => ipcRenderer.invoke('update:check', opts),
+  updateDownload: (opts) => ipcRenderer.invoke('update:download', opts),
+  updateCancel: () => ipcRenderer.invoke('update:cancel'),
+  updateInstall: () => ipcRenderer.invoke('update:install'),
+  updateSkip: (ver) => ipcRenderer.invoke('update:skip', ver),
+  getAboutInfo: () => ipcRenderer.invoke('app:aboutInfo'),
+  openUserDataDir: () => ipcRenderer.invoke('app:openUserDataDir'),
+  openDownloadsDir: () => ipcRenderer.invoke('app:openDownloadsDir'),
+  exportDiagnostics: () => ipcRenderer.invoke('app:exportDiagnostics'),
+
   // Subscriptions
   onDockUpdate: (cb) => on('dock:update', cb),
   onDockCursor: (cb) => on('dock:cursor', cb),
@@ -219,9 +233,12 @@ contextBridge.exposeInMainWorld('macdesk', {
   onTrayOpen: (cb) => on('tray:open', cb),
   onTrayMenuState: (cb) => on('tray:menuState', cb),
   onNotifOpen: (cb) => on('notif:open', cb),
+  onAiQuotaOpen: (cb) => on('aiQuota:open', cb),
+  onAiQuotaUpdate: (cb) => on('aiQuota:update', cb),
   onCalendarOpen: (cb) => on('calendar:open', cb),
   onSoundOpen: (cb) => on('sound:open', cb),
   onSoundIcons: (cb) => on('sound:icons', cb),
   onAudioVolUpdate: (cb) => on('audio:volUpdate', cb),
   onSoundFeedback: (cb) => on('audio:feedbackPip', cb),
+  onUpdateState: (cb) => on('update:state', cb),
 });

@@ -189,6 +189,7 @@ function createNotificationReader(opts = {}) {
   const loadSqlite = opts.sqliteLoader || ensureSqlite;
   const onSourceRead = typeof opts.onSourceRead === 'function' ? opts.onSourceRead : null;
   const onAfterCopy = typeof opts.onAfterCopy === 'function' ? opts.onAfterCopy : null;
+  let runPhaseFn = typeof opts.runPhase === 'function' ? opts.runPhase : null;
 
   let enabled = opts.enabled !== false;
   let generation = 0;
@@ -358,7 +359,9 @@ function createNotificationReader(opts = {}) {
       if (!enabled || reqGen !== generation) {
         return { aborted: true, ok: false, items: [] };
       }
-      const res = querySnapshotFile(snapBase, limit);
+      const res = runPhaseFn
+        ? runPhaseFn('notifQuery', () => querySnapshotFile(snapBase, limit))
+        : querySnapshotFile(snapBase, limit);
       if (!enabled || reqGen !== generation) {
         return { aborted: true, ok: false, items: [] };
       }
@@ -548,6 +551,9 @@ function createNotificationReader(opts = {}) {
   function init(initOpts = {}) {
     // Always purge leftover snapshots from any previous abnormal exit before starting
     cleanupSnapshots();
+    if (initOpts && typeof initOpts.runPhase === 'function') {
+      runPhaseFn = initOpts.runPhase;
+    }
     if (initOpts && initOpts.enabled !== undefined) {
       setEnabled(initOpts.enabled);
     }

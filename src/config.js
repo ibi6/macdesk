@@ -61,6 +61,20 @@ const DEFAULTS = {
     enabled: true,
     dnd: false,
     islandAlert: true,
+    suppressNativeToast: true,
+  },
+  aiQuota: {
+    enabled: true,
+    showInMenuBar: true,
+    showUsedPct: true,
+    source: 'auto', // auto (Claude + Codex + 中转站) | claude-code | codex
+    statusFile: '',
+    codexRoot: '',
+    dailyBudgetUsd: 0,
+    lowAlert: true,
+    lowThreshold: 20,
+    refreshSec: 60,
+    relays: [],
   },
   island: {
     enabled: true,
@@ -123,6 +137,11 @@ const DEFAULTS = {
   logging: {
     debug: false,
   },
+  updates: {
+    autoCheck: true,
+    skippedVersion: '',
+    mirror: '',
+  },
   pins: null, // filled on first run
   original: null, // snapshot of system state before MacDesk changed anything
 };
@@ -172,6 +191,19 @@ function load(overrideUserDataDir = '') {
       data.island.ai.source = 'claude-code';
     }
     data.version = 2;
+  }
+  // Migrate legacy island.ai settings into independent top-level aiQuota component config
+  if (parsed && !parsed.aiQuota && parsed.island && parsed.island.ai) {
+    const leg = parsed.island.ai;
+    if (leg.source) data.aiQuota.source = leg.source;
+    if (leg.statusFile) data.aiQuota.statusFile = leg.statusFile;
+    if (leg.codexRoot) data.aiQuota.codexRoot = leg.codexRoot;
+    if (typeof leg.lowAlert === 'boolean') data.aiQuota.lowAlert = leg.lowAlert;
+    if (typeof leg.lowThreshold === 'number') data.aiQuota.lowThreshold = leg.lowThreshold;
+  }
+  // Keep AI Quota out of Dynamic Island (moved to dedicated MenuBar + Popover + Desktop Widget component)
+  if (parsed && parsed.island && parsed.island.modules && parsed.island.modules.aiQuota && parsed.island.modules.aiQuota.enabled) {
+    data.island.modules.aiQuota.enabled = false;
   }
   // One-time upgrade for existing users who had Win key mapped to Launchpad -> switch to compact Power Menu
   if (parsed && !data.winMenuMigrated && data.keys && data.keys.winKeyAction === 'launchpad') {

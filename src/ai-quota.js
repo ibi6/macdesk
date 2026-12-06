@@ -6,6 +6,7 @@ const path = require('path');
 const claudeSrcMod = require('./ai-quota/claude-source');
 const codexSrcMod = require('./ai-quota/codex-source');
 const claudeTeeMod = require('./ai-quota/claude-tee');
+const relaySrcMod = require('./ai-quota/relay-source');
 const { createAlertStore } = require('./ai-quota/alert-store');
 
 const VALID_SOURCES = new Set(['auto', 'claude-code', 'codex']);
@@ -43,6 +44,10 @@ function emptyQuotaSnapshot(source = 'auto', diagnostics = null) {
     filePath: '',
     diagnostics,
     sourcesSummary: null,
+    providers: { claude: null, codex: null, relays: [] },
+    menuBarItems: [],
+    showUsedPct: true,
+    dailyBudgetUsd: 0,
     revision: 0,
   };
 }
@@ -88,6 +93,11 @@ function createAiQuotaTracker(opts = {}) {
     codexSessionsDir,
   });
 
+  const relayManager = relaySrcMod.createRelayManager({
+    requestFn: opts.requestFn,
+    now: nowFn,
+  });
+
   let enabled = false;
   let config = {
     source: 'auto',
@@ -95,13 +105,74 @@ function createAiQuotaTracker(opts = {}) {
     codexRoot: '',
     lowAlert: true,
     lowThreshold: 20,
+    showUsedPct: true,
+    dailyBudgetUsd: 0,
+    refreshSec: 60,
+    relays: [],
   };
+  let lastClaudeSnap = null;
+  let lastCodexSnap = null;
+  let lastRelaysSnap = [];
   let onUpdate = typeof opts.onUpdate === 'function' ? opts.onUpdate : () => {};
   let onLowQuota = typeof opts.onLowQuota === 'function' ? opts.onLowQuota : () => {};
+  const runPhaseFn = typeof opts.runPhase === 'function' ? opts.runPhase : null;
 
   let snapshot = emptyQuotaSnapshot('auto', { code: 'disabled', message: 'AI 额度已关闭' });
   let revision = 0;
   let timer = null;
+  let generation = 0;
+  let localPollInFlight = null;
+
+  function pickDualWindowText(snap, showUsedPct = true) {
+    if (!snap || !snap.hasData || !Array.isArray(snap.windows) || !snap.windows.length) return '';
+    const w5 = snap.windows.find((w) => w.id === 'five_hour' || w.id === 'primary' || w.windowMinutes === 300) || snap.windows[0];
+    const w7 = snap.windows.find((w) => w !== w5 && (w.id === 'seven_day' || w.id === 'secondary' || w.windowMinutes === 10080)) || snap.windows[1];
+    const pct = (w) => (w.expired ? '--' : `${showUsedPct ? w.usedPct : w.remainingPct}%`);
+    return w7 ? `${pct(w5)}/${pct(w7)}` : pct(w5);
+  }
+
+  function buildMenuBarItems(cs, xs, relays) {
+    const items = [];
+    const useUsed = config.showUsedPct !== false;
+    if (cs && cs.hasData) {
+      const txt = pickDualWindowText(cs, useUsed);
+      if (txt) {
+        items.push({
+          id: 'claude',
+          kind: 'claude',
+          label: 'Claude',
+          text: txt,
+          isLow: Boolean(cs.isLow),
+          status: cs.status,
+        });
+      }
+    }
+    if (xs && xs.hasData) {
+      const txt = pickDualWindowText(xs, useUsed);
+      if (txt) {
+        items.push({
+          id: 'codex',
+          kind: 'codex',
+          label: 'Codex',
+          text: txt,
+          isLow: Boolean(xs.isLow),
+          status: xs.status,
+        });
+      }
+    }
+    for (const r of (relays || [])) {
+      if (!r || !r.enabled || r.showInMenuBar === false) continue;
+      items.push({
+        id: `relay:${r.id}`,
+        kind: 'relay',
+        label: r.name,
+        text: `${r.name} ${r.formattedBalance}`,
+        isLow: Boolean(r.isLow || r.status === 'error'),
+        status: r.status,
+      });
+    }
+    return items;
+  }
 
   function summarizeSource(s) {
     if (!s) return null;
@@ -152,6 +223,27 @@ function createAiQuotaTracker(opts = {}) {
       }
     }
 
+    for (const r of (snap.providers && snap.providers.relays) || []) {
+      if (!r || r.status !== 'ok' || !r.isLow) continue;
+      const key = alertStore.makeKey('relay', r.id, `${r.lowThreshold}:${r.formattedBalance}`);
+      if (!alertStore.has(key, nowMs)) {
+        const recorded = alertStore.record(key, nowMs + 6 * 3600000, nowMs);
+        if (recorded) {
+          triggered.push({
+            source: 'relay',
+            sourceLabel: r.name,
+            windowId: r.id,
+            label: `${r.name} 余额`,
+            compactPrefix: r.name,
+            remainingPct: r.usedPct !== undefined ? (100 - r.usedPct) : 0,
+            resetsAtMs: null,
+            key,
+            text: `中转站 ${r.name} 余额偏低：仅剩 ${r.formattedBalance}（预警 <${r.currency}${r.lowThreshold}）`,
+          });
+        }
+      }
+    }
+
     for (const alert of triggered) {
       try { onLowQuota(alert, snap); } catch (e) {}
     }
@@ -160,6 +252,7 @@ function createAiQuotaTracker(opts = {}) {
 
   function snapshotSig(s) {
     if (!s) return '';
+    const p = s.providers || {};
     return JSON.stringify([
       s.sourceRequested,
       s.source,
@@ -173,17 +266,47 @@ function createAiQuotaTracker(opts = {}) {
       s.updatedAtMs,
       s.filePath,
       s.contextWindow,
+      s.showUsedPct,
+      s.dailyBudgetUsd,
       s.diagnostics && s.diagnostics.code,
       s.diagnostics && s.diagnostics.message,
       (s.windows || []).map((w) => [w.id, w.remainingPct, w.usedPct, w.resetsAtMs, w.expired, w.windowMinutes]),
+      p.claude && [p.claude.status, p.claude.updatedAtMs, p.claude.planType, p.claude.todayCostUsd, (p.claude.windows || []).map((w) => [w.id, w.usedPct, w.resetsAtMs, w.expired])],
+      p.codex && [p.codex.status, p.codex.updatedAtMs, p.codex.planType, (p.codex.windows || []).map((w) => [w.id, w.usedPct, w.resetsAtMs, w.expired])],
+      (p.relays || []).map((r) => [r.id, r.name, r.status, r.formattedBalance, r.usedPct, r.isLow, r.updatedAtMs, r.errorMsg]),
     ]);
   }
 
   function applySnapshot(nextRaw) {
+    const relays = lastRelaysSnap;
+    const claudeP = lastClaudeSnap;
+    const codexP = lastCodexSnap;
+    const hasRelayOk = Array.isArray(relays) && relays.some((r) => r && r.enabled && r.status === 'ok');
+    const anyRelayLow = Array.isArray(relays) && relays.some((r) => r && r.enabled && r.status === 'ok' && r.isLow);
+    const mergedHasData = Boolean(nextRaw.hasData || hasRelayOk);
+    const mergedIsLow = Boolean(nextRaw.isLow || anyRelayLow);
+    const mergedCompact = nextRaw.hasData
+      ? nextRaw.compactText
+      : (hasRelayOk
+        ? relays.filter((r) => r && r.enabled && r.status === 'ok').slice(0, 2).map((r) => `${r.name} ${r.formattedBalance}`).join(' ')
+        : nextRaw.compactText);
     const next = {
       ...nextRaw,
-      schemaVersion: 2,
+      hasData: mergedHasData,
+      isLow: mergedIsLow,
+      compactText: mergedCompact,
+      sourceLabel: (!nextRaw.hasData && hasRelayOk) ? '中转站余额' : nextRaw.sourceLabel,
+      status: (!nextRaw.hasData && hasRelayOk) ? 'ok' : nextRaw.status,
+      schemaVersion: 3,
       sourceRequested: config.source,
+      showUsedPct: config.showUsedPct !== false,
+      dailyBudgetUsd: config.dailyBudgetUsd || 0,
+      providers: {
+        claude: claudeP,
+        codex: codexP,
+        relays,
+      },
+      menuBarItems: buildMenuBarItems(claudeP, codexP, relays),
       revision,
     };
     const prevSig = snapshotSig(snapshot);
@@ -257,32 +380,134 @@ function createAiQuotaTracker(opts = {}) {
     if (!enabled) return snapshot;
     const nowMs = nowFn();
     const src = config.source;
+    lastRelaysSnap = relayManager.getSnapshots();
 
     if (src === 'claude-code') {
       const cs = claudeSource.poll(config, force);
+      lastClaudeSnap = cs;
+      lastCodexSnap = null;
       applySnapshot({
         ...cs,
         sourceRequested: 'claude-code',
         sourcesSummary: { claude: summarizeSource(cs), codex: null },
       });
+      if (config.relays.length) refreshRelays(force).catch(() => {});
       return snapshot;
     }
 
     if (src === 'codex') {
       const xs = codexSource.poll(config, force);
+      lastClaudeSnap = null;
+      lastCodexSnap = xs;
       applySnapshot({
         ...xs,
         sourceRequested: 'codex',
         sourcesSummary: { claude: null, codex: summarizeSource(xs) },
       });
+      if (config.relays.length) refreshRelays(force).catch(() => {});
       return snapshot;
     }
 
-    // `auto`: poll both lightweight local sources and choose the freshest valid snapshot
+    // `auto`: poll both lightweight local sources in parallel for the multi-provider dashboard!
     const cs = claudeSource.poll(config, force);
     const xs = codexSource.poll(config, force);
+    lastClaudeSnap = cs;
+    lastCodexSnap = xs;
     const merged = pickAutoSnapshot(cs, xs, nowMs);
     applySnapshot(merged);
+    if (config.relays.length) refreshRelays(force).catch(() => {});
+    return snapshot;
+  }
+
+  async function pollLocalAsync(force = false) {
+    if (!enabled) return snapshot;
+    if (localPollInFlight && !force) return localPollInFlight;
+    const reqGen = generation;
+    const cfgSnap = { ...config };
+    const src = cfgSnap.source;
+    const run = (async () => {
+      const nowMs = nowFn();
+      if (src === 'claude-code') {
+        const cs = await claudeSource.pollAsync(cfgSnap, force);
+        if (!enabled || reqGen !== generation) return snapshot;
+        const apply = () => {
+          lastRelaysSnap = relayManager.getSnapshots();
+          lastClaudeSnap = cs;
+          lastCodexSnap = null;
+          applySnapshot({
+            ...cs,
+            sourceRequested: 'claude-code',
+            sourcesSummary: { claude: summarizeSource(cs), codex: null },
+          });
+        };
+        if (runPhaseFn) runPhaseFn('aiQuotaApply', apply);
+        else apply();
+        if (config.relays.length) refreshRelays(force).catch(() => {});
+        return snapshot;
+      }
+
+      if (src === 'codex') {
+        const xs = await codexSource.pollAsync(cfgSnap, force);
+        if (!enabled || reqGen !== generation) return snapshot;
+        const apply = () => {
+          lastRelaysSnap = relayManager.getSnapshots();
+          lastClaudeSnap = null;
+          lastCodexSnap = xs;
+          applySnapshot({
+            ...xs,
+            sourceRequested: 'codex',
+            sourcesSummary: { claude: null, codex: summarizeSource(xs) },
+          });
+        };
+        if (runPhaseFn) runPhaseFn('aiQuotaApply', apply);
+        else apply();
+        if (config.relays.length) refreshRelays(force).catch(() => {});
+        return snapshot;
+      }
+
+      const [cs, xs] = await Promise.all([
+        claudeSource.pollAsync(cfgSnap, force),
+        codexSource.pollAsync(cfgSnap, force),
+      ]);
+      if (!enabled || reqGen !== generation) return snapshot;
+      const apply = () => {
+        lastRelaysSnap = relayManager.getSnapshots();
+        lastClaudeSnap = cs;
+        lastCodexSnap = xs;
+        const merged = pickAutoSnapshot(cs, xs, nowMs);
+        applySnapshot(merged);
+      };
+      if (runPhaseFn) runPhaseFn('aiQuotaApply', apply);
+      else apply();
+      if (config.relays.length) refreshRelays(force).catch(() => {});
+      return snapshot;
+    })().finally(() => {
+      if (localPollInFlight === run) localPollInFlight = null;
+    });
+    localPollInFlight = run;
+    return run;
+  }
+
+  async function refreshRelays(force = false) {
+    if (!enabled || !config.relays.length) return lastRelaysSnap;
+    const reqGen = generation;
+    const minMs = Math.max(30, Number(config.refreshSec) || 60) * 1000;
+    const nextRelays = await relayManager.refreshAll(force, minMs);
+    if (!enabled || reqGen !== generation) return [];
+    const apply = () => {
+      lastRelaysSnap = nextRelays;
+      applySnapshot(snapshot);
+    };
+    if (runPhaseFn) runPhaseFn('aiQuotaRelayApply', apply);
+    else apply();
+    return nextRelays;
+  }
+
+  async function pollAllAsync(force = true) {
+    await pollLocalAsync(force);
+    if (enabled && config.relays.length) {
+      await refreshRelays(force);
+    }
     return snapshot;
   }
 
@@ -301,8 +526,10 @@ function createAiQuotaTracker(opts = {}) {
     if (isCodexEvent) {
       snap = codexSrcMod.parseCodexRateLimitsEvent(payload, '', nowMs, lowThreshold, nowMs)
         || codexSrcMod.emptyCodexSnapshot({ code: 'invalid_ingest', message: '无效的 Codex 额度数据' });
+      lastCodexSnap = snap;
     } else {
       snap = claudeSrcMod.parseClaudeStatusData(payload, nowMs, lowThreshold, nowMs);
+      lastClaudeSnap = snap;
     }
     snap.filePath = snapshot.filePath || '';
     applySnapshot(snap);
@@ -312,7 +539,8 @@ function createAiQuotaTracker(opts = {}) {
   function startTimer() {
     if (timer) return;
     timer = setIntervalFn(() => {
-      if (enabled) poll(false);
+      if (!enabled) return;
+      pollLocalAsync(false).catch(() => {});
     }, pollIntervalMs);
     if (timer && typeof timer.unref === 'function') timer.unref();
   }
@@ -331,21 +559,36 @@ function createAiQuotaTracker(opts = {}) {
     const prevCodexRoot = config.codexRoot;
     const prevLowAlert = config.lowAlert;
     const prevThreshold = config.lowThreshold;
+    const prevShowUsed = config.showUsedPct;
+    const prevBudget = config.dailyBudgetUsd;
 
     enabled = Boolean(nextEnabled);
+    const nextRelays = Array.isArray(nextAiCfg.relays)
+      ? nextAiCfg.relays.map((r, i) => relaySrcMod.normalizeRelayConfig(r, i))
+      : [];
+    const relaysChanged = relayManager.configure(nextRelays);
     config = {
       source: normalizeSource(nextAiCfg.source !== undefined ? nextAiCfg.source : config.source),
       statusFile: typeof nextAiCfg.statusFile === 'string' ? nextAiCfg.statusFile.trim() : '',
       codexRoot: typeof nextAiCfg.codexRoot === 'string' ? nextAiCfg.codexRoot.trim() : '',
       lowAlert: nextAiCfg.lowAlert !== false,
       lowThreshold: Math.max(5, Math.min(80, Math.round(Number(nextAiCfg.lowThreshold ?? 20) || 20))),
+      showUsedPct: nextAiCfg.showUsedPct !== false,
+      dailyBudgetUsd: Math.max(0, Number(nextAiCfg.dailyBudgetUsd) || 0),
+      refreshSec: Math.max(30, Math.min(600, Math.round(Number(nextAiCfg.refreshSec) || 60))),
+      relays: nextRelays,
     };
 
     if (!enabled) {
-      // Strictly stop polling, reset adapter cursors, and discard cached state (0 fs reads while OFF!)
+      // Strictly stop polling, reset adapter cursors, and discard cached state (0 fs/net reads while OFF!)
+      generation++;
       stopTimer();
       claudeSource.reset();
       codexSource.reset();
+      relayManager.reset();
+      lastClaudeSnap = null;
+      lastCodexSnap = null;
+      lastRelaysSnap = [];
       snapshot = emptyQuotaSnapshot(config.source, { code: 'disabled', message: 'AI 额度已关闭' });
       if (prevEnabled) {
         revision++;
@@ -356,8 +599,10 @@ function createAiQuotaTracker(opts = {}) {
     }
 
     const sourceChanged = prevSource !== config.source;
+    if (sourceChanged || prevFile !== config.statusFile || prevCodexRoot !== config.codexRoot) generation++;
     if (sourceChanged || prevFile !== config.statusFile) claudeSource.reset();
     if (sourceChanged || prevCodexRoot !== config.codexRoot) codexSource.reset();
+    lastRelaysSnap = relayManager.getSnapshots();
 
     startTimer();
     const shouldForce = !prevEnabled
@@ -365,7 +610,10 @@ function createAiQuotaTracker(opts = {}) {
       || prevFile !== config.statusFile
       || prevCodexRoot !== config.codexRoot
       || prevLowAlert !== config.lowAlert
-      || prevThreshold !== config.lowThreshold;
+      || prevThreshold !== config.lowThreshold
+      || prevShowUsed !== config.showUsedPct
+      || prevBudget !== config.dailyBudgetUsd
+      || relaysChanged;
 
     return poll(shouldForce);
   }
@@ -386,10 +634,15 @@ function createAiQuotaTracker(opts = {}) {
   }
 
   function stop() {
+    generation++;
     enabled = false;
     stopTimer();
     claudeSource.reset();
     codexSource.reset();
+    relayManager.reset();
+    lastClaudeSnap = null;
+    lastCodexSnap = null;
+    lastRelaysSnap = [];
   }
 
   function getDefaultSyncTarget() {
@@ -422,6 +675,10 @@ function createAiQuotaTracker(opts = {}) {
     configure,
     setCallbacks,
     poll,
+    pollLocalAsync,
+    pollAllAsync,
+    refreshRelays,
+    testRelay: (rawCfg) => relayManager.testRelay(rawCfg),
     ingest,
     getSnapshot,
     isEnabled,

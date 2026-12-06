@@ -118,6 +118,11 @@ let cachedStats = null;
 let cachedStatsAt = 0;
 let cachedNet = { online: true, type: 'ethernet' };
 let cachedNetAt = 0;
+let phaseRunnerFn = null;
+
+function setPhaseRunner(fn) {
+  phaseRunnerFn = typeof fn === 'function' ? fn : null;
+}
 
 function getSystemStats(force = false) {
   const now = Date.now();
@@ -125,8 +130,8 @@ function getSystemStats(force = false) {
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
   const memPct = Math.round(((totalMem - freeMem) / totalMem) * 100);
-  if (force || now - cachedNetAt >= 4000) {
-    cachedNet = getNetworkStatus();
+  if (force || now - cachedNetAt >= 20000) {
+    cachedNet = phaseRunnerFn ? phaseRunnerFn('netInterfaces', getNetworkStatus) : getNetworkStatus();
     cachedNetAt = now;
   }
   cachedStats = {
@@ -563,7 +568,7 @@ function installTool(id, onLog) {
 
 module.exports = {
   getWindowsTheme, invalidateThemeCache, setWindowsDarkMode, setWindowsTransparency,
-  getSystemStats, captureOriginalState, applyTaskbarMode, restoreOriginalState,
+  getSystemStats, setPhaseRunner, captureOriginalState, applyTaskbarMode, restoreOriginalState,
   captureSessionTaskbar: defaultTaskbarSession.captureSessionTaskbar,
   getSessionTaskbar: defaultTaskbarSession.getSessionTaskbar,
   restoreSessionTaskbar: defaultTaskbarSession.restoreSessionTaskbar,

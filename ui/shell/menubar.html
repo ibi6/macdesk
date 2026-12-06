@@ -266,6 +266,43 @@
       text-align: right;
     }
 
+    /* Multi-provider AI Quota Menu Bar Strip */
+    .mb-ai-quota {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      max-width: 380px;
+      overflow: hidden;
+    }
+    .mb-ai-quota .ai-seg {
+      display: inline-flex;
+      align-items: center;
+      gap: 3.5px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .mb-ai-quota .ai-seg svg {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+    }
+    .mb-ai-quota .ai-seg.claude svg { color: #de7356; }
+    .mb-ai-quota .ai-seg.codex svg { color: #7b8dff; }
+    .mb-ai-quota .ai-seg.relay-ok svg { color: #30d158; }
+    .mb-ai-quota .ai-seg.relay-low,
+    .mb-ai-quota .ai-seg.is-low { color: #ff453a; }
+    .mb-ai-quota .ai-seg.relay-low svg,
+    .mb-ai-quota .ai-seg.is-low svg { color: #ff453a; }
+    .mb-ai-quota .ai-seg.placeholder { opacity: 0.78; font-weight: 500; }
+    .mb-ai-quota .ai-seg.placeholder svg { color: #0a84ff; }
+    @media (max-width: 1480px) {
+      html.split-bar .mb-ai-quota { max-width: 240px; gap: 5px; font-size: 11px; }
+    }
+
     .mb-collapsible {
       display: inline-flex;
       align-items: center;
@@ -332,6 +369,8 @@
       <button class="mb-btn mb-collapse-btn" id="btn-collapse" title="折叠 / 展开次要菜单栏图标">
         <svg viewBox="0 0 24 24"><polyline points="9 6 15 12 9 18"/></svg>
       </button>
+
+      <button class="mb-btn mb-ai-quota" id="btn-ai-quota" style="display:none" title="AI 额度监控（点击查看 Claude / Codex / 中转站详情）"></button>
 
       <button class="mb-btn icon-only" id="btn-tray" title="运行中的应用（原 Windows 托盘隐藏图标）">
         <svg viewBox="0 0 24 24" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;"><rect x="3" y="4" width="18" height="16" rx="4.5"/><polyline points="8.5 10.5 12 14 15.5 10.5"/></svg>

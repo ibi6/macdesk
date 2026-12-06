@@ -200,6 +200,12 @@ function parseClaudeStatusData(raw, fallbackUpdatedAtMs = null, lowThreshold = 2
   const modelName = (raw.model && typeof raw.model === 'object')
     ? String(raw.model.display_name || raw.model.id || '')
     : (typeof raw.model === 'string' ? raw.model : '');
+  const planRaw = String(raw.plan_type || raw.plan || (raw.subscription && raw.subscription.plan) || '').trim();
+  const planType = planRaw ? planRaw.toUpperCase().slice(0, 20) : '';
+  const costRaw = raw.cost && typeof raw.cost === 'object'
+    ? Number(raw.cost.total_cost_usd ?? raw.cost.daily_cost_usd ?? raw.cost.today_usd)
+    : Number(raw.today_cost_usd ?? raw.daily_cost_usd);
+  const todayCostUsd = Number.isFinite(costRaw) && costRaw >= 0 ? Math.round(costRaw * 100) / 100 : null;
   const updatedAtMs = parseTimestampMs(raw.updated_at ?? raw.updatedAt ?? raw.timestamp)
     || (Number.isFinite(fallbackUpdatedAtMs) ? fallbackUpdatedAtMs : null);
 
@@ -224,7 +230,8 @@ function parseClaudeStatusData(raw, fallbackUpdatedAtMs = null, lowThreshold = 2
     status: allExpired ? 'expired' : 'ok',
     hasData: true,
     model: modelName,
-    planType: '',
+    planType,
+    todayCostUsd,
     credits: null,
     windows,
     contextWindow,
@@ -341,6 +348,87 @@ function createClaudeSource(opts = {}) {
     }
   }
 
+  async function pollAsync(cfg = {}, force = false) {
+    const fsp = fsImpl && fsImpl.promises;
+    if (!fsp || typeof fsp.stat !== 'function' || typeof fsp.readFile !== 'function') {
+      return poll(cfg, force);
+    }
+    const nowMs = nowFn();
+    const lowThreshold = Math.max(5, Math.min(80, Number(cfg.lowThreshold ?? 20) || 20));
+    const paths = getCandidates(cfg.statusFile || '');
+
+    let bestPath = '';
+    let bestStat = null;
+    const stats = await Promise.all(paths.map(async (p) => {
+      try {
+        const st = await fsp.stat(p);
+        return (st && typeof st.isFile === 'function' && st.isFile()) ? { p, st } : null;
+      } catch (e) {
+        return null;
+      }
+    }));
+    for (const item of stats) {
+      if (item && (!bestStat || item.st.mtimeMs > bestStat.mtimeMs)) {
+        bestPath = item.p;
+        bestStat = item.st;
+      }
+    }
+
+    if (!bestPath || !bestStat) {
+      lastMtimeKey = '';
+      lastGood = null;
+      lastSnap = emptyClaudeSnapshot({
+        code: 'missing_file',
+        message: '未找到 Claude Code 状态栏数据文件（可在设置中一键无损接入）',
+      });
+      return lastSnap;
+    }
+
+    if (bestStat.size > MAX_STATUS_FILE_BYTES) {
+      lastMtimeKey = '';
+      lastSnap = emptyClaudeSnapshot({
+        code: 'file_too_large',
+        message: `状态文件超过 ${Math.round(MAX_STATUS_FILE_BYTES / 1024)}KB 安全上限，已跳过读取`,
+      });
+      lastSnap.filePath = bestPath;
+      return lastSnap;
+    }
+
+    const mtimeKey = `${bestPath}|${bestStat.mtimeMs}|${bestStat.size}|${lowThreshold}`;
+    if (!force && mtimeKey === lastMtimeKey && lastGood) {
+      const refreshed = refreshExpiry(lastGood, lowThreshold, nowMs);
+      lastSnap = refreshed;
+      return lastSnap;
+    }
+
+    try {
+      const rawText = await fsp.readFile(bestPath, 'utf8');
+      const parsedJson = JSON.parse(rawText);
+      const snap = parseClaudeStatusData(parsedJson, bestStat.mtimeMs, lowThreshold, nowMs);
+      snap.filePath = bestPath;
+      lastMtimeKey = mtimeKey;
+      lastGood = snap;
+      lastSnap = snap;
+      return lastSnap;
+    } catch (e) {
+      if (lastGood && lastGood.filePath === bestPath) {
+        const preserved = refreshExpiry(lastGood, lowThreshold, nowMs);
+        preserved.diagnostics = {
+          code: 'parse_retry',
+          message: '文件正在写入或解析异常，暂保留上次有效数据',
+        };
+        lastSnap = preserved;
+        return lastSnap;
+      }
+      lastSnap = emptyClaudeSnapshot({
+        code: 'parse_error',
+        message: `无法解析 Claude Code 状态文件：${e && e.message ? e.message : 'JSON 错误'}`,
+      });
+      lastSnap.filePath = bestPath;
+      return lastSnap;
+    }
+  }
+
   function refreshExpiry(snap, lowThreshold, nowMs) {
     if (!snap || !snap.windows || snap.windows.length === 0) return { ...snap, observedAtMs: nowMs };
     const windows = snap.windows.map((w) => ({
@@ -368,7 +456,7 @@ function createClaudeSource(opts = {}) {
     lastSnap = emptyClaudeSnapshot(null);
   }
 
-  return { poll, reset, getLastSnapshot: () => lastSnap };
+  return { poll, pollAsync, reset, getLastSnapshot: () => lastSnap };
 }
 
 module.exports = {

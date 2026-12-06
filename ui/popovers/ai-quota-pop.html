@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data:;" />
+  <title>AI 额度监控</title>
+  <link rel="stylesheet" href="../shared/common.css" />
+  <style>
+    html, body {
+      width: 100%; height: 100%; overflow: hidden; background: transparent;
+      user-select: none;
+    }
+    body {
+      padding: 6px 10px 12px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .panel {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      border-radius: 16px;
+      background: rgba(248, 249, 253, 0.96);
+      border: 1px solid rgba(0, 0, 0, 0.11);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.9),
+        0 18px 42px rgba(0, 0, 0, 0.2);
+      color: #1c1c1e;
+      overflow: hidden;
+      animation: popIn 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    html.dark .panel {
+      background: rgba(24, 25, 30, 0.96);
+      border-color: rgba(255, 255, 255, 0.13);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.08),
+        0 20px 48px rgba(0, 0, 0, 0.56);
+      color: #f2f2f7;
+    }
+    @keyframes popIn {
+      from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 15px 10px;
+      border-bottom: 0.5px solid rgba(0, 0, 0, 0.08);
+      flex-shrink: 0;
+    }
+    html.dark .hdr { border-bottom-color: rgba(255, 255, 255, 0.08); }
+    .hdr-l {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 14px; font-weight: 700; letter-spacing: -0.01em;
+    }
+    .hdr-ic {
+      width: 20px; height: 20px; border-radius: 6px;
+      background: rgba(10, 132, 255, 0.16); color: #0a84ff;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .hdr-ic svg { width: 13px; height: 13px; }
+    .hdr-r { display: flex; align-items: center; gap: 7px; }
+    .hbtn {
+      height: 26px; padding: 0 10px; border-radius: 7px;
+      border: 0.5px solid rgba(0, 0, 0, 0.12);
+      background: rgba(0, 0, 0, 0.04); color: inherit;
+      font-family: var(--font); font-size: 11.5px; font-weight: 500;
+      display: inline-flex; align-items: center; gap: 5px;
+      cursor: pointer; transition: background 0.12s ease;
+    }
+    .hbtn:hover { background: rgba(0, 0, 0, 0.09); }
+    html.dark .hbtn {
+      border-color: rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.07);
+    }
+    html.dark .hbtn:hover { background: rgba(255, 255, 255, 0.13); }
+    .hbtn svg { width: 12px; height: 12px; }
+    .hbtn.spinning svg { animation: spin 0.7s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .grid-wrap {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 14px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 11px;
+      align-items: start;
+    }
+    .col { display: flex; flex-direction: column; gap: 11px; min-width: 0; }
+
+    .card {
+      border-radius: 12px;
+      padding: 12px 13px;
+      background: rgba(255, 255, 255, 0.88);
+      border: 0.5px solid rgba(0, 0, 0, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    html.dark .card {
+      background: rgba(34, 36, 43, 0.86);
+      border-color: rgba(255, 255, 255, 0.08);
+    }
+
+    .card-hdr {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .card-title {
+      display: flex; align-items: center; gap: 7px;
+      font-size: 13.5px; font-weight: 700; min-width: 0;
+    }
+    .p-ic {
+      width: 18px; height: 18px; flex-shrink: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .p-ic svg { width: 16px; height: 16px; display: block; }
+    .badge {
+      font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 5px;
+      white-space: nowrap;
+    }
+    .badge.amber { background: rgba(255, 159, 10, 0.16); color: #d97706; }
+    html.dark .badge.amber { background: rgba(255, 159, 10, 0.18); color: #ffb340; }
+    .badge.blue { background: rgba(10, 132, 255, 0.15); color: #0070e0; }
+    html.dark .badge.blue { background: rgba(10, 132, 255, 0.22); color: #64b5ff; }
+    .badge.purple { background: rgba(175, 82, 222, 0.16); color: #9333ea; }
+    html.dark .badge.purple { background: rgba(191, 90, 242, 0.2); color: #d68fff; }
+    .badge.muted { background: rgba(128, 128, 138, 0.14); color: rgba(60, 60, 67, 0.72); }
+    html.dark .badge.muted { background: rgba(255, 255, 255, 0.1); color: rgba(235, 235, 245, 0.68); }
+    .badge.danger { background: rgba(255, 69, 58, 0.16); color: #e02d22; }
+    html.dark .badge.danger { background: rgba(255, 69, 58, 0.22); color: #ff6961; }
+
+    .upd-txt {
+      font-size: 11px; opacity: 0.56; white-space: nowrap; flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+    .link-btn {
+      border: none; background: transparent; padding: 0;
+      color: #0a84ff; font-family: var(--font); font-size: 12px; font-weight: 600;
+      cursor: pointer;
+    }
+    .link-btn:hover { text-decoration: underline; }
+
+    .win-row { display: flex; flex-direction: column; gap: 5px; }
+    .win-top {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+    }
+    .win-lbl { font-size: 12.5px; font-weight: 600; }
+    .win-val {
+      font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums;
+    }
+    .c-ok { color: #22b14c; }
+    html.dark .c-ok { color: #32d74b; }
+    .c-warn { color: #e08200; }
+    html.dark .c-warn { color: #ff9f0a; }
+    .c-bad { color: #e02d22; }
+    html.dark .c-bad { color: #ff453a; }
+    .c-muted { opacity: 0.55; }
+
+    .bar-track {
+      width: 100%; height: 6px; border-radius: 99px;
+      background: rgba(128, 128, 138, 0.2); overflow: hidden;
+    }
+    html.dark .bar-track { background: rgba(255, 255, 255, 0.11); }
+    .bar-fill {
+      height: 100%; border-radius: 99px;
+      transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .bar-fill.ok { background: linear-gradient(90deg, #28cd41, #34c759); }
+    .bar-fill.warn { background: linear-gradient(90deg, #ff9f0a, #ffb340); }
+    .bar-fill.bad { background: linear-gradient(90deg, #ff3b30, #ff6961); }
+    .bar-fill.muted { background: rgba(142, 142, 147, 0.5); }
+
+    .win-sub {
+      font-size: 11px; opacity: 0.58; font-variant-numeric: tabular-nums;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+
+    .cost-row {
+      padding-top: 9px;
+      border-top: 0.5px solid rgba(128, 128, 138, 0.2);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 12px;
+    }
+    .cost-lbl { opacity: 0.72; }
+    .cost-val { font-weight: 700; font-family: Consolas, monospace; font-variant-numeric: tabular-nums; }
+
+    /* Relay items */
+    .relay-item {
+      display: flex; flex-direction: column; gap: 6px;
+      padding-top: 10px;
+      border-top: 0.5px solid rgba(128, 128, 138, 0.18);
+    }
+    .relay-item:first-of-type { padding-top: 2px; border-top: none; }
+    .relay-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .relay-name {
+      display: flex; align-items: center; gap: 6px; min-width: 0;
+      font-size: 13px; font-weight: 700;
+    }
+    .relay-bal {
+      font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums;
+      font-family: Consolas, var(--font);
+    }
+    .relay-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11px; opacity: 0.62; font-variant-numeric: tabular-nums;
+    }
+
+    .empty-box {
+      padding: 10px 4px 4px;
+      display: flex; flex-direction: column; gap: 8px;
+      font-size: 11.5px; line-height: 1.45; opacity: 0.74;
+    }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 7px; }
+    .cta-btn {
+      height: 26px; padding: 0 11px; border-radius: 7px;
+      border: none; background: #0a84ff; color: #fff;
+      font-family: var(--font); font-size: 11.5px; font-weight: 600;
+      cursor: pointer;
+    }
+    .cta-btn:hover { filter: brightness(1.08); }
+    .cta-btn.sec {
+      background: rgba(128, 128, 138, 0.16); color: inherit;
+    }
+    html.dark .cta-btn.sec { background: rgba(255, 255, 255, 0.1); }
+
+    .ctrl-list {
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .ctrl-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      font-size: 12px;
+    }
+    .ctrl-row span { opacity: 0.78; }
+    .mini-seg {
+      display: inline-flex; border-radius: 7px; padding: 2px;
+      background: rgba(128, 128, 138, 0.14); gap: 2px;
+    }
+    html.dark .mini-seg { background: rgba(255, 255, 255, 0.08); }
+    .mini-seg button {
+      border: none; background: transparent; color: inherit;
+      font-family: var(--font); font-size: 11px; font-weight: 600;
+      padding: 3px 8px; border-radius: 5px; cursor: pointer; opacity: 0.68;
+    }
+    .mini-seg button.active {
+      background: rgba(255, 255, 255, 0.9); color: #1c1c1e; opacity: 1;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+    }
+    html.dark .mini-seg button.active {
+      background: rgba(255, 255, 255, 0.18); color: #fff;
+    }
+
+    .ftr {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 9px 15px;
+      border-top: 0.5px solid rgba(0, 0, 0, 0.08);
+      font-size: 11.5px;
+      flex-shrink: 0;
+    }
+    html.dark .ftr { border-top-color: rgba(255, 255, 255, 0.08); }
+    .ftr-l { opacity: 0.6; }
+    .ftr-r { display: flex; align-items: center; gap: 14px; }
+    .ftr-r button {
+      border: none; background: transparent; padding: 0;
+      font-family: var(--font); font-size: 11.5px; font-weight: 600;
+      color: inherit; opacity: 0.74; cursor: pointer;
+    }
+    .ftr-r button.primary { color: #0a84ff; opacity: 1; }
+    .ftr-r button:hover { opacity: 1; text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <div class="hdr">
+      <div class="hdr-l">
+        <span class="hdr-ic">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-3"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/></svg>
+        </span>
+        <span>AI 额度监控</span>
+      </div>
+      <div class="hdr-r">
+        <button class="hbtn" id="btn-refresh" title="立即刷新全部数据源与中转站余额">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          刷新
+        </button>
+        <button class="hbtn" id="btn-settings" title="打开 AI 额度与中转站设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+          设置
+        </button>
+      </div>
+    </div>
+
+    <div class="grid-wrap" id="grid-wrap">
+      <div class="col" id="col-left"></div>
+      <div class="col" id="col-right"></div>
+    </div>
+
+    <div class="ftr">
+      <span class="ftr-l" id="ftr-info">顶栏：5h / 周额度</span>
+      <div class="ftr-r">
+        <button class="primary" id="btn-add-widget">添加到桌面小组件</button>
+        <button id="btn-close">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    'use strict';
+    const colLeft = document.getElementById('col-left');
+    const colRight = document.getElementById('col-right');
+    const ftrInfo = document.getElementById('ftr-info');
+    const btnRefresh = document.getElementById('btn-refresh');
+    const btnSettings = document.getElementById('btn-settings');
+    const btnAddWidget = document.getElementById('btn-add-widget');
+    const btnClose = document.getElementById('btn-close');
+
+    let latestState = null;
+
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function relAgo(ms) {
+      if (!ms || !Number.isFinite(ms)) return '未更新';
+      const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+      if (sec < 10) return '刚刚更新';
+      if (sec < 60) return `${sec} 秒前更新`;
+      const min = Math.floor(sec / 60);
+      if (min < 60) return `${min} 分钟前更新`;
+      const hr = Math.floor(min / 60);
+      if (hr < 24) return `${hr} 小时前更新`;
+      return `${Math.floor(hr / 24)} 天前更新`;
+    }
+
+    function fmtReset(resetsAtMs, expired) {
+      if (!resetsAtMs || !Number.isFinite(resetsAtMs)) return expired ? '窗口已过期，等待下次更新' : '实时监测中';
+      const diff = resetsAtMs - Date.now();
+      const d = new Date(resetsAtMs);
+      const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      const md = `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+      if (diff <= 0) return `已到重置点 (${hhmm})`;
+      const mins = Math.ceil(diff / 60000);
+      if (mins < 60) return `${mins}分钟后重置 (${hhmm})`;
+      const hrs = Math.floor(mins / 60);
+      const remM = mins % 60;
+      if (hrs < 24) return `${hrs}小时${remM ? remM + '分钟' : ''}后重置 (${hhmm})`;
+      const days = Math.floor(hrs / 24);
+      const remH = hrs % 24;
+      return `${days}天${remH ? remH + '小时' : ''}后重置 (${md})`;
+    }
+
+    function pctTone(usedPct, expired) {
+      if (expired) return 'muted';
+      if (usedPct >= 85) return 'bad';
+      if (usedPct >= 60) return 'warn';
+      return 'ok';
+    }
+
+    function winTitle(w) {
+      if (w.id === 'five_hour' || w.windowMinutes === 300) return '5 小时额度';
+      if (w.id === 'seven_day' || w.windowMinutes === 10080) return '7 天总额度';
+      if (w.id === 'seven_day_opus') return 'Opus 周额度';
+      if (w.id === 'seven_day_sonnet') return 'Sonnet 周额度';
+      return w.label || w.compactPrefix || '额度窗口';
+    }
+
+    const SVG_CLAUDE = '<svg viewBox="0 0 24 24" fill="#e07b53"><path d="M12 2l1.6 6.2 5.4-3.4-3.4 5.4L22 12l-6.4 1.8 3.4 5.4-5.4-3.4L12 22l-1.6-6.2-5.4 3.4 3.4-5.4L2 12l6.4-1.8-3.4-5.4 5.4 3.4z"/></svg>';
+    const SVG_CODEX = '<svg viewBox="0 0 24 24" fill="#7c8cff"><path d="M12 2.4c.5 4.2 1.6 6.2 3.2 7.6 1.5 1.3 3.4 2 6.4 2-3 .1-4.9.7-6.4 2-1.6 1.4-2.7 3.4-3.2 7.6-.5-4.2-1.6-6.2-3.2-7.6-1.5-1.3-3.4-1.9-6.4-2 3 0 4.9-.7 6.4-2 1.6-1.4 2.7-3.4 3.2-7.6z"/></svg>';
+    const SVG_RELAY = '<svg viewBox="0 0 24 24" fill="none" stroke="#ff5e57" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+    const SVG_CTRL = '<svg viewBox="0 0 24 24" fill="none" stroke="#bf5af2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.8"/></svg>';
+
+    function renderWindowList(windows, showUsedPct) {
+      return windows.map((w) => {
+        const used = Math.max(0, Math.min(100, Number(w.usedPct) || 0));
+        const rem = Math.max(0, Math.min(100, Number(w.remainingPct) || (100 - used)));
+        const tone = pctTone(used, w.expired);
+        const barW = w.expired ? 0 : (showUsedPct ? used : rem);
+        const valText = w.expired ? '待刷新' : (showUsedPct ? `已用 ${used}%` : `剩余 ${rem}%`);
+        return `
+          <div class="win-row">
+            <div class="win-top">
+              <span class="win-lbl">${esc(winTitle(w))}</span>
+              <span class="win-val c-${tone}">${esc(valText)}</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill ${tone}" style="width:${barW}%"></div></div>
+            <div class="win-sub"><span>${esc(fmtReset(w.resetsAtMs, w.expired))}</span></div>
+          </div>`;
+      }).join('');
+    }
+
+    function renderClaudeCard(snap, showUsedPct, dailyBudgetUsd) {
+      const hasData = Boolean(snap && snap.hasData && Array.isArray(snap.windows) && snap.windows.length);
+      const badgeText = (snap && (snap.planType || (snap.model ? snap.model.replace(/^claude-/i, '').slice(0, 14) : ''))) || 'Claude Code';
+      let body = '';
+      if (hasData) {
+        body = renderWindowList(snap.windows, showUsedPct);
+        if (typeof snap.todayCostUsd === 'number') {
+          const budget = Number(dailyBudgetUsd) || 0;
+          const budgetStr = budget > 0
+            ? `$${snap.todayCostUsd.toFixed(2)} / $${budget} (${Math.round((snap.todayCostUsd / budget) * 100)}%)`
+            : `$${snap.todayCostUsd.toFixed(2)}`;
+          const costCls = budget > 0 && snap.todayCostUsd >= budget ? 'c-bad' : 'c-ok';
+          body += `<div class="cost-row"><span class="cost-lbl">今日估算费用</span><span class="cost-val ${costCls}">${esc(budgetStr)}</span></div>`;
+        } else if (snap.contextWindow) {
+          body += `<div class="cost-row"><span class="cost-lbl">当前上下文</span><span class="cost-val c-ok">剩余 ${snap.contextWindow.remainingPct}%</span></div>`;
+        }
+      } else {
+        const msg = (snap && snap.diagnostics && snap.diagnostics.message) || '尚未检测到 Claude Code 状态栏额度数据';
+        body = `
+          <div class="empty-box">
+            <div>${esc(msg)}</div>
+            <div class="cta-row">
+              <button class="cta-btn" data-act="install-claude">一键接入 Claude Code</button>
+              <button class="cta-btn sec" data-act="open-settings">配置路径</button>
+            </div>
+          </div>`;
+      }
+      return `
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">
+              <span class="p-ic">${SVG_CLAUDE}</span>
+              <span>Claude</span>
+              <span class="badge amber">${esc(badgeText)}</span>
+            </div>
+            <span class="upd-txt">${esc(hasData ? relAgo(snap.updatedAtMs) : '未接入')}</span>
+          </div>
+          ${body}
+        </div>`;
+    }
+
+    function renderCodexCard(snap, showUsedPct) {
+      const hasData = Boolean(snap && snap.hasData && Array.isArray(snap.windows) && snap.windows.length);
+      const badgeText = (snap && (snap.planType || (snap.model ? snap.model.slice(0, 16) : ''))) || 'Codex CLI';
+      let body = '';
+      if (hasData) {
+        body = renderWindowList(snap.windows, showUsedPct);
+        const extraParts = [];
+        if (snap.model) extraParts.push(snap.model);
+        if (snap.contextWindow) extraParts.push(`上下文剩 ${snap.contextWindow.remainingPct}%`);
+        if (snap.credits) {
+          extraParts.push(snap.credits.unlimited ? 'Credits 无限' : (snap.credits.balance != null ? `Credits ${snap.credits.balance}` : ''));
+        }
+        const info = extraParts.filter(Boolean).join(' / ');
+        if (info) {
+          body += `<div class="cost-row"><span class="cost-lbl">会话信息</span><span class="cost-val" style="font-size:11px;opacity:0.84">${esc(info)}</span></div>`;
+        }
+      } else {
+        const msg = (snap && snap.diagnostics && snap.diagnostics.message) || '自动读取本地 ~/.codex/sessions 限额，使用 Codex 对话后自动更新';
+        body = `
+          <div class="empty-box">
+            <div>${esc(msg)}</div>
+            <div class="cta-row">
+              <button class="cta-btn sec" data-act="open-settings">检查目录</button>
+            </div>
+          </div>`;
+      }
+      return `
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">
+              <span class="p-ic">${SVG_CODEX}</span>
+              <span>Codex</span>
+              <span class="badge blue">${esc(badgeText)}</span>
+            </div>
+            <span class="upd-txt">${esc(hasData ? relAgo(snap.updatedAtMs) : '待触发')}</span>
+          </div>
+          ${body}
+        </div>`;
+    }
+
+    function renderRelaysCard(relays) {
+      const list = Array.isArray(relays) ? relays : [];
+      let body = '';
+      if (!list.length) {
+        body = `
+          <div class="empty-box">
+            <div>暂未添加中转站，支持 New API / One API / OpenAI 兼容站点的余额实时监控与低额预警。</div>
+            <div class="cta-row">
+              <button class="cta-btn" data-act="open-settings">+ 添加中转站</button>
+            </div>
+          </div>`;
+      } else {
+        body = list.map((r) => {
+          const isErr = r.status === 'error';
+          const balCls = isErr || r.isLow ? 'c-bad' : 'c-ok';
+          const barTone = isErr || r.isLow ? 'bad' : (r.usedPct >= 75 ? 'warn' : 'ok');
+          const barW = r.unlimited ? 0 : (isErr ? 100 : Math.min(100, Math.max(0, r.usedPct || 0)));
+          const metaLeft = isErr
+            ? `<span class="c-bad">${esc(r.errorMsg || '查询失败')}</span>`
+            : (r.unlimited
+              ? `<span>${esc(r.keyNote || `Key: 无限额度 (已用 ${r.formattedUsed})`)}</span>`
+              : `<span>已用 ${esc(r.formattedUsed)} / 总额 ${esc(r.formattedTotal)} (${r.usedPct || 0}%)</span>`);
+          const metaRight = r.lowThreshold > 0 ? `<span>预警 &lt;${esc(r.currency)}${esc(r.lowThreshold)}</span>` : '';
+          return `
+            <div class="relay-item">
+              <div class="relay-top">
+                <div class="relay-name">
+                  <span>${esc(r.name)}</span>
+                  <span class="badge muted">${esc(r.typeLabel || 'New API')}</span>
+                  ${r.isLow ? '<span class="badge danger">余额偏低</span>' : ''}
+                  ${isErr ? '<span class="badge danger">异常</span>' : ''}
+                </div>
+                <span class="relay-bal ${balCls}">${esc(isErr ? '异常' : r.formattedBalance)}</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill ${barTone}" style="width:${barW}%"></div></div>
+              <div class="relay-meta">${metaLeft}${metaRight}</div>
+            </div>`;
+        }).join('');
+      }
+      return `
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">
+              <span class="p-ic">${SVG_RELAY}</span>
+              <span>中转站余额</span>
+              <span class="badge muted">${list.length} 个</span>
+            </div>
+            <button class="link-btn" data-act="open-settings">管理</button>
+          </div>
+          ${body}
+        </div>`;
+    }
+
+    function renderQuickPanel(cfg, snap) {
+      const showUsed = cfg.showUsedPct !== false;
+      const inBar = cfg.showInMenuBar !== false;
+      return `
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">
+              <span class="p-ic">${SVG_CTRL}</span>
+              <span>组件显示</span>
+              <span class="badge purple">独立组件</span>
+            </div>
+          </div>
+          <div class="ctrl-list">
+            <div class="ctrl-row">
+              <span>进度读数模式</span>
+              <div class="mini-seg">
+                <button class="${showUsed ? 'active' : ''}" data-mode="used">已用 %</button>
+                <button class="${!showUsed ? 'active' : ''}" data-mode="rem">剩余 %</button>
+              </div>
+            </div>
+            <div class="ctrl-row">
+              <span>顶部菜单栏常驻展示</span>
+              <div class="mini-seg">
+                <button class="${inBar ? 'active' : ''}" data-bar="on">显示</button>
+                <button class="${!inBar ? 'active' : ''}" data-bar="off">隐藏</button>
+              </div>
+            </div>
+            <div class="ctrl-row">
+              <span>低额自动提醒</span>
+              <span style="font-weight:600;opacity:0.86">${cfg.lowAlert !== false ? `剩余 &lt; ${cfg.lowThreshold || 20}%` : '已关闭'}</span>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function render(data) {
+      if (!data) return;
+      latestState = data;
+      document.documentElement.classList.toggle('dark', Boolean(data.themeDark));
+      const snap = data.snapshot || {};
+      const cfg = data.cfg || {};
+      const providers = snap.providers || {};
+      const showUsedPct = cfg.showUsedPct !== false;
+
+      colLeft.innerHTML =
+        renderClaudeCard(providers.claude, showUsedPct, cfg.dailyBudgetUsd) +
+        renderRelaysCard(providers.relays || []);
+      colRight.innerHTML =
+        renderCodexCard(providers.codex, showUsedPct) +
+        renderQuickPanel(cfg, snap);
+
+      ftrInfo.textContent = `顶栏：${showUsedPct ? '5h / 周已用' : '5h / 周剩余'}${cfg.showInMenuBar === false ? '（已隐藏）' : ''}`;
+    }
+
+    document.getElementById('grid-wrap').addEventListener('click', async (e) => {
+      const actBtn = e.target.closest('[data-act]');
+      if (actBtn) {
+        const act = actBtn.dataset.act;
+        if (act === 'open-settings') {
+          window.macdesk.hideMe();
+          window.macdesk.openSettings('aiquota');
+        } else if (act === 'install-claude') {
+          actBtn.disabled = true;
+          actBtn.textContent = '接入中…';
+          try { await window.macdesk.aiQuotaClaudeInstall(); } catch (err) {}
+          try { await window.macdesk.aiQuotaRefresh(); } catch (err) {}
+        }
+        return;
+      }
+      const modeBtn = e.target.closest('[data-mode]');
+      if (modeBtn) {
+        const useUsed = modeBtn.dataset.mode === 'used';
+        await window.macdesk.setConfig('aiQuota.showUsedPct', useUsed);
+        return;
+      }
+      const barBtn = e.target.closest('[data-bar]');
+      if (barBtn) {
+        const show = barBtn.dataset.bar === 'on';
+        await window.macdesk.setConfig('aiQuota.showInMenuBar', show);
+      }
+    });
+
+    btnRefresh.addEventListener('click', async () => {
+      btnRefresh.classList.add('spinning');
+      try { await window.macdesk.aiQuotaRefresh(); } catch (e) {}
+      setTimeout(() => btnRefresh.classList.remove('spinning'), 380);
+    });
+
+    btnSettings.addEventListener('click', () => {
+      window.macdesk.hideMe();
+      window.macdesk.openSettings('aiquota');
+    });
+
+    btnAddWidget.addEventListener('click', async () => {
+      await window.macdesk.widgetsAdd({ type: 'ai-quota', size: 'wide', title: 'AI 额度监控' });
+      btnAddWidget.textContent = '已添加到桌面 ✓';
+      setTimeout(() => { btnAddWidget.textContent = '添加到桌面小组件'; }, 1800);
+    });
+
+    btnClose.addEventListener('click', () => window.macdesk.hideMe());
+    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.macdesk.hideMe(); });
+
+    window.macdesk.onAiQuotaOpen(render);
+    window.macdesk.onAiQuotaUpdate(render);
+    window.macdesk.onThemeUpdate((d) => document.documentElement.classList.toggle('dark', Boolean(d)));
+  </script>
+</body>
+</html>

@@ -248,3 +248,60 @@ test('sysctrl captureThumbs protocol resolves correlated THUMBS replies, caps at
   assert.deepEqual(await p3, {});
   sc.stop();
 });
+
+test('perfGuard tracks cpuMs delta on stalls and main/native instrument all periodic loops & kernel-first buried check', () => {
+  let mono = 1000;
+  let wall = 1700000000000;
+  let cpu = { user: 100000, system: 20000 };
+  const stalls = [];
+  const guard = createPerfGuard({
+    nowMono: () => mono,
+    nowWall: () => wall,
+    cpuUsage: () => ({ ...cpu }),
+    intervalMs: 2000,
+    stallThresholdMs: 650,
+    onStall: (info) => stalls.push(info),
+  });
+
+  // Blocked wait (low CPU delta during 4000ms gap) + page-fault delta + recent phase trail
+  let pf = 1200;
+  const stalls2 = [];
+  const guard2 = createPerfGuard({
+    nowMono: () => mono,
+    nowWall: () => wall,
+    cpuUsage: () => ({ ...cpu }),
+    resourceUsage: () => ({ majorPageFault: pf }),
+    intervalMs: 2000,
+    stallThresholdMs: 650,
+    onStall: (info) => stalls2.push(info),
+  });
+  guard2.runPhase('pushMenuBar', () => { mono += 2; wall += 2; });
+  guard2.runPhase('sysctrl:aux', () => { mono += 1; wall += 1; });
+  mono += 6000;
+  wall += 6000;
+  cpu = { user: 112000, system: 23000 }; // +15ms CPU
+  pf = 1520; // +320 page faults
+  guard2.onHeartbeat({ paused: false, fullscreenActive: false, inColdBoot: false, wins: 4 });
+  assert.equal(stalls2.length, 1);
+  assert.equal(stalls2[0].blockedMs, 4003);
+  assert.equal(stalls2[0].cpuMs, 15);
+  assert.equal(stalls2[0].pfDelta, 320);
+  assert.ok(Array.isArray(stalls2[0].recentPhases) && stalls2[0].recentPhases.length === 2);
+  assert.ok(stalls2[0].recentPhases[0].startsWith('pushMenuBar:2ms@'));
+  assert.ok(stalls2[0].recentPhases[1].startsWith('sysctrl:aux:1ms@'));
+  guard2.stop();
+
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
+  const nativeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'native.js'), 'utf8');
+  for (const ph of ['cursorLoop', 'fgLoop', 'dockHealLoop', 'statsLoop', 'maintLoop', 'pushMenuBar', 'pushIsland', 'pushWidgets', 'sysctrl:state', 'notifPost']) {
+    assert.ok(mainSrc.includes(`perfGuard.runPhase('${ph}'`), `main.js must instrument ${ph}`);
+  }
+  assert.ok(mainSrc.includes("appendSwitch('disable-direct-composition')"),
+    'main.js must disable DirectComposition software swapchain when hardware acceleration is disabled');
+  assert.ok(nativeSrc.includes('GetSystemPowerStatus_buf.async('),
+    'native.js must refresh battery status off-thread via Koffi async');
+  const buriedStart = nativeSrc.indexOf('function isWindowBuried(');
+  const buriedBody = nativeSrc.slice(buriedStart, nativeSrc.indexOf('\n// Keep Desktop Widgets', buriedStart));
+  assert.ok(buriedBody.indexOf('windowRect(prev)') < buriedBody.indexOf('isCloaked(prev)'),
+    'isWindowBuried must check fast in-kernel windowRect before cross-process DWM isCloaked ALPC');
+});

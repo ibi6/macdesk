@@ -353,4 +353,236 @@ test('Real src/config.js loads fresh defaults, migrates legacy v1 configs cleanl
   const reloaded = configMod.load(v1Dir);
   assert.equal(reloaded.island.ai.source, 'codex');
   assert.equal(islandModel.normalizeIslandConfig(reloaded.island).ai.source, 'codex');
+
+  // 4) New top-level aiQuota component defaults + legacy migration keeps island aiQuota disabled
+  assert.equal(freshCfg.aiQuota.enabled, true);
+  assert.equal(freshCfg.aiQuota.showInMenuBar, true);
+  assert.equal(freshCfg.aiQuota.showUsedPct, true);
+  assert.equal(freshCfg.notifications.suppressNativeToast, true);
+  assert.equal(migrated.aiQuota.statusFile, 'C:\\custom\\status.json');
+  assert.equal(migrated.aiQuota.lowThreshold, 15);
+  assert.equal(migrated.island.modules.aiQuota.enabled, false);
+});
+
+test('Relay balance fetcher supports New API Key, Token+UID, unlimited keys, OpenAI billing & multi-provider menuBarItems', async (t) => {
+  const http = require('http');
+  const relaySrc = require('../src/ai-quota/relay-source');
+
+  const server = http.createServer((req, res) => {
+    const auth = req.headers.authorization || '';
+    const uid = req.headers['new-api-user'] || '';
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/usage/token' && auth === 'Bearer sk-6688') {
+      // 3.21 USD equivalent in 500000-quota units
+      res.end(JSON.stringify({
+        code: true,
+        data: { total_granted: 1605000, total_used: 0, total_available: 1605000, unlimited_quota: false },
+      }));
+      return;
+    }
+    if (req.url === '/api/usage/token' && auth === 'Bearer sk-wetoken') {
+      res.end(JSON.stringify({
+        code: true,
+        data: { total_granted: 5005000, total_used: 10000, total_available: 4995000, unlimited_quota: true },
+      }));
+      return;
+    }
+    if (req.url === '/api/user/self' && auth === 'Bearer tok-self' && uid === '42') {
+      res.end(JSON.stringify({
+        success: true,
+        data: { quota: 4500000, used_quota: 500000 },
+      }));
+      return;
+    }
+    if (req.url === '/v1/dashboard/billing/subscription' && auth === 'Bearer sk-oai') {
+      res.end(JSON.stringify({ hard_limit_usd: 20 }));
+      return;
+    }
+    if (req.url.startsWith('/v1/dashboard/billing/usage') && auth === 'Bearer sk-oai') {
+      res.end(JSON.stringify({ total_usage: 750 })); // 750 cents = $7.50
+      return;
+    }
+    res.statusCode = 401;
+    res.end(JSON.stringify({ message: 'unauthorized' }));
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  // 1) New API Key with low balance alert (< 5)
+  const r1 = await relaySrc.fetchRelayBalance({
+    id: 'r1', name: '6688', type: 'new-api-key', baseUrl, token: 'sk-6688', currency: '¥', lowThreshold: 5,
+  });
+  assert.equal(r1.status, 'ok');
+  assert.equal(r1.formattedBalance, '¥3.21');
+  assert.equal(r1.isLow, true);
+
+  // 2) Unlimited key (not flagged low)
+  const r2 = await relaySrc.fetchRelayBalance({
+    id: 'r2', name: 'wetoken', type: 'new-api-key', baseUrl, token: 'sk-wetoken', currency: '$', lowThreshold: 5,
+  });
+  assert.equal(r2.status, 'ok');
+  assert.equal(r2.unlimited, true);
+  assert.equal(r2.formattedBalance, '$9.99');
+  assert.equal(r2.formattedUsed, '$0.02');
+  assert.equal(r2.formattedTotal, '$10.01');
+  assert.equal(r2.keyNote, 'Key: 无限额度 (已用 $0.02)');
+  assert.equal(r2.isLow, false);
+
+  // 3) Access Token + User ID (/api/user/self)
+  const r3 = await relaySrc.fetchRelayBalance({
+    id: 'r3', name: 'self-site', type: 'new-api-token', baseUrl, token: 'tok-self', userId: '42', currency: '$', lowThreshold: 5,
+  });
+  assert.equal(r3.status, 'ok');
+  assert.equal(r3.formattedBalance, '$9.00');
+  assert.equal(r3.formattedUsed, '$1.00');
+
+  // 4) OpenAI Billing fallback
+  const r4 = await relaySrc.fetchRelayBalance({
+    id: 'r4', name: 'oai-relay', type: 'openai-billing', baseUrl, token: 'sk-oai', currency: '$', lowThreshold: 5,
+  });
+  assert.equal(r4.status, 'ok');
+  assert.equal(r4.formattedBalance, '$12.50');
+  assert.equal(r4.formattedUsed, '$7.50');
+
+  // 5) Multi-provider tracker builds menuBarItems & deduplicates low-balance relay alerts
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'macdesk-aiq-multi-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const alerts = [];
+  const tracker = aiQuota.createAiQuotaTracker({
+    userDataDir: tmpDir,
+    defaultPaths: [],
+    codexSessionsDir: path.join(tmpDir, 'empty-codex'),
+    pollIntervalMs: 60000,
+    onLowQuota: (a) => alerts.push(a),
+  });
+  t.after(() => tracker.stop());
+
+  tracker.configure(true, {
+    source: 'auto',
+    showUsedPct: true,
+    lowAlert: true,
+    lowThreshold: 20,
+    relays: [
+      { id: 'r1', name: '6688', type: 'new-api-key', baseUrl, token: 'sk-6688', currency: '¥', lowThreshold: 5, showInMenuBar: true },
+      { id: 'r2', name: 'wetoken', type: 'new-api-key', baseUrl, token: 'sk-wetoken', currency: '$', lowThreshold: 5, showInMenuBar: true },
+    ],
+  });
+  const snap = await tracker.pollAllAsync(true);
+  assert.equal(snap.hasData, true);
+  assert.equal(snap.providers.relays.length, 2);
+  assert.equal(snap.menuBarItems.length, 2);
+  assert.equal(snap.menuBarItems[0].text, '6688 ¥3.21');
+  assert.equal(snap.menuBarItems[0].isLow, true);
+  assert.equal(snap.menuBarItems[1].text, 'wetoken $9.99');
+  assert.equal(snap.menuBarItems[1].isLow, false);
+  assert.equal(alerts.length, 1, 'Low-balance relay triggers one alert');
+
+  // Repeat poll should deduplicate the same low-balance alert
+  await tracker.pollAllAsync(true);
+  assert.equal(alerts.length, 1, 'Low-balance relay alert must be deduplicated');
+});
+
+test('Async Codex & Claude polling uses fs.promises, caches directory scans, and detects new session rotation immediately', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'macdesk-aiq-async-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const dayDir = path.join(tmpDir, 'codex', '2026', '12', '06');
+  fs.mkdirSync(dayDir, { recursive: true });
+  const file1 = path.join(dayDir, 'rollout-2026-12-06T10-00-00-a.jsonl');
+  const claudeFile = path.join(tmpDir, 'claude.json');
+  const nowMs = 1800000000 * 1000;
+
+  fs.writeFileSync(file1, JSON.stringify({
+    timestamp: nowMs - 2000,
+    payload: {
+      type: 'token_count',
+      rate_limits: { primary: { used_percent: 30, window_minutes: 300, resets_at: 1800018000 } },
+    },
+  }) + '\n', 'utf8');
+  fs.writeFileSync(claudeFile, JSON.stringify({
+    updated_at: nowMs - 1000,
+    rate_limits: { five_hour: { used_percentage: 20, resets_at: 1800018000 } },
+  }), 'utf8');
+
+  let asyncReaddirCalls = 0;
+  let syncCalls = 0;
+  const trackedFs = {
+    readdirSync: (...a) => { syncCalls++; return fs.readdirSync(...a); },
+    statSync: (...a) => { syncCalls++; return fs.statSync(...a); },
+    openSync: (...a) => { syncCalls++; return fs.openSync(...a); },
+    readSync: (...a) => { syncCalls++; return fs.readSync(...a); },
+    closeSync: (...a) => { syncCalls++; return fs.closeSync(...a); },
+    readFileSync: (...a) => { syncCalls++; return fs.readFileSync(...a); },
+    promises: {
+      readdir: (...a) => { asyncReaddirCalls++; return fs.promises.readdir(...a); },
+      stat: (...a) => fs.promises.stat(...a),
+      open: (...a) => fs.promises.open(...a),
+      readFile: (...a) => fs.promises.readFile(...a),
+    },
+  };
+
+  let curNow = nowMs;
+  const codexSrc = createCodexSource({
+    fs: trackedFs,
+    codexSessionsDir: path.join(tmpDir, 'codex'),
+    now: () => curNow,
+    dirScanTtlMs: 30000,
+  });
+
+  // First async poll discovers directory via fs.promises (0 sync fs calls!)
+  const c1 = await codexSrc.pollAsync({ lowThreshold: 20 }, false);
+  assert.equal(c1.hasData, true);
+  assert.equal(c1.compactText, '5 小时剩 70%');
+  assert.equal(syncCalls, 0, 'pollAsync must perform zero synchronous fs calls');
+  const firstScanReaddirs = asyncReaddirCalls;
+  assert.ok(firstScanReaddirs >= 4);
+
+  // Second async poll within 30s TTL reuses candidate cache -> ZERO readdir calls!
+  curNow += 5000;
+  fs.appendFileSync(file1, JSON.stringify({
+    timestamp: curNow,
+    payload: {
+      type: 'token_count',
+      rate_limits: { primary: { used_percent: 45, window_minutes: 300, resets_at: 1800018000 } },
+    },
+  }) + '\n', 'utf8');
+  const c2 = await codexSrc.pollAsync({ lowThreshold: 20 }, false);
+  assert.equal(c2.compactText, '5 小时剩 55%');
+  assert.equal(asyncReaddirCalls, firstScanReaddirs, 'warm pollAsync within TTL should reuse candidate cache without readdir');
+  assert.equal(syncCalls, 0);
+
+  // Creating a brand-new session file in today's folder updates dayDir mtime -> triggers immediate rotation!
+  curNow += 5000;
+  const file2 = path.join(dayDir, 'rollout-2026-12-06T10-05-00-b.jsonl');
+  fs.writeFileSync(file2, JSON.stringify({
+    timestamp: curNow + 1000,
+    payload: {
+      type: 'token_count',
+      rate_limits: { primary: { used_percent: 12, window_minutes: 300, resets_at: 1800018000 } },
+    },
+  }) + '\n', 'utf8');
+  // Touch dayDir mtime forward by 2s so fast filesystems with coarse mtime granularity deterministically reflect rotation
+  const bump = new Date(Date.now() + 2000);
+  fs.utimesSync(dayDir, bump, bump);
+  const c3 = await codexSrc.pollAsync({ lowThreshold: 20 }, false);
+  assert.equal(c3.compactText, '5 小时剩 88%');
+  assert.ok(asyncReaddirCalls > firstScanReaddirs, 'new session file in latest day dir must invalidate candidate cache');
+  assert.equal(syncCalls, 0);
+
+  // Full tracker pollLocalAsync runs both Claude & Codex asynchronously
+  const tracker = aiQuota.createAiQuotaTracker({
+    userDataDir: path.join(tmpDir, 'ud'),
+    defaultPaths: [claudeFile],
+    codexSessionsDir: path.join(tmpDir, 'codex'),
+    now: () => curNow,
+    pollIntervalMs: 60000,
+  });
+  t.after(() => tracker.stop());
+  tracker.configure(true, { source: 'auto' });
+  const snap = await tracker.pollLocalAsync(true);
+  assert.equal(snap.hasData, true);
+  assert.equal(snap.providers.claude.hasData, true);
+  assert.equal(snap.providers.codex.hasData, true);
 });

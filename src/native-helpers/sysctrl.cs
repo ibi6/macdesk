@@ -1401,11 +1401,12 @@ namespace MacDeskSysCtrl
             try
             {
                 int now = Environment.TickCount;
-                // Keep Explorer-scoped OSD WinEvent hook attached if explorer.exe restarted
-                if (hideNativeOsd && (lastExplorerPidCheckTick == 0 || unchecked((uint)(now - lastExplorerPidCheckTick)) >= 10000U))
+                // Keep Explorer-scoped OSD & ShellExperienceHost-scoped Toast WinEvent hooks attached across restarts
+                if ((hideNativeOsd || hideNativeToast) && (lastExplorerPidCheckTick == 0 || unchecked((uint)(now - lastExplorerPidCheckTick)) >= 10000U))
                 {
                     lastExplorerPidCheckTick = now;
-                    EnsureOsdHookAttachedToExplorer();
+                    if (hideNativeOsd) EnsureOsdHookAttachedToExplorer();
+                    if (hideNativeToast) EnsureToastHookAttached();
                 }
                 // Skip heavy CoreAudio COM session walk when SMTC already reports active playing media
                 if (force || (!smtcCurrentlyPlaying && (lastAudioProbeTick == 0 || unchecked((uint)(now - lastAudioProbeTick)) >= 3500U)))
@@ -2326,6 +2327,253 @@ namespace MacDeskSysCtrl
             }
         }
 
+        // ---------- Windows 10/11 Native Toast Banner Suppressor (keeps wpndatabase.db 100% alive!) ----------
+        // Scoped strictly to ShellExperienceHost.exe / ShellHost.exe PIDs -> 0% system-wide CPU overhead,
+        // zero registry mutation, and native toasts automatically resume on exit or crash!
+        private const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
+        private static volatile bool hideNativeToast = false;
+        private static readonly object toastThreadLock = new object();
+        private static readonly object toastHwndLock = new object();
+        private static readonly Dictionary<IntPtr, int> toastSuppressTick = new Dictionary<IntPtr, int>();
+        private static WinEventDelegate toastWinEventDelegate = null;
+        private static volatile uint toastHookThreadId = 0;
+        private static string toastHookPidSig = "";
+        private static HashSet<uint> toastHostPids = new HashSet<uint>();
+        private static Thread toastHookThread = null;
+        private static readonly StringBuilder toastClassBuf = new StringBuilder(64);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int nIndex);
+
+        private static readonly string[] TOAST_POSITIVE_TITLES = new[]
+        {
+            "新通知", "新的通知", "New notification", "New Notification",
+            "新しい通知", "새 알림", "Neue Benachrichtigung",
+            "Nouvelle notification", "Nueva notificación", "Notificación nueva",
+        };
+
+        private static readonly string[] TOAST_EXCLUDED_TITLES = new[]
+        {
+            "操作中心", "Action Center", "通知中心", "Notification Center",
+            "快速设置", "Quick settings", "开始", "Start", "搜索", "Search",
+            "网络", "Network", "日期", "Date", "音量", "Volume", "声音", "Sound",
+            "电池", "Battery", "跳转列表", "Jump List", "输入", "Input",
+        };
+
+        private static List<uint> FindToastHostPids()
+        {
+            var outList = new List<uint>();
+            foreach (var procName in new[] { "ShellExperienceHost", "ShellHost" })
+            {
+                try
+                {
+                    var procs = Process.GetProcessesByName(procName);
+                    foreach (var p in procs)
+                    {
+                        try { if (p.Id > 0) outList.Add((uint)p.Id); } catch { }
+                        finally { try { p.Dispose(); } catch { } }
+                    }
+                }
+                catch { }
+            }
+            outList.Sort();
+            return outList;
+        }
+
+        private static bool IsNativeToastBanner(IntPtr h, HashSet<uint> hostPids)
+        {
+            if (h == IntPtr.Zero || !IsWindow(h) || !IsWindowVisible(h)) return false;
+            try
+            {
+                uint pid = 0;
+                GetWindowThreadProcessId(h, out pid);
+                if (pid == 0) return false;
+                if (hostPids != null && hostPids.Count > 0)
+                {
+                    if (!hostPids.Contains(pid)) return false;
+                }
+                else
+                {
+                    string img = GetProcessImagePath(pid);
+                    if (string.IsNullOrEmpty(img)
+                        || (!img.EndsWith("\\ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase)
+                            && !img.EndsWith("\\ShellHost.exe", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return false;
+                    }
+                }
+
+                var clsSb = new StringBuilder(64);
+                int cn = GetClassName(h, clsSb, clsSb.Capacity);
+                if (cn <= 0 || clsSb.ToString() != "Windows.UI.Core.CoreWindow") return false;
+
+                var titleSb = new StringBuilder(128);
+                int tn = GetWindowText(h, titleSb, titleSb.Capacity);
+                string title = tn > 0 ? titleSb.ToString().Trim() : "";
+
+                if (title.Length > 0)
+                {
+                    for (int i = 0; i < TOAST_POSITIVE_TITLES.Length; i++)
+                    {
+                        if (string.Equals(title, TOAST_POSITIVE_TITLES[i], StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                    for (int i = 0; i < TOAST_EXCLUDED_TITLES.Length; i++)
+                    {
+                        if (title.IndexOf(TOAST_EXCLUDED_TITLES[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                            return false;
+                    }
+                }
+
+                // Geometry fallback for any other OS locale: bottom-right compact toast popup (never tall Action Center!)
+                RECT rc;
+                if (!GetWindowRect(h, out rc)) return false;
+                int w = rc.right - rc.left;
+                int ht = rc.bottom - rc.top;
+                int scrW = Math.Max(800, GetSystemMetrics(0));
+                int scrH = Math.Max(600, GetSystemMetrics(1));
+                return w >= 260 && w <= 560 && ht >= 50 && ht <= 480
+                    && rc.right >= scrW - 90 && rc.bottom >= scrH - 160 && rc.top >= scrH / 2;
+            }
+            catch { return false; }
+        }
+
+        private static void SuppressNativeToastWindow(IntPtr h)
+        {
+            if (h == IntPtr.Zero || !IsWindowVisible(h)) return;
+            try
+            {
+                int now = Environment.TickCount;
+                lock (toastHwndLock)
+                {
+                    int prevTick;
+                    if (toastSuppressTick.TryGetValue(h, out prevTick) && unchecked((uint)(now - prevTick)) < 350U)
+                        return;
+                    if (toastSuppressTick.Count > 32) toastSuppressTick.Clear();
+                    toastSuppressTick[h] = now;
+                }
+                ShowWindowAsync(h, SW_HIDE);
+            }
+            catch { }
+        }
+
+        private static void ScanAndSuppressNativeToasts()
+        {
+            if (!hideNativeToast) return;
+            var pids = new HashSet<uint>(FindToastHostPids());
+            if (pids.Count == 0) return;
+            IntPtr h = IntPtr.Zero;
+            int guardCnt = 0;
+            while ((h = FindWindowEx(IntPtr.Zero, h, "Windows.UI.Core.CoreWindow", null)) != IntPtr.Zero && guardCnt++ < 128)
+            {
+                if (IsWindowVisible(h) && IsNativeToastBanner(h, pids))
+                {
+                    SuppressNativeToastWindow(h);
+                }
+            }
+        }
+
+        private static void OnWinEventToast(IntPtr hHook, uint evType, IntPtr hwnd, int idObject, int idChild, uint dwThread, uint dwTime)
+        {
+            if (!hideNativeToast || idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero) return;
+            try
+            {
+                if (!IsWindowVisible(hwnd)) return;
+                int now = Environment.TickCount;
+                lock (toastHwndLock)
+                {
+                    int prevTick;
+                    if (toastSuppressTick.TryGetValue(hwnd, out prevTick) && unchecked((uint)(now - prevTick)) < 350U)
+                        return;
+                }
+                toastClassBuf.Clear();
+                if (GetClassName(hwnd, toastClassBuf, toastClassBuf.Capacity) == 26
+                    && toastClassBuf.ToString() == "Windows.UI.Core.CoreWindow")
+                {
+                    if (IsNativeToastBanner(hwnd, toastHostPids))
+                    {
+                        SuppressNativeToastWindow(hwnd);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void EnsureToastHookAttached()
+        {
+            if (!hideNativeToast) return;
+            var pids = FindToastHostPids();
+            if (pids.Count == 0) return;
+            string sig = string.Join(",", pids);
+            if (toastHookThread != null && toastHookThread.IsAlive && toastHookPidSig == sig) return;
+            StopToastHookThread();
+            StartToastHookThread();
+        }
+
+        private static void StartToastHookThread()
+        {
+            var pids = FindToastHostPids();
+            if (pids.Count == 0) return;
+            string sig = string.Join(",", pids);
+            lock (toastThreadLock)
+            {
+                if (toastHookThread != null && toastHookThread.IsAlive && toastHookPidSig == sig) return;
+                toastHookPidSig = sig;
+                toastHostPids = new HashSet<uint>(pids);
+                var pidListCopy = new List<uint>(pids);
+                var t = new Thread(() =>
+                {
+                    MSG pm;
+                    PeekMessage(out pm, IntPtr.Zero, 0x0400, 0x0400, 0);
+                    uint myTid = GetCurrentThreadId();
+                    toastHookThreadId = myTid;
+                    toastWinEventDelegate = OnWinEventToast;
+                    var hooks = new List<IntPtr>();
+                    foreach (var p in pidListCopy)
+                    {
+                        IntPtr hShow = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, toastWinEventDelegate, p, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                        if (hShow != IntPtr.Zero) hooks.Add(hShow);
+                        IntPtr hUncloak = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, IntPtr.Zero, toastWinEventDelegate, p, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                        if (hUncloak != IntPtr.Zero) hooks.Add(hUncloak);
+                    }
+                    MSG msg;
+                    while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                    {
+                        TranslateMessage(ref msg);
+                        DispatchMessage(ref msg);
+                    }
+                    foreach (var hk in hooks)
+                    {
+                        try { UnhookWinEvent(hk); } catch { }
+                    }
+                    if (toastHookThreadId == myTid) toastHookThreadId = 0;
+                    if (toastHookPidSig == sig) toastHookPidSig = "";
+                });
+                t.IsBackground = true;
+                toastHookThread = t;
+                t.Start();
+            }
+        }
+
+        private static void StopToastHookThread()
+        {
+            lock (toastThreadLock)
+            {
+                uint tid = toastHookThreadId;
+                toastHookThreadId = 0;
+                toastHookPidSig = "";
+                toastHookThread = null;
+                if (tid != 0)
+                {
+                    try { PostThreadMessage(tid, 0x0012, UIntPtr.Zero, IntPtr.Zero); } catch { }
+                }
+            }
+            lock (toastHwndLock) { toastSuppressTick.Clear(); }
+        }
+
         [DllImport("user32.dll")]
         private static extern IntPtr GetDC(IntPtr hWnd);
 
@@ -2832,6 +3080,24 @@ namespace MacDeskSysCtrl
                         RestoreNativeOsd();
                     }
                 }
+                else if (line.StartsWith("HIDETOAST "))
+                {
+                    bool on = line.Substring(10).Trim() == "1";
+                    hideNativeToast = on;
+                    if (on)
+                    {
+                        StartToastHookThread();
+                        ScanAndSuppressNativeToasts();
+                    }
+                    else
+                    {
+                        StopToastHookThread();
+                    }
+                }
+                else if (line == "SUPPRESSTOAST")
+                {
+                    if (hideNativeToast) ThreadPool.QueueUserWorkItem(_ => ScanAndSuppressNativeToasts());
+                }
                 else if (line == "GETMEDIA")
                 {
                     ThreadPool.QueueUserWorkItem(_ => EmitMediaSnapshot(true));
@@ -2938,8 +3204,10 @@ namespace MacDeskSysCtrl
             }
 
             hideNativeOsd = false;
+            hideNativeToast = false;
             EmbeddedKeyHook.Stop();
             StopOsdHookThread();
+            StopToastHookThread();
             CleanupAudioCallbacks();
             workerStop = true;
             briEvent.Set();

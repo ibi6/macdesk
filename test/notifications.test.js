@@ -235,3 +235,25 @@ test('notification XML entities, friendly app matching, UTF-8 file URI avatars, 
   assert.equal(rRecover.newItems.length, 1);
   assert.equal(rRecover.newItems[0].title, '王五');
 });
+
+test('Windows native toast suppression hooks ShellExperienceHost cleanly without mutating ToastEnabled registry', () => {
+  const sysctrlCsPath = path.join(__dirname, '..', 'src', 'native-helpers', 'sysctrl.cs');
+  const sysctrlJsPath = path.join(__dirname, '..', 'src', 'sysctrl.js');
+  const cs = fs.readFileSync(sysctrlCsPath, 'utf8');
+  const js = fs.readFileSync(sysctrlJsPath, 'utf8');
+
+  // Protocol & helper commands
+  assert.ok(cs.includes('StartsWith("HIDETOAST ")'), 'sysctrl.cs must handle HIDETOAST command');
+  assert.ok(cs.includes('line == "SUPPRESSTOAST"'), 'sysctrl.cs must handle SUPPRESSTOAST command');
+  assert.ok(js.includes('setHideNativeToast') && js.includes('HIDETOAST'), 'sysctrl.js must expose setHideNativeToast');
+  assert.ok(js.includes('suppressToastNow') && js.includes('SUPPRESSTOAST'), 'sysctrl.js must expose suppressToastNow');
+
+  // Scoped strictly to ShellExperienceHost / ShellHost + uncloak event + safe Action Center exclusions
+  assert.ok(cs.includes('ShellExperienceHost'), 'Toast hook must target ShellExperienceHost');
+  assert.ok(cs.includes('EVENT_OBJECT_UNCLOAKED'), 'Toast hook must handle EVENT_OBJECT_UNCLOAKED');
+  assert.ok(cs.includes('Action Center') && cs.includes('操作中心'), 'Toast filter must exclude Action Center');
+  assert.ok(cs.includes('StopToastHookThread()'), 'Exit path must cleanly tear down toast hook thread');
+
+  // Must NEVER disable ToastEnabled in registry (doing so kills wpndatabase.db notification sync!)
+  assert.equal(cs.includes('ToastEnabled'), false, 'Must NOT mutate PushNotifications ToastEnabled registry');
+});

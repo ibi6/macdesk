@@ -1,5 +1,5 @@
 'use strict';
-const { performance } = require('perf_hooks');
+const { performance, monitorEventLoopDelay } = require('perf_hooks');
 
 /**
  * Lightweight main-process performance guard & attribution tracker.
@@ -13,6 +13,22 @@ const { performance } = require('perf_hooks');
 function createPerfGuard(opts = {}) {
   const nowMono = typeof opts.nowMono === 'function' ? opts.nowMono : () => performance.now();
   const nowWall = typeof opts.nowWall === 'function' ? opts.nowWall : () => Date.now();
+  const cpuUsageFn = typeof opts.cpuUsage === 'function'
+    ? opts.cpuUsage
+    : () => { try { return process.cpuUsage(); } catch (e) { return { user: 0, system: 0 }; } };
+  const resourceUsageFn = typeof opts.resourceUsage === 'function'
+    ? opts.resourceUsage
+    : () => { try { return process.resourceUsage(); } catch (e) { return null; } };
+  const enableEld = opts.enableEld !== undefined
+    ? Boolean(opts.enableEld)
+    : (typeof opts.nowMono !== 'function' && typeof monitorEventLoopDelay === 'function');
+  let eldHist = null;
+  if (enableEld && typeof monitorEventLoopDelay === 'function') {
+    try {
+      eldHist = monitorEventLoopDelay({ resolution: 20 });
+      eldHist.enable();
+    } catch (e) { eldHist = null; }
+  }
   const intervalMs = Math.max(200, Number(opts.intervalMs) || 2000);
   const stallThresholdMs = Math.max(100, Number(opts.stallThresholdMs) || 650);
   const slowPhaseMs = Math.max(50, Number(opts.slowPhaseMs) || 250);
@@ -25,6 +41,9 @@ function createPerfGuard(opts = {}) {
 
   let lastTickMono = nowMono();
   let lastTickWall = nowWall();
+  let lastTickCpu = cpuUsageFn();
+  let lastTickRes = resourceUsageFn();
+  let lastCpuMs = 0;
   let lastTickModalSeq = 0;
 
   let modalSeq = 0;
@@ -41,6 +60,7 @@ function createPerfGuard(opts = {}) {
   let lastPhase = '';
   let lastPhaseMs = 0;
   let lastPhaseAtMono = -1e12;
+  const recentPhaseRing = []; // last 5 completed phases: { p, ms, atMono }
   let lastSlowPhase = '';
   let lastSlowMs = 0;
   let lastSlowAtMono = -1e12;
@@ -111,6 +131,9 @@ function createPerfGuard(opts = {}) {
     modalSeq++;
     lastTickMono = cur;
     lastTickWall = nowWall();
+    lastTickCpu = cpuUsageFn();
+    lastTickRes = resourceUsageFn();
+    if (eldHist) { try { eldHist.reset(); } catch (e) {} }
     lastTickModalSeq = modalSeq;
   }
 
@@ -133,6 +156,8 @@ function createPerfGuard(opts = {}) {
       lastPhase = name;
       lastPhaseMs = Math.round(dt);
       lastPhaseAtMono = t1;
+      recentPhaseRing.push({ p: name, ms: lastPhaseMs, atMono: t1 });
+      if (recentPhaseRing.length > 5) recentPhaseRing.shift();
       if (dt >= slowPhaseMs && !isModalOrGraceActive(t1)) {
         lastSlowPhase = name;
         lastSlowMs = Math.round(dt);
@@ -152,12 +177,31 @@ function createPerfGuard(opts = {}) {
   function onHeartbeat(ctx = {}) {
     const curMono = nowMono();
     const curWall = nowWall();
+    const curCpu = cpuUsageFn();
+    const curRes = resourceUsageFn();
     const monoGapMs = Math.round(curMono - lastTickMono);
     const wallGapMs = Math.round(curWall - lastTickWall);
+    const cpuMs = (curCpu && lastTickCpu)
+      ? Math.max(0, Math.round(((curCpu.user - lastTickCpu.user) + (curCpu.system - lastTickCpu.system)) / 1000))
+      : 0;
+    const pfDelta = (curRes && lastTickRes && typeof curRes.majorPageFault === 'number' && typeof lastTickRes.majorPageFault === 'number')
+      ? Math.max(0, curRes.majorPageFault - lastTickRes.majorPageFault)
+      : 0;
+    let eldMaxMs = 0;
+    if (eldHist) {
+      try {
+        const mx = Number(eldHist.max) || 0;
+        if (mx > 0 && Number.isFinite(mx)) eldMaxMs = Math.round(mx / 1e6);
+        eldHist.reset();
+      } catch (e) {}
+    }
     const modalChanged = modalSeq !== lastTickModalSeq;
 
     lastTickMono = curMono;
     lastTickWall = curWall;
+    lastTickCpu = curCpu;
+    lastTickRes = curRes;
+    lastCpuMs = cpuMs;
     lastTickModalSeq = modalSeq;
 
     if (ctx.paused) {
@@ -197,9 +241,13 @@ function createPerfGuard(opts = {}) {
       blockedMs,
       monoGapMs,
       wallGapMs,
+      cpuMs,
+      pfDelta,
+      ...(eldHist ? { eldMaxMs } : {}),
       phase: activePhase || lastPhase || '',
       phaseMs: lastPhaseMs,
       phaseAgeMs: lastPhaseAtMono > 0 ? Math.max(0, Math.round(curMono - lastPhaseAtMono)) : null,
+      recentPhases: recentPhaseRing.map((r) => `${r.p}:${r.ms}ms@${Math.max(0, Math.round(curMono - r.atMono))}ms`),
       lastIpc: lastIpc || '',
       lastIpcAgeMs: lastIpcAtMono > 0 ? Math.max(0, Math.round(curMono - lastIpcAtMono)) : null,
       lastSlowPhase: (lastSlowAtMono > 0 && (curMono - lastSlowAtMono) <= 30000) ? lastSlowPhase : '',
@@ -250,7 +298,15 @@ function createPerfGuard(opts = {}) {
       lastSlowPhase,
       lastSlowMs,
       lastIpc,
+      lastCpuMs,
     };
+  }
+
+  function stop() {
+    if (eldHist) {
+      try { eldHist.disable(); } catch (e) {}
+      eldHist = null;
+    }
   }
 
   return {
@@ -267,6 +323,7 @@ function createPerfGuard(opts = {}) {
     shouldIgnoreWatchdogTimeout,
     isModalOrGraceActive,
     getSnapshot,
+    stop,
   };
 }
 

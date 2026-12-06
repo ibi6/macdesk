@@ -149,11 +149,12 @@ function findRecentCodexSessions(fsImpl, sessionsRoot) {
   };
 
   const results = [];
-  const years = safeReadDir(sessionsRoot).filter((n) => /^\d{4}$/.test(n)).sort().reverse();
+  const rootEntries = safeReadDir(sessionsRoot);
+  const years = rootEntries.filter((n) => /^\d{4}$/.test(n)).sort().reverse();
   let dateDirsVisited = 0;
 
   // Also support flat rollout-*.jsonl directly inside sessionsRoot (useful for custom dirs & tests)
-  for (const name of safeReadDir(sessionsRoot)) {
+  for (const name of rootEntries) {
     if (/^rollout-.*\.jsonl$/i.test(name) || name.endsWith('.jsonl')) {
       const full = path.join(sessionsRoot, name);
       const st = safeStat(full);
@@ -191,6 +192,79 @@ function findRecentCodexSessions(fsImpl, sessionsRoot) {
   return results.slice(0, MAX_CANDIDATE_FILES);
 }
 
+async function findRecentCodexSessionsAsync(fsImpl, sessionsRoot) {
+  const fsp = fsImpl && fsImpl.promises;
+  if (!sessionsRoot || !fsp || typeof fsp.readdir !== 'function' || typeof fsp.stat !== 'function') {
+    return { candidates: findRecentCodexSessions(fsImpl, sessionsRoot), latestDayDir: '', latestDayMtimeMs: 0 };
+  }
+  const safeReadDir = async (dir) => {
+    try { return await fsp.readdir(dir); } catch (e) { return []; }
+  };
+  const safeStat = async (p) => {
+    try { return await fsp.stat(p); } catch (e) { return null; }
+  };
+
+  const results = [];
+  const rootEntries = await safeReadDir(sessionsRoot);
+  const years = rootEntries.filter((n) => /^\d{4}$/.test(n)).sort().reverse();
+  let dateDirsVisited = 0;
+  let latestDayDir = '';
+  let latestDayMtimeMs = 0;
+
+  const flatNames = rootEntries.filter((name) => /^rollout-.*\.jsonl$/i.test(name) || name.endsWith('.jsonl'));
+  if (flatNames.length) {
+    const flatStats = await Promise.all(flatNames.map(async (name) => {
+      const full = path.join(sessionsRoot, name);
+      const st = await safeStat(full);
+      return (st && typeof st.isFile === 'function' && st.isFile())
+        ? { path: full, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino || 0 }
+        : null;
+    }));
+    for (const item of flatStats) if (item) results.push(item);
+  }
+
+  for (const y of years) {
+    if (dateDirsVisited >= MAX_DATE_DIRS) break;
+    const yDir = path.join(sessionsRoot, y);
+    const months = (await safeReadDir(yDir)).filter((n) => /^\d{2}$/.test(n)).sort().reverse();
+    for (const m of months) {
+      if (dateDirsVisited >= MAX_DATE_DIRS) break;
+      const mDir = path.join(yDir, m);
+      const days = (await safeReadDir(mDir)).filter((n) => /^\d{2}$/.test(n)).sort().reverse();
+      for (const d of days) {
+        if (dateDirsVisited >= MAX_DATE_DIRS) break;
+        dateDirsVisited++;
+        const dDir = path.join(mDir, d);
+        if (!latestDayDir) {
+          latestDayDir = dDir;
+          const dSt = await safeStat(dDir);
+          latestDayMtimeMs = dSt ? dSt.mtimeMs : 0;
+        }
+        const files = (await safeReadDir(dDir)).filter((n) => /^rollout-.*\.jsonl$/i.test(n));
+        // Stat in bounded chunks of 16 so large daily session folders never saturate libuv's threadpool
+        for (let i = 0; i < files.length; i += 16) {
+          const slice = files.slice(i, i + 16);
+          const stats = await Promise.all(slice.map(async (f) => {
+            const full = path.join(dDir, f);
+            const st = await safeStat(full);
+            return (st && typeof st.isFile === 'function' && st.isFile())
+              ? { path: full, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino || 0 }
+              : null;
+          }));
+          for (const item of stats) if (item) results.push(item);
+        }
+      }
+    }
+  }
+
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return {
+    candidates: results.slice(0, MAX_CANDIDATE_FILES),
+    latestDayDir,
+    latestDayMtimeMs,
+  };
+}
+
 function readByteRange(fsImpl, filePath, startOffset, length) {
   if (length <= 0) return Buffer.alloc(0);
   if (typeof fsImpl.openSync === 'function' && typeof fsImpl.readSync === 'function' && typeof fsImpl.closeSync === 'function') {
@@ -213,23 +287,63 @@ function readByteRange(fsImpl, filePath, startOffset, length) {
   return fullBuf.subarray(startOffset, startOffset + length);
 }
 
+async function readByteRangeAsync(fsImpl, filePath, startOffset, length) {
+  if (length <= 0) return Buffer.alloc(0);
+  const fsp = fsImpl && fsImpl.promises;
+  if (fsp && typeof fsp.open === 'function') {
+    let fh = null;
+    try {
+      fh = await fsp.open(filePath, 'r');
+      const buf = Buffer.allocUnsafe(length);
+      let total = 0;
+      while (total < length) {
+        const { bytesRead } = await fh.read(buf, total, length - total, startOffset + total);
+        if (!bytesRead || bytesRead <= 0) break;
+        total += bytesRead;
+      }
+      return total === length ? buf : buf.subarray(0, total);
+    } finally {
+      if (fh) try { await fh.close(); } catch (e) {}
+    }
+  }
+  if (fsp && typeof fsp.readFile === 'function') {
+    const all = await fsp.readFile(filePath);
+    const fullBuf = Buffer.isBuffer(all) ? all : Buffer.from(String(all), 'utf8');
+    return fullBuf.subarray(startOffset, startOffset + length);
+  }
+  return readByteRange(fsImpl, filePath, startOffset, length);
+}
+
 /**
  * Incremental tail-reader for Codex CLI rollout JSONL sessions.
  * - Initial read scans only the trailing 256KB (never loads multi-MB history).
  * - Subsequent polls read only appended bytes (`size - offset`) with UTF-8 StringDecoder safety.
+ * - Background `pollAsync` uses `fs.promises` + 30s candidate dir cache -> 0ms main-thread disk I/O!
  * - Resets cleanly on truncation, inode change, or new session rotation.
  */
 function createCodexSource(opts = {}) {
   const fsImpl = opts.fs || fs;
   const nowFn = opts.now || (() => Date.now());
+  const dirScanTtlMs = Math.max(0, opts.dirScanTtlMs !== undefined ? Number(opts.dirScanTtlMs) : 30000);
   const defaultRoot = opts.codexSessionsDir !== undefined
     ? opts.codexSessionsDir
     : (opts.homeDir !== undefined ? (opts.homeDir ? path.join(opts.homeDir, '.codex', 'sessions') : '') : path.join(os.homedir(), '.codex', 'sessions'));
 
   // Per-file incremental cursor state (kept tiny: at most MAX_CANDIDATE_FILES entries)
   const fileCursors = new Map(); // path -> { fileKey, offset, partial, decoder, model, lastEvent, lastEventMtime, badLines }
+  let cachedRoot = '';
+  let cachedCandidatePaths = [];
+  let cachedLatestDayDir = '';
+  let cachedLatestDayMtimeMs = 0;
+  let cachedDirScanAt = 0;
+  let cachedDayStamp = '';
   let lastGood = null;
   let lastSnap = emptyCodexSnapshot({ code: 'not_polled', message: '等待读取 Codex CLI 数据' });
+
+  function dayStampOf(ms) {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+  }
 
   function getOrResetCursor(fileInfo) {
     const fileKey = `${fileInfo.ino || 0}`;
@@ -251,41 +365,24 @@ function createCodexSource(opts = {}) {
     return cur;
   }
 
-  function advanceFile(fileInfo) {
-    const cur = getOrResetCursor(fileInfo);
-    const delta = fileInfo.size - cur.offset;
-    if (delta <= 0) return cur;
-
-    const toRead = Math.min(delta, MAX_TAIL_BYTES);
-    const readStart = delta > MAX_TAIL_BYTES ? (fileInfo.size - MAX_TAIL_BYTES) : cur.offset;
-    if (delta > MAX_TAIL_BYTES) {
-      cur.partial = '';
-      cur.decoder = new StringDecoder('utf8');
-      cur.truncatedHead = true;
-    }
-
-    const chunk = readByteRange(fsImpl, fileInfo.path, readStart, toRead);
+  function applyChunkToCursor(cur, chunk, readStart, fileInfo, headText = '') {
     cur.offset = readStart + chunk.length;
     const text = cur.partial + cur.decoder.write(chunk);
     const lines = text.split('\n');
     cur.partial = lines.pop() || '';
     if (cur.partial.length > MAX_LINE_BYTES) cur.partial = '';
 
-    // If we jumped into the middle of a large file, peek the first 32KB ONCE to grab session model name
-    if (cur.truncatedHead && !cur.model && readStart > 0) {
-      try {
-        const headText = readByteRange(fsImpl, fileInfo.path, 0, Math.min(32768, fileInfo.size)).toString('utf8');
-        for (const hl of headText.split('\n')) {
-          if (!hl.includes('"model"')) continue;
-          try {
-            const ho = JSON.parse(hl);
-            if (ho && ho.payload && typeof ho.payload.model === 'string' && ho.payload.model) {
-              cur.model = ho.payload.model;
-              break;
-            }
-          } catch (e) {}
-        }
-      } catch (e) {}
+    if (headText && !cur.model) {
+      for (const hl of headText.split('\n')) {
+        if (!hl.includes('"model"')) continue;
+        try {
+          const ho = JSON.parse(hl);
+          if (ho && ho.payload && typeof ho.payload.model === 'string' && ho.payload.model) {
+            cur.model = ho.payload.model;
+            break;
+          }
+        } catch (e) {}
+      }
     }
 
     // If we jumped into the middle of a large file, discard the first partial fragment line
@@ -334,6 +431,80 @@ function createCodexSource(opts = {}) {
     return cur;
   }
 
+  function advanceFile(fileInfo) {
+    const cur = getOrResetCursor(fileInfo);
+    const delta = fileInfo.size - cur.offset;
+    if (delta <= 0) return cur;
+
+    const toRead = Math.min(delta, MAX_TAIL_BYTES);
+    const readStart = delta > MAX_TAIL_BYTES ? (fileInfo.size - MAX_TAIL_BYTES) : cur.offset;
+    if (delta > MAX_TAIL_BYTES) {
+      cur.partial = '';
+      cur.decoder = new StringDecoder('utf8');
+      cur.truncatedHead = true;
+    }
+
+    const chunk = readByteRange(fsImpl, fileInfo.path, readStart, toRead);
+    let headText = '';
+    if (cur.truncatedHead && !cur.model && readStart > 0) {
+      try {
+        headText = readByteRange(fsImpl, fileInfo.path, 0, Math.min(32768, fileInfo.size)).toString('utf8');
+      } catch (e) {}
+    }
+    return applyChunkToCursor(cur, chunk, readStart, fileInfo, headText);
+  }
+
+  async function advanceFileAsync(fileInfo) {
+    const cur = getOrResetCursor(fileInfo);
+    const delta = fileInfo.size - cur.offset;
+    if (delta <= 0) return cur;
+
+    const toRead = Math.min(delta, MAX_TAIL_BYTES);
+    const readStart = delta > MAX_TAIL_BYTES ? (fileInfo.size - MAX_TAIL_BYTES) : cur.offset;
+    if (delta > MAX_TAIL_BYTES) {
+      cur.partial = '';
+      cur.decoder = new StringDecoder('utf8');
+      cur.truncatedHead = true;
+    }
+
+    const chunk = await readByteRangeAsync(fsImpl, fileInfo.path, readStart, toRead);
+    let headText = '';
+    if (cur.truncatedHead && !cur.model && readStart > 0) {
+      try {
+        const hb = await readByteRangeAsync(fsImpl, fileInfo.path, 0, Math.min(32768, fileInfo.size));
+        headText = hb.toString('utf8');
+      } catch (e) {}
+    }
+    return applyChunkToCursor(cur, chunk, readStart, fileInfo, headText);
+  }
+
+  function finalizeCandidates(candidates, bestSnap, sawBadLines, force, nowMs) {
+    if (bestSnap) {
+      lastGood = bestSnap;
+      lastSnap = bestSnap;
+      return lastSnap;
+    }
+    if (lastGood && !force) {
+      lastSnap = { ...lastGood, observedAtMs: nowMs };
+      return lastSnap;
+    }
+    lastSnap = emptyCodexSnapshot({
+      code: sawBadLines ? 'parse_error' : 'no_rate_limits',
+      message: sawBadLines
+        ? '近期 Codex 会话存在异常 JSONL 行，暂未读取到额度事件'
+        : '已找到近期 Codex 会话，但暂无带 rate_limits 的 token_count 事件',
+    });
+    lastSnap.filePath = candidates[0].path;
+    return lastSnap;
+  }
+
+  function evictStaleCursors(candidates) {
+    const keepPaths = new Set(candidates.map((c) => c.path));
+    for (const k of [...fileCursors.keys()]) {
+      if (!keepPaths.has(k)) fileCursors.delete(k);
+    }
+  }
+
   function poll(cfg = {}, force = false) {
     const nowMs = nowFn();
     const lowThreshold = Math.max(5, Math.min(80, Number(cfg.lowThreshold ?? 20) || 20));
@@ -347,15 +518,16 @@ function createCodexSource(opts = {}) {
     if (!candidates.length) {
       lastGood = null;
       fileCursors.clear();
+      cachedCandidatePaths = [];
       lastSnap = emptyCodexSnapshot({ code: 'no_sessions', message: '未找到近期 Codex CLI 会话记录' });
       return lastSnap;
     }
 
-    // Evict cursors for files no longer in recent top-N
-    const keepPaths = new Set(candidates.map((c) => c.path));
-    for (const k of [...fileCursors.keys()]) {
-      if (!keepPaths.has(k)) fileCursors.delete(k);
-    }
+    cachedRoot = root;
+    cachedCandidatePaths = candidates.map((c) => c.path);
+    cachedDirScanAt = nowMs;
+    cachedDayStamp = dayStampOf(nowMs);
+    evictStaleCursors(candidates);
 
     let bestSnap = null;
     let sawBadLines = false;
@@ -375,39 +547,125 @@ function createCodexSource(opts = {}) {
       } catch (e) { /* ignore single unreadable session file */ }
     }
 
-    if (bestSnap) {
-      lastGood = bestSnap;
-      lastSnap = bestSnap;
+    return finalizeCandidates(candidates, bestSnap, sawBadLines, force, nowMs);
+  }
+
+  async function resolveCandidatesAsync(root, force, nowMs) {
+    const fsp = fsImpl && fsImpl.promises;
+    const todayStamp = dayStampOf(nowMs);
+    const canReuse = !force
+      && dirScanTtlMs > 0
+      && fsp
+      && typeof fsp.stat === 'function'
+      && cachedRoot === root
+      && cachedCandidatePaths.length > 0
+      && cachedDayStamp === todayStamp
+      && (nowMs - cachedDirScanAt) < dirScanTtlMs;
+
+    if (canReuse) {
+      let dirChanged = false;
+      if (cachedLatestDayDir) {
+        try {
+          const dSt = await fsp.stat(cachedLatestDayDir);
+          if (!dSt || dSt.mtimeMs !== cachedLatestDayMtimeMs) dirChanged = true;
+        } catch (e) {
+          dirChanged = true;
+        }
+      }
+      if (!dirChanged) {
+        const refreshed = [];
+        const stats = await Promise.all(cachedCandidatePaths.map(async (p) => {
+          try {
+            const st = await fsp.stat(p);
+            return (st && typeof st.isFile === 'function' && st.isFile())
+              ? { path: p, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino || 0 }
+              : null;
+          } catch (e) {
+            return null;
+          }
+        }));
+        for (const item of stats) if (item) refreshed.push(item);
+        if (refreshed.length > 0) {
+          refreshed.sort((a, b) => b.mtimeMs - a.mtimeMs);
+          return refreshed;
+        }
+      }
+    }
+
+    const scanned = await findRecentCodexSessionsAsync(fsImpl, root);
+    cachedRoot = root;
+    cachedCandidatePaths = scanned.candidates.map((c) => c.path);
+    cachedLatestDayDir = scanned.latestDayDir || '';
+    cachedLatestDayMtimeMs = scanned.latestDayMtimeMs || 0;
+    cachedDirScanAt = nowMs;
+    cachedDayStamp = todayStamp;
+    return scanned.candidates;
+  }
+
+  async function pollAsync(cfg = {}, force = false) {
+    const fsp = fsImpl && fsImpl.promises;
+    if (!fsp || typeof fsp.readdir !== 'function' || typeof fsp.stat !== 'function') {
+      return poll(cfg, force);
+    }
+    const nowMs = nowFn();
+    const lowThreshold = Math.max(5, Math.min(80, Number(cfg.lowThreshold ?? 20) || 20));
+    const root = cfg.codexRoot || defaultRoot;
+    if (!root) {
+      lastSnap = emptyCodexSnapshot({ code: 'no_codex_dir', message: '未配置 Codex 会话目录' });
       return lastSnap;
     }
 
-    if (lastGood && !force) {
-      lastSnap = { ...lastGood, observedAtMs: nowMs };
+    const candidates = await resolveCandidatesAsync(root, force, nowMs);
+    if (!candidates.length) {
+      lastGood = null;
+      fileCursors.clear();
+      cachedCandidatePaths = [];
+      lastSnap = emptyCodexSnapshot({ code: 'no_sessions', message: '未找到近期 Codex CLI 会话记录' });
       return lastSnap;
     }
 
-    lastSnap = emptyCodexSnapshot({
-      code: sawBadLines ? 'parse_error' : 'no_rate_limits',
-      message: sawBadLines
-        ? '近期 Codex 会话存在异常 JSONL 行，暂未读取到额度事件'
-        : '已找到近期 Codex 会话，但暂无带 rate_limits 的 token_count 事件',
-    });
-    lastSnap.filePath = candidates[0].path;
-    return lastSnap;
+    evictStaleCursors(candidates);
+
+    let bestSnap = null;
+    let sawBadLines = false;
+    for (const f of candidates) {
+      try {
+        const cur = await advanceFileAsync(f);
+        if (cur.badLines > 0) sawBadLines = true;
+        if (cur.lastEvent) {
+          const snap = parseCodexRateLimitsEvent(cur.lastEvent, cur.model, cur.lastEventMtime || f.mtimeMs, lowThreshold, nowMs);
+          if (snap && snap.hasData) {
+            snap.filePath = f.path;
+            if (!bestSnap || (snap.updatedAtMs || 0) > (bestSnap.updatedAtMs || 0)) {
+              bestSnap = snap;
+            }
+          }
+        }
+      } catch (e) { /* ignore single unreadable session file */ }
+    }
+
+    return finalizeCandidates(candidates, bestSnap, sawBadLines, force, nowMs);
   }
 
   function reset() {
     fileCursors.clear();
+    cachedRoot = '';
+    cachedCandidatePaths = [];
+    cachedLatestDayDir = '';
+    cachedLatestDayMtimeMs = 0;
+    cachedDirScanAt = 0;
+    cachedDayStamp = '';
     lastGood = null;
     lastSnap = emptyCodexSnapshot(null);
   }
 
-  return { poll, reset, getLastSnapshot: () => lastSnap };
+  return { poll, pollAsync, reset, getLastSnapshot: () => lastSnap };
 }
 
 module.exports = {
   parseCodexRateLimitsEvent,
   findRecentCodexSessions,
+  findRecentCodexSessionsAsync,
   emptyCodexSnapshot,
   createCodexSource,
 };
