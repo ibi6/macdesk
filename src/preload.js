@@ -184,6 +184,11 @@ contextBridge.exposeInMainWorld('macdesk', {
   createShortcut: (target) => ipcRenderer.invoke('system:createShortcut', target),
   getHealth: () => ipcRenderer.invoke('system:health'),
   trimMemoryNow: () => ipcRenderer.invoke('system:trimMemory'),
+  getLogs: (query) => ipcRenderer.invoke('logs:get', query),
+  openLogsDir: () => ipcRenderer.invoke('logs:openDir'),
+  openLogFile: () => ipcRenderer.invoke('logs:openFile'),
+  clearLogs: () => ipcRenderer.invoke('logs:clear'),
+  setLogDebug: (on) => ipcRenderer.invoke('logs:setDebug', on),
 
   // Subscriptions
   onDockUpdate: (cb) => on('dock:update', cb),

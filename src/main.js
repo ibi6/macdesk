@@ -20,6 +20,7 @@ const notifications = require('./notifications');
 const islandModel = require('./island-model');
 const { createAiQuotaTracker } = require('./ai-quota');
 const dockMetrics = require('./dock-metrics');
+const logger = require('./logger');
 
 // Ultra-lean & 180Hz-silky profile (2 Electron processes total via --in-process-gpu + shared renderer + V8 96MB cap)
 if (!process.argv.includes('--hw-accel')) {
@@ -401,6 +402,7 @@ function recoverFromRendererCrash() {
 }
 app.on('render-process-gone', (_e, _wc, details) => {
   if (isCleaningUp || !details || details.reason === 'clean-exit') return;
+  logger.error('renderer', 'render-process-gone', { reason: details.reason, exitCode: details.exitCode });
   console.error('Renderer gone:', details.reason, details.exitCode);
   // One shared-renderer crash fires this once per window: count it as a single crash
   const now = Date.now();
@@ -409,6 +411,10 @@ app.on('render-process-gone', (_e, _wc, details) => {
   }
   clearTimeout(rendererRecoverTimer);
   rendererRecoverTimer = setTimeout(recoverFromRendererCrash, 400);
+});
+app.on('child-process-gone', (_e, details) => {
+  if (isCleaningUp || !details || details.reason === 'clean-exit') return;
+  logger.warn('process', 'child-process-gone', { type: details.type, reason: details.reason, exitCode: details.exitCode, name: details.name || '' });
 });
 
 // Local-only UI: never navigate away or open new windows from renderer content
@@ -441,6 +447,7 @@ function rendererWatchdog() {
       return;
     }
     rendererMissed++;
+    logger.warn('watchdog', 'renderer watchdog missed ping', { missed: rendererMissed });
     console.error('Renderer watchdog: no response', rendererMissed);
     // On even 1 missed ping, release click-through immediately so a stalled renderer NEVER freezes desktop clicks!
     try {
@@ -472,6 +479,27 @@ function rendererWatchdog() {
 app.on('web-contents-created', (_e, wc) => {
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   wc.on('will-navigate', (ev, url) => { if (!/^file:/i.test(url)) ev.preventDefault(); });
+  wc.on('console-message', (ev, legacyLevel, legacyMsg, legacyLine, legacySrc) => {
+    try {
+      const isObj = ev && typeof ev === 'object' && ('level' in ev || 'message' in ev);
+      const rawLevel = isObj ? ev.level : legacyLevel;
+      const msg = String(isObj ? (ev.message || '') : (legacyMsg || '')).slice(0, 320);
+      const lineNo = isObj ? (ev.lineNumber || 0) : (legacyLine || 0);
+      const src = String(isObj ? (ev.sourceId || '') : (legacySrc || ''));
+      const isErr = rawLevel === 'error' || rawLevel === 3;
+      const isWarn = rawLevel === 'warning' || rawLevel === 2;
+      if (!isErr && !isWarn) return;
+      const base = src ? path.basename(src.replace(/^file:\/+/i, '')) : 'renderer';
+      logger.throttled(
+        `rend:${base}:${lineNo}:${msg.slice(0, 48)}`,
+        5000,
+        isErr ? 'error' : 'warn',
+        `ui:${base}`,
+        msg,
+        lineNo ? { line: lineNo } : undefined
+      );
+    } catch (e) {}
+  });
 });
 function capturePageSafe(wc, rect, timeoutMs = 450) {
   if (!wc || wc.isDestroyed()) return Promise.resolve(null);
@@ -2182,6 +2210,7 @@ function createDock() {
   // Self-recover if the Dock renderer ever stalls so mouse clicks near bottom edge never freeze!
   // (Shared renderer crashes are handled atomically by app.on('render-process-gone') -> recoverFromRendererCrash)
   dockWin.on('unresponsive', () => {
+    logger.warn('dock', 'dock window unresponsive');
     dockMouseInside = false;
     dockInAura = false;
     dockHitRect = null;
@@ -3726,8 +3755,15 @@ function startLoops() {
 
   // Refresh Menu Bar stats, Widgets rings, sync external volume/brightness HUD & explorer restart recovery (2000ms)
   let tickCount = 0;
+  let lastLoopTickAt = Date.now();
   setInterval(() => {
+    const nowTick = Date.now();
+    const gap = nowTick - lastLoopTickAt;
+    lastLoopTickAt = nowTick;
     if (systemPaused) return;
+    if (gap > 2650 && (nowTick - bootStartedAt) > 6000) {
+      logger.throttled('main-loop-stall', 5000, 'warn', 'perf', 'main event loop stalled', { blockedMs: gap - 2000 });
+    }
     tickCount++;
     if (tickCount % 2 === 0) {
       sysctrl.getState().then((st) => {
@@ -3822,6 +3858,7 @@ function startLoops() {
     }
     const curTray = native.fn.FindWindowW('Shell_TrayWnd', null);
     if (curTray && lastTrayHwnd && curTray !== lastTrayHwnd) {
+      logger.warn('shell', 'explorer taskbar restarted', { prevHwnd: lastTrayHwnd, curHwnd: curTray });
       // Windows Explorer restarted: re-apply taskbar mode & re-register AppBars cleanly
       lastTopBarKey = '';
       lastBottomBarKey = '';
@@ -4249,6 +4286,7 @@ function setupTray(allowRetry = true) {
       { label: '切换深色 / 浅色模式', click: () => executeCommand('toggle-dark') },
       { label: '隐藏 / 显示桌面图标', click: () => executeCommand('toggle-icons') },
       { label: '恢复 Windows 原生任务栏', click: () => { taskbarPeeked = false; config.set('taskbar.mode', 'normal'); sys.applyTaskbarMode('normal'); layoutShellWindows(); } },
+      { label: '打开运行日志目录', click: () => { const d = logger.getLogDir(); if (d) shell.openPath(d).catch(() => {}); } },
       { type: 'separator' },
       { label: 'GitHub 开源主页 (github.com/ibi6/macdesk)', click: () => shell.openExternal(GITHUB_REPO_URL) },
       { label: '重新启动 MacDesk', click: () => relaunchCleanly() },
@@ -4258,6 +4296,7 @@ function setupTray(allowRetry = true) {
     tray.on('double-click', () => openSettings('overview'));
     return true;
   } catch (e) {
+    logger.warn('tray', 'setupTray failed', { message: e && e.message, allowRetry });
     tray = null;
     if (allowRetry && !isCleaningUp) {
       setTimeout(() => { if (!isCleaningUp) setupTray(false); }, 900);
@@ -5590,6 +5629,39 @@ function setupIpc() {
     };
   };
   ipcMain.handle('system:health', () => buildHealthSnapshot());
+  ipcMain.handle('logs:get', (_e, query) => logger.readRecent(query || {}));
+  ipcMain.handle('logs:openDir', async () => {
+    const dir = logger.getLogDir();
+    if (!dir) return { ok: false };
+    try {
+      await shell.openPath(dir);
+      return { ok: true, dir };
+    } catch (e) {
+      return { ok: false, error: e && e.message };
+    }
+  });
+  ipcMain.handle('logs:openFile', async () => {
+    const f = logger.getLogFile();
+    if (!f) return { ok: false };
+    logger.flushSync();
+    try {
+      await shell.openPath(f);
+      return { ok: true, file: f };
+    } catch (e) {
+      return { ok: false, error: e && e.message };
+    }
+  });
+  ipcMain.handle('logs:clear', () => {
+    const stats = logger.clear();
+    return { ok: true, ...stats };
+  });
+  ipcMain.handle('logs:setDebug', (_e, on) => {
+    const enabled = Boolean(on);
+    config.set('logging.debug', enabled);
+    logger.setDebug(enabled);
+    logger.info('logger', enabled ? 'debug logging enabled' : 'debug logging disabled');
+    return { ok: true, debug: enabled };
+  });
   ipcMain.handle('system:trimMemory', async () => {
     const before = buildHealthSnapshot();
     const reapedWindows = reapHiddenPopovers();
@@ -5740,6 +5812,10 @@ function cleanupSystem(isRelaunch = false) {
     }
   } catch (e) {}
   try { config.save(true); } catch (e) {}
+  try {
+    logger.info('main', isRelaunch ? 'relaunch cleanup complete' : 'quit cleanup complete');
+    logger.flushSync();
+  } catch (e) {}
 }
 
 let isExiting = false;
@@ -5766,8 +5842,14 @@ async function relaunchCleanly() {
 
 process.on('SIGINT', quitCleanly);
 process.on('SIGTERM', quitCleanly);
-process.on('uncaughtException', (err) => console.error('Uncaught exception:', err));
-process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err));
+process.on('uncaughtException', (err) => {
+  logger.fatal('main', 'uncaughtException', err);
+  console.error('Uncaught exception:', err);
+});
+process.on('unhandledRejection', (err) => {
+  logger.error('main', 'unhandledRejection', err);
+  console.error('Unhandled rejection:', err);
+});
 
 app.on('second-instance', () => {
   // Re-clicking MacDesk shortcut heals any hidden/buried shell bars AND brings up Settings
@@ -5788,7 +5870,29 @@ app.on('before-quit', (e) => {
 
 // ---------- Boot (Parallel native helper startup + zero-blocking MenuBar/Dock first paint) ----------
 app.whenReady().then(async () => {
+  logger.init(app.getPath('userData'), { debug: false });
+  logger.hookConsole();
+  if (typeof native.setDiagnosticHandler === 'function') {
+    native.setDiagnosticHandler((kind, detail) => {
+      logger.throttled(`native:${kind}`, 5000, 'warn', 'native', kind, detail);
+    });
+  }
   cfg = config.load();
+  logger.setDebug(Boolean(cfg.logging && cfg.logging.debug));
+  const bootDisp = primaryDisplay();
+  logger.info('main', 'boot start', {
+    version: app.getVersion(),
+    pid: process.pid,
+    electron: process.versions.electron,
+    node: process.versions.node,
+    hwAccel: process.argv.includes('--hw-accel'),
+    display: bootDisp ? `${bootDisp.bounds.width}x${bootDisp.bounds.height}@${bootDisp.scaleFactor}` : 'unknown',
+    taskbar: cfg.taskbar && cfg.taskbar.mode,
+    dock: { enabled: cfg.dock && cfg.dock.enabled, reserve: cfg.dock && cfg.dock.reserve, autoHide: cfg.dock && cfg.dock.autoHide },
+    island: { enabled: isIslandEffectivelyEnabled(), placement: islandPlacement() },
+    osdReplace: Boolean(!cfg.osd || cfg.osd.replaceNative !== false),
+    winKey: cfg.keys && cfg.keys.winKeyAction,
+  });
   notifications.init({ enabled: Boolean(!cfg.notifications || cfg.notifications.enabled !== false) });
   aiQuota = createAiQuotaTracker({
     userDataDir: app.getPath('userData'),
@@ -5889,6 +5993,7 @@ app.whenReady().then(async () => {
     startLoops();
     syncIslandWindow();
     getRecycleCount(true);
+    logger.info('main', 'boot shell ready', { elapsedMs: Date.now() - bootStartedAt });
     setTimeout(() => {
       syncWidgetsWindow();
     }, 180);
@@ -5899,6 +6004,7 @@ app.whenReady().then(async () => {
   // 24/7 Resilience: pause polling while OS is locked/suspended, and trim cold working-set pages ONLY while user is away!
   const pauseShell = () => {
     systemPaused = true;
+    logger.info('power', 'shell paused (suspend/lock)');
     scheduleMemoryTrim(800, true);
   };
   powerMonitor.on('suspend', pauseShell);
@@ -5949,6 +6055,22 @@ app.whenReady().then(async () => {
     try { native.pruneNativeCaches(); } catch (e) {}
     try { dockMetrics.pruneTtlMap(winThumbCache, THUMB_TTL_MS * 2, 24); } catch (e) {}
     try { dockMetrics.pruneTtlMap(weatherCache, 60 * 60 * 1000, 24); } catch (e) {}
+    try {
+      let bKB = 0, rKB = 0, tKB = 0;
+      for (const m of app.getAppMetrics()) {
+        const ws = Number(m && m.memory && m.memory.workingSetSize) || 0;
+        tKB += ws;
+        if (m.type === 'Browser') bKB += ws;
+        else if (m.type === 'Tab') rKB += ws;
+      }
+      logger.info('health', 'periodic snapshot', {
+        totalMB: Math.round((tKB / 1024) * 10) / 10,
+        browserMB: Math.round((bKB / 1024) * 10) / 10,
+        rendererMB: Math.round((rKB / 1024) * 10) / 10,
+        wins: BrowserWindow.getAllWindows().length,
+        stuckShell: typeof native.getStuckShellCount === 'function' ? native.getStuckShellCount() : 0,
+      });
+    } catch (e) {}
     if (maintTick % 2 === 0) {
       checkDynamicWallpaper(false).catch(() => {});
       checkNightShiftSchedule();

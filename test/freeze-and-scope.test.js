@@ -523,9 +523,12 @@ test('live Electron cold boot completes cleanly with zero uncaught exceptions or
   let exitedEarly = false;
   child.once('exit', () => { exitedEarly = true; });
 
+  let bootLogContent = '';
   try {
     await new Promise((r) => setTimeout(r, 4200));
     assert.equal(exitedEarly, false, `Electron exited prematurely!\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`);
+    const logPath = path.join(tmpDir, 'logs', 'macdesk.log');
+    if (fs.existsSync(logPath)) bootLogContent = fs.readFileSync(logPath, 'utf8');
   } finally {
     if (!exitedEarly && child.pid) {
       try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch (e) {}
@@ -533,6 +536,9 @@ test('live Electron cold boot completes cleanly with zero uncaught exceptions or
     await new Promise((r) => setTimeout(r, 400));
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
   }
+
+  assert.match(bootLogContent, /\[INFO \] \[main\] boot start/, `Built-in logger did not record boot start:\n${bootLogContent}`);
+  assert.match(bootLogContent, /\[INFO \] \[main\] boot shell ready/, `Built-in logger did not record boot shell ready:\n${bootLogContent}`);
 
   const combined = `${stdout}\n${stderr}`;
   assert.doesNotMatch(combined, /Uncaught exception/i, `Main process threw uncaught exception:\n${combined}`);

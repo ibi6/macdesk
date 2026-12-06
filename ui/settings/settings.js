@@ -77,7 +77,7 @@
     document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + id));
     document.getElementById('page-title').textContent = PAGE_TITLES[id] || '';
     if (contentEl) contentEl.scrollTop = 0;
-    if (id === 'overview') refreshHealth();
+    if (id === 'overview') { refreshHealth(); refreshLogs(); }
     if (id === 'wallpapers' && !wallpapersInited) initWallpapers();
     if (id === 'ecosystem') loadEcosystem();
     if (id === 'dock') renderPins();
@@ -229,6 +229,89 @@
     }
   });
   refreshHealth();
+
+  // Built-in Diagnostic Log Viewer
+  let logFilterLevel = 'all';
+  let lastLogLines = [];
+  function formatLogBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  async function refreshLogs() {
+    if (typeof window.macdesk.getLogs !== 'function') return;
+    try {
+      const res = await window.macdesk.getLogs({ limit: 240, level: logFilterLevel });
+      if (!res) return;
+      lastLogLines = Array.isArray(res.lines) ? res.lines : [];
+      const pathEl = document.getElementById('log-file-path');
+      if (pathEl) pathEl.textContent = res.file || res.dir || '日志未初始化';
+      const sizeEl = document.getElementById('log-size-badge');
+      if (sizeEl) sizeEl.textContent = formatLogBytes(res.totalBytes || res.sizeBytes || 0);
+      const warnEl = document.getElementById('log-warn-badge');
+      if (warnEl) warnEl.textContent = `警告 ${res.warnCount || 0}`;
+      const errEl = document.getElementById('log-err-badge');
+      if (errEl) errEl.textContent = `错误 ${res.errorCount || 0}`;
+      const dbgChk = document.getElementById('chk-log-debug');
+      if (dbgChk) dbgChk.checked = Boolean(res.debug);
+      const viewer = document.getElementById('log-viewer');
+      if (viewer) {
+        viewer.textContent = lastLogLines.length
+          ? lastLogLines.join('\n')
+          : (logFilterLevel === 'all' ? '暂无日志记录' : '当前筛选级别下暂无日志记录');
+        viewer.scrollTop = viewer.scrollHeight;
+      }
+    } catch (e) {}
+  }
+  const segLogLevel = document.getElementById('seg-log-level');
+  if (segLogLevel) {
+    segLogLevel.querySelectorAll('button').forEach((btn) => {
+      btn.onclick = () => {
+        logFilterLevel = btn.dataset.val || 'all';
+        segLogLevel.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
+        refreshLogs();
+      };
+    });
+  }
+  const chkLogDebug = document.getElementById('chk-log-debug');
+  if (chkLogDebug) {
+    chkLogDebug.onchange = async () => {
+      if (typeof window.macdesk.setLogDebug === 'function') {
+        await window.macdesk.setLogDebug(chkLogDebug.checked);
+        toast(chkLogDebug.checked ? '已开启详细调试日志' : '已关闭详细调试日志');
+        refreshLogs();
+      }
+    };
+  }
+  bindClick('btn-log-refresh', async () => {
+    await refreshLogs();
+    toast('运行日志已刷新');
+  });
+  bindClick('btn-log-copy', async () => {
+    const txt = lastLogLines.join('\n');
+    if (!txt) { toast('当前没有可复制的日志'); return; }
+    try {
+      await navigator.clipboard.writeText(txt);
+      toast(`已复制 ${lastLogLines.length} 行日志到剪贴板`);
+    } catch (e) {
+      toast('复制失败，请直接打开日志目录查看');
+    }
+  });
+  bindClick('btn-log-dir', async () => {
+    if (typeof window.macdesk.openLogsDir === 'function') {
+      const r = await window.macdesk.openLogsDir();
+      if (!r || !r.ok) toast('无法打开日志目录');
+    }
+  });
+  bindTwoStepConfirm(document.getElementById('btn-log-clear'), '再点清空', async () => {
+    if (typeof window.macdesk.clearLogs === 'function') {
+      await window.macdesk.clearLogs();
+      await refreshLogs();
+      toast('运行日志已清空');
+    }
+  });
+  refreshLogs();
 
   const doRestore = async () => {
     await window.macdesk.restoreOriginal();

@@ -490,6 +490,32 @@
     html.dark .logo-opt .lo-ic img.logo-mono { filter: brightness(0) invert(1); }
     .brand-ic img { width: 20px; height: 20px; object-fit: contain; border-radius: 4px; }
     .brand-ic img.logo-mono { filter: brightness(0) invert(1); }
+    .log-meta-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 10px 15px; border-bottom: 0.5px solid var(--border); font-size: 11.5px; color: var(--text-sub);
+    }
+    .log-path {
+      font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+      font-size: 11px; opacity: 0.88; word-break: break-all;
+    }
+    .log-badges { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .log-pill {
+      padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 600;
+      background: var(--bg-input); color: var(--text-sub); border: 0.5px solid var(--border);
+    }
+    .log-pill.warn { background: rgba(255, 159, 10, 0.14); color: #d48200; border-color: rgba(255, 159, 10, 0.35); }
+    .log-pill.err { background: rgba(255, 59, 48, 0.14); color: #e02d22; border-color: rgba(255, 59, 48, 0.35); }
+    html.dark .log-pill.warn { color: #ffb340; }
+    html.dark .log-pill.err { color: #ff6961; }
+    .log-box-wrap { padding: 10px 14px 14px; }
+    .log-viewer {
+      margin: 0; padding: 10px 12px; height: 220px; overflow: auto;
+      border-radius: 9px; border: 0.5px solid var(--border);
+      background: rgba(18, 20, 26, 0.92); color: #dce3f0;
+      font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+      font-size: 11px; line-height: 1.5; white-space: pre; tab-size: 2;
+      user-select: text; -webkit-user-select: text;
+    }
     #toast.show { opacity: 1; transform: translateY(0); }
   </style>
 </head>
@@ -704,6 +730,41 @@
                 <button class="btn" id="btn-health-refresh">刷新</button>
                 <button class="btn primary" id="btn-health-trim">释放空闲内存</button>
               </div>
+            </div>
+          </div>
+
+          <div class="section-title">运行日志与故障诊断</div>
+          <div class="card">
+            <div class="log-meta-bar">
+              <span class="log-path" id="log-file-path">日志路径加载中…</span>
+              <div class="log-badges">
+                <span class="log-pill" id="log-size-badge">0 KB</span>
+                <span class="log-pill warn" id="log-warn-badge">警告 0</span>
+                <span class="log-pill err" id="log-err-badge">错误 0</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>详细调试日志（排错时开启）</strong>
+                <span>默认仅记录启动、异常、卡顿告警与系统事件，异步落盘且自动 2MB×3 轮转防爆盘</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-log-debug" /><span class="slider"></span></label>
+            </div>
+            <div class="row" style="flex-wrap:wrap;gap:8px;">
+              <div class="segmented" id="seg-log-level">
+                <button data-val="all" class="active">全部日志</button>
+                <button data-val="warn">警告与错误</button>
+                <button data-val="error">仅错误</button>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;flex-shrink:0;">
+                <button class="btn" id="btn-log-refresh">刷新</button>
+                <button class="btn primary" id="btn-log-copy">复制日志</button>
+                <button class="btn" id="btn-log-dir">打开目录</button>
+                <button class="btn danger" id="btn-log-clear">清空</button>
+              </div>
+            </div>
+            <div class="log-box-wrap">
+              <pre class="log-viewer" id="log-viewer">正在读取运行日志…</pre>
             </div>
           </div>
 

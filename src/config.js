@@ -120,6 +120,9 @@ const DEFAULTS = {
     winKeyAction: 'none', // none | powermenu | launchpad
     interceptWinA: false,
   },
+  logging: {
+    debug: false,
+  },
   pins: null, // filled on first run
   original: null, // snapshot of system state before MacDesk changed anything
 };

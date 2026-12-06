@@ -187,9 +187,19 @@ function callAsyncTimeout(koffiFn, timeoutMs, ...args) {
 }
 
 let stuckShellCalls = 0;
+let diagnosticHandler = null;
+function setDiagnosticHandler(fnHandler) {
+  diagnosticHandler = typeof fnHandler === 'function' ? fnHandler : null;
+}
+function getStuckShellCount() {
+  return stuckShellCalls;
+}
 function callShellAsync(koffiFn, timeoutMs, ...args) {
   // Protect Node/Electron's 4-thread libuv pool: never stack more than 2 hung Shell calls!
-  if (stuckShellCalls >= 2) return Promise.resolve(0);
+  if (stuckShellCalls >= 2) {
+    if (diagnosticHandler) try { diagnosticHandler('shell-circuit-open', { stuckShellCalls }); } catch (e) {}
+    return Promise.resolve(0);
+  }
   return new Promise((resolve) => {
     let settled = false;
     let countedStuck = false;
@@ -198,6 +208,7 @@ function callShellAsync(koffiFn, timeoutMs, ...args) {
         settled = true;
         countedStuck = true;
         stuckShellCalls++;
+        if (diagnosticHandler) try { diagnosticHandler('shell-timeout', { timeoutMs, stuckShellCalls }); } catch (e) {}
         resolve(0);
       }
     }, timeoutMs);
@@ -1377,5 +1388,6 @@ module.exports = {
   handoffForegroundToTrayOwner, dismissNativeMenus, listVisiblePidWindows, flushNativeOps,
   recycleBinCount, recycleBinCountAsync, emptyRecycleBin, sleep, hwndOf, setExactBounds, keepOnTop, isIconic, isTopMost, isWindowBuried, sendToBottom,
   snapWindow, toggleWindowPinTop, sampleScreenColor, applyNightShift, setSoftBrightness, getSoftBrightness,
-  restoreGammaRamp, getClipboardSeq, trimProcessMemory, pruneNativeCaches, queryUserNotificationState, SW_RESTORE, SW_SHOW,
+  restoreGammaRamp, getClipboardSeq, trimProcessMemory, pruneNativeCaches, queryUserNotificationState,
+  setDiagnosticHandler, getStuckShellCount, SW_RESTORE, SW_SHOW,
 };
