@@ -1,0 +1,163 @@
+name: Build & Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.0; defaults to v<package.json version>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Resolve version & tag
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $ver = [string]$pkg.version
+          $tag = if ("${{ github.event_name }}" -eq "push") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}".Trim()) {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "v$ver"
+          }
+          if ($tag -ne "v$ver") {
+            Write-Error "Tag '$tag' does not match package.json version 'v$ver'. Please align them before releasing."
+            exit 1
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release tag=$tag version=$ver"
+
+      - name: Cache Electron & electron-builder artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-win-x64-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-win-x64-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Syntax check
+        run: npm run check
+
+      - name: Compile C# native helpers
+        run: npm run prepare-build
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Package Windows Setup & Portable ZIP
+        run: npx electron-builder --win --x64 --publish never
+
+      - name: Generate SHA-256 checksums & release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $setup = "dist/MacDesk-Setup-$ver-x64.exe"
+          $portable = "dist/MacDesk-$ver-x64-Portable.zip"
+
+          if (-not (Test-Path $setup)) { Write-Error "Missing $setup"; exit 1 }
+          if (-not (Test-Path $portable)) { Write-Error "Missing $portable"; exit 1 }
+
+          $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portableHash = (Get-FileHash $portable -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupMB = [math]::Round((Get-Item $setup).Length / 1MB, 1)
+          $portableMB = [math]::Round((Get-Item $portable).Length / 1MB, 1)
+
+          $sums = @(
+            "$setupHash  MacDesk-Setup-$ver-x64.exe"
+            "$portableHash  MacDesk-$ver-x64-Portable.zip"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist\SHA256SUMS.txt'), "$sums`n", [System.Text.UTF8Encoding]::new($false))
+
+          $prevTag = ''
+          try {
+            $prevTag = (git describe --tags --abbrev=0 "HEAD^" 2>$null | Out-String).Trim()
+          } catch {}
+
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
+          $commits = git log $range --no-merges --pretty=format:"- %s (%h)" | Out-String
+          $commits = $commits.Trim()
+          if (-not $commits) { $commits = "- 版本 $tag 构建发布" }
+
+          $body = @"
+## MacDesk $tag
+
+### 下载说明（Windows 10 / 11 x64）
+- **安装版（推荐）**：``MacDesk-Setup-$ver-x64.exe``（$setupMB MB），双击安装，自动创建桌面与开始菜单快捷方式，支持在 MacDesk 设置 →「关于与更新」中一键检查并下载更新。
+- **便携免安装版**：``MacDesk-$ver-x64-Portable.zip``（$portableMB MB），解压即可直接运行 ``MacDesk.exe``。
+
+> 若首次运行弹出 Windows SmartScreen 提示（开源项目未购买商业代码签名证书），点击「更多信息」→「仍要运行」即可。
+
+### 本次更新内容
+$commits
+
+### SHA-256 校验值
+``````text
+$setupHash  MacDesk-Setup-$ver-x64.exe
+$portableHash  MacDesk-$ver-x64-Portable.zip
+``````
+"@
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist\RELEASE_NOTES.md'), $body, [System.Text.UTF8Encoding]::new($false))
+          Write-Host $body
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $assets = @(
+            "dist/MacDesk-Setup-$ver-x64.exe",
+            "dist/MacDesk-$ver-x64-Portable.zip",
+            "dist/SHA256SUMS.txt"
+          )
+
+          $exists = $false
+          try {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber
+            gh release edit $tag --title "MacDesk $tag" --notes-file dist/RELEASE_NOTES.md --latest
+          } else {
+            gh release create $tag @assets --title "MacDesk $tag" --notes-file dist/RELEASE_NOTES.md --latest
+          }

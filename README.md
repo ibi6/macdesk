@@ -43,8 +43,8 @@ MacDesk 将程序坞、灵动岛、顶部菜单栏、控制中心、悬浮启动
 
 前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载适合你的版本（仅支持 Windows 10 / 11 64 位，无需安装 Node.js）：
 
-- **安装版（推荐）**：下载 `MacDesk-Setup-1.0.0-x64.exe`，双击安装即可创建桌面与开始菜单快捷方式，自带卸载程序。
-- **便携免安装版**：下载 `MacDesk-1.0.0-x64-Portable.zip`，解压后直接运行 `MacDesk.exe`。
+- **安装版（推荐）**：下载 `MacDesk-Setup-1.1.0-x64.exe`，双击安装即可创建桌面与开始菜单快捷方式，自带卸载程序。
+- **便携免安装版**：下载 `MacDesk-1.1.0-x64-Portable.zip`，解压后直接运行 `MacDesk.exe`。
 
 > 若首次运行弹出 Windows SmartScreen 提示（因开源项目未购买商业代码签名证书），点击「更多信息」→「仍要运行」即可。正常退出时会自动恢复原生任务栏；如遇异常退出未恢复，可运行安装目录 `resources/tools/恢复Windows任务栏.bat` 一键复原。
 
@@ -70,6 +70,9 @@ npm start
 
 # 自行构建 Windows 安装程序与便携包（输出至 dist/）
 npm run dist
+# 仅打安装版（跳过 ZIP 二次压缩，更快）或仅解包目录调试
+npm run dist:setup
+npm run dist:fast
 ```
 
 - 调试日志启动：[`tools/启动MacDesk(调试日志).bat`](tools/启动MacDesk%28调试日志%29.bat)
