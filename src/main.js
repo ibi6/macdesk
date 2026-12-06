@@ -104,6 +104,7 @@ let dockPreviewHovered = false;
 let dockPreviewHideTimer = null;
 let dockPreviewReqSeq = 0;
 let lastDockPreviewUid = '';
+let lastDockPreviewSig = '';
 const dockLaunchCooldown = new Map();
 const pinMatchCache = new WeakMap();
 const pinCustomIconCache = new WeakMap();
@@ -234,10 +235,41 @@ const LEAN_WEB_PREFS = {
   backgroundThrottling: false,
 };
 
+function reapHiddenPopovers() {
+  let reaped = 0;
+  const slots = [
+    ['controlCenterWin', () => controlCenterWin, () => { controlCenterWin = null; }],
+    ['soundPopWin', () => soundPopWin, () => { soundPopWin = null; }],
+    ['calendarWin', () => calendarWin, () => { calendarWin = null; }],
+    ['downloadsWin', () => downloadsWin, () => { downloadsWin = null; }],
+    ['launchpadWin', () => launchpadWin, () => { launchpadWin = null; }],
+    ['powerMenuWin', () => powerMenuWin, () => { powerMenuWin = null; }],
+    ['trayPopWin', () => trayPopWin, () => { trayPopWin = null; }],
+    ['notifPopWin', () => notifPopWin, () => { notifPopWin = null; }],
+    ['dockPreviewWin', () => dockPreviewWin, () => { dockPreviewWin = null; }],
+    ['timerWin', () => timerWin, () => { timerWin = null; }],
+    ['switcherWin', () => switcherWin, () => { switcherWin = null; }],
+    ['osdWin', () => osdWin, () => { osdWin = null; }],
+    ['widgetGalleryWin', () => widgetGalleryWin, () => { widgetGalleryWin = null; }],
+  ];
+  for (const [, getWin, clearWin] of slots) {
+    const w = getWin();
+    if (!w) continue;
+    if (w.isDestroyed()) { clearWin(); continue; }
+    if (!w.isVisible() && !w._pendingShow) {
+      if (w._reapTimer) { clearTimeout(w._reapTimer); w._reapTimer = null; }
+      try { w.destroy(); } catch (e) {}
+      clearWin();
+      reaped++;
+    }
+  }
+  return reaped;
+}
+
 let memTrimTimer = null;
 // Zero-UX-loss memory hygiene:
 //   - Active desktop use (deep = false): light JS GC only — NEVER evict Electron working set so Dock/Island stay 0ms instant!
-//   - Screen locked / suspended (deep = true): also trim idle working-set pages & native caches while user is away!
+//   - Screen locked / suspended (deep = true): also reap idle hidden popovers, clear cold caches & trim working-set pages while user is away!
 function trimAllMemory(deep = false) {
   try {
     const hostWin = [menubarWin, dockWin, islandWin, widgetsWin].find((w) => w && !w.isDestroyed());
@@ -246,6 +278,9 @@ function trimAllMemory(deep = false) {
     }
     if (typeof global.gc === 'function') global.gc();
     if (deep) {
+      try { reapHiddenPopovers(); } catch (e) {}
+      try { lpWallCache = { key: '', dataUrl: '' }; } catch (e) {}
+      try { session.defaultSession.clearCache().catch(() => {}); } catch (e) {}
       try { sysctrl.trimMemory(true); } catch (e) {}
       try { winThumbCache.clear(); } catch (e) {}
       try { native.pruneNativeCaches(); } catch (e) {}
@@ -336,12 +371,19 @@ function recoverFromRendererCrash() {
     try { crashed = w.webContents.isCrashed(); } catch (e) { crashed = true; }
     if (!crashed) continue;
     if (shellWins.has(w)) {
-      try { w.webContents.reload(); } catch (e) {}
+      try {
+        w.webContents.reload();
+      } catch (e) {
+        if (w === dockWin) { try { dockWin.destroy(); } catch (e2) {} dockWin = null; createDock(); }
+        else if (w === menubarWin) { try { menubarWin.destroy(); } catch (e2) {} menubarWin = null; createMenuBar(); }
+      }
     } else {
       // Popovers / settings: drop them, they are recreated on next open
       try { w.destroy(); } catch (e) {}
     }
   }
+  if (!dockWin || dockWin.isDestroyed()) createDock();
+  if (!menubarWin || menubarWin.isDestroyed()) createMenuBar();
   setTimeout(() => {
     layoutShellWindows();
     if (dockWin && !dockWin.isDestroyed() && cfg && cfg.dock.enabled && !cfg.dock.autoHide) {
@@ -1166,6 +1208,18 @@ function syncIslandWindow() {
       return;
     }
     if (islandWin && !islandWin.isDestroyed()) {
+      const wasHovering = islandMouseInside || islandLocked;
+      islandMouseInside = false;
+      islandLocked = false;
+      islandAimSince = 0;
+      setMenuBarPassThrough(false);
+      if (!islandIgnoringMouse) {
+        islandIgnoringMouse = true;
+        try { islandWin.setIgnoreMouseEvents(true); } catch (e) {}
+      }
+      if (wasHovering) {
+        try { islandWin.webContents.send('island:hover', { inside: false }); } catch (e) {}
+      }
       if (islandWin.isVisible()) islandWin.hide();
     }
     return;
@@ -1951,8 +2005,14 @@ async function checkDynamicWallpaper(force = false) {
   const targetDark = !isDay;
   await sys.setWindowsDarkMode(targetDark);
   const wpId = isDay ? (cfg.dynamicWallpaper.dayId || 'sonoma-horizon') : (cfg.dynamicWallpaper.nightId || 'sequoia-twilight');
-  const wpFile = path.join(app.getPath('userData'), 'wallpapers', `${wpId}.png`);
-  if (fs.existsSync(wpFile)) native.setWallpaper(wpFile);
+  const wpDir = path.join(app.getPath('userData'), 'wallpapers');
+  const wpPng = path.join(wpDir, `${wpId}.png`);
+  const wpJpg = path.join(wpDir, `${wpId}.jpg`);
+  const wpFile = fs.existsSync(wpPng) ? wpPng : (fs.existsSync(wpJpg) ? wpJpg : '');
+  if (wpFile) {
+    lpWallCache = { key: '', dataUrl: '' };
+    native.setWallpaper(wpFile);
+  }
   broadcast('theme:update', isDark());
   applyMenuBarBlur();
   pushDockUpdate(true);
@@ -2063,23 +2123,13 @@ function createDock() {
   try { dockWin.setContentProtection(false); } catch (e) {}
   dockWin.loadFile(UI('dock.html'));
   // Self-recover if the Dock renderer ever stalls so mouse clicks near bottom edge never freeze!
+  // (Shared renderer crashes are handled atomically by app.on('render-process-gone') -> recoverFromRendererCrash)
   dockWin.on('unresponsive', () => {
     dockMouseInside = false;
     dockInAura = false;
     dockIgnoringMouse = true;
     try { if (dockWin && !dockWin.isDestroyed()) dockWin.setIgnoreMouseEvents(true); } catch (e) {}
     try { if (dockWin && !dockWin.isDestroyed()) dockWin.webContents.invalidate(); } catch (e) {}
-  });
-  dockWin.webContents.on('render-process-gone', () => {
-    if (isCleaningUp) return;
-    setTimeout(() => {
-      if (isCleaningUp) return;
-      try {
-        if (dockWin && !dockWin.isDestroyed()) dockWin.destroy();
-      } catch (e) {}
-      dockWin = null;
-      createDock();
-    }, 300);
   });
   // Defer setIgnoreMouseEvents(true) until AFTER first visible show in layoutShellWindows() so
   // Windows WS_EX_LAYERED | WS_EX_TRANSPARENT never prevents initial UpdateLayeredWindow commit!
@@ -2199,7 +2249,18 @@ function ensureWindow(current, createFn, onReadyShow, reapMs = 45000, menuBarKey
     win._loaded = true;
     const cb = win._pendingShow;
     win._pendingShow = null;
-    if (cb) cb(win);
+    if (cb) {
+      cb(win);
+    } else if (effectiveReapMs > 0 && !win.isVisible()) {
+      // If first show was cancelled mid-load (e.g. swept off Dock preview), arm reap timer so the hidden window never leaks!
+      if (win._reapTimer) clearTimeout(win._reapTimer);
+      win._reapTimer = setTimeout(() => {
+        if (!win.isDestroyed() && !win.isVisible()) {
+          win.destroy();
+          if (!dockMouseInside && !islandMouseInside && !dockInAura) scheduleMemoryTrim(650, false);
+        }
+      }, effectiveReapMs);
+    }
   });
   return win;
 }
@@ -2508,9 +2569,13 @@ async function captureWindowThumbs(windows) {
   // Single-flight + cooldown prevents concurrent desktopCapturer storms when sweeping across running Dock icons!
   if (!thumbCaptureInFlight && (now - lastThumbCaptureAt >= 900)) {
     lastThumbCaptureAt = now;
+    const allowedHwnds = new Set(need.map((w) => String(w.hwnd)));
+    for (const aw of lastAppWindows || []) {
+      if (aw && aw.hwnd && !aw.minimized) allowedHwnds.add(String(aw.hwnd));
+    }
     thumbCaptureInFlight = Promise.race([
-      desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 320, height: 200 } }),
-      new Promise((resolve) => setTimeout(() => resolve([]), 450)),
+      desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 256, height: 160 } }),
+      new Promise((resolve) => setTimeout(() => resolve([]), 850)),
     ]).then((sources) => {
       if (Array.isArray(sources) && sources.length) {
         const ts = Date.now();
@@ -2519,8 +2584,9 @@ async function captureWindowThumbs(windows) {
           if (!s || !s.thumbnail || s.thumbnail.isEmpty()) continue;
           const m = /^window:(\d+):/.exec(String(s.id || ''));
           if (!m) continue;
-          // Cache ALL captured windows in one pass so hovering adjacent Dock apps is 0ms instant!
-          winThumbCache.set(m[1], { at: ts, url: 'data:image/jpeg;base64,' + s.thumbnail.toJPEG(78).toString('base64') });
+          if (allowedHwnds.size > 0 && !allowedHwnds.has(m[1])) continue;
+          // Cache active app windows in one pass (256x160 q72 = 1.38x sharp supersample, ~40% lower RAM/IPC!)
+          winThumbCache.set(m[1], { at: ts, url: 'data:image/jpeg;base64,' + s.thumbnail.toJPEG(72).toString('base64') });
         }
         dockMetrics.pruneTtlMap(winThumbCache, THUMB_TTL_MS * 2, 24, ts);
       }
@@ -2538,7 +2604,7 @@ async function captureWindowThumbs(windows) {
       } else if (w.title && Array.isArray(sources)) {
         const src = sources.find((s) => s && s.name === w.title && s.thumbnail && !s.thumbnail.isEmpty());
         if (src) {
-          const url = 'data:image/jpeg;base64,' + src.thumbnail.toJPEG(78).toString('base64');
+          const url = 'data:image/jpeg;base64,' + src.thumbnail.toJPEG(72).toString('base64');
           out[k] = url;
           winThumbCache.set(k, { at: ts, url });
         }
@@ -2553,6 +2619,7 @@ function hideDockPreview(immediate = false) {
   const doHide = () => {
     const hadPreview = Boolean(lastDockPreviewUid || (dockPreviewWin && !dockPreviewWin.isDestroyed() && (dockPreviewWin.isVisible() || dockPreviewWin._pendingShow)));
     lastDockPreviewUid = '';
+    lastDockPreviewSig = '';
     cancelPendingShow(dockPreviewWin);
     if (dockPreviewWin && !dockPreviewWin.isDestroyed()) {
       if (dockPreviewWin.isVisible()) dockPreviewWin.hide();
@@ -2581,11 +2648,14 @@ function showDockPreview(info) {
     return;
   }
   clearTimeout(dockPreviewHideTimer);
-  if (dockPreviewWin && !dockPreviewWin.isDestroyed() && dockPreviewWin.isVisible() && lastDockPreviewUid && info.uid && lastDockPreviewUid === info.uid) {
-    // Re-entered the exact icon whose preview card is already visible: cancel pending hide with zero DOM flicker!
+  const activeHwndNow = info.activeHwnd || lastNonSelfHwnd;
+  const sig = `${info.uid || ''}|${activeHwndNow}|${info.windows.map((ww) => `${ww.hwnd}:${ww.minimized ? 1 : 0}:${(ww.title || '').slice(0, 32)}`).join(',')}`;
+  if (dockPreviewWin && !dockPreviewWin.isDestroyed() && dockPreviewWin.isVisible() && lastDockPreviewUid && info.uid && lastDockPreviewUid === info.uid && sig === lastDockPreviewSig) {
+    // Re-entered the exact unchanged icon whose preview card is already visible: cancel pending hide with zero DOM flicker!
     return;
   }
   lastDockPreviewUid = info.uid || '';
+  lastDockPreviewSig = sig;
   const disp = primaryDisplay();
   const b = disp.bounds;
   const wa = disp.workArea;
@@ -2630,6 +2700,7 @@ function showDockPreview(info) {
     win.on('closed', () => {
       winThumbCache.clear();
       lastDockPreviewUid = '';
+      lastDockPreviewSig = '';
       dockPreviewHovered = false;
     });
     return win;
@@ -3085,10 +3156,11 @@ function pushDockUpdate(force = false) {
   if (!dockWin || dockWin.isDestroyed()) return;
   if (!force && (!cfg || !cfg.dock.enabled || !dockWin.isVisible() || (cfg.dock.autoHide && !dockAutoShown))) return;
   const payload = buildDockPayload();
+  const winSig = (arr) => (arr || []).map((w) => [w.hwnd, w.minimized ? 1 : 0, (w.title || '').slice(0, 40)]);
   const hash = JSON.stringify({
-    p: payload.pinned.map((x) => [x.id, x.icon, x.windows.length, x.windows.some((w) => w.hwnd === payload.activeHwnd)]),
-    r: payload.running.map((x) => [x.key, x.icon, x.windows.length]),
-    f: [payload.finderRunning, payload.finderActive, payload.finderWindows.length, payload.settingsOpen],
+    p: payload.pinned.map((x) => [x.id, x.name, x.icon, winSig(x.windows), x.windows.some((w) => w.hwnd === payload.activeHwnd)]),
+    r: payload.running.map((x) => [x.key, x.name, x.icon, winSig(x.windows)]),
+    f: [payload.finderRunning, payload.finderActive, winSig(payload.finderWindows), payload.settingsOpen],
     rb: payload.recycleCount,
     a: payload.activeHwnd,
     c: payload.cfg,
@@ -3160,7 +3232,8 @@ function startDockCursorLoop() {
       prevPtX = pt.x;
       prevPtY = pt.y;
       if (moved) stillCount = 0;
-      else stillCount = Math.min(20, stillCount + 1);
+      else stillCount = Math.min(60, stillCount + 1);
+      let inActiveZone = false;
 
       // Hot corners work even when the Dock is disabled / hidden
       if (cfg && cfg.hotCorners && cfg.hotCorners.enabled && !fullscreenActive) {
@@ -3170,6 +3243,7 @@ function startDockCursorLoop() {
       if (cfg && cfg.dock.enabled && !fullscreenActive && dockWin && !dockWin.isDestroyed() && dockWin.isVisible()) {
         const wb = cachedDockBounds || dockWin.getBounds();
         const nearBottom = pt.x >= wb.x && pt.x <= wb.x + wb.width && pt.y >= wb.y - 120 && pt.y <= wb.y + wb.height + 24;
+        if (nearBottom) inActiveZone = true;
         if (nearBottom && stillCount < 10) fast = true;
 
         // 1) Auto-hide edge reveal / hide (uses actual bottomBase so it works in BOTH normal & hidden taskbar modes!)
@@ -3316,8 +3390,9 @@ function startDockCursorLoop() {
         // Ensure Split-Wing MenuBar NEVER steals hover/clicks in the center Dynamic Island zone!
         setMenuBarPassThrough(inIslandZoneForMenuBar);
 
-        if ((keepInteractive || nearTopCorridor || (islandAimSince > 0 && !hr.expanded)) && (stillCount < 10 || (islandAimSince > 0 && !hr.expanded))) {
-          fast = true;
+        if (keepInteractive || nearTopCorridor || (islandAimSince > 0 && !hr.expanded)) {
+          inActiveZone = true;
+          if (stillCount < 10 || (islandAimSince > 0 && !hr.expanded)) fast = true;
         }
 
         if (keepInteractive !== !islandIgnoringMouse) {
@@ -3353,10 +3428,12 @@ function startDockCursorLoop() {
       } else {
         setMenuBarPassThrough(false);
         islandAimSince = 0;
+        islandMouseInside = false;
       }
     } catch (e) {}
-    // Always-responsive cursor cadence: 5ms near Dock/Island, 16ms moving mid-screen, 24ms when still (0 idle wake lag!)
-    const nextMs = fast ? 5 : (stillCount >= 16 ? 24 : 16);
+    // Adaptive cursor cadence: 5ms near Dock/Island, 16ms moving, 28ms brief pause, 45ms deep idle away from bars (0 wake lag on 1px move!)
+    const deepIdle = stillCount >= 40 && !inActiveZone && !hotCornerHold.id;
+    const nextMs = fast ? 5 : (deepIdle ? 45 : (stillCount >= 16 ? 28 : 16));
     setTimeout(step, nextMs);
   };
   step();
@@ -4018,7 +4095,19 @@ function pinAppToDock(appItem) {
   return item;
 }
 
+function removeOwnedPinIcon(iconPath) {
+  if (!iconPath || typeof iconPath !== 'string') return;
+  try {
+    const dir = path.join(app.getPath('userData'), 'pin-icons');
+    if (path.resolve(iconPath).startsWith(path.resolve(dir) + path.sep) && fs.existsSync(iconPath)) {
+      fs.unlinkSync(iconPath);
+    }
+  } catch (e) {}
+}
+
 function unpinDockItem(id) {
+  const removed = (cfg.pins || []).find((p) => p.id === id);
+  if (removed && removed.customIcon) removeOwnedPinIcon(removed.customIcon);
   config.set('pins', (cfg.pins || []).filter((p) => p.id !== id));
   pushDockUpdate(true);
   broadcast('config:update', cfg);
@@ -4359,12 +4448,13 @@ function setupIpc() {
       if (wins.length === 1) native.minimize(wins[0].hwnd);
       else native.forceForeground(wins[(activeIdx + 1) % wins.length].hwnd);
     } else {
-      native.forceForeground(wins[0].hwnd);
+      const firstVisible = wins.find((w) => !native.isIconic(w.hwnd)) || wins[0];
+      native.forceForeground(firstVisible.hwnd);
     }
     setTimeout(() => pushDockUpdate(true), 120);
   });
   ipcMain.handle('dock:cycleWindow', (_e, item, delta = 1) => {
-    const wins = (item && item.windows) || [];
+    const wins = ((item && item.windows) || []).filter((w) => w && w.hwnd && native.fn.IsWindow(w.hwnd));
     if (!wins.length) return false;
     const activeIdx = wins.findIndex((w) => w.hwnd === lastNonSelfHwnd);
     const step = delta >= 0 ? 1 : -1;
@@ -4389,6 +4479,7 @@ function setupIpc() {
     if (!hit || !patch || typeof patch !== 'object') return null;
     if (typeof patch.name === 'string' && patch.name.trim()) hit.name = patch.name.trim().slice(0, 36);
     if (patch.resetIcon) {
+      if (hit.customIcon) removeOwnedPinIcon(hit.customIcon);
       delete hit.customIcon;
       delete hit.customIconAt;
     }
@@ -4544,7 +4635,7 @@ function setupIpc() {
 
   // Menu Bar, Calendar, Control Center & Native Volume/Brightness IPC
   ipcMain.handle('menubar:state', () => ({
-    cfg: cfg.menubar, splitBar: isSplitMenuBar(), themeDark: isDark(), activeApp: lastActiveAppName, stats: sys.getSystemStats(),
+    cfg: cfg.menubar, brandStyle: cfg.brandStyle || 'clean', splitBar: isSplitMenuBar(), themeDark: isDark(), activeApp: lastActiveAppName, stats: sys.getSystemStats(),
     audio: sysctrl.peek(), trayCount: lastTrayCount,
     notifUnread: notifications.getUnreadCount(),
     notifDnd: Boolean(cfg && cfg.notifications && cfg.notifications.dnd),
@@ -5329,15 +5420,20 @@ function setupIpc() {
   ipcMain.handle('system:health', () => buildHealthSnapshot());
   ipcMain.handle('system:trimMemory', async () => {
     const before = buildHealthSnapshot();
+    const reapedWindows = reapHiddenPopovers();
     trimAllMemory(false);
-    try { sysctrl.trimMemory(false); } catch (e) {}
+    try { lpWallCache = { key: '', dataUrl: '' }; } catch (e) {}
+    try { await session.defaultSession.clearCache(); } catch (e) {}
+    try { sysctrl.trimMemory(true); } catch (e) {}
     try { native.pruneNativeCaches(); } catch (e) {}
     try { winThumbCache.clear(); } catch (e) {}
     try { dockMetrics.pruneTtlMap(weatherCache, 60 * 60 * 1000, 24); } catch (e) {}
-    await new Promise((resolve) => setTimeout(resolve, 140));
+    try { native.trimProcessMemory(0); } catch (e) {}
+    await new Promise((resolve) => setTimeout(resolve, 160));
     const after = buildHealthSnapshot();
     return {
       ok: true,
+      reapedWindows,
       beforeMB: before.memory.totalElectronMB,
       afterMB: after.memory.totalElectronMB,
       health: after,
@@ -5413,6 +5509,7 @@ function setupIpc() {
   ipcMain.handle('wallpaper:saveAndApply', (_e, id, dataUrl, apply = true) => {
     const safeId = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
     if (!safeId || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return { ok: false };
+    lpWallCache = { key: '', dataUrl: '' };
     return sys.saveAndApplyWallpaper(safeId, dataUrl, apply !== false);
   });
   ipcMain.handle('wallpaper:pick', async () => {
@@ -5422,11 +5519,13 @@ function setupIpc() {
       filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }],
     });
     if (res.canceled || !res.filePaths[0]) return { ok: false };
+    lpWallCache = { key: '', dataUrl: '' };
     return { ok: native.setWallpaper(res.filePaths[0]), file: res.filePaths[0] };
   });
   ipcMain.handle('wallpaper:restore', () => {
     const orig = cfg.original && cfg.original.wallpaper;
     if (!orig || !fs.existsSync(orig)) return { ok: false };
+    lpWallCache = { key: '', dataUrl: '' };
     return { ok: native.setWallpaper(orig) };
   });
 

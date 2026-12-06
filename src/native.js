@@ -341,9 +341,9 @@ function listAppWindows(excludePids = new Set()) {
       if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) continue;
       if ((ex & WS_EX_NOACTIVATE) && !(ex & WS_EX_APPWINDOW)) continue;
       if (fn.GetWindowTextLengthW(hwnd) === 0) continue;
-      if (isCloaked(hwnd)) continue;
       const cls = getClass(hwnd);
       if (IGNORED_CLASSES.has(cls)) continue;
+      if (isCloaked(hwnd)) continue;
       const minimized = Boolean(fn.IsIconic(hwnd));
       if (!minimized) {
         const rc = extendedBounds(hwnd);
@@ -737,21 +737,35 @@ function queryUserNotificationState() {
  */
 function isWindowFullscreen(hwnd, screenRect, opts = {}) {
   if (!hwnd || !fn.IsWindow(hwnd)) return false;
-  if (!fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd) || isCloaked(hwnd)) return false;
+  if (!fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd)) return false;
 
   const monInfo = opts.monitorInfo || getPrimaryMonitorInfo();
   const monRect = (monInfo && monInfo.monitor) || screenRect;
   const workRect = (monInfo && monInfo.work) || opts.workRect || null;
   if (!monRect) return false;
 
+  // Fast in-kernel style & GetWindowRect pre-filter BEFORE any cross-process DWM IPC!
+  // On Windows, GetWindowRect is always >= DWMWA_EXTENDED_FRAME_BOUNDS; a generous 24px slack
+  // rejects ~98% of regular non-fullscreen windows with 0 DWM RPC calls per 280ms tick.
+  const exStyle = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+  if ((exStyle & WS_EX_TRANSPARENT) !== 0) return false;
+  if ((exStyle & WS_EX_LAYERED) !== 0 && ((exStyle & WS_EX_TOOLWINDOW) !== 0 || (exStyle & WS_EX_NOACTIVATE) !== 0)) {
+    return false;
+  }
+  const rawRect = windowRect(hwnd);
+  if (!rawRect) return false;
+  if (rawRect.left > monRect.left + 24 || rawRect.top > monRect.top + 24
+    || rawRect.right < monRect.right - 24 || rawRect.bottom < monRect.bottom - 24) {
+    return false;
+  }
+
   const cls = getClass(hwnd);
   if (IGNORED_CLASSES.has(cls) || FULLSCREEN_IGNORED_CLASSES.has(cls)) return false;
+  if (isCloaked(hwnd)) return false;
 
   const rect = extendedBounds(hwnd);
   if (!rect) return false;
-  const rawRect = windowRect(hwnd);
   const style = Number(fn.GetWindowLongPtrW(hwnd, GWL_STYLE));
-  const exStyle = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
   const isZoomed = Boolean(fn.IsZoomed(hwnd));
 
   let exeName = opts.exeName || '';
@@ -868,15 +882,15 @@ function isWindowBuried(hwnd) {
     // Allow up to 256 total HWNDs (Win10 often has 40+ hidden IME/system HWNDs at top of Z-order!)
     while (prev && steps < 256 && visibleSeen < 32) {
       steps++;
-      if (fn.IsWindowVisible(prev) && !isCloaked(prev)) {
-        const cls = getClass(prev);
-        if (cls === 'WorkerW' || cls === 'Progman') return true;
+      if (fn.IsWindowVisible(prev)) {
         const pex = Number(fn.GetWindowLongPtrW(prev, GWL_EXSTYLE));
-        // Ignore click-through / layered HUD overlays (screen-recording borders, watermarks, OSDs)
-        // so screen recording never triggers constant Z-order fight / Dock flashing!
+        // Skip click-through / layered HUD overlays BEFORE DWM isCloaked() / getClass() IPC
+        // so screen recording & OSD overlays never waste DWM RPCs or trigger Z-order fights!
         const isOverlay = (pex & WS_EX_TRANSPARENT) !== 0
           || ((pex & WS_EX_LAYERED) !== 0 && ((pex & WS_EX_TOOLWINDOW) !== 0 || (pex & WS_EX_NOACTIVATE) !== 0));
-        if (!isOverlay) {
+        if (!isOverlay && !isCloaked(prev)) {
+          const cls = getClass(prev);
+          if (cls === 'WorkerW' || cls === 'Progman') return true;
           const rc = windowRect(prev);
           if (rc && (rc.right - rc.left) > 4 && (rc.bottom - rc.top) > 4) {
             visibleSeen++;
