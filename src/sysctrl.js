@@ -46,6 +46,8 @@ function createSysCtrl(deps = {}) {
   let onRecycleCb = null;
   let waiters = [];
   let audioWaiters = [];
+  let thumbReqSeq = 0;
+  let activeThumbWaiter = null;
   let onChangeCb = null;
   let onMediaCb = null;
   let onVolEventCb = null;
@@ -157,6 +159,12 @@ function createSysCtrl(deps = {}) {
     for (const fn of list) { try { fn(audioDetail); } catch (e) {} }
   }
 
+  function flushThumbWaiters() {
+    const cur = activeThumbWaiter;
+    activeThumbWaiter = null;
+    if (cur) { try { cur.finish({}); } catch (e) {} }
+  }
+
   function writeLine(p, line) {
     if (!p || p.exitCode !== null || !p.stdin || p.stdin.destroyed || !p.stdin.writable) return false;
     try { p.stdin.write(line + '\n'); return true; } catch (e) { return false; }
@@ -231,6 +239,7 @@ function createSysCtrl(deps = {}) {
     const retryAt = noteFailure();
     flushWaiters();
     flushAudioWaiters();
+    flushThumbWaiters();
     scheduleRespawn(retryAt); // keep the crash guard alive even if nobody calls send()
   }
 
@@ -330,6 +339,15 @@ function createSysCtrl(deps = {}) {
         recycleCount = n;
         if (changed && onRecycleCb) onRecycleCb(recycleCount);
       }
+    } else if (line.startsWith('THUMBS ')) {
+      try {
+        const msg = JSON.parse(line.slice(7));
+        if (msg && activeThumbWaiter && Number(msg.reqId) === activeThumbWaiter.reqId) {
+          const cur = activeThumbWaiter;
+          activeThumbWaiter = null;
+          cur.finish(msg.thumbs && typeof msg.thumbs === 'object' ? msg.thumbs : {});
+        }
+      } catch (e) {}
     }
   }
 
@@ -553,6 +571,44 @@ function createSysCtrl(deps = {}) {
     if (proc) writeLine(proc, 'RECYCLE');
   }
   function peekRecycle() { return recycleCount; }
+  function captureThumbs(hwnds, opts = {}) {
+    const list = (Array.isArray(hwnds) ? hwnds : [])
+      .map((h) => Math.trunc(Number(h)))
+      .filter((h) => Number.isFinite(h) && h > 0)
+      .slice(0, 4);
+    if (!list.length) return Promise.resolve({});
+    if (!proc) {
+      if (stopped) return Promise.resolve({});
+      everStarted = true;
+      const res = trySpawnHelper();
+      if (!res.ok) {
+        scheduleRespawn(res.retryAt);
+        return Promise.resolve({});
+      }
+    }
+    const p = proc;
+    const reqId = ++thumbReqSeq;
+    const width = Math.max(64, Math.min(480, Math.round(Number(opts.width) || 256)));
+    const height = Math.max(40, Math.min(320, Math.round(Number(opts.height) || 160)));
+    const timeoutMs = Math.max(250, Math.min(3000, Math.round(Number(opts.timeoutMs) || 900)));
+    flushThumbWaiters();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (thumbs) => {
+        if (done) return;
+        done = true;
+        clearTimer(timer);
+        if (activeThumbWaiter && activeThumbWaiter.reqId === reqId) activeThumbWaiter = null;
+        resolve(thumbs && typeof thumbs === 'object' ? thumbs : {});
+      };
+      const timer = setTimer(() => finish({}), timeoutMs);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      activeThumbWaiter = { reqId, finish };
+      if (!writeLine(p, `THUMBS ${reqId} ${width} ${height} ${list.join(',')}`)) {
+        finish({});
+      }
+    });
+  }
   function setVolume(pct) { return send('VOL ' + Math.round(pct)); }
   function stepVolume(delta) { return send('VOLSTEP ' + Math.round(delta)); }
   function setMute(m) { return send('MUTE ' + (m ? 1 : 0)); }
@@ -588,6 +644,7 @@ function createSysCtrl(deps = {}) {
     try { if (p.stdin && p.stdin.writable) { p.stdin.write('QUIT\n'); p.stdin.end(); } } catch (e) {}
     flushWaiters();
     flushAudioWaiters();
+    flushThumbWaiters();
   }
 
   function getPid() { return (proc && proc.exitCode === null) ? proc.pid : 0; }
@@ -595,7 +652,7 @@ function createSysCtrl(deps = {}) {
   return {
     ensureBinary, start, stop, getPid, getState, peek, peekMedia, peekAudioActive, peekPrivacy,
     mediaCommand, seekMedia, selectMediaSession, refreshMedia,
-    queryRecycle, peekRecycle,
+    queryRecycle, peekRecycle, captureThumbs,
     setVolume, stepVolume, setMute, toggleMute, setBrightness, refreshDisplays,
     listAudio, setOutputDevice, setAppVolume, setAppMute, setHideNativeOsd,
     setKeyHook, isKeyHookActive, trimMemory,

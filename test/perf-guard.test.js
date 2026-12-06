@@ -183,4 +183,68 @@ test('static regression guard: main.js wraps all modals/dialogs, avoids sync wat
 
   // Dock uses async image decoding everywhere
   assert.equal(dockSrc.includes("decoding = 'sync'"), false, 'ui/shell/dock.js must not use synchronous image decoding');
+
+  // Dock preview thumbs MUST use out-of-process sysctrl.captureThumbs, NEVER Electron desktopCapturer.getSources!
+  const capStart = mainSrc.indexOf('async function captureWindowThumbs(');
+  const capBody = mainSrc.slice(capStart, mainSrc.indexOf('\nfunction hideDockPreview(', capStart));
+  assert.ok(capBody.includes('sysctrl.captureThumbs('), 'captureWindowThumbs must use out-of-process sysctrl.captureThumbs');
+  assert.equal(capBody.includes('desktopCapturer'), false, 'captureWindowThumbs must NEVER call desktopCapturer.getSources');
+});
+
+test('sysctrl captureThumbs protocol resolves correlated THUMBS replies, caps at 4 hwnds, and supersedes stale requests cleanly', async () => {
+  const { EventEmitter } = require('node:events');
+  const { createSysCtrl } = require('../src/sysctrl');
+
+  const written = [];
+  const fakeProc = new EventEmitter();
+  fakeProc.pid = 4242;
+  fakeProc.exitCode = null;
+  fakeProc.signalCode = null;
+  fakeProc.stdout = new EventEmitter();
+  fakeProc.stderr = new EventEmitter();
+  fakeProc.stdin = {
+    writable: true,
+    on() {},
+    write(chunk) { written.push(String(chunk)); return true; },
+    end() {},
+  };
+
+  const sc = createSysCtrl({
+    silent: true,
+    fs: {
+      existsSync: () => true,
+      readFileSync: () => Buffer.from('stub'),
+      mkdirSync: () => {},
+    },
+    helperPaths: {
+      findExistingHelper: () => 'C:\\fake\\macdesk-sysctrl.exe',
+      cleanupOldHelpers: () => {},
+      getWritableBinDir: () => 'C:\\fake',
+      getCompilableSource: (p) => p,
+    },
+    spawn: () => fakeProc,
+  });
+
+  sc.start();
+
+  // First request (capped to 4 HWNDs) gets superseded by second request immediately
+  const p1 = sc.captureThumbs([11, 22, 33, 44, 55, 66], { width: 256, height: 160, timeoutMs: 1200 });
+  const p2 = sc.captureThumbs([777], { width: 200, height: 120, timeoutMs: 1200 });
+
+  assert.deepEqual(await p1, {});
+  const thumbLines = written.filter((l) => l.startsWith('THUMBS '));
+  assert.equal(thumbLines.length, 2);
+  assert.equal(thumbLines[0].trim(), 'THUMBS 1 256 160 11,22,33,44');
+  assert.equal(thumbLines[1].trim(), 'THUMBS 2 200 120 777');
+
+  // Stale reply for reqId=1 is ignored; matching reply for reqId=2 resolves cleanly
+  fakeProc.stdout.emit('data', 'THUMBS {"reqId":1,"thumbs":{"11":"data:image/jpeg;base64,OLD"}}\n');
+  fakeProc.stdout.emit('data', 'THUMBS {"reqId":2,"thumbs":{"777":"data:image/jpeg;base64,OK"}}\n');
+  assert.deepEqual(await p2, { '777': 'data:image/jpeg;base64,OK' });
+
+  // Helper exit flushes any in-flight thumb waiter cleanly
+  const p3 = sc.captureThumbs([888], { timeoutMs: 1200 });
+  fakeProc.emit('exit', 1);
+  assert.deepEqual(await p3, {});
+  sc.stop();
 });

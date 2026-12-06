@@ -588,11 +588,15 @@ function rendererWatchdog() {
     }
     if (!w || w.isDestroyed() || !w.isVisible() || fullscreenActive) return;
     rendererMissed++;
+    const perfSnap = perfGuard.getSnapshot();
     logger.warn('watchdog', 'renderer watchdog missed ping', {
       missed: rendererMissed,
       target: targetName,
       visible: w.isVisible(),
       loading: Boolean(w.webContents && w.webContents.isLoading()),
+      lastIpc: perfSnap.lastIpc || '',
+      lastPhase: perfSnap.lastPhase || '',
+      wins: BrowserWindow.getAllWindows().length,
     });
     // On even 1 real renderer-only miss, release click-through immediately so a stalled renderer NEVER freezes desktop clicks!
     try {
@@ -2816,12 +2820,15 @@ function toggleTrayPop(anchorRightX) {
 }
 
 // ---------- Dock Live Window Preview Popover (macOS Expose / HyperDock style) ----------
+// Uses out-of-process sysctrl.captureThumbs (Win32 PrintWindow PW_RENDERFULLCONTENT on a dedicated
+// background worker thread) instead of Electron desktopCapturer.getSources() — eliminates 3-8s
+// Chromium UI/Viz main-thread stalls when hovering Dock icons!
 const winThumbCache = new Map(); // hwnd -> { at, url }
 const THUMB_TTL_MS = 4500;
 let thumbCaptureInFlight = null;
 let lastThumbCaptureAt = 0;
 async function captureWindowThumbs(windows) {
-  const nonMin = (windows || []).filter((w) => w && !w.minimized);
+  const nonMin = (windows || []).filter((w) => w && !w.minimized && w.hwnd);
   if (!nonMin.length) return {};
   const now = Date.now();
   const out = {};
@@ -2832,49 +2839,35 @@ async function captureWindowThumbs(windows) {
     else need.push(w);
   }
   if (!need.length) return out;
-  // Single-flight + cooldown prevents concurrent desktopCapturer storms when sweeping across running Dock icons!
-  if (!thumbCaptureInFlight && (now - lastThumbCaptureAt >= 900)) {
+  if (typeof sysctrl.captureThumbs !== 'function') return out;
+  // Single-flight + short cooldown coalesces rapid sweeps across running Dock icons
+  if (!thumbCaptureInFlight && (now - lastThumbCaptureAt >= 180)) {
     lastThumbCaptureAt = now;
-    const needHwnds = new Set(need.map((w) => String(w.hwnd)));
-    const reqSeqAtStart = dockPreviewReqSeq;
-    thumbCaptureInFlight = Promise.race([
-      desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 256, height: 160 } }),
-      new Promise((resolve) => setTimeout(() => resolve([]), 850)),
-    ]).then((sources) => {
-      if (Array.isArray(sources) && sources.length) {
-        perfGuard.runPhase('captureWindowThumbs.encode', () => {
+    const reqHwnds = need.slice(0, 4).map((w) => w.hwnd);
+    thumbCaptureInFlight = sysctrl.captureThumbs(reqHwnds, { width: 256, height: 160, timeoutMs: 900 })
+      .then((thumbs) => {
+        if (thumbs && typeof thumbs === 'object') {
           const ts = Date.now();
           dockMetrics.pruneTtlMap(winThumbCache, THUMB_TTL_MS * 2, 24, ts);
-          // Encode ONLY the currently hovered app's needed windows (1-4 instead of 15-24 desktop windows!)
-          for (const s of sources) {
-            if (dockPreviewReqSeq !== reqSeqAtStart) break;
-            if (!s || !s.thumbnail || s.thumbnail.isEmpty()) continue;
-            const m = /^window:(\d+):/.exec(String(s.id || ''));
-            if (!m || !needHwnds.has(m[1])) continue;
-            winThumbCache.set(m[1], { at: ts, url: 'data:image/jpeg;base64,' + s.thumbnail.toJPEG(72).toString('base64') });
+          for (const [k, url] of Object.entries(thumbs)) {
+            if (typeof url === 'string' && url.startsWith('data:image/')) {
+              winThumbCache.set(String(k), { at: ts, url });
+            }
           }
           dockMetrics.pruneTtlMap(winThumbCache, THUMB_TTL_MS * 2, 24, ts);
-        });
-      }
-      return sources || [];
-    }).catch(() => []).finally(() => { thumbCaptureInFlight = null; });
+        }
+        return thumbs || {};
+      })
+      .catch(() => ({}))
+      .finally(() => { thumbCaptureInFlight = null; });
   }
   try {
-    const sources = thumbCaptureInFlight ? await thumbCaptureInFlight : [];
+    if (thumbCaptureInFlight) await thumbCaptureInFlight;
     const ts = Date.now();
     for (const w of need) {
       const k = String(w.hwnd);
       const hit = winThumbCache.get(k);
-      if (hit && ts - hit.at < THUMB_TTL_MS) {
-        out[k] = hit.url;
-      } else if (w.title && Array.isArray(sources)) {
-        const src = sources.find((s) => s && s.name === w.title && s.thumbnail && !s.thumbnail.isEmpty());
-        if (src) {
-          const url = 'data:image/jpeg;base64,' + src.thumbnail.toJPEG(72).toString('base64');
-          out[k] = url;
-          winThumbCache.set(k, { at: ts, url });
-        }
-      }
+      if (hit && ts - hit.at < THUMB_TTL_MS) out[k] = hit.url;
     }
   } catch (e) {}
   return out;
@@ -6304,6 +6297,7 @@ app.whenReady().then(async () => {
 
   // 24/7 Resilience: pause polling while OS is locked/suspended, and trim cold working-set pages ONLY while user is away!
   const pauseShell = () => {
+    if (systemPaused) return;
     systemPaused = true;
     logger.info('power', 'shell paused (suspend/lock)');
     scheduleMemoryTrim(800, true);
@@ -6406,12 +6400,18 @@ app.whenReady().then(async () => {
     layoutShellWindows();
     sysctrl.refreshDisplays().catch(() => {});
   });
+  let themeSyncTimer = null;
   nativeTheme.on('updated', () => {
     sys.invalidateThemeCache();
     broadcast('theme:update', isDark());
-    applyMenuBarBlur();
-    pushDockUpdate(true);
-    pushMenuBarUpdate();
+    clearTimeout(themeSyncTimer);
+    themeSyncTimer = setTimeout(() => {
+      themeSyncTimer = null;
+      if (isCleaningUp) return;
+      applyMenuBarBlur();
+      pushDockUpdate(true);
+      pushMenuBarUpdate();
+    }, 140);
   });
 
   // Fast zero-PowerShell startup: read disk-cached catalog AFTER initial paint settles;

@@ -1443,6 +1443,22 @@ namespace MacDeskSysCtrl
             return sb.ToString();
         }
 
+        private static ImageCodecInfo jpegCodecCached = null;
+
+        private static ImageCodecInfo GetJpegCodec()
+        {
+            if (jpegCodecCached != null) return jpegCodecCached;
+            try
+            {
+                foreach (var c in ImageCodecInfo.GetImageEncoders())
+                {
+                    if (c.MimeType == "image/jpeg") { jpegCodecCached = c; return c; }
+                }
+            }
+            catch { }
+            return null;
+        }
+
 #if HAS_SMTC
         private static GlobalSystemMediaTransportControlsSessionManager smtcMgr = null;
         private static GlobalSystemMediaTransportControlsSession smtcSess = null;
@@ -1460,21 +1476,6 @@ namespace MacDeskSysCtrl
         private static bool lastEmittedPlaying = false;
         private static int mediaEmitPending = 0;
         private static int mediaEmitForce = 0;
-        private static ImageCodecInfo jpegCodecCached = null;
-
-        private static ImageCodecInfo GetJpegCodec()
-        {
-            if (jpegCodecCached != null) return jpegCodecCached;
-            try
-            {
-                foreach (var c in ImageCodecInfo.GetImageEncoders())
-                {
-                    if (c.MimeType == "image/jpeg") { jpegCodecCached = c; return c; }
-                }
-            }
-            catch { }
-            return null;
-        }
 
         // Downscales arbitrary SMTC cover art (up to 8MB PNG/JPG/BMP) to crisp 160x160 JPEG (~5-9KB)
         // so album art NEVER allocates on the .NET Large Object Heap (>85KB) and slashes IPC by ~100x!
@@ -2466,6 +2467,191 @@ namespace MacDeskSysCtrl
             try { RestoreNativeOsd(); } catch { }
         }
 
+        [DllImport("user32.dll")]
+        private static extern bool IsHungAppWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        private const int DWMWA_CLOAKED = 14;
+        private const uint PW_RENDERFULLCONTENT = 0x00000002;
+
+        private static int latestThumbReqId = 0;
+        private static string pendingThumbArgs = null;
+        private static int thumbWorkerActive = 0;
+
+        // Out-of-process single-HWND thumbnail capture via PrintWindow(PW_RENDERFULLCONTENT).
+        // Runs on a coalesced latest-wins ThreadPool worker -> 0.00ms Electron UI/renderer blocking!
+        private static string CaptureSingleWindowThumb(IntPtr hwnd, int maxW, int maxH)
+        {
+            try
+            {
+                if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsHungAppWindow(hwnd))
+                    return "";
+                int cloaked = 0;
+                try { if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) return ""; } catch { }
+                RECT raw;
+                if (!GetWindowRect(hwnd, out raw)) return "";
+                int rw = raw.right - raw.left;
+                int rh = raw.bottom - raw.top;
+                if (rw < 32 || rh < 24 || rw > 8192 || rh > 8192) return "";
+
+                int cropX = 0, cropY = 0, cropW = rw, cropH = rh;
+                RECT ext;
+                try
+                {
+                    if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out ext, Marshal.SizeOf(typeof(RECT))) == 0)
+                    {
+                        int ex = Math.Max(0, ext.left - raw.left);
+                        int ey = Math.Max(0, ext.top - raw.top);
+                        int ew = Math.Min(rw - ex, ext.right - ext.left);
+                        int eh = Math.Min(rh - ey, ext.bottom - ext.top);
+                        if (ew >= 32 && eh >= 24)
+                        {
+                            cropX = ex; cropY = ey; cropW = ew; cropH = eh;
+                        }
+                    }
+                }
+                catch { }
+
+                double scale = Math.Min((double)maxW / cropW, (double)maxH / cropH);
+                if (scale > 1.0) scale = 1.0;
+                int dw = Math.Max(24, (int)Math.Round(cropW * scale));
+                int dh = Math.Max(16, (int)Math.Round(cropH * scale));
+
+                using (var rawBmp = new Bitmap(rw, rh, PixelFormat.Format32bppPArgb))
+                {
+                    bool ok = false;
+                    using (var gSrc = Graphics.FromImage(rawBmp))
+                    {
+                        IntPtr hdc = gSrc.GetHdc();
+                        try
+                        {
+                            ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
+                            if (!ok) ok = PrintWindow(hwnd, hdc, 0);
+                        }
+                        finally
+                        {
+                            gSrc.ReleaseHdc(hdc);
+                        }
+                    }
+                    if (!ok) return "";
+
+                    using (var dst = new Bitmap(dw, dh, PixelFormat.Format24bppRgb))
+                    {
+                        using (var gDst = Graphics.FromImage(dst))
+                        {
+                            gDst.CompositingMode = CompositingMode.SourceCopy;
+                            gDst.CompositingQuality = CompositingQuality.HighSpeed;
+                            gDst.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                            gDst.SmoothingMode = SmoothingMode.None;
+                            gDst.PixelOffsetMode = PixelOffsetMode.Half;
+                            gDst.DrawImage(rawBmp, new Rectangle(0, 0, dw, dh), new Rectangle(cropX, cropY, cropW, cropH), GraphicsUnit.Pixel);
+                        }
+                        using (var ms = new MemoryStream(16384))
+                        {
+                            var codec = GetJpegCodec();
+                            if (codec != null)
+                            {
+                                using (var ep = new EncoderParameters(1))
+                                {
+                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 74L);
+                                    dst.Save(ms, codec, ep);
+                                }
+                            }
+                            else
+                            {
+                                dst.Save(ms, ImageFormat.Jpeg);
+                            }
+                            return "data:image/jpeg;base64," + Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static void ProcessThumbArgs(string args)
+        {
+            if (string.IsNullOrEmpty(args)) return;
+            string[] parts = args.Split(' ');
+            if (parts.Length < 4) return;
+            int reqId, maxW, maxH;
+            if (!int.TryParse(parts[0], out reqId)) return;
+            if (!int.TryParse(parts[1], out maxW)) maxW = 256;
+            if (!int.TryParse(parts[2], out maxH)) maxH = 160;
+            maxW = Math.Max(64, Math.Min(480, maxW));
+            maxH = Math.Max(40, Math.Min(320, maxH));
+            if (Volatile.Read(ref latestThumbReqId) != reqId) return;
+
+            string[] rawHwnds = parts[3].Split(',');
+            var sb = new StringBuilder(512);
+            sb.Append("THUMBS {\"reqId\":").Append(reqId).Append(",\"thumbs\":{");
+            bool first = true;
+            int limit = Math.Min(4, rawHwnds.Length);
+            for (int i = 0; i < limit; i++)
+            {
+                if (Volatile.Read(ref latestThumbReqId) != reqId) return;
+                long hv;
+                if (!long.TryParse(rawHwnds[i].Trim(), out hv) || hv <= 0) continue;
+                string url = CaptureSingleWindowThumb(new IntPtr(hv), maxW, maxH);
+                if (string.IsNullOrEmpty(url)) continue;
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append('"').Append(hv).Append("\":\"").Append(url).Append('"');
+            }
+            sb.Append("}}");
+            if (Volatile.Read(ref latestThumbReqId) == reqId)
+            {
+                WriteLineSafe(sb.ToString());
+            }
+        }
+
+        private static void ScheduleThumbRequest(string rest)
+        {
+            if (string.IsNullOrEmpty(rest)) return;
+            int sp = rest.IndexOf(' ');
+            int reqId;
+            if (sp > 0 && int.TryParse(rest.Substring(0, sp), out reqId))
+            {
+                Volatile.Write(ref latestThumbReqId, reqId);
+            }
+            Interlocked.Exchange(ref pendingThumbArgs, rest);
+            if (Interlocked.CompareExchange(ref thumbWorkerActive, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        string next = Interlocked.Exchange(ref pendingThumbArgs, null);
+                        if (next == null)
+                        {
+                            Interlocked.Exchange(ref thumbWorkerActive, 0);
+                            if (Volatile.Read(ref pendingThumbArgs) != null && Interlocked.CompareExchange(ref thumbWorkerActive, 1, 0) == 0)
+                                continue;
+                            break;
+                        }
+                        try { ProcessThumbArgs(next); } catch { }
+                    }
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref thumbWorkerActive, 0);
+                }
+            });
+        }
+
         [StructLayout(LayoutKind.Sequential, Pack = 8)]
         private struct SHQUERYRBINFO
         {
@@ -2653,6 +2839,10 @@ namespace MacDeskSysCtrl
                 else if (line == "RECYCLE")
                 {
                     ThreadPool.QueueUserWorkItem(_ => WriteLineSafe("RECYCLE " + QueryRecycleCount()));
+                }
+                else if (line.StartsWith("THUMBS "))
+                {
+                    ScheduleThumbRequest(line.Substring(7).Trim());
                 }
                 else if (line.StartsWith("MEDIASEEK "))
                 {
