@@ -183,26 +183,14 @@
       box-shadow: inset 0 0 0 0.6px rgba(255, 255, 255, 0.16), 0 0 0 1px rgba(255, 255, 255, 0.05);
     }
 
-    /* Organic 6-bar equalizer (stepped compositor-only scaleY -> 90% less CPU on 180Hz software compositor!) */
+    /* Organic 6-bar equalizer: JS-stepped at ~7 FPS (zero 180Hz Chromium CSS animation VSync/DWM commits!) */
     .eq { display: inline-flex; align-items: center; gap: 2px; height: 14px; contain: layout paint style; }
     .eq span {
       width: 2.2px; height: 13px; border-radius: 99px;
       background: linear-gradient(180deg, #ff375f 0%, #bf5af2 52%, #64d2ff 100%);
       transform: scaleY(0.28);
+      opacity: 0.75;
       transform-origin: center;
-      animation: eqWave var(--eq-spd, 0.85s) steps(10, end) infinite;
-      animation-play-state: paused;
-    }
-    .eq.playing span { animation-play-state: running; will-change: transform, opacity; }
-    .eq span:nth-child(1) { animation-delay: 0.00s; }
-    .eq span:nth-child(2) { animation-delay: 0.16s; }
-    .eq span:nth-child(3) { animation-delay: 0.34s; }
-    .eq span:nth-child(4) { animation-delay: 0.10s; }
-    .eq span:nth-child(5) { animation-delay: 0.44s; }
-    .eq span:nth-child(6) { animation-delay: 0.24s; }
-    @keyframes eqWave {
-      0%, 100% { transform: scaleY(0.26); opacity: 0.7; }
-      50% { transform: scaleY(1); opacity: 1; }
     }
 
     /* ---------- 2. Live Activity View ---------- */
@@ -1535,16 +1523,60 @@
       }
     }
 
+    const EQ_PHASES = [0.0, 1.15, 2.35, 0.72, 3.05, 1.72];
+    let eqTimer = null;
+    let eqStep = 0;
+    let activeEqEl = null;
+
+    function resetEqBars(el) {
+      if (!el) return;
+      const bars = el.children;
+      for (let i = 0; i < bars.length; i++) {
+        bars[i].style.transform = 'scaleY(0.28)';
+        bars[i].style.opacity = '0.72';
+      }
+    }
+
+    function tickEqBars() {
+      if (!activeEqEl) return;
+      eqStep++;
+      const peak = Number((state.media && state.media.peak) || 55);
+      const amp = peak >= 70 ? 1.0 : (peak >= 35 ? 0.86 : 0.72);
+      const t = eqStep * 0.62;
+      const bars = activeEqEl.children;
+      for (let i = 0; i < bars.length; i++) {
+        const w = 0.5 + 0.5 * Math.sin(t + (EQ_PHASES[i] || 0));
+        const sc = 0.24 + (0.76 * amp) * w;
+        bars[i].style.transform = `scaleY(${sc.toFixed(2)})`;
+        bars[i].style.opacity = (0.70 + 0.30 * w).toFixed(2);
+      }
+    }
+
     function syncEqPlayback() {
       const m = state.media || {};
       const hasMedia = Boolean(m.active && m.title);
       const isMuted = Boolean(state.audio && (state.audio.muted || state.audio.volume === 0));
       const eqPlaying = Boolean(hasMedia && m.playing && !isMuted);
       const inAct = island.classList.contains('mode-activity');
-      // Only animate whichever equalizer is ACTUALLY visible on screen (eliminates hidden-layer repaints!)
-      cEq.classList.toggle('playing', eqPlaying && currentCompactSlot.slot === 'media' && !expanded && !inAct);
+      const compactOn = eqPlaying && currentCompactSlot.slot === 'media' && !expanded && !inAct;
       const npEq = document.getElementById('np-eq');
-      if (npEq) npEq.classList.toggle('playing', eqPlaying && expanded && activeTab === 'media');
+      const expandedOn = eqPlaying && expanded && activeTab === 'media';
+      cEq.classList.toggle('playing', compactOn);
+      if (npEq) npEq.classList.toggle('playing', expandedOn);
+      const nextEl = compactOn ? cEq : (expandedOn ? npEq : null);
+      if (activeEqEl && activeEqEl !== nextEl) resetEqBars(activeEqEl);
+      activeEqEl = nextEl;
+      if (activeEqEl) {
+        if (!eqTimer) {
+          tickEqBars();
+          eqTimer = setInterval(tickEqBars, 145);
+        }
+      } else if (eqTimer) {
+        clearInterval(eqTimer);
+        eqTimer = null;
+        resetEqBars(cEq);
+        resetEqBars(npEq);
+      }
     }
 
     function setArt(el, src, withJump = false) {

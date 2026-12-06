@@ -252,20 +252,46 @@ namespace MacDeskSysCtrl
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
 
+        private sealed class PidPathEntry
+        {
+            public string Path;
+            public int Tick;
+        }
+        private static readonly object pidPathLock = new object();
+        private static readonly Dictionary<uint, PidPathEntry> pidPathCache = new Dictionary<uint, PidPathEntry>();
+
         private static string GetProcessImagePath(uint pid)
         {
             if (pid == 0) return "";
-            IntPtr h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-            if (h == IntPtr.Zero) return "";
-            try
+            int now = Environment.TickCount;
+            lock (pidPathLock)
             {
-                var sb = new StringBuilder(512);
-                uint sz = (uint)sb.Capacity;
-                if (QueryFullProcessImageName(h, 0, sb, ref sz) && sz > 0) return sb.ToString();
-                return "";
+                PidPathEntry hit;
+                if (pidPathCache.TryGetValue(pid, out hit))
+                {
+                    uint ttl = string.IsNullOrEmpty(hit.Path) ? 4000U : 45000U;
+                    if (unchecked((uint)(now - hit.Tick)) < ttl) return hit.Path;
+                }
             }
-            catch { return ""; }
-            finally { CloseHandle(h); }
+            string resolved = "";
+            IntPtr h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            if (h != IntPtr.Zero)
+            {
+                try
+                {
+                    var sb = new StringBuilder(512);
+                    uint sz = (uint)sb.Capacity;
+                    if (QueryFullProcessImageName(h, 0, sb, ref sz) && sz > 0) resolved = sb.ToString();
+                }
+                catch { }
+                finally { CloseHandle(h); }
+            }
+            lock (pidPathLock)
+            {
+                if (pidPathCache.Count > 512) pidPathCache.Clear();
+                pidPathCache[pid] = new PidPathEntry { Path = resolved, Tick = now };
+            }
+            return resolved;
         }
 
         private static string ReadDeviceProp(IMMDevice dev, PROPERTYKEY key)
@@ -1151,11 +1177,15 @@ namespace MacDeskSysCtrl
             WriteLineSafe("STATE " + vol + " " + (muted ? 1 : 0) + " " + currentBri + " " + rx + " " + tx + " " + briMode);
         }
 
-        // ---------- Live CoreAudio Active-Peak & Privacy (Mic/Cam) Probes (zero child processes, <0.4ms) ----------
+        // ---------- Live CoreAudio Active-Peak & Privacy (Mic/Cam) Probes (zero child processes, split-cadence, single-flight) ----------
         private static string lastAudioActiveJson = "";
         private static int silentProbeStreak = 0;
         private static string lastPrivacyJson = "";
-        private static int lastAuxProbeTick = 0;
+        private static int lastAudioProbeTick = 0;
+        private static int lastPrivacyProbeTick = 0;
+        private static int lastExplorerPidCheckTick = 0;
+        private static int auxProbeInFlight = 0;
+        private static volatile bool smtcCurrentlyPlaying = false;
 
         private static int MediaAppPriority(string exePath)
         {
@@ -1367,11 +1397,33 @@ namespace MacDeskSysCtrl
 
         private static void MaybeProbeAuxSignals(bool force)
         {
-            int now = Environment.TickCount;
-            if (!force && lastAuxProbeTick != 0 && unchecked((uint)(now - lastAuxProbeTick)) < 1400U) return;
-            lastAuxProbeTick = now;
-            EmitActiveAudioSnapshot(force);
-            EmitPrivacySnapshot(force);
+            if (Interlocked.CompareExchange(ref auxProbeInFlight, 1, 0) != 0) return;
+            try
+            {
+                int now = Environment.TickCount;
+                // Keep Explorer-scoped OSD WinEvent hook attached if explorer.exe restarted
+                if (hideNativeOsd && (lastExplorerPidCheckTick == 0 || unchecked((uint)(now - lastExplorerPidCheckTick)) >= 10000U))
+                {
+                    lastExplorerPidCheckTick = now;
+                    EnsureOsdHookAttachedToExplorer();
+                }
+                // Skip heavy CoreAudio COM session walk when SMTC already reports active playing media
+                if (force || (!smtcCurrentlyPlaying && (lastAudioProbeTick == 0 || unchecked((uint)(now - lastAudioProbeTick)) >= 3500U)))
+                {
+                    lastAudioProbeTick = now;
+                    EmitActiveAudioSnapshot(force);
+                }
+                // Privacy ConsentStore registry walk at 8s cadence (6x fewer registry opens/reads!)
+                if (force || lastPrivacyProbeTick == 0 || unchecked((uint)(now - lastPrivacyProbeTick)) >= 8000U)
+                {
+                    lastPrivacyProbeTick = now;
+                    EmitPrivacySnapshot(force);
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref auxProbeInFlight, 0);
+            }
         }
 
         // ---------- Event-Driven Windows SMTC Multi-Session Now Playing + Timeline + Album Art ----------
@@ -1646,6 +1698,7 @@ namespace MacDeskSysCtrl
                 }
                 if (sess == null)
                 {
+                    smtcCurrentlyPlaying = false;
                     string noneSig = "none";
                     if (force || noneSig != lastEmittedMetaSig)
                     {
@@ -1665,6 +1718,7 @@ namespace MacDeskSysCtrl
                 string artist = props != null ? (props.Artist ?? "").Trim() : "";
                 string appId = sess.SourceAppUserModelId ?? "";
                 if (string.IsNullOrEmpty(title)) active = false;
+                smtcCurrentlyPlaying = active && playing;
 
                 // Timeline (real position / duration / seek capability)
                 double posSec = 0;
@@ -1846,9 +1900,14 @@ namespace MacDeskSysCtrl
             ScheduleMediaEmit(false, 50);
         }
 
+        private static int lastTimelineEmitTick = 0;
         private static void OnSmtcTimelineChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
         {
-            ScheduleMediaEmit(false, 120);
+            // Throttle frequent player timeline heartbeats (Douyin/Chrome/Bilibili fire 2-4x/sec!) to 2s max
+            int now = Environment.TickCount;
+            if (lastTimelineEmitTick != 0 && unchecked((uint)(now - lastTimelineEmitTick)) < 2000U) return;
+            lastTimelineEmitTick = now;
+            ScheduleMediaEmit(false, 180);
         }
 
         private static void InitSmtcBackground()
@@ -2048,24 +2107,50 @@ namespace MacDeskSysCtrl
         private static readonly object osdHwndLock = new object();
         private static readonly object osdThreadLock = new object();
         private static readonly HashSet<IntPtr> hiddenOsdHwnds = new HashSet<IntPtr>();
+        private static readonly Dictionary<IntPtr, int> osdSuppressTick = new Dictionary<IntPtr, int>();
         private static WinEventDelegate osdWinEventDelegate = null;
         private static volatile uint osdHookThreadId = 0;
+        private static volatile uint osdHookExplorerPid = 0;
         private static Thread osdHookThread = null;
         private static readonly StringBuilder osdClassBuf = new StringBuilder(32);
 
-        private static bool IsNativeOsdHost(IntPtr h)
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        private static uint FindExplorerShellPid()
+        {
+            try
+            {
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                if (tray == IntPtr.Zero) return 0;
+                uint pid = 0;
+                GetWindowThreadProcessId(tray, out pid);
+                return pid;
+            }
+            catch { return 0; }
+        }
+
+        private static bool IsNativeOsdHost(IntPtr h, uint knownExplorerPid = 0)
         {
             if (h == IntPtr.Zero || !IsWindow(h)) return false;
             try
             {
                 if (GetWindowTextLength(h) != 0) return false;
-                if (FindWindowEx(h, IntPtr.Zero, "DirectUIHWND", null) == IntPtr.Zero) return false;
                 int style = GetWindowLong(h, GWL_STYLE);
                 if ((style & WS_CAPTION) == WS_CAPTION) return false;
                 uint pid = 0;
                 GetWindowThreadProcessId(h, out pid);
-                string img = GetProcessImagePath(pid);
-                if (string.IsNullOrEmpty(img) || !img.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)) return false;
+                if (pid == 0) return false;
+                if (knownExplorerPid != 0)
+                {
+                    if (pid != knownExplorerPid) return false;
+                }
+                else
+                {
+                    string img = GetProcessImagePath(pid);
+                    if (string.IsNullOrEmpty(img) || !img.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)) return false;
+                }
+                if (FindWindowEx(h, IntPtr.Zero, "DirectUIHWND", null) == IntPtr.Zero) return false;
                 if (!IsIconic(h))
                 {
                     RECT rc;
@@ -2086,24 +2171,37 @@ namespace MacDeskSysCtrl
 
         private static void SuppressNativeOsdWindow(IntPtr h)
         {
-            if (h == IntPtr.Zero) return;
+            if (h == IntPtr.Zero || !IsWindowVisible(h)) return;
             try
             {
-                // Always async so suppressing Explorer's native OSD can NEVER stall if Explorer is busy!
-                ShowWindowAsync(h, SW_MINIMIZE);
+                int now = Environment.TickCount;
+                lock (osdHwndLock)
+                {
+                    int prevTick;
+                    if (osdSuppressTick.TryGetValue(h, out prevTick) && unchecked((uint)(now - prevTick)) < 450U)
+                    {
+                        return;
+                    }
+                    if (osdSuppressTick.Count > 32) osdSuppressTick.Clear();
+                    osdSuppressTick[h] = now;
+                    if (hiddenOsdHwnds.Count > 32) hiddenOsdHwnds.Clear();
+                    hiddenOsdHwnds.Add(h);
+                }
+                // Single async SW_HIDE ONLY (never SW_MINIMIZE + SW_HIDE pair -> eliminates Explorer ImmersiveShell spin loop!)
                 ShowWindowAsync(h, SW_HIDE);
-                lock (osdHwndLock) { hiddenOsdHwnds.Add(h); }
             }
             catch { }
         }
 
         private static void ScanAndSuppressNativeOsd()
         {
+            uint expPid = FindExplorerShellPid();
+            if (expPid == 0) return;
             IntPtr h = IntPtr.Zero;
             int guardCnt = 0;
             while ((h = FindWindowEx(IntPtr.Zero, h, "NativeHWNDHost", null)) != IntPtr.Zero && guardCnt++ < 64)
             {
-                if (IsNativeOsdHost(h)) SuppressNativeOsdWindow(h);
+                if (IsWindowVisible(h) && IsNativeOsdHost(h, expPid)) SuppressNativeOsdWindow(h);
             }
         }
 
@@ -2114,13 +2212,15 @@ namespace MacDeskSysCtrl
             {
                 foreach (var h in hiddenOsdHwnds) targets.Add(h);
                 hiddenOsdHwnds.Clear();
+                osdSuppressTick.Clear();
             }
+            uint expPid = FindExplorerShellPid();
             // Also catch any minimized explorer NativeHWNDHost -> DirectUIHWND in case Explorer recreated it
             IntPtr scan = IntPtr.Zero;
             int guardCnt = 0;
             while ((scan = FindWindowEx(IntPtr.Zero, scan, "NativeHWNDHost", null)) != IntPtr.Zero && guardCnt++ < 64)
             {
-                if (IsIconic(scan) && IsNativeOsdHost(scan)) targets.Add(scan);
+                if (IsIconic(scan) && IsNativeOsdHost(scan, expPid)) targets.Add(scan);
             }
             foreach (var h in targets)
             {
@@ -2146,20 +2246,45 @@ namespace MacDeskSysCtrl
             if (!hideNativeOsd || idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero) return;
             try
             {
+                if (!IsWindowVisible(hwnd)) return;
+                int now = Environment.TickCount;
+                lock (osdHwndLock)
+                {
+                    int prevTick;
+                    if (osdSuppressTick.TryGetValue(hwnd, out prevTick) && unchecked((uint)(now - prevTick)) < 450U)
+                    {
+                        return;
+                    }
+                }
                 osdClassBuf.Clear();
                 if (GetClassName(hwnd, osdClassBuf, osdClassBuf.Capacity) == 14 && osdClassBuf.ToString() == "NativeHWNDHost")
                 {
-                    if (IsNativeOsdHost(hwnd)) SuppressNativeOsdWindow(hwnd);
+                    uint expPid = osdHookExplorerPid;
+                    if (IsNativeOsdHost(hwnd, expPid)) SuppressNativeOsdWindow(hwnd);
                 }
             }
             catch { }
         }
 
+        private static void EnsureOsdHookAttachedToExplorer()
+        {
+            if (!hideNativeOsd) return;
+            uint expPid = FindExplorerShellPid();
+            if (expPid == 0) return;
+            if (osdHookThread != null && osdHookThread.IsAlive && osdHookExplorerPid == expPid) return;
+            StopOsdHookThread();
+            StartOsdHookThread();
+        }
+
         private static void StartOsdHookThread()
         {
+            uint expPid = FindExplorerShellPid();
+            // NEVER install a system-wide pid=0 EVENT_OBJECT_SHOW hook across every process on Windows!
+            if (expPid == 0) return;
             lock (osdThreadLock)
             {
-                if (osdHookThread != null && osdHookThread.IsAlive) return;
+                if (osdHookThread != null && osdHookThread.IsAlive && osdHookExplorerPid == expPid) return;
+                osdHookExplorerPid = expPid;
                 var t = new Thread(() =>
                 {
                     MSG pm;
@@ -2167,7 +2292,8 @@ namespace MacDeskSysCtrl
                     uint myTid = GetCurrentThreadId();
                     osdHookThreadId = myTid;
                     osdWinEventDelegate = OnWinEventShow;
-                    IntPtr hHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, osdWinEventDelegate, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                    // Scoped strictly to explorer.exe PID -> eliminates 99%+ of cross-process WinEvent overhead!
+                    IntPtr hHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, osdWinEventDelegate, expPid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
                     MSG msg;
                     while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
                     {
@@ -2176,6 +2302,7 @@ namespace MacDeskSysCtrl
                     }
                     if (hHook != IntPtr.Zero) try { UnhookWinEvent(hHook); } catch { }
                     if (osdHookThreadId == myTid) osdHookThreadId = 0;
+                    if (osdHookExplorerPid == expPid) osdHookExplorerPid = 0;
                 });
                 t.IsBackground = true;
                 osdHookThread = t;
@@ -2189,6 +2316,7 @@ namespace MacDeskSysCtrl
             {
                 uint tid = osdHookThreadId;
                 osdHookThreadId = 0;
+                osdHookExplorerPid = 0;
                 osdHookThread = null;
                 if (tid != 0)
                 {
@@ -2816,9 +2944,9 @@ namespace MacDeskSysCtrl
                     active = true;
                     Thread.VolatileWrite(ref ringHead, 0);
                     Thread.VolatileWrite(ref ringTail, 0);
-                    writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "KeyHookWriter", Priority = ThreadPriority.Highest };
+                    writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "KeyHookWriter", Priority = ThreadPriority.AboveNormal };
                     writerThread.Start();
-                    hookThread = new Thread(HookLoop) { IsBackground = true, Name = "KeyHookPump", Priority = ThreadPriority.Highest };
+                    hookThread = new Thread(HookLoop) { IsBackground = true, Name = "KeyHookPump", Priority = ThreadPriority.AboveNormal };
                     hookThread.Start();
                 }
             }

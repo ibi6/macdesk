@@ -44,13 +44,11 @@ app.commandLine.appendSwitch('disable-breakpad');
 app.commandLine.appendSwitch('disable-crash-reporter');
 app.commandLine.appendSwitch('no-pings');
 app.commandLine.appendSwitch('disable-domain-reliability');
-// Keep Dock / Dynamic Island / MenuBar permanently hot & responsive (never throttled after sitting idle!)
-app.commandLine.appendSwitch('disable-renderer-backgrounding');
-app.commandLine.appendSwitch('disable-background-timer-throttling');
-app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+// Keep Chromium native occlusion & background throttling intact for popovers/settings
+// (only the 3 live shell bars use SHELL_WEB_PREFS with backgroundThrottling: false!)
 // Run Chromium network service inside the Browser process (MacDesk only loads local file:// UI; saves 1 process / ~11MB)
 app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess2');
-app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,BackForwardCache,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,AudioServiceOutOfProcess');
+app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,BackForwardCache,Translate,OptimizationHints,MediaRouter,AudioServiceOutOfProcess');
 
 // Single instance lock (with brief retry on --macdesk-relaunch so rapid restarts never race & vanish!)
 const isRelaunchArg = process.argv.includes('--macdesk-relaunch');
@@ -232,6 +230,10 @@ const LEAN_WEB_PREFS = {
   spellcheck: false,
   enableWebSQL: false,
   v8CacheOptions: 'code',
+  backgroundThrottling: true,
+};
+const SHELL_WEB_PREFS = {
+  ...LEAN_WEB_PREFS,
   backgroundThrottling: false,
 };
 
@@ -999,8 +1001,14 @@ function layoutShellWindows() {
           // Pin Dock with raw Win32 SetWindowPos AFTER show + appBarSet so Windows SPI_SETWORKAREA
           // NEVER shoves or buries the Dock out of the bottom reserved zone!
           cachedDockBounds = { x: b.x, y: dockY, width: b.width, height: dockWinH };
-          dockWin.setBounds(cachedDockBounds);
-          dockWin.setAlwaysOnTop(true, 'pop-up-menu');
+          const curDockB = dockWin.getBounds();
+          if (Math.abs(curDockB.x - cachedDockBounds.x) > 1 || Math.abs(curDockB.y - cachedDockBounds.y) > 1
+            || Math.abs(curDockB.width - cachedDockBounds.width) > 1 || Math.abs(curDockB.height - cachedDockBounds.height) > 1) {
+            dockWin.setBounds(cachedDockBounds);
+          }
+          if (shownNow || !native.isTopMost(hwnd)) {
+            dockWin.setAlwaysOnTop(true, 'pop-up-menu');
+          }
           native.keepOnTop(hwnd);
           native.setExactBounds(hwnd, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
           if (shownNow) {
@@ -1293,7 +1301,7 @@ function syncIslandWindow() {
       frame: false, transparent: true, thickFrame: false,
       resizable: false, movable: false, minimizable: false, maximizable: false,
       skipTaskbar: true, alwaysOnTop: true, hasShadow: false, show: false,
-      webPreferences: LEAN_WEB_PREFS,
+      webPreferences: SHELL_WEB_PREFS,
     }));
     try { islandWin.setContentProtection(false); } catch (e) {}
     islandWin.loadFile(UI('island.html'));
@@ -1326,7 +1334,10 @@ function syncIslandWindow() {
     islandWin.on('closed', () => { islandWin = null; });
   } else {
     const wasVisible = islandWin.isVisible();
-    islandWin.setBounds({ x: ix, y: iy, width: iw, height: ih });
+    const curIb = islandWin.getBounds();
+    if (Math.abs(curIb.x - ix) > 1 || Math.abs(curIb.y - iy) > 1 || Math.abs(curIb.width - iw) > 1 || Math.abs(curIb.height - ih) > 1) {
+      islandWin.setBounds({ x: ix, y: iy, width: iw, height: ih });
+    }
     if (!wasVisible) {
       // Temporarily clear WS_EX_TRANSPARENT before showInactive() so software-composited DWM commits cleanly!
       if (islandIgnoringMouse) {
@@ -1341,11 +1352,15 @@ function syncIslandWindow() {
         }
       }, 48);
     }
-    islandWin.setAlwaysOnTop(true, 'screen-saver');
     const islandHwnd = native.hwndOf(islandWin);
+    if (!wasVisible || !native.isTopMost(islandHwnd)) {
+      islandWin.setAlwaysOnTop(true, 'screen-saver');
+    }
     native.keepOnTop(islandHwnd);
     native.setExactBounds(islandHwnd, targetIslandPhys.x, targetIslandPhys.y, targetIslandPhys.w, targetIslandPhys.h);
-    try { islandWin.webContents.invalidate(); } catch (e) {}
+    if (!wasVisible) {
+      try { islandWin.webContents.invalidate(); } catch (e) {}
+    }
     pushIslandUpdate(true);
   }
 }
@@ -2118,7 +2133,7 @@ function createMenuBar() {
     frame: false, transparent: true, resizable: false, movable: false,
     minimizable: false, maximizable: false, skipTaskbar: true,
     alwaysOnTop: true, hasShadow: false, show: false,
-    webPreferences: LEAN_WEB_PREFS,
+    webPreferences: SHELL_WEB_PREFS,
   }));
   try { menubarWin.setContentProtection(false); } catch (e) {}
   menubarWin.loadFile(UI('menubar.html'));
@@ -2160,7 +2175,7 @@ function createDock() {
     frame: false, transparent: true, thickFrame: false, resizable: false, movable: false,
     minimizable: false, maximizable: false, skipTaskbar: true,
     alwaysOnTop: true, hasShadow: false, show: false,
-    webPreferences: LEAN_WEB_PREFS,
+    webPreferences: SHELL_WEB_PREFS,
   }));
   try { dockWin.setContentProtection(false); } catch (e) {}
   dockWin.loadFile(UI('dock.html'));
@@ -3411,8 +3426,10 @@ function startDockCursorLoop() {
         }
 
         if (hit) {
-          if (stillCount < 10) fast = true;
-          if (!dockMouseInside || localX !== lastDockCursorX || localY !== lastDockCursorY) {
+          if (stillCount < 8) fast = true;
+          const dxMove = Math.abs(localX - lastDockCursorX);
+          const dyMove = Math.abs(localY - lastDockCursorY);
+          if (!dockMouseInside || dxMove >= 1.5 || dyMove >= 1.5) {
             dockMouseInside = true;
             dockInAura = true;
             lastDockCursorX = localX;
@@ -3436,8 +3453,10 @@ function startDockCursorLoop() {
             }
           }
           if (prox > 0.015) {
-            if (stillCount < 10) fast = true;
-            if (dockMouseInside || !dockInAura || localX !== lastDockCursorX || localY !== lastDockCursorY) {
+            if (stillCount < 8) fast = true;
+            const dxMove = Math.abs(localX - lastDockCursorX);
+            const dyMove = Math.abs(localY - lastDockCursorY);
+            if (dockMouseInside || !dockInAura || dxMove >= 1.5 || dyMove >= 1.5) {
               dockMouseInside = false;
               dockInAura = true;
               lastDockCursorX = localX;
@@ -3462,7 +3481,7 @@ function startDockCursorLoop() {
         const ly = pt.y - ib.y;
         const hr = islandHitRect || { left: 196, right: 352, top: 0, bottom: 38, expanded: false };
         const nearTopCorridor = lx >= 90 && lx <= ib.width - 90 && ly >= -4 && ly <= 58;
-        const leftBtnDown = !trayMenuState && (islandMouseInside || islandLocked || nearTopCorridor)
+        const leftBtnDown = !trayMenuState && (islandMouseInside || islandLocked || (nearTopCorridor && stillCount < 8))
           ? Boolean(native.fn.GetAsyncKeyState(0x01) & 0x8000)
           : false;
         const dragCatch = !hr.expanded && leftBtnDown && nearTopCorridor;
@@ -3518,9 +3537,10 @@ function startDockCursorLoop() {
     } catch (e) {
     } finally {
       if (!isCleaningUp) {
-        // Adaptive cursor cadence: 5ms near Dock/Island, 16ms moving, 28ms brief pause, 45ms deep idle away from bars (0 wake lag on 1px move!)
-        const deepIdle = stillCount >= 40 && !inActiveZone && !hotCornerHold.id;
-        const nextMs = fast ? 5 : (deepIdle ? 45 : (stillCount >= 16 ? 28 : 16));
+        // Low-wakeup adaptive cadence: 12ms (~83Hz) actively gliding near Dock/Island (interpolated at 180Hz in renderer!),
+        // 32ms moving elsewhere, 64ms brief pause, 120ms deep idle away from bars -> zero system-wide timer pressure!
+        const deepIdle = stillCount >= 24 && !inActiveZone && !hotCornerHold.id;
+        const nextMs = fast ? 12 : (deepIdle ? 120 : (stillCount >= 8 ? 64 : 32));
         setTimeout(step, nextMs);
       }
     }
@@ -3536,6 +3556,8 @@ function startLoops() {
   let lastFgHwnd = 0;
   let lastFgCls = '';
   let fgTick = 0;
+  let lastTaskbarHideAt = 0;
+  let lastTaskbarHideHwnd = 0;
   const applyFullscreenTransition = (isFs, hwnd) => {
     if (isFs === fullscreenActive) return;
     fullscreenActive = isFs;
@@ -3620,7 +3642,7 @@ function startLoops() {
       }
     }
 
-    // If taskbar is in hidden mode, re-hide Shell_TrayWnd quickly as soon as Start Menu / Search closes
+    // Edge-triggered hidden taskbar re-hide with 1.5s cooldown so Explorer's async visibility transition NEVER loops!
     const fgExe = fg.path ? path.basename(fg.path).toLowerCase() : '';
     if (cfg && cfg.taskbar.mode === 'hidden' && !taskbarPeeked) {
       const isWinShellOverlay = fgExe === 'startmenuexperiencehost.exe'
@@ -3630,8 +3652,14 @@ function startLoops() {
         || fg.cls === 'Shell_TrayWnd'
         || fg.cls === 'NotifyIconOverflowWindow';
       if (!isWinShellOverlay && native.isTaskbarVisible()) {
-        native.setTaskbarVisible(false);
-        if (cfg.dock.enabled && dockWin && !dockWin.isDestroyed()) native.keepOnTop(native.hwndOf(dockWin));
+        const nowHide = Date.now();
+        const curTrayH = native.fn.FindWindowW('Shell_TrayWnd', null);
+        if (curTrayH !== lastTaskbarHideHwnd || (nowHide - lastTaskbarHideAt) >= 1500) {
+          lastTaskbarHideAt = nowHide;
+          lastTaskbarHideHwnd = curTrayH;
+          native.setTaskbarVisible(false);
+          if (cfg.dock.enabled && dockWin && !dockWin.isDestroyed()) native.keepOnTop(native.hwndOf(dockWin));
+        }
       }
     }
 
@@ -3682,17 +3710,19 @@ function startLoops() {
     }
   };
 
+  // Refresh Dock running apps + icons (3000ms; foreground switches already update instantaneously!)
+  // & self-heal visibility/Z-order (6000ms, skipped during active hover to eliminate DWM Z-order walks!)
   let dockHealTick = 0;
   setInterval(() => {
     if (systemPaused || fullscreenActive) return;
     dockHealTick++;
     pushDockUpdate(false);
-    if (dockHealTick % 2 === 0) {
+    if (dockHealTick % 2 === 0 && !dockMouseInside && !islandMouseInside) {
       if (cfg && cfg.menubar.enabled && menubarReady) selfHealShellBar(menubarWin, targetMenuBarPhys, 'pop-up-menu', false);
       if (cfg && cfg.dock.enabled && dockReady) selfHealShellBar(dockWin, targetDockPhys, 'pop-up-menu', true);
       if (isIslandEffectivelyEnabled()) selfHealShellBar(islandWin, targetIslandPhys, 'screen-saver', false);
     }
-  }, 1500);
+  }, 3000);
 
   // Refresh Menu Bar stats, Widgets rings, sync external volume/brightness HUD & explorer restart recovery (2000ms)
   let tickCount = 0;

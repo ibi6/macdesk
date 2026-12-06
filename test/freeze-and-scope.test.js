@@ -473,6 +473,24 @@ test('native QUNS reader and recycleBinCountAsync are non-blocking and never sta
   await native.flushNativeOps(100);
 });
 
+test('system-wide lag guards: Explorer-scoped WinEventHook, no SW_MINIMIZE OSD loop, no global Chromium throttle disable', () => {
+  const sysctrlCs = fs.readFileSync(path.join(ROOT, 'src', 'native-helpers', 'sysctrl.cs'), 'utf8');
+  assert.doesNotMatch(sysctrlCs, /SetWinEventHook\([^)]*,\s*0\s*,\s*0\s*,/,
+    'sysctrl.cs must NEVER install a system-wide idProcess=0 SetWinEventHook!');
+  assert.match(sysctrlCs, /SetWinEventHook\([^)]*,\s*expPid\s*,\s*0\s*,/,
+    'sysctrl.cs must scope EVENT_OBJECT_SHOW strictly to Explorer PID');
+  assert.doesNotMatch(sysctrlCs, /ShowWindowAsync\(\s*h\s*,\s*SW_MINIMIZE\s*\)/,
+    'SuppressNativeOsdWindow must NOT send SW_MINIMIZE to Explorer NativeHWNDHost');
+  assert.match(sysctrlCs, /auxProbeInFlight/, 'sysctrl.cs must guard aux probes with single-flight lock');
+
+  const mainJs = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
+  assert.doesNotMatch(mainJs, /appendSwitch\(['"]disable-renderer-backgrounding['"]\)/,
+    'main.js must not globally disable Chromium renderer backgrounding');
+  assert.doesNotMatch(mainJs, /appendSwitch\(['"]disable-background-timer-throttling['"]\)/,
+    'main.js must not globally disable Chromium background timer throttling');
+  assert.match(mainJs, /const SHELL_WEB_PREFS =/, 'main.js must isolate backgroundThrottling:false to SHELL_WEB_PREFS');
+});
+
 test('live Electron cold boot completes cleanly with zero uncaught exceptions or ReferenceErrors', async () => {
   const electronExe = path.join(ROOT, 'node_modules', 'electron', 'dist', 'electron.exe');
   if (!fs.existsSync(electronExe)) return;

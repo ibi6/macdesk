@@ -333,6 +333,12 @@ function pruneNativeCaches(now = Date.now()) {
       uwpRemoved++;
     }
   }
+  for (const hwnd of lastBlurState.keys()) {
+    try { if (!fn.IsWindow(hwnd)) lastBlurState.delete(hwnd); } catch (e) { lastBlurState.delete(hwnd); }
+  }
+  for (const hwnd of lastTopMostAt.keys()) {
+    try { if (!fn.IsWindow(hwnd)) lastTopMostAt.delete(hwnd); } catch (e) { lastTopMostAt.delete(hwnd); }
+  }
   return { pathRemoved, uwpRemoved };
 }
 
@@ -653,9 +659,16 @@ function setTaskbarAutoHide(on, immediate = false) {
   pendingTaskbarAutoHide = entry;
 }
 function setTaskbarVisible(v) {
-  for (const t of trayWindows()) fn.ShowWindowAsync(t, v ? SW_SHOWNOACTIVATE : SW_HIDE);
+  const want = Boolean(v);
+  for (const t of trayWindows()) {
+    if (Boolean(fn.IsWindowVisible(t)) !== want) {
+      fn.ShowWindowAsync(t, want ? SW_SHOWNOACTIVATE : SW_HIDE);
+    }
+  }
   const start = fn.FindWindowW('Button', 'Start') || fn.FindWindowW('Button', '开始');
-  if (start) fn.ShowWindowAsync(start, v ? SW_SHOWNOACTIVATE : SW_HIDE);
+  if (start && Boolean(fn.IsWindowVisible(start)) !== want) {
+    fn.ShowWindowAsync(start, want ? SW_SHOWNOACTIVATE : SW_HIDE);
+  }
 }
 function hasTaskbarWindow() {
   return Boolean(fn.FindWindowW('Shell_TrayWnd', null));
@@ -711,9 +724,13 @@ function getWallpaper() {
   return i >= 0 ? s.slice(0, i) : s;
 }
 
-// ---------- Blur behind (Win10 accent policy, off-thread -> zero uxtheme/WndProc re-entrancy crash!) ----------
+// ---------- Blur behind (Win10 accent policy, deduplicated + off-thread -> zero uxtheme/DWM churn!) ----------
+const lastBlurState = new Map();
 function setBlur(hwnd, mode, tint = 0x00000000) {
   if (!hwnd) return false;
+  const sig = `${mode}:${tint}`;
+  if (lastBlurState.get(hwnd) === sig) return true;
+  lastBlurState.set(hwnd, sig);
   // mode: 0 off, 3 classic DWM Gaussian blur (zero drag lag on Win10!), 4 acrylic
   const data = {
     Attrib: 19,
@@ -986,6 +1003,12 @@ const pendingBounds = new Map();
 function setExactBounds(hwnd, x, y, w, h) {
   if (!hwnd) return false;
   const rx = Math.round(x), ry = Math.round(y), rw = Math.round(w), rh = Math.round(h);
+  // Fast in-kernel skip when window already matches target physical rect -> eliminates redundant SetWindowPos & DWM commits!
+  const cur = windowRect(hwnd);
+  if (cur && Math.abs(cur.left - rx) <= 1 && Math.abs(cur.top - ry) <= 1
+    && Math.abs((cur.right - cur.left) - rw) <= 1 && Math.abs((cur.bottom - cur.top) - rh) <= 1) {
+    return true;
+  }
   const alreadyQueued = pendingBounds.has(hwnd);
   pendingBounds.set(hwnd, { x: rx, y: ry, w: rw, h: rh });
   if (!alreadyQueued) {
@@ -1001,13 +1024,20 @@ function setExactBounds(hwnd, x, y, w, h) {
   return true;
 }
 
-// Re-assert HWND_TOPMOST without activating — coalesced per HWND so Win+D storms never pile up!
+// Re-assert HWND_TOPMOST without activating — coalesced & deduplicated per HWND so Win+D/layout storms never churn DWM!
 const pendingTopMost = new Set();
-function keepOnTop(hwnd) {
+const lastTopMostAt = new Map();
+function keepOnTop(hwnd, force = false) {
   if (!hwnd) return false;
-  if (fn.IsIconic(hwnd) || !fn.IsWindowVisible(hwnd)) fn.ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+  const hiddenOrIconic = fn.IsIconic(hwnd) || !fn.IsWindowVisible(hwnd);
+  if (hiddenOrIconic) fn.ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+  const now = Date.now();
+  if (!force && !hiddenOrIconic && isTopMost(hwnd) && (now - (lastTopMostAt.get(hwnd) || 0)) < 1200) {
+    return true;
+  }
   if (pendingTopMost.has(hwnd)) return true;
   pendingTopMost.add(hwnd);
+  lastTopMostAt.set(hwnd, now);
   const HWND_TOPMOST = -1;
   const SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040, SWP_ASYNCWINDOWPOS = 0x4000;
   enqueueUiOp(async () => {

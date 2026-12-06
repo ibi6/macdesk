@@ -322,14 +322,21 @@ function createNotificationReader(opts = {}) {
     }
   }
 
+  const MAX_WPN_DB_BYTES = 24 * 1024 * 1024;
+  const MAX_WPN_WAL_BYTES = 16 * 1024 * 1024;
+
   async function readSnapshotAsync(limit = 32, reqGen = generation) {
     const api = loadSqlite();
     if (!api) return { aborted: false, ok: false, items: cachedItems };
     if (onSourceRead) onSourceRead('access', wpnDb);
+    let dbStat = null;
     try {
-      await fsApi.promises.access(wpnDb);
+      dbStat = await fsApi.promises.stat(wpnDb);
     } catch (e) {
       return { aborted: false, ok: true, items: [] };
+    }
+    if (dbStat && dbStat.size > MAX_WPN_DB_BYTES) {
+      return { aborted: false, ok: false, items: cachedItems };
     }
     const snapBase = path.join(snapDir, `wpn-${reqGen}-${++snapSeq}.db`);
     try {
@@ -338,7 +345,10 @@ function createNotificationReader(opts = {}) {
       if (onSourceRead) onSourceRead('copy', wpnDb);
       await fsApi.promises.copyFile(wpnDb, snapBase);
       try {
-        await fsApi.promises.copyFile(wpnDb + '-wal', snapBase + '-wal');
+        const walStat = await fsApi.promises.stat(wpnDb + '-wal');
+        if (walStat && walStat.size <= MAX_WPN_WAL_BYTES) {
+          await fsApi.promises.copyFile(wpnDb + '-wal', snapBase + '-wal');
+        }
       } catch (walErr) {
         if (!walErr || walErr.code !== 'ENOENT') throw walErr;
       }
