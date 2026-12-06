@@ -274,8 +274,26 @@
     .lw-badge-tl { left: 8px; }
     .lw-badge-tr { right: 8px; }
     .lw-badge-tr.cached { background: rgba(22, 163, 74, 0.86); border-color: rgba(187, 247, 208, 0.35); }
+    .lw-badge-tr.resume { background: rgba(217, 119, 6, 0.9); border-color: rgba(254, 243, 199, 0.4); }
     .lw-badge-tl.playing { background: rgba(0, 122, 255, 0.92); border-color: rgba(191, 219, 254, 0.45); }
     .lw-badge-tr.missing { background: rgba(220, 38, 38, 0.86); }
+    .lw-dropzone {
+      padding: 16px 16px; border-radius: 12px; text-align: center;
+      border: 1.5px dashed var(--border-strong); background: var(--bg-card);
+      color: var(--text-secondary); font-size: 12px; line-height: 1.55;
+      transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+      cursor: pointer; margin-bottom: 10px;
+    }
+    .lw-dropzone strong { color: var(--text); font-weight: 600; }
+    .lw-dropzone.drag-over {
+      border-color: var(--accent);
+      background: rgba(0, 122, 255, 0.1);
+      transform: scale(1.005);
+    }
+    .lw-inline-pair {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .lw-inline-pair select { max-width: 170px; }
     .lw-overlay {
       position: absolute; inset: 0;
       display: flex; align-items: center; justify-content: center;
@@ -1622,6 +1640,7 @@
                 <span id="lw-status-sub">点击下方任意 1080P 高清视频即可下载缓存并应用；退出 MacDesk 或切换静态壁纸时自动还原</span>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+                <button class="btn" id="btn-lw-next" title="在已缓存与导入的动态壁纸间切换下一张">下一张</button>
                 <button class="btn" id="btn-lw-pause" style="display:none;">暂停</button>
                 <button class="btn" id="btn-lw-reattach" style="display:none;" title="如果资源管理器重启导致动态壁纸消失，点此立即重挂桌面底层">修复层级</button>
                 <button class="btn danger" id="btn-lw-stop" style="display:none;">停止动态壁纸</button>
@@ -1636,6 +1655,17 @@
               <div class="lw-dl-meta">
                 <span id="lw-dl-left">准备连接…</span>
                 <span id="lw-dl-right">0%</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>多显示器显示模式</strong>
+                <span id="lw-disp-hint">支持单屏独立、全部显示器各自铺满或跨屏全景拼接（副屏自动静音不重音）</span>
+              </div>
+              <div class="segmented" id="seg-lw-display">
+                <button data-val="primary">仅主屏</button>
+                <button data-val="all">全部屏幕</button>
+                <button data-val="span">跨屏拼接</button>
               </div>
             </div>
             <div class="row">
@@ -1696,6 +1726,46 @@
               </div>
               <label class="mac-switch"><input type="checkbox" id="chk-lw-pause-bat" /><span class="slider"></span></label>
             </div>
+            <div class="row" style="flex-wrap:wrap;gap:10px;">
+              <div class="row-info" style="flex:1;min-width:220px;">
+                <strong>日夜动态视频自动切换（07:00 / 19:00）</strong>
+                <span>开启时自动准备日夜两款高清视频并按时间段切换，可选同步系统浅/深色</span>
+              </div>
+              <div class="lw-inline-pair">
+                <select class="mac-select" id="sel-lw-day" title="白天动态壁纸 (07:00–19:00)"></select>
+                <select class="mac-select" id="sel-lw-night" title="夜晚动态壁纸 (19:00–07:00)"></select>
+                <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;">
+                  <input type="checkbox" id="chk-lw-dn-theme" style="accent-color:var(--accent);" />同步浅深色
+                </label>
+                <label class="mac-switch"><input type="checkbox" id="chk-lw-daynight" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>定时自动轮播动态壁纸</strong>
+                <span>在已缓存的内置视频与本地导入视频间按设定间隔自动轮换（全屏/锁屏自动暂停）</span>
+              </div>
+              <div class="lw-inline-pair">
+                <select class="mac-select" id="sel-lw-slideshow-min" style="width:108px;">
+                  <option value="5">每 5 分钟</option>
+                  <option value="15">每 15 分钟</option>
+                  <option value="30">每 30 分钟</option>
+                  <option value="60">每 1 小时</option>
+                  <option value="120">每 2 小时</option>
+                </select>
+                <label class="mac-switch"><input type="checkbox" id="chk-lw-slideshow" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row" style="flex-wrap:wrap;gap:8px;">
+              <div class="row-info" style="flex:1;min-width:200px;">
+                <strong>下载加速镜像前缀（可选 · 已支持断点续传）</strong>
+                <span>若直连下载较慢，可填自建反向代理前缀（如 https://proxy.example.com/）；留空则官方直连</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+                <input class="rf-input" type="text" id="inp-lw-mirror" placeholder="留空直连（可选 https://...）" style="width:210px;" />
+                <button class="btn" id="btn-lw-save-mirror">保存</button>
+              </div>
+            </div>
           </div>
 
           <div class="lw-filter-row" style="margin-top:4px;">
@@ -1721,8 +1791,12 @@
           <div class="wp-grid" id="lw-grid"></div>
 
           <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;">
-            <div class="section-title" style="margin:0;">我的本地动态壁纸（支持 MP4 / MOV / WMV / MKV 等）</div>
+            <div class="section-title" style="margin:0;">我的本地动态壁纸（支持拖拽 MP4 / MOV / WMV / MKV 直接导入）</div>
             <button class="btn" id="btn-lw-import-2" style="height:26px;padding:0 10px;font-size:11.5px;">+ 添加本地视频</button>
+          </div>
+          <div class="lw-dropzone" id="lw-dropzone">
+            <strong>拖放本地视频到这里即可一键设为动态壁纸</strong><br />
+            <span>支持从哲风壁纸或任意本地目录拖入 2K / 4K MP4、MOV、WMV、MKV 文件，也可点击此处浏览选择</span>
           </div>
           <div id="lw-custom-wrap"></div>
 

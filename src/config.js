@@ -117,12 +117,20 @@ const DEFAULTS = {
     activeId: '',
     activeFile: '',
     fit: 'cover', // cover | contain | fill
+    displayMode: 'primary', // primary | all | span
     muted: true,
     volume: 0,
     speedPct: 100,
+    mirror: '',
     pauseOnFullscreen: true,
     pauseOnMaximized: true,
     pauseOnBattery: true,
+    slideshowEnabled: false,
+    slideshowMinutes: 30,
+    dayNightEnabled: false,
+    dayId: 'alpine-mist',
+    nightId: 'aurora-valley',
+    dayNightSyncTheme: true,
     customItems: [],
   },
   widgets: {

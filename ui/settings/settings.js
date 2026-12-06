@@ -1955,7 +1955,8 @@
     const leftEl = document.getElementById('lw-dl-left');
     const rightEl = document.getElementById('lw-dl-right');
     const pct = Math.max(0, Math.min(100, Number(dl.percent) || 0));
-    if (titleEl) titleEl.textContent = `正在下载高清动态壁纸：${dl.name || dl.id || ''}`;
+    const resumeTag = dl.resumedFrom > 0 ? '（断点续传）' : '';
+    if (titleEl) titleEl.textContent = `正在下载高清动态壁纸${resumeTag}：${dl.name || dl.id || ''}`;
     if (fillEl) fillEl.style.width = `${pct}%`;
     if (leftEl) {
       const speed = dl.speedBps ? `${fmtBytes(dl.speedBps)}/s` : '连接中…';
@@ -2000,14 +2001,15 @@
     }
 
     const resTxt = (st.naturalWidth && st.naturalHeight) ? `${st.naturalWidth}×${st.naturalHeight}` : '高清视频';
+    const slotTxt = (Number(st.slotCount) || 1) > 1 ? ` · ${st.slotCount} 屏联动` : '';
     const reasons = Array.isArray(st.pauseReasons) ? st.pauseReasons : [];
     if (isPaused) {
       const reasonText = reasons.map((r) => LW_PAUSE_LABELS[r] || r).join(' / ') || '已暂停';
       title.textContent = `动态壁纸已暂停 · ${st.activeName || '运行中'}`;
-      sub.textContent = `${reasonText}（${resTxt}，当前几乎 0% CPU/GPU 占用）`;
+      sub.textContent = `${reasonText}（${resTxt}${slotTxt}，当前几乎 0% CPU/GPU 占用）`;
     } else {
       title.textContent = `正在播放 · ${st.activeName || '高清动态壁纸'}`;
-      sub.textContent = `桌面底层运行中（${resTxt} · ${st.muted ? '已静音' : `音量 ${st.volume || 0}%`} · ${(Number(st.speedPct || 100) / 100).toFixed(2).replace(/\.00$/, '')}x）`;
+      sub.textContent = `桌面底层运行中（${resTxt}${slotTxt} · ${st.muted ? '已静音' : `音量 ${st.volume || 0}%`} · ${(Number(st.speedPct || 100) / 100).toFixed(2).replace(/\.00$/, '')}x）`;
     }
   }
 
@@ -2124,11 +2126,15 @@
             : `${item.quality || '1080P'} · ${item.durationSec || 12}s`;
           wrap.appendChild(tl);
 
+          const hasResume = !item.cached && Number(item.partBytes) > 0;
           const tr = document.createElement('span');
-          tr.className = 'lw-badge-tr' + (item.cached ? ' cached' : '');
+          tr.className = 'lw-badge-tr' + (item.cached ? ' cached' : (hasResume ? ' resume' : ''));
           if (isDlThis) tr.textContent = '下载中…';
           else if (item.cached) tr.textContent = '已缓存';
-          else tr.textContent = fmtBytes(item.sizeBytes || 0);
+          else if (hasResume) {
+            const rPct = item.sizeBytes > 0 ? Math.min(99, Math.round((item.partBytes / item.sizeBytes) * 100)) : 0;
+            tr.textContent = rPct > 0 ? `可续传 ${rPct}%` : '可续传';
+          } else tr.textContent = fmtBytes(item.sizeBytes || 0);
           wrap.appendChild(tr);
 
           const ov = document.createElement('div');
@@ -2138,6 +2144,7 @@
           if (isActive) pill.textContent = '正在使用';
           else if (isDlThis) pill.textContent = '下载中…';
           else if (item.cached) pill.textContent = '▶ 立即应用';
+          else if (hasResume) pill.textContent = '⬇ 继续断点续传';
           else pill.textContent = '⬇ 下载并应用';
           ov.appendChild(pill);
           wrap.appendChild(ov);
@@ -2194,17 +2201,15 @@
       }
     }
 
+    // Sync day/night selector options with built-in + custom items
+    populateDayNightSelects(data);
+
     // Custom imported local videos section
     const customWrap = document.getElementById('lw-custom-wrap');
     if (customWrap) {
       customWrap.innerHTML = '';
       const customList = Array.isArray(data.custom) ? data.custom : [];
-      if (!customList.length) {
-        const empty = document.createElement('div');
-        empty.className = 'lw-empty';
-        empty.textContent = '尚未导入本地动态壁纸。可在「哲风壁纸资源」或本地素材库下载 2K/4K MP4 视频后，点击上方「导入本地视频…」加入此处一键切换。';
-        customWrap.appendChild(empty);
-      } else {
+      if (customList.length) {
         const cGrid = document.createElement('div');
         cGrid.className = 'wp-grid';
         for (const c of customList) {
@@ -2301,11 +2306,39 @@
     }
   }
 
+  function populateDayNightSelects(data) {
+    const selDay = document.getElementById('sel-lw-day');
+    const selNight = document.getElementById('sel-lw-night');
+    if (!selDay || !selNight || !data) return;
+    const lw = (cfg && cfg.liveWallpaper) || {};
+    const items = [
+      ...(Array.isArray(data.builtin) ? data.builtin.map((x) => ({ id: x.id, label: `${x.name}${x.cached ? ' ✓' : ''}` })) : []),
+      ...(Array.isArray(data.custom) ? data.custom.filter((x) => x.exists).map((x) => ({ id: x.id, label: `[本地] ${x.name}` })) : []),
+    ];
+    const sig = items.map((x) => `${x.id}:${x.label}`).join('|');
+    if (selDay.dataset.sig !== sig) {
+      selDay.dataset.sig = sig;
+      selNight.dataset.sig = sig;
+      const html = items.map((x) => `<option value="${x.id.replace(/"/g, '&quot;')}">${x.label.replace(/</g, '&lt;')}</option>`).join('');
+      selDay.innerHTML = html;
+      selNight.innerHTML = html;
+    }
+    if (lw.dayId) selDay.value = lw.dayId;
+    if (lw.nightId) selNight.value = lw.nightId;
+  }
+
   async function refreshLiveWallpapers() {
     if (typeof window.macdesk.liveWallpaperGetCatalog !== 'function') return;
     try {
       lwCatalogData = await window.macdesk.liveWallpaperGetCatalog();
       renderLiveWallCatalog();
+      if (typeof window.macdesk.liveWallpaperGetDisplayCount === 'function') {
+        const cnt = await window.macdesk.liveWallpaperGetDisplayCount();
+        const hint = document.getElementById('lw-disp-hint');
+        if (hint && Number(cnt) >= 1) {
+          hint.textContent = `当前检测到 ${cnt} 块显示器：支持仅主屏、全部屏幕独立铺满或跨屏全景拼接（副屏自动静音）`;
+        }
+      }
     } catch (e) {}
   }
 
@@ -2322,6 +2355,16 @@
   }
 
   // Live wallpaper controls & actions
+  const segLwDisplay = document.getElementById('seg-lw-display');
+  if (segLwDisplay) {
+    segLwDisplay.querySelectorAll('button').forEach((b) => {
+      b.onclick = () => {
+        window.macdesk.setConfig('liveWallpaper.displayMode', b.dataset.val);
+        const names = { primary: '仅主屏', all: '全部屏幕独立铺满', span: '跨屏全景拼接' };
+        toast(`多屏模式已切换：${names[b.dataset.val] || b.dataset.val}`);
+      };
+    });
+  }
   const segLwFit = document.getElementById('seg-lw-fit');
   if (segLwFit) {
     segLwFit.querySelectorAll('button').forEach((b) => {
@@ -2338,6 +2381,105 @@
   bindToggle('chk-lw-pause-fs', 'liveWallpaper.pauseOnFullscreen');
   bindToggle('chk-lw-pause-max', 'liveWallpaper.pauseOnMaximized');
   bindToggle('chk-lw-pause-bat', 'liveWallpaper.pauseOnBattery');
+  bindToggle('chk-lw-dn-theme', 'liveWallpaper.dayNightSyncTheme');
+  bindToggle('chk-lw-slideshow', 'liveWallpaper.slideshowEnabled');
+  const selLwSlideMin = document.getElementById('sel-lw-slideshow-min');
+  if (selLwSlideMin) {
+    selLwSlideMin.onchange = () => window.macdesk.setConfig('liveWallpaper.slideshowMinutes', Number(selLwSlideMin.value) || 30);
+  }
+  const selLwDay = document.getElementById('sel-lw-day');
+  if (selLwDay) {
+    selLwDay.onchange = () => window.macdesk.setConfig('liveWallpaper.dayId', selLwDay.value);
+  }
+  const selLwNight = document.getElementById('sel-lw-night');
+  if (selLwNight) {
+    selLwNight.onchange = () => window.macdesk.setConfig('liveWallpaper.nightId', selLwNight.value);
+  }
+  const chkLwDayNight = document.getElementById('chk-lw-daynight');
+  if (chkLwDayNight) {
+    chkLwDayNight.onchange = async () => {
+      const want = chkLwDayNight.checked;
+      if (!want) {
+        await window.macdesk.setConfig('liveWallpaper.dayNightEnabled', false);
+        toast('已关闭日夜动态视频切换');
+        return;
+      }
+      const dayId = (selLwDay && selLwDay.value) || 'alpine-mist';
+      const nightId = (selLwNight && selLwNight.value) || 'aurora-valley';
+      toast('正在准备日夜两款高清动态壁纸（如未缓存将自动下载）…');
+      const r = await window.macdesk.liveWallpaperPrepareDayNight(dayId, nightId);
+      if (r && r.ok) {
+        toast('已开启日夜动态视频自动切换');
+      } else {
+        chkLwDayNight.checked = false;
+        if (!r || !r.cancelled) toast((r && r.error) || '准备日夜动态壁纸失败');
+      }
+      refreshLiveWallpapers();
+    };
+  }
+  bindClick('btn-lw-save-mirror', async () => {
+    const inp = document.getElementById('inp-lw-mirror');
+    const val = (inp && inp.value || '').trim();
+    if (val && !/^https?:\/\//i.test(val)) {
+      toast('镜像前缀需以 https:// 或 http:// 开头');
+      return;
+    }
+    await window.macdesk.setConfig('liveWallpaper.mirror', val);
+    toast(val ? '已保存动态壁纸下载加速镜像' : '已切换为官方直连下载');
+  });
+  bindClick('btn-lw-next', async () => {
+    const r = await window.macdesk.liveWallpaperNext();
+    if (r && r.ok && r.item) {
+      toast(`已切换到：${r.item.name}`);
+      refreshLiveWallpapers();
+    } else if (r && r.error) {
+      toast(r.error);
+    }
+  });
+
+  // Drag-and-drop local video files directly onto the dropzone or wallpaper tab
+  const lwDropzone = document.getElementById('lw-dropzone');
+  const lwTabPane = document.getElementById('tab-wallpapers');
+  if (lwDropzone) {
+    lwDropzone.onclick = () => doImportLocalLiveWall();
+  }
+  if (lwTabPane && lwDropzone) {
+    let dragDepth = 0;
+    const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+    lwTabPane.addEventListener('dragenter', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth++;
+      lwDropzone.classList.add('drag-over');
+    });
+    lwTabPane.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      lwDropzone.classList.add('drag-over');
+    });
+    lwTabPane.addEventListener('dragleave', (e) => {
+      if (!hasFiles(e)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) lwDropzone.classList.remove('drag-over');
+    });
+    lwTabPane.addEventListener('drop', async (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth = 0;
+      lwDropzone.classList.remove('drag-over');
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+      const paths = files.map((f) => (typeof window.macdesk.getPathForFile === 'function' ? window.macdesk.getPathForFile(f) : (f.path || ''))).filter(Boolean);
+      if (!paths.length) return;
+      const r = await window.macdesk.liveWallpaperImportPaths(paths);
+      if (r && r.ok) {
+        toast(r.applied ? `已拖入并应用本地动态壁纸（共 ${r.added.length} 个）` : `已添加 ${r.added.length} 个本地视频`);
+        refreshLiveWallpapers();
+      } else if (r && r.error) {
+        toast(r.error);
+      }
+    });
+  }
   const rngLwVol = document.getElementById('rng-lw-vol');
   if (rngLwVol) {
     let lwVolT = null;
@@ -2762,6 +2904,10 @@
     document.getElementById('chk-ns-auto').checked = Boolean(ns.autoSchedule);
     document.getElementById('chk-wp-dynamic').checked = Boolean(cfg.dynamicWallpaper && cfg.dynamicWallpaper.enabled);
     const lw = cfg.liveWallpaper || {};
+    if (segLwDisplay) {
+      const dm = lw.displayMode || 'primary';
+      segLwDisplay.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === dm));
+    }
     if (segLwFit) {
       const fit = lw.fit || 'cover';
       segLwFit.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === fit));
@@ -2781,6 +2927,16 @@
     if (chkLwMax) chkLwMax.checked = lw.pauseOnMaximized !== false;
     const chkLwBat = document.getElementById('chk-lw-pause-bat');
     if (chkLwBat) chkLwBat.checked = lw.pauseOnBattery !== false;
+    const chkLwDn = document.getElementById('chk-lw-daynight');
+    if (chkLwDn) chkLwDn.checked = Boolean(lw.dayNightEnabled);
+    const chkLwDnTheme = document.getElementById('chk-lw-dn-theme');
+    if (chkLwDnTheme) chkLwDnTheme.checked = lw.dayNightSyncTheme !== false;
+    const chkLwSlide = document.getElementById('chk-lw-slideshow');
+    if (chkLwSlide) chkLwSlide.checked = Boolean(lw.slideshowEnabled);
+    setSelect('sel-lw-slideshow-min', String(lw.slideshowMinutes || 30));
+    const inpLwMir = document.getElementById('inp-lw-mirror');
+    if (inpLwMir && document.activeElement !== inpLwMir) inpLwMir.value = lw.mirror || '';
+    if (lwCatalogData) populateDayNightSelects(lwCatalogData);
     const upd = cfg.updates || {};
     const chkUpdAuto = document.getElementById('chk-upd-auto');
     if (chkUpdAuto) chkUpdAuto.checked = upd.autoCheck !== false;

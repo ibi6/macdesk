@@ -1,7 +1,10 @@
 'use strict';
 // Built-in HD Live Video Wallpaper manager:
-// - Curated Mixkit Free License 1080p widescreen looping MP4 catalog (on-demand download + local cache)
-// - Local video import (MP4 / MOV / WMV / AVI / M4V / MKV) for user-downloaded wallpapers (e.g. haowallpaper.com)
+// - Curated Mixkit Free License 1080p widescreen looping MP4 catalog (on-demand resumable HTTP Range download + cache)
+// - Optional download acceleration mirror prefix
+// - Multi-monitor display modes (primary | all | span)
+// - Local video import & drag-and-drop (MP4 / MOV / WMV / AVI / M4V / MKV / WebM)
+// - Slideshow playlist rotation & Day/Night dynamic video switching helpers
 // - Hardware-accelerated native WPF WorkerW helper (macdesk-livewall-<hash>.exe) with Win10 + Win11 24H2 support,
 //   reference-counted auto-pause (fullscreen / sleep / maximized / battery / manual), and stdin-EOF crash guard.
 const fs = require('fs');
@@ -20,7 +23,7 @@ const CSC_PATHS = [
   path.join(WIN_ROOT, 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe'),
 ];
 
-const DEFAULT_UA = 'MacDesk-LiveWallpaper/1.0';
+const DEFAULT_UA = 'MacDesk-LiveWallpaper/1.1';
 const MAX_REDIRECTS = 6;
 const DOWNLOAD_TIMEOUT_MS = 25000;
 const MIN_VALID_VIDEO_BYTES = 64 * 1024;
@@ -180,6 +183,25 @@ function normalizeFit(fit) {
   return 'cover';
 }
 
+function normalizeDisplayMode(mode) {
+  const s = String(mode || '').toLowerCase();
+  if (s === 'all' || s === 'span') return s;
+  return 'primary';
+}
+
+function normalizeMirrorPrefix(raw) {
+  const s = String(raw || '').trim();
+  if (!s || !/^https?:\/\//i.test(s)) return '';
+  return s.endsWith('/') ? s : (s + '/');
+}
+
+function applyMirrorPrefix(url, mirrorPrefix) {
+  const pref = normalizeMirrorPrefix(mirrorPrefix);
+  if (!pref || !url) return url;
+  if (!/^https?:\/\//i.test(url)) return url;
+  return pref + url;
+}
+
 function clampVolume(v) {
   const n = Number(v);
   if (!Number.isFinite(n)) return 0;
@@ -198,6 +220,25 @@ function isSupportedVideoPath(filePath) {
   return SUPPORTED_VIDEO_EXTS.has(ext);
 }
 
+function formatRectsSpec(rects) {
+  const list = (Array.isArray(rects) ? rects : [])
+    .map((r) => ({
+      x: Math.round(Number(r && r.x) || 0),
+      y: Math.round(Number(r && r.y) || 0),
+      width: Math.max(64, Math.round(Number(r && r.width) || 0)),
+      height: Math.max(64, Math.round(Number(r && r.height) || 0)),
+    }))
+    .filter((r) => r.width >= 64 && r.height >= 64)
+    .slice(0, 8);
+  if (!list.length) return '0,0,1920,1080';
+  return list.map((r) => `${r.x},${r.y},${r.width},${r.height}`).join(';');
+}
+
+function parseContentRangeTotal(headerVal) {
+  const m = String(headerVal || '').match(/bytes\s+\d+-\d+\/(\d+)/i);
+  return m ? Number(m[1]) : 0;
+}
+
 function createLiveWallpaperManager(deps = {}) {
   const fsApi = deps.fs || fs;
   const spawnFn = deps.spawn || spawn;
@@ -214,6 +255,9 @@ function createLiveWallpaperManager(deps = {}) {
   const clearTimer = deps.clearTimeout || clearTimeout;
   const getUserDataDir = deps.getUserDataDir || (() => '');
   const getPrimaryPhysBounds = deps.getPrimaryPhysBounds || (() => ({ x: 0, y: 0, width: 1920, height: 1080 }));
+  const getTargetRects = typeof deps.getTargetRects === 'function'
+    ? deps.getTargetRects
+    : ((_mode) => [getPrimaryPhysBounds()]);
   const onStateChange = typeof deps.onStateChange === 'function' ? deps.onStateChange : (() => {});
   const onDownloadChange = typeof deps.onDownloadChange === 'function' ? deps.onDownloadChange : (() => {});
   const onError = typeof deps.onError === 'function' ? deps.onError : (() => {});
@@ -241,20 +285,23 @@ function createLiveWallpaperManager(deps = {}) {
   let naturalWidth = 0;
   let naturalHeight = 0;
   let durationMs = 0;
+  let slotCount = 1;
   let lastError = '';
 
   let playOpts = {
     fit: 'cover',
+    displayMode: 'primary',
     muted: true,
     volume: 0,
     speedPct: 100,
+    mirror: '',
   };
 
   const pauseReasons = new Set();
   let helperPaused = false;
 
   // Active download state
-  let dlJob = null; // { id, req, stream, partFile, cancelled, state }
+  let dlJob = null;
   let downloadState = {
     status: 'idle', // idle | downloading | ready | error
     id: '',
@@ -264,6 +311,7 @@ function createLiveWallpaperManager(deps = {}) {
     percent: 0,
     speedBps: 0,
     etaSec: 0,
+    resumedFrom: 0,
     error: '',
   };
 
@@ -303,6 +351,17 @@ function createLiveWallpaperManager(deps = {}) {
     } catch (e) {
       return false;
     }
+  }
+
+  function getPartFileSize(destFile) {
+    try {
+      const part = `${destFile}.part`;
+      if (part && fsApi.existsSync(part)) {
+        const st = fsApi.statSync(part);
+        if (st.isFile() && st.size > 0) return st.size;
+      }
+    } catch (e) {}
+    return 0;
   }
 
   function getCatalogItem(id) {
@@ -395,8 +454,10 @@ function createLiveWallpaperManager(deps = {}) {
       naturalWidth,
       naturalHeight,
       durationMs,
+      slotCount,
       lastError,
       fit: playOpts.fit,
+      displayMode: playOpts.displayMode,
       muted: playOpts.muted,
       volume: playOpts.volume,
       speedPct: playOpts.speedPct,
@@ -414,6 +475,7 @@ function createLiveWallpaperManager(deps = {}) {
       const file = cacheDir ? path.join(cacheDir, `${item.id}.mp4`) : '';
       let cached = false;
       let cachedSizeBytes = 0;
+      let partBytes = 0;
       try {
         if (file && fsApi.existsSync(file)) {
           const st = fsApi.statSync(file);
@@ -424,6 +486,9 @@ function createLiveWallpaperManager(deps = {}) {
             cachedCount++;
           }
         }
+        if (!cached && file) {
+          partBytes = getPartFileSize(file);
+        }
       } catch (e) {}
       const thumbPath = getThumbPathForBuiltin(item.id);
       return {
@@ -431,6 +496,7 @@ function createLiveWallpaperManager(deps = {}) {
         kind: 'builtin',
         cached,
         cachedSizeBytes,
+        partBytes,
         localFile: cached ? file : '',
         thumbPath: fsApi.existsSync(thumbPath) ? thumbPath : '',
         active: active && activeId === item.id,
@@ -470,6 +536,74 @@ function createLiveWallpaperManager(deps = {}) {
     };
   }
 
+  function resolveWallpaperById(id, customItems = []) {
+    const safe = String(id || '').trim();
+    if (!safe) return null;
+    const b = getCatalogItem(safe);
+    if (b) {
+      const file = getCachedVideoPath(b.id);
+      const thumb = getThumbPathForBuiltin(b.id);
+      return {
+        id: b.id,
+        name: b.name,
+        kind: 'builtin',
+        filePath: file,
+        cached: isCachedFileValid(file),
+        thumbPath: fsApi.existsSync(thumb) ? thumb : '',
+      };
+    }
+    const c = (Array.isArray(customItems) ? customItems : []).find((x) => x && x.id === safe);
+    if (c && c.filePath) {
+      const exists = fsApi.existsSync(c.filePath);
+      return {
+        id: c.id,
+        name: c.name || path.basename(c.filePath),
+        kind: 'custom',
+        filePath: c.filePath,
+        cached: exists,
+        thumbPath: (c.thumbPath && fsApi.existsSync(c.thumbPath)) ? c.thumbPath : '',
+      };
+    }
+    return null;
+  }
+
+  function getPlayableItems(customItems = []) {
+    const out = [];
+    for (const item of catalog) {
+      let file = '';
+      try { file = getCachedVideoPath(item.id); } catch (e) {}
+      if (isCachedFileValid(file)) {
+        const thumb = getThumbPathForBuiltin(item.id);
+        out.push({
+          id: item.id,
+          name: item.name,
+          kind: 'builtin',
+          filePath: file,
+          thumbPath: fsApi.existsSync(thumb) ? thumb : '',
+        });
+      }
+    }
+    for (const c of (Array.isArray(customItems) ? customItems : [])) {
+      if (!c || !c.id || !c.filePath || !fsApi.existsSync(c.filePath)) continue;
+      out.push({
+        id: c.id,
+        name: c.name || path.basename(c.filePath),
+        kind: 'custom',
+        filePath: c.filePath,
+        thumbPath: (c.thumbPath && fsApi.existsSync(c.thumbPath)) ? c.thumbPath : '',
+      });
+    }
+    return out;
+  }
+
+  function pickNextPlayable(customItems = [], currentId = activeId) {
+    const list = getPlayableItems(customItems);
+    if (!list.length) return null;
+    if (list.length === 1) return list[0];
+    const idx = list.findIndex((x) => x.id === currentId);
+    return list[(idx >= 0 ? idx + 1 : 0) % list.length];
+  }
+
   function sendRaw(line) {
     if (!proc || !proc.stdin || proc.stdin.destroyed) return false;
     try {
@@ -496,14 +630,17 @@ function createLiveWallpaperManager(deps = {}) {
     sendRaw(wantPaused ? 'PAUSE' : 'RESUME');
   }
 
+  function currentRectsSpec(explicitRects = null) {
+    const rects = Array.isArray(explicitRects) && explicitRects.length
+      ? explicitRects
+      : getTargetRects(playOpts.displayMode);
+    return formatRectsSpec(rects);
+  }
+
   function buildLoadCommand(filePath) {
-    const b = getPrimaryPhysBounds() || { x: 0, y: 0, width: 1920, height: 1080 };
-    const bx = Math.round(Number(b.x) || 0);
-    const by = Math.round(Number(b.y) || 0);
-    const bw = Math.max(64, Math.round(Number(b.width) || 1920));
-    const bh = Math.max(64, Math.round(Number(b.height) || 1080));
+    const rectsSpec = currentRectsSpec();
     const b64 = Buffer.from(String(filePath), 'utf8').toString('base64');
-    return `LOAD ${playOpts.fit} ${playOpts.volume} ${playOpts.muted ? 1 : 0} ${playOpts.speedPct} ${bx} ${by} ${bw} ${bh} ${b64}`;
+    return `LOAD ${playOpts.fit} ${playOpts.volume} ${playOpts.muted ? 1 : 0} ${playOpts.speedPct} ${rectsSpec} ${b64}`;
   }
 
   function handleHelperLine(rawLine) {
@@ -530,13 +667,14 @@ function createLiveWallpaperManager(deps = {}) {
       naturalWidth = Number(parts[0]) || 0;
       naturalHeight = Number(parts[1]) || 0;
       durationMs = Number(parts[2]) || 0;
+      slotCount = Math.max(1, Number(parts[3]) || 1);
       lastError = '';
       helperPaused = false;
       if (pauseReasons.size > 0) {
         helperPaused = true;
         sendRaw('PAUSE');
       }
-      log('info', 'live wallpaper ready', { id: activeId, width: naturalWidth, height: naturalHeight, durationMs });
+      log('info', 'live wallpaper ready', { id: activeId, width: naturalWidth, height: naturalHeight, durationMs, slotCount });
       emitState();
       return;
     }
@@ -614,7 +752,6 @@ function createLiveWallpaperManager(deps = {}) {
       pendingQueue = [];
       if (stoppingProc || destroyed || !active || !activeFile) return;
 
-      // Unexpected crash while active: bounded respawn
       const t = now();
       crashTimes = crashTimes.filter((x) => t - x < 60000);
       crashTimes.push(t);
@@ -655,11 +792,12 @@ function createLiveWallpaperManager(deps = {}) {
     }
 
     if (meta.fit !== undefined) playOpts.fit = normalizeFit(meta.fit);
+    if (meta.displayMode !== undefined) playOpts.displayMode = normalizeDisplayMode(meta.displayMode);
     if (meta.muted !== undefined) playOpts.muted = Boolean(meta.muted);
     if (meta.volume !== undefined) playOpts.volume = clampVolume(meta.volume);
     if (meta.speedPct !== undefined) playOpts.speedPct = clampSpeedPct(meta.speedPct);
+    if (meta.mirror !== undefined) playOpts.mirror = normalizeMirrorPrefix(meta.mirror);
 
-    // Explicit user activation clears manual pause so playback starts immediately
     if (meta.clearManualPause !== false) {
       pauseReasons.delete('manual');
     }
@@ -681,7 +819,6 @@ function createLiveWallpaperManager(deps = {}) {
       active = false;
       return { ok: false, error: lastError || '动态壁纸引擎启动失败' };
     }
-    // Drop any stale queued LOAD commands before queueing the latest one
     pendingQueue = pendingQueue.filter((cmd) => !cmd.startsWith('LOAD '));
     sendOrQueue(buildLoadCommand(filePath));
     emitState();
@@ -700,6 +837,7 @@ function createLiveWallpaperManager(deps = {}) {
     naturalWidth = 0;
     naturalHeight = 0;
     durationMs = 0;
+    slotCount = 1;
     helperPaused = false;
     pauseReasons.delete('manual');
 
@@ -746,6 +884,14 @@ function createLiveWallpaperManager(deps = {}) {
       playOpts.fit = normalizeFit(patch.fit);
       if (active) sendOrQueue(`FIT ${playOpts.fit}`);
     }
+    if (patch.displayMode !== undefined) {
+      const nextMode = normalizeDisplayMode(patch.displayMode);
+      const changed = nextMode !== playOpts.displayMode;
+      playOpts.displayMode = nextMode;
+      if (active && changed) {
+        sendOrQueue(`BOUNDS ${currentRectsSpec()}`);
+      }
+    }
     if (patch.muted !== undefined || patch.volume !== undefined) {
       if (patch.muted !== undefined) playOpts.muted = Boolean(patch.muted);
       if (patch.volume !== undefined) playOpts.volume = clampVolume(patch.volume);
@@ -755,19 +901,17 @@ function createLiveWallpaperManager(deps = {}) {
       playOpts.speedPct = clampSpeedPct(patch.speedPct);
       if (active) sendOrQueue(`SPEED ${playOpts.speedPct}`);
     }
+    if (patch.mirror !== undefined) {
+      playOpts.mirror = normalizeMirrorPrefix(patch.mirror);
+    }
     emitState();
     return getState();
   }
 
-  function updateBounds(physBounds) {
+  function updateBounds(explicitRects = null) {
     if (!active || !proc) return;
-    const b = physBounds || getPrimaryPhysBounds();
-    if (!b) return;
-    const bx = Math.round(Number(b.x) || 0);
-    const by = Math.round(Number(b.y) || 0);
-    const bw = Math.max(64, Math.round(Number(b.width) || 1920));
-    const bh = Math.max(64, Math.round(Number(b.height) || 1080));
-    sendOrQueue(`BOUNDS ${bx} ${by} ${bw} ${bh}`);
+    const spec = currentRectsSpec(explicitRects);
+    sendOrQueue(`BOUNDS ${spec}`);
   }
 
   function reattach() {
@@ -779,14 +923,16 @@ function createLiveWallpaperManager(deps = {}) {
     if (proc && procReady) sendRaw('TRIM');
   }
 
-  function cancelDownload() {
+  function cancelDownload(keepPart = false) {
     if (!dlJob) return { ok: true };
     const job = dlJob;
     dlJob = null;
     job.cancelled = true;
     try { if (job.req) job.req.destroy(); } catch (e) {}
     try { if (job.stream) job.stream.destroy(); } catch (e) {}
-    try { if (job.partFile && fsApi.existsSync(job.partFile)) fsApi.unlinkSync(job.partFile); } catch (e) {}
+    if (!keepPart) {
+      try { if (job.partFile && fsApi.existsSync(job.partFile)) fsApi.unlinkSync(job.partFile); } catch (e) {}
+    }
     downloadState = {
       status: 'idle',
       id: '',
@@ -796,13 +942,14 @@ function createLiveWallpaperManager(deps = {}) {
       percent: 0,
       speedBps: 0,
       etaSec: 0,
+      resumedFrom: 0,
       error: '',
     };
     emitDownload();
     return { ok: true };
   }
 
-  function downloadBuiltin(id) {
+  function downloadBuiltin(id, opts = {}) {
     const item = getCatalogItem(id);
     if (!item) return Promise.resolve({ ok: false, error: '未找到该内置动态壁纸' });
 
@@ -811,24 +958,31 @@ function createLiveWallpaperManager(deps = {}) {
       return Promise.resolve({ ok: true, file: destFile, cached: true, item });
     }
 
-    // Cancel any previous in-flight download before starting a new one
     if (dlJob) {
       if (dlJob.id === item.id && dlJob.promise) return dlJob.promise;
-      cancelDownload();
+      cancelDownload(true);
     }
 
     const partFile = `${destFile}.part`;
-    try { if (fsApi.existsSync(partFile)) fsApi.unlinkSync(partFile); } catch (e) {}
+    const mirror = opts.mirror !== undefined ? normalizeMirrorPrefix(opts.mirror) : playOpts.mirror;
+    const targetUrl = applyMirrorPrefix(item.url, mirror);
+    let initialOffset = getPartFileSize(destFile);
+    if (item.sizeBytes > 0 && initialOffset >= item.sizeBytes) {
+      // Stale oversized part: start fresh
+      try { fsApi.unlinkSync(partFile); } catch (e) {}
+      initialOffset = 0;
+    }
 
     downloadState = {
       status: 'downloading',
       id: item.id,
       name: item.name,
-      receivedBytes: 0,
+      receivedBytes: initialOffset,
       totalBytes: item.sizeBytes || 0,
-      percent: 0,
+      percent: (item.sizeBytes > 0 && initialOffset > 0) ? Math.min(99, (initialOffset / item.sizeBytes) * 100) : 0,
       speedBps: 0,
       etaSec: 0,
+      resumedFrom: initialOffset,
       error: '',
     };
     emitDownload();
@@ -849,72 +1003,91 @@ function createLiveWallpaperManager(deps = {}) {
         resolve(result);
       };
 
-      const fail = (errMsg) => {
+      const fail = (errMsg, removePart = false) => {
         try { if (job.stream) job.stream.destroy(); } catch (e) {}
-        cleanupPart();
+        if (removePart) cleanupPart();
         if (!job.cancelled) {
           downloadState = {
             ...downloadState,
             status: 'error',
-            error: errMsg || '下载失败，请检查网络后重试',
+            error: errMsg || '下载失败，请检查网络后重试（支持断点续传）',
           };
           emitDownload();
         }
         done({ ok: false, error: errMsg || '下载失败' });
       };
 
-      const startRequest = (urlStr, redirectsLeft) => {
+      const startRequest = (urlStr, redirectsLeft, resumeFrom, allowRangeRetry) => {
         if (job.cancelled) return done({ ok: false, cancelled: true });
         let parsed;
         try {
           parsed = new URL(urlStr);
         } catch (e) {
-          return fail('无效的视频下载地址');
+          return fail('无效的视频下载地址', true);
         }
         const mod = parsed.protocol === 'http:' ? httpMod : httpsMod;
+        const headers = {
+          'User-Agent': DEFAULT_UA,
+          Accept: 'video/mp4,video/*,*/*',
+        };
+        if (resumeFrom > 0) {
+          headers.Range = `bytes=${resumeFrom}-`;
+        }
+
         const req = mod.request(parsed, {
           method: 'GET',
           timeout: DOWNLOAD_TIMEOUT_MS,
-          headers: {
-            'User-Agent': DEFAULT_UA,
-            Accept: 'video/mp4,video/*,*/*',
-          },
+          headers,
         }, (res) => {
           const code = res.statusCode || 0;
           if (code >= 300 && code < 400 && res.headers.location && redirectsLeft > 0) {
             res.resume();
             const nextUrl = new URL(res.headers.location, parsed).href;
-            startRequest(nextUrl, redirectsLeft - 1);
+            startRequest(nextUrl, redirectsLeft - 1, resumeFrom, allowRangeRetry);
             return;
           }
-          if (code < 200 || code >= 300) {
+          if (code === 416 && resumeFrom > 0 && allowRangeRetry) {
+            // Range out of bounds: wipe stale .part and cleanly retry from 0
             res.resume();
-            return fail(`下载服务器返回 HTTP ${code}`);
+            cleanupPart();
+            startRequest(targetUrl, MAX_REDIRECTS, 0, false);
+            return;
+          }
+          if (code !== 200 && code !== 206) {
+            res.resume();
+            return fail(`下载服务器返回 HTTP ${code}`, code === 404 || code === 403);
           }
           const ctype = String(res.headers['content-type'] || '').toLowerCase();
           if (ctype.includes('text/html') || ctype.includes('application/xml')) {
             res.resume();
-            return fail('视频源暂时不可用（返回了非视频响应）');
+            return fail('视频源暂时不可用（返回了非视频响应）', true);
           }
 
-          const total = Number(res.headers['content-length']) || item.sizeBytes || 0;
-          let received = 0;
+          const isPartial = code === 206 && resumeFrom > 0;
+          const baseOffset = isPartial ? resumeFrom : 0;
+          const contentLen = Number(res.headers['content-length']) || 0;
+          const rangeTotal = isPartial ? parseContentRangeTotal(res.headers['content-range']) : 0;
+          const total = rangeTotal || (contentLen > 0 ? baseOffset + contentLen : (item.sizeBytes || 0));
+
+          let received = baseOffset;
+          let sessionBytes = 0;
           const startedAt = now();
           let lastEmit = 0;
 
-          const out = fsApi.createWriteStream(partFile);
+          const out = fsApi.createWriteStream(partFile, { flags: isPartial ? 'a' : 'w' });
           job.stream = out;
 
-          out.on('error', (err) => fail(`写入缓存文件失败：${err.message}`));
-          res.on('error', (err) => fail(`下载中断：${err.message}`));
+          out.on('error', (err) => fail(`写入缓存文件失败：${err.message}`, false));
+          res.on('error', (err) => fail(`下载中断：${err.message}（可点击继续断点续传）`, false));
           res.on('data', (chunk) => {
             if (job.cancelled) return;
             received += chunk.length;
+            sessionBytes += chunk.length;
             const t = now();
             if (t - lastEmit >= 120 || (total > 0 && received >= total)) {
               lastEmit = t;
               const elapsedSec = Math.max(0.1, (t - startedAt) / 1000);
-              const speedBps = Math.round(received / elapsedSec);
+              const speedBps = Math.round(sessionBytes / elapsedSec);
               const percent = total > 0 ? Math.min(99.9, (received / total) * 100) : 0;
               const etaSec = (total > 0 && speedBps > 0) ? Math.max(1, Math.round((total - received) / speedBps)) : 0;
               downloadState = {
@@ -926,6 +1099,7 @@ function createLiveWallpaperManager(deps = {}) {
                 percent,
                 speedBps,
                 etaSec,
+                resumedFrom: baseOffset,
                 error: '',
               };
               emitDownload();
@@ -934,18 +1108,17 @@ function createLiveWallpaperManager(deps = {}) {
           res.pipe(out);
           out.on('finish', () => {
             if (job.cancelled) {
-              cleanupPart();
               return done({ ok: false, cancelled: true });
             }
             try {
               const st = fsApi.statSync(partFile);
-              if (st.size < MIN_VALID_VIDEO_BYTES) {
-                return fail('下载的视频文件不完整，请重试');
+              if (st.size < MIN_VALID_VIDEO_BYTES || (total > 0 && st.size < total * 0.98)) {
+                return fail('下载尚未完成，请再次点击继续断点续传', false);
               }
               if (fsApi.existsSync(destFile)) fsApi.unlinkSync(destFile);
               fsApi.renameSync(partFile, destFile);
             } catch (err) {
-              return fail(`保存缓存失败：${err.message}`);
+              return fail(`保存缓存失败：${err.message}`, false);
             }
             downloadState = {
               status: 'ready',
@@ -956,25 +1129,26 @@ function createLiveWallpaperManager(deps = {}) {
               percent: 100,
               speedBps: 0,
               etaSec: 0,
+              resumedFrom: baseOffset,
               error: '',
             };
             emitDownload();
-            done({ ok: true, file: destFile, cached: false, item });
+            done({ ok: true, file: destFile, cached: false, resumedFrom: baseOffset, item });
           });
         });
 
         job.req = req;
         req.on('timeout', () => {
           req.destroy();
-          fail('视频下载连接超时，请检查网络或重试');
+          fail('视频下载连接超时，再次点击将从断点继续下载', false);
         });
         req.on('error', (err) => {
-          if (!job.cancelled) fail(`网络连接失败：${err.message}`);
+          if (!job.cancelled) fail(`网络连接失败：${err.message}（再次点击可断点续传）`, false);
         });
         req.end();
       };
 
-      startRequest(item.url, MAX_REDIRECTS);
+      startRequest(targetUrl, MAX_REDIRECTS, initialOffset, true);
     });
 
     return job.promise;
@@ -983,7 +1157,7 @@ function createLiveWallpaperManager(deps = {}) {
   async function applyBuiltin(id, opts = {}) {
     const item = getCatalogItem(id);
     if (!item) return { ok: false, error: '未找到该内置动态壁纸' };
-    const dl = await downloadBuiltin(item.id);
+    const dl = await downloadBuiltin(item.id, { mirror: opts.mirror });
     if (!dl || !dl.ok) return dl || { ok: false, error: '下载失败' };
     const thumbPath = getThumbPathForBuiltin(item.id);
     return playFile({
@@ -1003,12 +1177,12 @@ function createLiveWallpaperManager(deps = {}) {
       stop(false);
     }
     if (dlJob && dlJob.id === safe) {
-      cancelDownload();
+      cancelDownload(false);
     }
     let removed = false;
     try {
       if (fsApi.existsSync(file)) { fsApi.unlinkSync(file); removed = true; }
-      if (fsApi.existsSync(`${file}.part`)) fsApi.unlinkSync(`${file}.part`);
+      if (fsApi.existsSync(`${file}.part`)) { fsApi.unlinkSync(`${file}.part`); removed = true; }
     } catch (e) {
       return { ok: false, error: e.message };
     }
@@ -1019,7 +1193,7 @@ function createLiveWallpaperManager(deps = {}) {
     if (active && getCatalogItem(activeId)) {
       stop(false);
     }
-    cancelDownload();
+    cancelDownload(false);
     let freedBytes = 0;
     let removedCount = 0;
     try {
@@ -1078,9 +1252,27 @@ function createLiveWallpaperManager(deps = {}) {
     };
   }
 
+  function mergeCustomPaths(filePaths, existingItems = []) {
+    const next = Array.isArray(existingItems) ? [...existingItems] : [];
+    const added = [];
+    for (const fp of (Array.isArray(filePaths) ? filePaths : [])) {
+      const entry = createCustomEntry(fp);
+      if (!entry) continue;
+      const idx = next.findIndex((x) => x && (x.id === entry.id || String(x.filePath || '').toLowerCase() === entry.filePath.toLowerCase()));
+      if (idx >= 0) {
+        next[idx] = { ...next[idx], sizeBytes: entry.sizeBytes, addedAt: entry.addedAt };
+        added.push(next[idx]);
+      } else {
+        next.unshift(entry);
+        added.push(entry);
+      }
+    }
+    return { items: next.slice(0, 60), added };
+  }
+
   function destroy() {
     destroyed = true;
-    cancelDownload();
+    cancelDownload(false);
     stop(false);
   }
 
@@ -1092,6 +1284,9 @@ function createLiveWallpaperManager(deps = {}) {
     getThumbPathForBuiltin,
     getCatalogItem,
     getCatalogWithStatus,
+    resolveWallpaperById,
+    getPlayableItems,
+    pickNextPlayable,
     getState,
     downloadBuiltin,
     cancelDownload,
@@ -1108,11 +1303,11 @@ function createLiveWallpaperManager(deps = {}) {
     saveCustomThumb,
     removeCustomThumb,
     createCustomEntry,
+    mergeCustomPaths,
     destroy,
   };
 }
 
-// Standalone helper compiler export for scripts/prepare-build.js
 const defaultBuilder = createLiveWallpaperManager({ silent: true });
 
 module.exports = {
@@ -1120,8 +1315,12 @@ module.exports = {
   SUPPORTED_VIDEO_EXTS,
   isSupportedVideoPath,
   normalizeFit,
+  normalizeDisplayMode,
+  normalizeMirrorPrefix,
+  applyMirrorPrefix,
   clampVolume,
   clampSpeedPct,
+  formatRectsSpec,
   createLiveWallpaperManager,
   ensureBinary: () => defaultBuilder.ensureBinary(),
 };

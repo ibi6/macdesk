@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -12,6 +13,13 @@ using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace MacDeskLiveWall {
+  struct TargetRect {
+    public int X;
+    public int Y;
+    public int W;
+    public int H;
+  }
+
   static class Win32 {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
@@ -158,7 +166,6 @@ namespace MacDeskLiveWall {
       if (progman == IntPtr.Zero) return false;
 
       IntPtr res;
-      // Trigger WorkerW creation behind SHELLDLL_DefView (Win10 + Win11 standard protocol)
       SendMessageTimeout(progman, 0x052C, new IntPtr(0xD), new IntPtr(0x1), 0x0000, 1000, out res);
 
       IntPtr defViewOwner, defView;
@@ -175,7 +182,6 @@ namespace MacDeskLiveWall {
         }
       }
 
-      // Secondary trigger with classic (0, 0) wParam/lParam
       SendMessageTimeout(progman, 0x052C, IntPtr.Zero, IntPtr.Zero, 0x0000, 1000, out res);
       LocateDefView(out defViewOwner, out defView);
 
@@ -190,7 +196,6 @@ namespace MacDeskLiveWall {
         }
       }
 
-      // Windows 11 24H2+ RaisedDesktop: SHELLDLL_DefView & WorkerW are both children of Progman
       IntPtr progDefView = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
       if (progDefView != IntPtr.Zero) {
         long progEx = GetWindowLongPtr(progman, GWL_EXSTYLE);
@@ -239,28 +244,31 @@ namespace MacDeskLiveWall {
     }
   }
 
+  sealed class MonitorSlot {
+    public Window Win;
+    public MediaElement Media;
+    public IntPtr Hwnd;
+    public TargetRect Rect;
+    public bool Ready;
+    public int Index;
+  }
+
   class LiveWallApp {
     private static readonly object EmitLock = new object();
     private Application app;
-    private Window win;
-    private MediaElement media;
     private DispatcherTimer watchdog;
-    private IntPtr myHwnd = IntPtr.Zero;
+    private readonly List<MonitorSlot> slots = new List<MonitorSlot>();
+    private readonly List<TargetRect> targetRects = new List<TargetRect>();
+
     private IntPtr hostHwnd = IntPtr.Zero;
     private IntPtr insertAfter = IntPtr.Zero;
     private bool needsLayered = false;
     private string attachMode = "none";
 
-    private bool hasTargetBounds = false;
-    private int targetX = 0;
-    private int targetY = 0;
-    private int targetW = 1920;
-    private int targetH = 1080;
-
     private bool active = false;
     private bool paused = false;
     private bool exiting = false;
-    private bool mediaReady = false;
+    private bool emittedReadyForLoad = false;
     private string currentFile = "";
     private double desiredVolume = 0.0;
     private bool desiredMuted = true;
@@ -288,6 +296,35 @@ namespace MacDeskLiveWall {
       return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : defVal;
     }
 
+    private static List<TargetRect> ParseRectsSpec(string spec) {
+      var list = new List<TargetRect>();
+      if (!string.IsNullOrEmpty(spec)) {
+        string[] segs = spec.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string seg in segs) {
+          string[] nums = seg.Split(',');
+          if (nums.Length == 4) {
+            int x = ParseInt(nums[0], 0);
+            int y = ParseInt(nums[1], 0);
+            int w = ParseInt(nums[2], 0);
+            int h = ParseInt(nums[3], 0);
+            if (w >= 64 && h >= 64) {
+              list.Add(new TargetRect { X = x, Y = y, W = w, H = h });
+            }
+          }
+          if (list.Count >= 8) break;
+        }
+      }
+      if (list.Count == 0) {
+        list.Add(new TargetRect {
+          X = 0,
+          Y = 0,
+          W = Math.Max(64, Win32.GetSystemMetrics(Win32.SM_CXSCREEN)),
+          H = Math.Max(64, Win32.GetSystemMetrics(Win32.SM_CYSCREEN)),
+        });
+      }
+      return list;
+    }
+
     public int Run(string[] args) {
       Win32.InitDpi();
       Console.InputEncoding = Encoding.UTF8;
@@ -300,38 +337,8 @@ namespace MacDeskLiveWall {
       app = new Application();
       app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
-      win = new Window {
-        Title = "MacDeskLiveWallpaperHost",
-        WindowStyle = WindowStyle.None,
-        ResizeMode = ResizeMode.NoResize,
-        ShowInTaskbar = false,
-        ShowActivated = false,
-        AllowsTransparency = false,
-        Background = Brushes.Black,
-        Left = -32000,
-        Top = -32000,
-        Width = 320,
-        Height = 180,
-      };
-
-      media = new MediaElement {
-        LoadedBehavior = MediaState.Manual,
-        UnloadedBehavior = MediaState.Manual,
-        ScrubbingEnabled = true,
-        Stretch = Stretch.UniformToFill,
-        IsMuted = true,
-        Volume = 0.0,
-      };
-      win.Content = media;
-
-      media.MediaOpened += OnMediaOpened;
-      media.MediaEnded += OnMediaEnded;
-      media.MediaFailed += OnMediaFailed;
-
-      // Materialize HWND offscreen so it never flashes above normal windows
-      win.Show();
-      myHwnd = new WindowInteropHelper(win).Handle;
-      Win32.ShowWindow(myHwnd, Win32.SW_HIDE);
+      // Pre-create primary slot offscreen so startup is instant
+      EnsureSlotCount(1);
 
       watchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2500) };
       watchdog.Tick += OnWatchdogTick;
@@ -350,35 +357,83 @@ namespace MacDeskLiveWall {
       return 0;
     }
 
-    private bool EnsureAttached() {
-      if (myHwnd == IntPtr.Zero || !Win32.IsWindow(myHwnd)) return false;
-      if (hostHwnd != IntPtr.Zero && Win32.IsWindow(hostHwnd) && Win32.GetParent(myHwnd) == hostHwnd) {
-        return true;
-      }
+    private MonitorSlot CreateSlot(int index) {
+      Window w = new Window {
+        Title = "MacDeskLiveWallpaperHost_" + index,
+        WindowStyle = WindowStyle.None,
+        ResizeMode = ResizeMode.NoResize,
+        ShowInTaskbar = false,
+        ShowActivated = false,
+        AllowsTransparency = false,
+        Background = Brushes.Black,
+        Left = -32000,
+        Top = -32000,
+        Width = 320,
+        Height = 180,
+      };
+      MediaElement m = new MediaElement {
+        LoadedBehavior = MediaState.Manual,
+        UnloadedBehavior = MediaState.Manual,
+        ScrubbingEnabled = true,
+        Stretch = desiredStretch,
+        IsMuted = true,
+        Volume = 0.0,
+      };
+      w.Content = m;
 
+      MonitorSlot slot = new MonitorSlot {
+        Win = w,
+        Media = m,
+        Index = index,
+        Ready = false,
+      };
+
+      m.MediaOpened += (s, e) => OnSlotMediaOpened(slot);
+      m.MediaEnded += (s, e) => OnSlotMediaEnded(slot);
+      m.MediaFailed += (s, e) => OnSlotMediaFailed(slot, e);
+
+      w.Show();
+      slot.Hwnd = new WindowInteropHelper(w).Handle;
+      Win32.ShowWindow(slot.Hwnd, Win32.SW_HIDE);
+      return slot;
+    }
+
+    private void DestroySlot(MonitorSlot slot) {
+      if (slot == null) return;
+      try {
+        slot.Media.Stop();
+        slot.Media.Close();
+        slot.Media.Source = null;
+      } catch { }
+      try {
+        if (slot.Hwnd != IntPtr.Zero && Win32.IsWindow(slot.Hwnd)) {
+          Win32.ShowWindow(slot.Hwnd, Win32.SW_HIDE);
+          Win32.SetParent(slot.Hwnd, IntPtr.Zero);
+        }
+      } catch { }
+      try { slot.Win.Close(); } catch { }
+    }
+
+    private void EnsureSlotCount(int desiredCount) {
+      int count = Math.Max(1, Math.Min(8, desiredCount));
+      while (slots.Count < count) {
+        slots.Add(CreateSlot(slots.Count));
+      }
+      while (slots.Count > count) {
+        int last = slots.Count - 1;
+        DestroySlot(slots[last]);
+        slots.RemoveAt(last);
+      }
+    }
+
+    private bool EnsureDesktopHost() {
+      if (hostHwnd != IntPtr.Zero && Win32.IsWindow(hostHwnd)) return true;
       IntPtr newHost, newAfter;
       bool layered;
       string mode;
       if (!Win32.FindDesktopHost(out newHost, out newAfter, out layered, out mode)) {
         return false;
       }
-
-      long style = Win32.GetWindowLongPtr(myHwnd, Win32.GWL_STYLE);
-      style &= ~(Win32.WS_POPUP | Win32.WS_CAPTION | Win32.WS_THICKFRAME | Win32.WS_MINIMIZEBOX | Win32.WS_MAXIMIZEBOX | Win32.WS_SYSMENU);
-      style |= (Win32.WS_CHILD | Win32.WS_CLIPSIBLINGS);
-      Win32.SetWindowLongPtr(myHwnd, Win32.GWL_STYLE, style);
-
-      long ex = Win32.GetWindowLongPtr(myHwnd, Win32.GWL_EXSTYLE);
-      ex &= ~Win32.WS_EX_APPWINDOW;
-      ex |= (Win32.WS_EX_NOACTIVATE | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOOLWINDOW);
-      if (layered) ex |= Win32.WS_EX_LAYERED;
-      else ex &= ~Win32.WS_EX_LAYERED;
-      Win32.SetWindowLongPtr(myHwnd, Win32.GWL_EXSTYLE, ex);
-      if (layered) {
-        Win32.SetLayeredWindowAttributes(myHwnd, 0, 255, Win32.LWA_ALPHA);
-      }
-
-      Win32.SetParent(myHwnd, newHost);
       hostHwnd = newHost;
       insertAfter = newAfter;
       needsLayered = layered;
@@ -387,48 +442,102 @@ namespace MacDeskLiveWall {
       return true;
     }
 
-    private void ApplyWindowBounds(bool showWindow) {
-      if (myHwnd == IntPtr.Zero || hostHwnd == IntPtr.Zero || !Win32.IsWindow(hostHwnd)) return;
+    private bool AttachSlot(MonitorSlot slot) {
+      if (slot == null || slot.Hwnd == IntPtr.Zero || !Win32.IsWindow(slot.Hwnd)) return false;
+      if (!EnsureDesktopHost()) return false;
+      if (Win32.GetParent(slot.Hwnd) == hostHwnd) return true;
+
+      long style = Win32.GetWindowLongPtr(slot.Hwnd, Win32.GWL_STYLE);
+      style &= ~(Win32.WS_POPUP | Win32.WS_CAPTION | Win32.WS_THICKFRAME | Win32.WS_MINIMIZEBOX | Win32.WS_MAXIMIZEBOX | Win32.WS_SYSMENU);
+      style |= (Win32.WS_CHILD | Win32.WS_CLIPSIBLINGS);
+      Win32.SetWindowLongPtr(slot.Hwnd, Win32.GWL_STYLE, style);
+
+      long ex = Win32.GetWindowLongPtr(slot.Hwnd, Win32.GWL_EXSTYLE);
+      ex &= ~Win32.WS_EX_APPWINDOW;
+      ex |= (Win32.WS_EX_NOACTIVATE | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOOLWINDOW);
+      if (needsLayered) ex |= Win32.WS_EX_LAYERED;
+      else ex &= ~Win32.WS_EX_LAYERED;
+      Win32.SetWindowLongPtr(slot.Hwnd, Win32.GWL_EXSTYLE, ex);
+      if (needsLayered) {
+        Win32.SetLayeredWindowAttributes(slot.Hwnd, 0, 255, Win32.LWA_ALPHA);
+      }
+
+      Win32.SetParent(slot.Hwnd, hostHwnd);
+      return true;
+    }
+
+    private void PositionSlot(MonitorSlot slot, bool showWindow) {
+      if (slot == null || slot.Hwnd == IntPtr.Zero || hostHwnd == IntPtr.Zero || !Win32.IsWindow(hostHwnd)) return;
       Win32.RECT hrc;
       Win32.GetWindowRect(hostHwnd, out hrc);
-      int x = hasTargetBounds ? targetX : 0;
-      int y = hasTargetBounds ? targetY : 0;
-      int w = hasTargetBounds ? targetW : Win32.GetSystemMetrics(Win32.SM_CXSCREEN);
-      int h = hasTargetBounds ? targetH : Win32.GetSystemMetrics(Win32.SM_CYSCREEN);
-      if (w < 64) w = Math.Max(64, Win32.GetSystemMetrics(Win32.SM_CXSCREEN));
-      if (h < 64) h = Math.Max(64, Win32.GetSystemMetrics(Win32.SM_CYSCREEN));
-      int relX = x - hrc.Left;
-      int relY = y - hrc.Top;
+      int w = slot.Rect.W >= 64 ? slot.Rect.W : Math.Max(64, Win32.GetSystemMetrics(Win32.SM_CXSCREEN));
+      int h = slot.Rect.H >= 64 ? slot.Rect.H : Math.Max(64, Win32.GetSystemMetrics(Win32.SM_CYSCREEN));
+      int relX = slot.Rect.X - hrc.Left;
+      int relY = slot.Rect.Y - hrc.Top;
       uint flags = Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED | (showWindow ? Win32.SWP_SHOWWINDOW : Win32.SWP_HIDEWINDOW);
-      Win32.SetWindowPos(myHwnd, insertAfter, relX, relY, w, h, flags);
+      Win32.SetWindowPos(slot.Hwnd, insertAfter, relX, relY, w, h, flags);
     }
 
-    private void OnMediaOpened(object sender, RoutedEventArgs e) {
-      if (!active || exiting) return;
-      mediaReady = true;
+    private void ApplyAudioToSlot(MonitorSlot slot) {
+      if (slot == null) return;
+      // Only primary slot (Index == 0) produces audio so multi-monitor never echoes!
+      bool muted = slot.Index > 0 || desiredMuted;
       try {
-        media.Stretch = desiredStretch;
-        media.IsMuted = desiredMuted;
-        media.Volume = desiredMuted ? 0.0 : desiredVolume;
-        media.SpeedRatio = desiredSpeed;
+        slot.Media.IsMuted = muted;
+        slot.Media.Volume = muted ? 0.0 : desiredVolume;
       } catch { }
-      ApplyWindowBounds(true);
-      if (paused) {
-        try { media.Pause(); } catch { }
+    }
+
+    private void StartSlotPlayback(MonitorSlot slot, string filePath) {
+      slot.Ready = false;
+      try {
+        slot.Media.Stop();
+        slot.Media.Close();
+        slot.Media.Stretch = desiredStretch;
+        ApplyAudioToSlot(slot);
+        slot.Media.SpeedRatio = desiredSpeed;
+        slot.Media.Source = new Uri(filePath, UriKind.Absolute);
+        slot.Media.Play();
+      } catch (Exception ex) {
+        if (slot.Index == 0) {
+          Emit("ERROR " + ex.Message.Replace('\r', ' ').Replace('\n', ' '));
+          HandleStop(false);
+        }
       }
-      int durMs = media.NaturalDuration.HasTimeSpan ? (int)Math.Round(media.NaturalDuration.TimeSpan.TotalMilliseconds) : 0;
-      Emit(string.Format(CultureInfo.InvariantCulture, "READY {0} {1} {2}", media.NaturalVideoWidth, media.NaturalVideoHeight, durMs));
     }
 
-    private void OnMediaEnded(object sender, RoutedEventArgs e) {
+    private void OnSlotMediaOpened(MonitorSlot slot) {
+      if (!active || exiting) return;
+      slot.Ready = true;
+      try {
+        slot.Media.Stretch = desiredStretch;
+        ApplyAudioToSlot(slot);
+        slot.Media.SpeedRatio = desiredSpeed;
+      } catch { }
+      PositionSlot(slot, true);
+      if (paused) {
+        try { slot.Media.Pause(); } catch { }
+      }
+      if (!emittedReadyForLoad && slot.Index == 0) {
+        emittedReadyForLoad = true;
+        int durMs = slot.Media.NaturalDuration.HasTimeSpan
+          ? (int)Math.Round(slot.Media.NaturalDuration.TimeSpan.TotalMilliseconds)
+          : 0;
+        Emit(string.Format(CultureInfo.InvariantCulture, "READY {0} {1} {2} {3}",
+          slot.Media.NaturalVideoWidth, slot.Media.NaturalVideoHeight, durMs, slots.Count));
+      }
+    }
+
+    private void OnSlotMediaEnded(MonitorSlot slot) {
       if (!active || exiting) return;
       try {
-        media.Position = TimeSpan.FromMilliseconds(1);
-        if (!paused) media.Play();
+        slot.Media.Position = TimeSpan.FromMilliseconds(1);
+        if (!paused) slot.Media.Play();
       } catch { }
     }
 
-    private void OnMediaFailed(object sender, ExceptionRoutedEventArgs e) {
+    private void OnSlotMediaFailed(MonitorSlot slot, ExceptionRoutedEventArgs e) {
+      if (slot.Index != 0) return;
       string msg = (e != null && e.ErrorException != null) ? e.ErrorException.Message : "media_failed";
       msg = msg.Replace('\r', ' ').Replace('\n', ' ').Trim();
       Emit("ERROR " + msg);
@@ -438,24 +547,43 @@ namespace MacDeskLiveWall {
     private void OnWatchdogTick(object sender, EventArgs e) {
       if (exiting || !active) return;
       try {
-        if (hostHwnd == IntPtr.Zero || !Win32.IsWindow(hostHwnd) || Win32.GetParent(myHwnd) != hostHwnd) {
-          hostHwnd = IntPtr.Zero;
-          if (EnsureAttached() && mediaReady) {
-            ApplyWindowBounds(true);
+        bool hostDead = hostHwnd == IntPtr.Zero || !Win32.IsWindow(hostHwnd);
+        bool anyDetached = false;
+        if (!hostDead) {
+          foreach (var slot in slots) {
+            if (Win32.GetParent(slot.Hwnd) != hostHwnd) { anyDetached = true; break; }
+          }
+        }
+        if (hostDead || anyDetached) {
+          if (hostDead) hostHwnd = IntPtr.Zero;
+          if (EnsureDesktopHost()) {
+            foreach (var slot in slots) {
+              if (AttachSlot(slot) && slot.Ready) PositionSlot(slot, true);
+            }
           }
         }
       } catch { }
     }
 
     private void HandleLoad(string[] parts) {
-      // LOAD <fit> <vol0-100> <muted0|1> <speedPct> <x> <y> <w> <h> <base64Utf8Path>
-      if (parts.Length < 10) {
+      // New format: LOAD <fit> <vol> <muted> <speedPct> <rectsSpec> <base64Path> (7 tokens)
+      // Legacy format: LOAD <fit> <vol> <muted> <speedPct> <x> <y> <w> <h> <base64Path> (10 tokens)
+      string rectsSpec;
+      string b64Path;
+      if (parts.Length >= 10) {
+        rectsSpec = parts[5] + "," + parts[6] + "," + parts[7] + "," + parts[8];
+        b64Path = parts[9];
+      } else if (parts.Length >= 7) {
+        rectsSpec = parts[5];
+        b64Path = parts[6];
+      } else {
         Emit("ERROR bad_load_args");
         return;
       }
+
       string filePath;
       try {
-        filePath = Encoding.UTF8.GetString(Convert.FromBase64String(parts[9]));
+        filePath = Encoding.UTF8.GetString(Convert.FromBase64String(b64Path));
       } catch {
         Emit("ERROR bad_path_b64");
         return;
@@ -469,51 +597,48 @@ namespace MacDeskLiveWall {
       desiredVolume = Math.Max(0, Math.Min(100, ParseInt(parts[2], 0))) / 100.0;
       desiredMuted = ParseInt(parts[3], 1) != 0;
       desiredSpeed = Math.Max(25, Math.Min(200, ParseInt(parts[4], 100))) / 100.0;
-      targetX = ParseInt(parts[5], 0);
-      targetY = ParseInt(parts[6], 0);
-      targetW = ParseInt(parts[7], 0);
-      targetH = ParseInt(parts[8], 0);
-      hasTargetBounds = targetW >= 64 && targetH >= 64;
 
-      if (!EnsureAttached()) {
+      targetRects.Clear();
+      targetRects.AddRange(ParseRectsSpec(rectsSpec));
+
+      if (!EnsureDesktopHost()) {
         Emit("ERROR desktop_host_not_found");
         return;
       }
 
+      EnsureSlotCount(targetRects.Count);
       active = true;
       paused = false;
-      mediaReady = false;
+      emittedReadyForLoad = false;
       currentFile = filePath;
 
-      try {
-        media.Stop();
-        media.Close();
-        media.Stretch = desiredStretch;
-        media.IsMuted = desiredMuted;
-        media.Volume = desiredMuted ? 0.0 : desiredVolume;
-        media.SpeedRatio = desiredSpeed;
-        media.Source = new Uri(filePath, UriKind.Absolute);
-        media.Play();
-      } catch (Exception ex) {
-        Emit("ERROR " + ex.Message.Replace('\r', ' ').Replace('\n', ' '));
-        HandleStop(false);
+      for (int i = 0; i < slots.Count; i++) {
+        MonitorSlot slot = slots[i];
+        slot.Rect = targetRects[i];
+        AttachSlot(slot);
+        StartSlotPlayback(slot, filePath);
       }
     }
 
     private void HandlePause() {
       if (!active || paused) return;
       paused = true;
-      try { media.Pause(); } catch { }
+      foreach (var slot in slots) {
+        try { slot.Media.Pause(); } catch { }
+      }
       Emit("PAUSED");
     }
 
     private void HandleResume() {
       if (!active || !paused) return;
       paused = false;
-      try {
-        if (EnsureAttached() && mediaReady) ApplyWindowBounds(true);
-        media.Play();
-      } catch { }
+      EnsureDesktopHost();
+      foreach (var slot in slots) {
+        try {
+          if (AttachSlot(slot) && slot.Ready) PositionSlot(slot, true);
+          slot.Media.Play();
+        } catch { }
+      }
       Emit("RESUMED");
     }
 
@@ -521,45 +646,67 @@ namespace MacDeskLiveWall {
       if (parts.Length < 3) return;
       desiredVolume = Math.Max(0, Math.Min(100, ParseInt(parts[1], 0))) / 100.0;
       desiredMuted = ParseInt(parts[2], 1) != 0;
-      try {
-        media.IsMuted = desiredMuted;
-        media.Volume = desiredMuted ? 0.0 : desiredVolume;
-      } catch { }
+      foreach (var slot in slots) ApplyAudioToSlot(slot);
     }
 
     private void HandleFit(string[] parts) {
       if (parts.Length < 2) return;
       desiredStretch = ParseStretch(parts[1]);
-      try { media.Stretch = desiredStretch; } catch { }
+      foreach (var slot in slots) {
+        try { slot.Media.Stretch = desiredStretch; } catch { }
+      }
     }
 
     private void HandleSpeed(string[] parts) {
       if (parts.Length < 2) return;
       desiredSpeed = Math.Max(25, Math.Min(200, ParseInt(parts[1], 100))) / 100.0;
-      try { media.SpeedRatio = desiredSpeed; } catch { }
+      foreach (var slot in slots) {
+        try { slot.Media.SpeedRatio = desiredSpeed; } catch { }
+      }
     }
 
     private void HandleBounds(string[] parts) {
-      if (parts.Length < 5) return;
-      int x = ParseInt(parts[1], 0);
-      int y = ParseInt(parts[2], 0);
-      int w = ParseInt(parts[3], 0);
-      int h = ParseInt(parts[4], 0);
-      if (w >= 64 && h >= 64) {
-        targetX = x; targetY = y; targetW = w; targetH = h;
-        hasTargetBounds = true;
-        if (active && mediaReady) {
-          EnsureAttached();
-          ApplyWindowBounds(true);
+      string spec;
+      if (parts.Length >= 5) {
+        spec = parts[1] + "," + parts[2] + "," + parts[3] + "," + parts[4];
+      } else if (parts.Length >= 2) {
+        spec = parts[1];
+      } else {
+        return;
+      }
+
+      List<TargetRect> nextRects = ParseRectsSpec(spec);
+      bool countChanged = nextRects.Count != slots.Count;
+      targetRects.Clear();
+      targetRects.AddRange(nextRects);
+
+      if (!active) return;
+      if (!EnsureDesktopHost()) return;
+
+      int oldCount = slots.Count;
+      EnsureSlotCount(targetRects.Count);
+      for (int i = 0; i < slots.Count; i++) {
+        MonitorSlot slot = slots[i];
+        slot.Rect = targetRects[i];
+        AttachSlot(slot);
+        if (i >= oldCount && !string.IsNullOrEmpty(currentFile) && File.Exists(currentFile)) {
+          StartSlotPlayback(slot, currentFile);
+        } else if (slot.Ready) {
+          PositionSlot(slot, true);
         }
+      }
+      if (countChanged && targetRects.Count < oldCount) {
+        Win32.RefreshDesktop(hostHwnd);
       }
     }
 
     private void HandleReattach() {
       if (!active) return;
       hostHwnd = IntPtr.Zero;
-      if (EnsureAttached() && mediaReady) {
-        ApplyWindowBounds(true);
+      if (EnsureDesktopHost()) {
+        foreach (var slot in slots) {
+          if (AttachSlot(slot) && slot.Ready) PositionSlot(slot, true);
+        }
       }
     }
 
@@ -567,15 +714,18 @@ namespace MacDeskLiveWall {
       bool wasActive = active;
       active = false;
       paused = false;
-      mediaReady = false;
+      emittedReadyForLoad = false;
       currentFile = "";
-      try {
-        media.Stop();
-        media.Close();
-        media.Source = null;
-      } catch { }
-      if (myHwnd != IntPtr.Zero && Win32.IsWindow(myHwnd)) {
-        Win32.ShowWindow(myHwnd, Win32.SW_HIDE);
+      foreach (var slot in slots) {
+        slot.Ready = false;
+        try {
+          slot.Media.Stop();
+          slot.Media.Close();
+          slot.Media.Source = null;
+        } catch { }
+        if (slot.Hwnd != IntPtr.Zero && Win32.IsWindow(slot.Hwnd)) {
+          Win32.ShowWindow(slot.Hwnd, Win32.SW_HIDE);
+        }
       }
       if (wasActive) {
         Win32.RefreshDesktop(hostHwnd);
@@ -586,25 +736,14 @@ namespace MacDeskLiveWall {
     private void ShutdownClean() {
       if (exiting) return;
       exiting = true;
-      try {
-        if (watchdog != null) watchdog.Stop();
-      } catch { }
+      try { if (watchdog != null) watchdog.Stop(); } catch { }
       bool wasActive = active;
       active = false;
-      mediaReady = false;
-      try {
-        media.Stop();
-        media.Close();
-        media.Source = null;
-      } catch { }
       IntPtr prevHost = hostHwnd;
-      try {
-        if (myHwnd != IntPtr.Zero && Win32.IsWindow(myHwnd)) {
-          Win32.ShowWindow(myHwnd, Win32.SW_HIDE);
-          Win32.SetParent(myHwnd, IntPtr.Zero);
-        }
-      } catch { }
-      try { if (win != null) win.Close(); } catch { }
+      foreach (var slot in slots) {
+        DestroySlot(slot);
+      }
+      slots.Clear();
       if (wasActive || prevHost != IntPtr.Zero) {
         Win32.RefreshDesktop(prevHost);
       }
@@ -651,7 +790,6 @@ namespace MacDeskLiveWall {
           if (captured.Trim().Equals("QUIT", StringComparison.OrdinalIgnoreCase)) break;
         }
       } catch { }
-      // Stdin EOF crash guard: parent died or exited cleanly -> guarantee desktop restoration!
       try {
         app.Dispatcher.BeginInvoke(new Action(ShutdownClean));
       } catch {
