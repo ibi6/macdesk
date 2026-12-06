@@ -167,6 +167,41 @@ let dockMenuOpen = false;
 let dockMenuOpenAt = 0;
 let fullscreenActive = false;
 let fullscreenHwnd = 0;
+let fullscreenGeneration = 0;
+let appBarFullscreenHint = false;
+let fullscreenBaselineWorkRect = null;
+let fullscreenCheckTrigger = null;
+let fullscreenCheckTimer = null;
+function scheduleImmediateFullscreenCheck() {
+  if (fullscreenCheckTimer || !fullscreenCheckTrigger) return;
+  fullscreenCheckTimer = setTimeout(() => {
+    fullscreenCheckTimer = null;
+    try { if (fullscreenCheckTrigger) fullscreenCheckTrigger(); } catch (e) {}
+  }, 20);
+}
+function attachAppBarCallbackHook(win) {
+  if (!win || win.isDestroyed() || typeof win.hookWindowMessage !== 'function') return;
+  try {
+    win.hookWindowMessage(native.APPBAR_CALLBACK_MSG, (wParamBuf, lParamBuf) => {
+      try {
+        const wParam = wParamBuf.length >= 8 ? Number(wParamBuf.readBigUInt64LE(0)) : wParamBuf.readUInt32LE(0);
+        const lParam = lParamBuf.length >= 8 ? Number(lParamBuf.readBigUInt64LE(0)) : lParamBuf.readUInt32LE(0);
+        if (wParam === native.ABN_FULLSCREENAPP) {
+          const nextHint = lParam !== 0;
+          if (nextHint !== appBarFullscreenHint) {
+            appBarFullscreenHint = nextHint;
+            logger.info('fullscreen', 'ABN_FULLSCREENAPP', { open: nextHint });
+          }
+          scheduleImmediateFullscreenCheck();
+        } else if (wParam === native.ABN_POSCHANGED && !fullscreenActive) {
+          setTimeout(() => { if (!fullscreenActive) layoutShellWindows(); }, 80);
+        }
+      } catch (e) {}
+    });
+  } catch (e) {
+    logger.warn('fullscreen', 'hookWindowMessage failed', { message: e && e.message });
+  }
+}
 let taskbarPeeked = false;
 let lastCCToggle = 0;
 let lastSoundToggle = 0;
@@ -545,6 +580,7 @@ function createBoundedSnapper(fn, delayMs = 110) {
 
 function showLayeredWindowCleanly(win, level, kind = '') {
   if (!win || win.isDestroyed()) return false;
+  if (fullscreenActive && (win === dockWin || win === menubarWin || win === islandWin)) return false;
   try { win.setContentProtection(false); } catch (e) {}
   const wasVisible = win.isVisible();
   if (!wasVisible) {
@@ -806,6 +842,7 @@ function currentDockWinHeight() {
 
 function nudgeDockSurface() {
   if (!dockWin || dockWin.isDestroyed() || !targetDockPhys || targetDockDipY === null || !cfg || !cfg.dock.enabled || fullscreenActive) return;
+  const fsGen = fullscreenGeneration;
   const disp = primaryDisplay();
   const b = disp.bounds;
   const dockWinH = targetDockDipH || currentDockWinHeight();
@@ -822,7 +859,7 @@ function nudgeDockSurface() {
   dockSurfaceNudgeTimer = setTimeout(() => {
     dockSurfaceNudgeTimer = null;
     try {
-      if (dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg && cfg.dock.enabled && !fullscreenActive) {
+      if (fsGen === fullscreenGeneration && dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg && cfg.dock.enabled && !fullscreenActive) {
         dockWin.setBounds({ x: b.x, y: dockY, width: b.width, height: dockWinH });
         dockWin.setAlwaysOnTop(true, 'pop-up-menu');
         native.keepOnTop(hwnd);
@@ -837,12 +874,14 @@ function nudgeDockSurface() {
 async function verifyDockVisible(forceNudge = false) {
   if (systemPaused || fullscreenActive || !cfg || !cfg.dock.enabled || !dockReady) return;
   if (!dockWin || dockWin.isDestroyed() || !targetDockPhys) return;
+  const fsGen = fullscreenGeneration;
   const hwnd = native.hwndOf(dockWin);
   if (cfg.taskbar && cfg.taskbar.mode === 'hidden' && !taskbarPeeked && native.isTaskbarVisible()) {
     native.setTaskbarVisible(false);
   }
   const needsHeal = !dockWin.isVisible() || native.isIconic(hwnd) || native.isWindowBuried(hwnd);
   if (needsHeal) {
+    if (fullscreenActive || fsGen !== fullscreenGeneration) return;
     showLayeredWindowCleanly(dockWin, 'pop-up-menu', 'dock');
     native.setExactBounds(hwnd, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
     if (!cfg.dock.autoHide) {
@@ -862,6 +901,7 @@ async function verifyDockVisible(forceNudge = false) {
       const cx = Math.max(0, Math.round((wb.width - cw) / 2));
       const cy = Math.max(0, wb.height - ch - 2);
       const img = await capturePageSafe(dockWin.webContents, { x: cx, y: cy, width: cw, height: ch }, 450);
+      if (fullscreenActive || fsGen !== fullscreenGeneration || !dockWin || dockWin.isDestroyed()) return;
       if (img) {
         const bmp = img.toBitmap();
         let lit = 0;
@@ -871,6 +911,7 @@ async function verifyDockVisible(forceNudge = false) {
         blankSurface = lit < 60;
       }
     } catch (e) {}
+    if (fullscreenActive || fsGen !== fullscreenGeneration || !dockWin || dockWin.isDestroyed()) return;
     if (blankSurface) {
       dockAutoShown = true;
       try {
@@ -883,7 +924,7 @@ async function verifyDockVisible(forceNudge = false) {
       return;
     }
   }
-  if (forceNudge) {
+  if (forceNudge && !fullscreenActive && fsGen === fullscreenGeneration) {
     nudgeDockSurface();
   }
 }
@@ -935,8 +976,9 @@ function layoutShellWindows() {
               lastTopBarKey = key;
               appBarEchoUntil = Date.now() + 900;
               cachedPrimaryMonInfo = null;
+              const abGen = fullscreenGeneration;
               native.appBarSet(hwnd, 1, rect, () => {
-                if (menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
+                if (abGen === fullscreenGeneration && menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
                   const mh = native.hwndOf(menubarWin);
                   native.keepOnTop(mh);
                   native.setExactBounds(mh, targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
@@ -947,6 +989,7 @@ function layoutShellWindows() {
             lastTopBarKey = '';
             appBarEchoUntil = Date.now() + 900;
             cachedPrimaryMonInfo = null;
+            fullscreenBaselineWorkRect = null;
             native.appBarRemove(hwnd);
           }
 
@@ -959,8 +1002,9 @@ function layoutShellWindows() {
 
           // Re-enforce after debounced AppBar & Windows SPI_SETWORKAREA settle so Chromium never shoves MenuBar down to y=28
           clearTimeout(menuBarSnapTimer);
+          const mbSnapGen = fullscreenGeneration;
           menuBarSnapTimer = setTimeout(() => {
-            if (menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
+            if (mbSnapGen === fullscreenGeneration && menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
               const mh = native.hwndOf(menubarWin);
               native.keepOnTop(mh);
               native.setExactBounds(mh, targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
@@ -969,7 +1013,17 @@ function layoutShellWindows() {
         }
       } else {
         targetMenuBarPhys = null;
-        if (lastTopBarKey) { lastTopBarKey = ''; appBarEchoUntil = Date.now() + 900; cachedPrimaryMonInfo = null; native.appBarRemove(hwnd); }
+        clearTimeout(menuBarSnapTimer);
+        menuBarSnapTimer = null;
+        // Keep AppBar registered during fullscreen (matches native Windows taskbar -> prevents workArea feedback loop
+        // AND keeps receiving ABN_FULLSCREENAPP exit notifications!). Only unregister when disabled/reserve turned off.
+        if (!fullscreenActive && lastTopBarKey) {
+          lastTopBarKey = '';
+          appBarEchoUntil = Date.now() + 900;
+          cachedPrimaryMonInfo = null;
+          fullscreenBaselineWorkRect = null;
+          native.appBarRemove(hwnd);
+        }
         if (menubarWin.isVisible()) menubarWin.hide();
       }
     }
@@ -1010,8 +1064,9 @@ function layoutShellWindows() {
               lastBottomBarKey = key;
               appBarEchoUntil = Date.now() + 900;
               cachedPrimaryMonInfo = null;
+              const abDockGen = fullscreenGeneration;
               native.appBarSet(hwnd, 3, rect, () => {
-                if (dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
+                if (abDockGen === fullscreenGeneration && dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
                   const dh = native.hwndOf(dockWin);
                   showLayeredWindowCleanly(dockWin, 'pop-up-menu', 'dock');
                   native.setExactBounds(dh, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
@@ -1023,6 +1078,7 @@ function layoutShellWindows() {
             lastBottomBarKey = '';
             appBarEchoUntil = Date.now() + 900;
             cachedPrimaryMonInfo = null;
+            fullscreenBaselineWorkRect = null;
             native.appBarRemove(hwnd);
           }
 
@@ -1048,8 +1104,9 @@ function layoutShellWindows() {
 
           // Re-enforce Z-order & exact bottom pin after debounced AppBar & Windows SPI_SETWORKAREA settle
           clearTimeout(dockSnapTimer);
+          const dockSnapGen = fullscreenGeneration;
           dockSnapTimer = setTimeout(() => {
-            if (dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
+            if (dockSnapGen === fullscreenGeneration && dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
               const dh = native.hwndOf(dockWin);
               showLayeredWindowCleanly(dockWin, 'pop-up-menu', 'dock');
               native.setExactBounds(dh, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
@@ -1087,7 +1144,14 @@ function layoutShellWindows() {
           dockIgnoringMouse = true;
           try { dockWin.setIgnoreMouseEvents(true); } catch (e) {}
         }
-        if (lastBottomBarKey) { lastBottomBarKey = ''; appBarEchoUntil = Date.now() + 900; cachedPrimaryMonInfo = null; native.appBarRemove(hwnd); }
+        // Keep Dock AppBar registered during fullscreen so workArea stays stable and ABN_FULLSCREENAPP keeps firing!
+        if (!fullscreenActive && lastBottomBarKey) {
+          lastBottomBarKey = '';
+          appBarEchoUntil = Date.now() + 900;
+          cachedPrimaryMonInfo = null;
+          fullscreenBaselineWorkRect = null;
+          native.appBarRemove(hwnd);
+        }
         hideDockPreview(true);
         if (downloadsWin && !downloadsWin.isDestroyed() && downloadsWin.isVisible()) downloadsWin.hide();
         if (dockWin.isVisible()) dockWin.hide();
@@ -1335,7 +1399,7 @@ function syncIslandWindow() {
     islandWin.loadFile(UI('island.html'));
     islandIgnoringMouse = false;
     const snapIsland = createBoundedSnapper(() => {
-      if (!targetIslandPhys || !islandWin || islandWin.isDestroyed()) return;
+      if (fullscreenActive || !targetIslandPhys || !islandWin || islandWin.isDestroyed() || !islandWin.isVisible()) return;
       const cur = islandWin.getBounds();
       const wantY = Math.round(targetIslandPhys.y / (primaryDisplay().scaleFactor || 1));
       if (Math.abs(cur.y - wantY) > 1) {
@@ -2164,9 +2228,10 @@ function createMenuBar() {
     webPreferences: SHELL_WEB_PREFS,
   }));
   try { menubarWin.setContentProtection(false); } catch (e) {}
+  attachAppBarCallbackHook(menubarWin);
   menubarWin.loadFile(UI('menubar.html'));
   const snapMenuBar = createBoundedSnapper(() => {
-    if (!targetMenuBarPhys || targetMenuBarDipY === null || !menubarWin || menubarWin.isDestroyed()) return;
+    if (fullscreenActive || !targetMenuBarPhys || targetMenuBarDipY === null || !menubarWin || menubarWin.isDestroyed() || !menubarWin.isVisible()) return;
     const cur = menubarWin.getBounds();
     if (Math.abs(cur.y - targetMenuBarDipY) > 1 || Math.abs(cur.height - targetMenuBarDipH) > 1) {
       native.setExactBounds(native.hwndOf(menubarWin), targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
@@ -2176,7 +2241,7 @@ function createMenuBar() {
   menubarWin.on('resize', snapMenuBar);
   // Guarantee clicking MenuBar NEVER covers Dynamic Island Z-order!
   menubarWin.on('focus', () => {
-    if (islandWin && !islandWin.isDestroyed() && islandWin.isVisible()) {
+    if (!fullscreenActive && islandWin && !islandWin.isDestroyed() && islandWin.isVisible()) {
       islandWin.setAlwaysOnTop(true, 'screen-saver');
       native.keepOnTop(native.hwndOf(islandWin));
     }
@@ -2206,6 +2271,7 @@ function createDock() {
     webPreferences: SHELL_WEB_PREFS,
   }));
   try { dockWin.setContentProtection(false); } catch (e) {}
+  attachAppBarCallbackHook(dockWin);
   dockWin.loadFile(UI('dock.html'));
   // Self-recover if the Dock renderer ever stalls so mouse clicks near bottom edge never freeze!
   // (Shared renderer crashes are handled atomically by app.on('render-process-gone') -> recoverFromRendererCrash)
@@ -2225,7 +2291,7 @@ function createDock() {
   // Windows WS_EX_LAYERED | WS_EX_TRANSPARENT never prevents initial UpdateLayeredWindow commit!
   // Guard: if Windows SPI_SETWORKAREA ever shoves Dock upward out of the bottom edge, snap it right back!
   const snapDock = createBoundedSnapper(() => {
-    if (dockNudging || !targetDockPhys || targetDockDipY === null || !dockWin || dockWin.isDestroyed()) return;
+    if (fullscreenActive || dockNudging || !targetDockPhys || targetDockDipY === null || !dockWin || dockWin.isDestroyed() || !dockWin.isVisible()) return;
     const cur = dockWin.getBounds();
     if (Math.abs(cur.y - targetDockDipY) > 2) {
       native.setExactBounds(native.hwndOf(dockWin), targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
@@ -3581,19 +3647,35 @@ function startDockCursorLoop() {
 function startLoops() {
   startDockCursorLoop();
 
-  // Active foreground & accurate fullscreen check (280ms; uses physical GetMonitorInfoW rects)
+  // Active foreground & accurate fullscreen check (280ms + instant ABN_FULLSCREENAPP wakeups)
   let lastFgHwnd = 0;
   let lastFgCls = '';
   let fgTick = 0;
   let lastTaskbarHideAt = 0;
   let lastTaskbarHideHwnd = 0;
-  const applyFullscreenTransition = (isFs, hwnd) => {
-    if (isFs === fullscreenActive) return;
-    fullscreenActive = isFs;
-    fullscreenHwnd = isFs ? (hwnd || 0) : 0;
+  let fullscreenExitStreak = 0;
+  const applyFullscreenTransition = (isFs, hwnd, meta = null) => {
+    const want = Boolean(isFs);
+    if (want) {
+      fullscreenExitStreak = 0;
+      if (hwnd) fullscreenHwnd = hwnd;
+    }
+    if (want === fullscreenActive) return;
+    fullscreenGeneration++;
+    fullscreenActive = want;
+    fullscreenHwnd = want ? (hwnd || fullscreenHwnd || 0) : 0;
+    fullscreenExitStreak = 0;
+    logger.info('fullscreen', want ? 'enter' : 'exit', {
+      hwnd: fullscreenHwnd,
+      appBarHint: appBarFullscreenHint,
+      ...(meta ? { exe: meta.exeName || '', cls: meta.cls || '', isZoomed: Boolean(meta.isZoomed), rect: meta.rect } : {}),
+    });
     layoutShellWindows();
-    if (!isFs && cfg && cfg.dock && cfg.dock.enabled) {
-      setTimeout(() => { verifyDockVisible(false).catch(() => {}); }, 180);
+    if (!want && cfg && cfg.dock && cfg.dock.enabled) {
+      const exitGen = fullscreenGeneration;
+      setTimeout(() => {
+        if (exitGen === fullscreenGeneration && !fullscreenActive) verifyDockVisible(false).catch(() => {});
+      }, 180);
     }
   };
   const currentPrimaryMonitorRects = () => {
@@ -3603,11 +3685,15 @@ function startLoops() {
     if (monInfo) {
       cachedPrimaryMonInfo = monInfo;
       cachedPrimaryMonInfoAt = now;
+      if (!fullscreenActive) {
+        fullscreenBaselineWorkRect = { ...monInfo.work };
+      }
       return monInfo;
     }
     const disp = primaryDisplay();
     const sf = disp.scaleFactor || 1;
     const fallback = {
+      hMonitor: 0,
       monitor: {
         left: Math.round(disp.bounds.x * sf),
         top: Math.round(disp.bounds.y * sf),
@@ -3623,7 +3709,77 @@ function startLoops() {
     };
     cachedPrimaryMonInfo = fallback;
     cachedPrimaryMonInfoAt = now;
+    if (!fullscreenActive) {
+      fullscreenBaselineWorkRect = { ...fallback.work };
+    }
     return fallback;
+  };
+  const resolveFullscreenState = (fgHwnd, monInfo, fgExe = '') => {
+    const self = selfPids();
+    const opts = {
+      monitorInfo: monInfo,
+      exeName: fgExe,
+      prevFullscreenHwnd: fullscreenHwnd,
+      baselineWorkRect: fullscreenBaselineWorkRect,
+      appBarFullscreenHint,
+      excludePids: self,
+    };
+    // 1) Check foreground HWND + owner/ancestor chain (catches Douyin/CEF owned fullscreen & toolbar popups!)
+    if (fgHwnd) {
+      const fgHit = native.inspectFullscreenCandidate(fgHwnd, monInfo.monitor, opts);
+      if (fgHit) {
+        applyFullscreenTransition(true, fgHit.hwnd, fgHit);
+        return true;
+      }
+    }
+    // 2) If already in fullscreen, verify the confirmed fullscreen window before exiting!
+    //    Protects against transient IME, tooltips, volume popups, or clicking a secondary monitor.
+    if (fullscreenActive && fullscreenHwnd) {
+      const prevHit = native.inspectFullscreenCandidate(fullscreenHwnd, monInfo.monitor, { ...opts, exeName: '' });
+      if (prevHit) {
+        const fgOnPrimary = fgHwnd ? native.isWindowOnPrimaryMonitor(fgHwnd, monInfo) : false;
+        const fgIsSelf = fgHwnd ? self.has(native.getPid(fgHwnd)) : false;
+        if (!fgOnPrimary || fgIsSelf) {
+          fullscreenExitStreak = 0;
+          return true;
+        }
+        // Check if foreground is only a small floating popup/IME/overlay on top of the fullscreen video
+        const fgRc = fgHwnd ? native.windowRect(fgHwnd) : null;
+        const monW = monInfo.monitor.right - monInfo.monitor.left;
+        const monH = monInfo.monitor.bottom - monInfo.monitor.top;
+        const isSmallOverlay = Boolean(fgRc)
+          && ((fgRc.right - fgRc.left) < monW * 0.55 || (fgRc.bottom - fgRc.top) < monH * 0.45);
+        if (isSmallOverlay) {
+          fullscreenExitStreak = 0;
+          return true;
+        }
+        // Real substantial non-fullscreen window appeared in front on primary monitor -> confirm exit cleanly
+        if (appBarFullscreenHint && fullscreenExitStreak < 2) {
+          fullscreenExitStreak++;
+          return true;
+        }
+        applyFullscreenTransition(false, 0);
+        return false;
+      }
+    }
+    // 3) If Explorer's ABN_FULLSCREENAPP is active, scan top-level primary Z-order for the fullscreen app
+    if (appBarFullscreenHint) {
+      const zHit = native.findFullscreenWindowOnPrimary(self, monInfo, { ...opts, exeName: '' });
+      if (zHit) {
+        applyFullscreenTransition(true, zHit.hwnd, zHit);
+        return true;
+      }
+    }
+    if (fullscreenActive) {
+      applyFullscreenTransition(false, 0);
+    }
+    return false;
+  };
+  fullscreenCheckTrigger = () => {
+    if (systemPaused) return;
+    const rawHwnd = native.foregroundHwnd();
+    const monInfo = currentPrimaryMonitorRects();
+    resolveFullscreenState(rawHwnd, monInfo, '');
   };
   setInterval(() => {
     if (systemPaused) return;
@@ -3636,8 +3792,7 @@ function startLoops() {
     // Fast path: unchanged non-self HWND checks fullscreen every 280ms without OpenProcess overhead!
     if (!hwndChanged && fgTick % 12 !== 0) {
       if (lastFgHwnd && lastFgCls !== 'WorkerW' && lastFgCls !== 'Progman') {
-        const isFs = native.isWindowFullscreen(rawHwnd, monInfo.monitor, { monitorInfo: monInfo, prevFullscreenHwnd: fullscreenHwnd });
-        applyFullscreenTransition(isFs, rawHwnd);
+        resolveFullscreenState(rawHwnd, monInfo, '');
       }
       return;
     }
@@ -3647,10 +3802,7 @@ function startLoops() {
     const self = selfPids();
     if (self.has(fg.pid) || self.has(fg.realPid)) {
       // If MacDesk itself briefly took focus while an app was fullscreen, verify that app is still fullscreen
-      if (fullscreenActive && fullscreenHwnd) {
-        const stillFs = native.isWindowFullscreen(fullscreenHwnd, monInfo.monitor, { monitorInfo: monInfo, prevFullscreenHwnd: fullscreenHwnd });
-        if (!stillFs) applyFullscreenTransition(false, 0);
-      }
+      if (fullscreenActive) resolveFullscreenState(0, monInfo, '');
       return;
     }
     lastFgHwnd = fg.hwnd;
@@ -3671,8 +3823,11 @@ function startLoops() {
       }
     }
 
-    // Edge-triggered hidden taskbar re-hide with 1.5s cooldown so Explorer's async visibility transition NEVER loops!
+    // Evaluate fullscreen FIRST before any taskbar hide or Z-order touch so a hidden Dock is NEVER resurrected!
     const fgExe = fg.path ? path.basename(fg.path).toLowerCase() : '';
+    const isFs = resolveFullscreenState(fg.hwnd, monInfo, fgExe);
+
+    // Edge-triggered hidden taskbar re-hide with 1.5s cooldown so Explorer's async visibility transition NEVER loops!
     if (cfg && cfg.taskbar.mode === 'hidden' && !taskbarPeeked) {
       const isWinShellOverlay = fgExe === 'startmenuexperiencehost.exe'
         || fgExe === 'searchapp.exe'
@@ -3687,19 +3842,14 @@ function startLoops() {
           lastTaskbarHideAt = nowHide;
           lastTaskbarHideHwnd = curTrayH;
           native.setTaskbarVisible(false);
-          if (cfg.dock.enabled && dockWin && !dockWin.isDestroyed()) native.keepOnTop(native.hwndOf(dockWin));
+          if (!isFs && !fullscreenActive && cfg.dock.enabled && dockWin && !dockWin.isDestroyed()) {
+            native.keepOnTop(native.hwndOf(dockWin));
+          }
         }
       }
     }
 
-    const isFs = native.isWindowFullscreen(fg.hwnd, monInfo.monitor, {
-      monitorInfo: monInfo,
-      exeName: fgExe,
-      prevFullscreenHwnd: fullscreenHwnd,
-    });
-    if (isFs !== fullscreenActive) {
-      applyFullscreenTransition(isFs, fg.hwnd);
-    } else if (!fullscreenActive && (fg.cls === 'WorkerW' || fg.cls === 'Progman')) {
+    if (!isFs && !fullscreenActive && (fg.cls === 'WorkerW' || fg.cls === 'Progman')) {
       // Win+D (Show Desktop) pushes top-level windows behind WorkerW; keep MenuBar & Dock floating cleanly & Widgets visible!
       if (cfg.menubar.enabled && menubarWin && !menubarWin.isDestroyed()) native.keepOnTop(native.hwndOf(menubarWin));
       if (isIslandEffectivelyEnabled() && islandWin && !islandWin.isDestroyed()) native.keepOnTop(native.hwndOf(islandWin));
@@ -3860,6 +4010,8 @@ function startLoops() {
     if (curTray && lastTrayHwnd && curTray !== lastTrayHwnd) {
       logger.warn('shell', 'explorer taskbar restarted', { prevHwnd: lastTrayHwnd, curHwnd: curTray });
       // Windows Explorer restarted: re-apply taskbar mode & re-register AppBars cleanly
+      appBarFullscreenHint = false;
+      fullscreenBaselineWorkRect = null;
       lastTopBarKey = '';
       lastBottomBarKey = '';
       if (typeof native.resetAppBars === 'function') native.resetAppBars();
@@ -6085,6 +6237,7 @@ app.whenReady().then(async () => {
     if (Array.isArray(changed) && changed.some((c) => c === 'bounds' || c === 'scaleFactor' || c === 'rotation')) {
       lastTopBarKey = '';
       lastBottomBarKey = '';
+      fullscreenBaselineWorkRect = null;
     }
     layoutShellWindows();
   });
@@ -6092,6 +6245,7 @@ app.whenReady().then(async () => {
     invalidateDisplayCache();
     lastTopBarKey = '';
     lastBottomBarKey = '';
+    fullscreenBaselineWorkRect = null;
     layoutShellWindows();
     sysctrl.refreshDisplays().catch(() => {});
   });
@@ -6099,6 +6253,7 @@ app.whenReady().then(async () => {
     invalidateDisplayCache();
     lastTopBarKey = '';
     lastBottomBarKey = '';
+    fullscreenBaselineWorkRect = null;
     layoutShellWindows();
     sysctrl.refreshDisplays().catch(() => {});
   });

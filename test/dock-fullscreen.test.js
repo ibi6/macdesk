@@ -1,7 +1,15 @@
 'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { evaluateFullscreenState } = require('../src/native');
+const {
+  evaluateFullscreenState,
+  isRectSmallerThanMonitor,
+  APPBAR_CALLBACK_MSG,
+  ABN_POSCHANGED,
+  ABN_FULLSCREENAPP,
+} = require('../src/native');
 
 const WS_CAPTION = 0x00c00000;
 const WS_THICKFRAME = 0x00040000;
@@ -236,4 +244,131 @@ test('evaluateFullscreenState defers Shell QUNS query unless full-monitor fallba
     qunsState: lazyQuns,
   }), true);
   assert.equal(calls, 1);
+});
+
+test('Douyin/Electron/CEF fullscreen stays locked across workArea shifts via prevFullscreenHwnd, baselineWorkRect, ABN_FULLSCREENAPP, and QUNS_BUSY(2)', () => {
+  const douyinBase = {
+    hwnd: 5001,
+    cls: 'Chrome_WidgetWin_1',
+    exeName: 'douyin.exe',
+    style: WS_CAPTION | WS_THICKFRAME,
+    exStyle: 0,
+    isZoomed: true,
+    rect: MON_1080P,
+    rawRect: { left: -8, top: -8, right: 1928, bottom: 1088 },
+    monRect: MON_1080P,
+    onPrimaryMonitor: true,
+    qunsState: 5,
+  };
+
+  // Initial detection with reserved bars active
+  assert.equal(evaluateFullscreenState({ ...douyinBase, workRect: WORK_WITH_BARS }), true);
+
+  // Even if Explorer transiently expands workRect to WORK_FULL while fullscreen, same-HWND hysteresis holds
+  assert.equal(evaluateFullscreenState({
+    ...douyinBase,
+    workRect: WORK_FULL,
+    prevFullscreenHwnd: 5001,
+  }), true);
+
+  // Frozen pre-fullscreen baselineWorkRect also holds even if workRect becomes WORK_FULL
+  assert.equal(evaluateFullscreenState({
+    ...douyinBase,
+    workRect: WORK_FULL,
+    baselineWorkRect: WORK_WITH_BARS,
+  }), true);
+
+  // When NOT fullscreen and user disables reserve (baselineWorkRect === WORK_FULL), normal maximized stays false
+  assert.equal(evaluateFullscreenState({
+    ...douyinBase,
+    workRect: WORK_FULL,
+    baselineWorkRect: WORK_FULL,
+  }), false);
+
+  // Official Explorer ABN_FULLSCREENAPP hint + primary-monitor coverage -> true even with 8px overhang
+  assert.equal(evaluateFullscreenState({
+    ...douyinBase,
+    workRect: WORK_FULL,
+    appBarFullscreenHint: true,
+  }), true);
+
+  // QUNS_BUSY (2), QUNS_RUNNING_D3D_FULL_SCREEN (3), QUNS_PRESENTATION_MODE (4) all match primary coverage
+  for (const q of [2, 3, 4]) {
+    assert.equal(evaluateFullscreenState({
+      ...douyinBase,
+      workRect: WORK_FULL,
+      qunsState: q,
+    }), true, `QUNS=${q} should recognize fullscreen`);
+  }
+
+  // Once Douyin leaves fullscreen (restores to workArea or normal window), prevFullscreenHwnd & hint release immediately
+  assert.equal(evaluateFullscreenState({
+    ...douyinBase,
+    rect: WORK_WITH_BARS,
+    workRect: WORK_WITH_BARS,
+    prevFullscreenHwnd: 5001,
+    appBarFullscreenHint: true,
+    qunsState: 2,
+  }), false);
+});
+
+test('ABN_FULLSCREENAPP hint and QUNS_BUSY still reject secondary monitors, non-covering windows, and recorder overlays', () => {
+  // Secondary monitor flag explicitly false -> NEVER hide primary monitor Dock
+  assert.equal(evaluateFullscreenState({
+    hwnd: 6001,
+    cls: 'Chrome_WidgetWin_1',
+    exeName: 'douyin.exe',
+    style: WS_POPUP,
+    exStyle: 0,
+    isZoomed: false,
+    rect: MON_1080P,
+    monRect: MON_1080P,
+    workRect: WORK_WITH_BARS,
+    onPrimaryMonitor: false,
+    appBarFullscreenHint: true,
+    prevFullscreenHwnd: 6001,
+    qunsState: 2,
+  }), false);
+
+  // Screen-recorder overlay with ABN_FULLSCREENAPP still rejected
+  assert.equal(evaluateFullscreenState({
+    hwnd: 6002,
+    cls: 'OverlayWnd',
+    exeName: 'obs64.exe',
+    style: WS_POPUP,
+    exStyle: WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+    isZoomed: false,
+    rect: MON_1080P,
+    monRect: MON_1080P,
+    workRect: WORK_WITH_BARS,
+    onPrimaryMonitor: true,
+    appBarFullscreenHint: true,
+    qunsState: 2,
+  }), false);
+
+  assert.equal(isRectSmallerThanMonitor(WORK_WITH_BARS, MON_1080P), true);
+  assert.equal(isRectSmallerThanMonitor(WORK_FULL, MON_1080P), false);
+  assert.equal(APPBAR_CALLBACK_MSG, 0x0400 + 0x4d44);
+  assert.equal(ABN_POSCHANGED, 1);
+  assert.equal(ABN_FULLSCREENAPP, 2);
+});
+
+test('static regression guard: keepOnTop never resurrects hidden windows and main.js preserves AppBar during fullscreen', () => {
+  const nativeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'native.js'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
+
+  const keepIdx = nativeSrc.indexOf('function keepOnTop(');
+  assert.ok(keepIdx >= 0, 'keepOnTop must exist in src/native.js');
+  const keepBody = nativeSrc.slice(keepIdx, nativeSrc.indexOf('\nfunction isIconic(', keepIdx));
+  assert.ok(keepBody.includes('IsWindowVisible(hwnd)'), 'keepOnTop must guard on IsWindowVisible(hwnd)');
+  assert.equal(keepBody.includes('SWP_SHOWWINDOW'), false, 'keepOnTop must NEVER pass SWP_SHOWWINDOW');
+  assert.equal(keepBody.includes('ShowWindowAsync'), false, 'keepOnTop must NEVER call ShowWindowAsync');
+
+  assert.ok(mainSrc.includes('win.hookWindowMessage(native.APPBAR_CALLBACK_MSG'), 'main.js must hook APPBAR_CALLBACK_MSG');
+  assert.ok(mainSrc.includes('attachAppBarCallbackHook(menubarWin)'), 'menubarWin must attach AppBar callback hook');
+  assert.ok(mainSrc.includes('attachAppBarCallbackHook(dockWin)'), 'dockWin must attach AppBar callback hook');
+  assert.ok(mainSrc.includes('if (!fullscreenActive && lastTopBarKey)'), 'MenuBar AppBar must remain registered during fullscreen');
+  assert.ok(mainSrc.includes('if (!fullscreenActive && lastBottomBarKey)'), 'Dock AppBar must remain registered during fullscreen');
+  assert.ok(mainSrc.includes('if (fullscreenActive && (win === dockWin || win === menubarWin || win === islandWin)) return false;'),
+    'showLayeredWindowCleanly must hard-refuse showing shell bars during fullscreen');
 });

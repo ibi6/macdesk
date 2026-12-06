@@ -48,6 +48,7 @@ const fn = {
   GetDeviceGammaRamp: gdi32.func('int32 __stdcall GetDeviceGammaRamp(intptr hdc, void *ramp)'),
   SetDeviceGammaRamp: gdi32.func('int32 __stdcall SetDeviceGammaRamp(intptr hdc, void *ramp)'),
   GetWindow: user32.func('intptr __stdcall GetWindow(intptr hwnd, uint32 cmd)'),
+  GetAncestor: user32.func('intptr __stdcall GetAncestor(intptr hwnd, uint32 flags)'),
   GetForegroundWindow: user32.func('intptr __stdcall GetForegroundWindow()'),
   SetForegroundWindow: user32.func('int32 __stdcall SetForegroundWindow(intptr hwnd)'),
   AllowSetForegroundWindow: user32.func('int32 __stdcall AllowSetForegroundWindow(uint32 pid)'),
@@ -90,6 +91,8 @@ const fn = {
 };
 
 const GW_OWNER = 4;
+const GA_ROOT = 2;
+const GA_ROOTOWNER = 3;
 const GWL_STYLE = -16;
 const GWL_EXSTYLE = -20;
 const WS_CAPTION = 0x00c00000;
@@ -491,6 +494,9 @@ const winKey = (ch) => sendKeys(VK.LWIN, typeof ch === 'string' ? ch.toUpperCase
 
 // ---------- AppBar (reserve screen space, debounced & serialized off-thread -> zero AppHangXProcB1 deadlock!) ----------
 const ABM_NEW = 0, ABM_REMOVE = 1, ABM_QUERYPOS = 2, ABM_SETPOS = 3, ABM_GETSTATE = 4, ABM_SETSTATE = 10;
+const APPBAR_CALLBACK_MSG = 0x0400 + 0x4d44;
+const ABN_POSCHANGED = 1;
+const ABN_FULLSCREENAPP = 2;
 const appBars = new Set();
 const registeredAppBars = new Set();
 const inFlightAppBars = new Set();
@@ -498,7 +504,7 @@ const pendingAppBarOps = new Map(); // hwnd -> { kind: 'set'|'remove', edge, rec
 
 function abd(hwnd) {
   return {
-    cbSize: koffi.sizeof(APPBARDATA), hWnd: hwnd, uCallbackMessage: 0x0400 + 0x4d44, uEdge: 0,
+    cbSize: koffi.sizeof(APPBARDATA), hWnd: hwnd, uCallbackMessage: APPBAR_CALLBACK_MSG, uEdge: 0,
     rc: { left: 0, top: 0, right: 0, bottom: 0 }, lParam: 0,
   };
 }
@@ -811,6 +817,7 @@ function getPrimaryMonitorInfo() {
     };
     if (!fn.GetMonitorInfoW(hMon, mi)) return null;
     return {
+      hMonitor: Number(hMon),
       monitor: { ...mi.rcMonitor },
       work: { ...mi.rcWork },
     };
@@ -819,14 +826,25 @@ function getPrimaryMonitorInfo() {
   }
 }
 
+function isRectSmallerThanMonitor(work, mon) {
+  return Boolean(work && mon) && (
+    (work.top - mon.top) >= 8
+    || (mon.bottom - work.bottom) >= 8
+    || (work.left - mon.left) >= 8
+    || (mon.right - work.right) >= 8
+  );
+}
+
 /**
  * Pure fullscreen evaluator (exported for unit tests).
- * - Reliably catches F11 / HTML5 video / Electron / game fullscreen even when WS_CAPTION or WS_THICKFRAME stays set.
- * - Never false-triggers on normal maximized windows.
- * - Never hides Dock when screen-recording borders/HUD overlays or QUNS fire without a real fullscreen app covering the primary monitor.
+ * - Reliably catches F11 / HTML5 video / Electron / CEF (Douyin, Bilibili, Chrome, Edge) / VLC / game fullscreen
+ *   even when WS_CAPTION | WS_THICKFRAME | IsZoomed stay set.
+ * - Never false-triggers on normal maximized windows or secondary-monitor fullscreen.
+ * - Never hides Dock on screen-recording borders/HUD overlays or recorder QUNS without real primary-monitor coverage.
  */
 function evaluateFullscreenState(input) {
   if (!input || !input.hwnd || !input.rect || !input.monRect) return false;
+  if (input.onPrimaryMonitor === false) return false;
   const cls = String(input.cls || '');
   if (IGNORED_CLASSES.has(cls) || FULLSCREEN_IGNORED_CLASSES.has(cls)) return false;
 
@@ -847,34 +865,36 @@ function evaluateFullscreenState(input) {
   const rect = input.rect;
   const mon = input.monRect;
   const tol = 4;
-  // Require actual primary-monitor coverage BEFORE checking QUNS (shields against secondary-monitor fullscreen & recorder QUNS!)
+  // Require actual primary-monitor coverage BEFORE checking Shell/QUNS signals!
   const coversMonitor = rect.left <= mon.left + tol
     && rect.top <= mon.top + tol
     && rect.right >= mon.right - tol
     && rect.bottom >= mon.bottom - tol;
   if (!coversMonitor) return false;
 
-  const work = input.workRect || null;
-  const workSmallerThanMonitor = Boolean(work) && (
-    (work.top - mon.top) >= 8
-    || (mon.bottom - work.bottom) >= 8
-    || (work.left - mon.left) >= 8
-    || (mon.right - work.right) >= 8
-  );
-  // If any edge of the monitor is reserved (Windows taskbar, MenuBar AppBar, or Dock AppBar),
-  // normal maximized windows stop at workRect and NEVER cover full monRect.
-  // Therefore covering full monRect here guarantees genuine fullscreen (Chrome/Edge/Bilibili/YouTube/VLC/games)!
-  if (workSmallerThanMonitor) return true;
+  // 1) Official Windows Explorer AppBar fullscreen signal + primary monitor coverage
+  if (input.appBarFullscreenHint === true) return true;
 
-  // Fallback when workRect === monRect (e.g. taskbar hidden + all AppBar reserves off):
-  // distinguish true fullscreen from a normal maximized window.
+  // 2) Hysteresis: once THIS exact HWND is confirmed fullscreen on primary monitor, keep it fullscreen
+  //    for as long as it continues covering monRect (immune to transient workArea/AppBar changes!).
+  if (input.prevFullscreenHwnd && Number(input.prevFullscreenHwnd) === Number(input.hwnd)) return true;
+
+  // 3) If any edge of the primary monitor is reserved (Windows taskbar, MenuBar AppBar, Dock AppBar, or
+  //    baseline pre-fullscreen workRect), normal maximized windows stop at workRect and NEVER cover monRect.
+  if (isRectSmallerThanMonitor(input.workRect, mon) || isRectSmallerThanMonitor(input.baselineWorkRect, mon)) {
+    return true;
+  }
+
+  // 4) Fallback when workRect === monRect (e.g. taskbar hidden + all AppBar reserves off):
+  //    distinguish genuine fullscreen from a normal maximized window.
   const hasCaption = (style & WS_CAPTION) === WS_CAPTION;
   const hasThickFrame = (style & WS_THICKFRAME) !== 0;
   const isZoomed = Boolean(input.isZoomed);
   if (!hasCaption || !hasThickFrame || !isZoomed) return true;
 
+  // QUNS 2 = QUNS_BUSY (fullscreen app), 3 = QUNS_RUNNING_D3D_FULL_SCREEN, 4 = QUNS_PRESENTATION_MODE
   const quns = Number(typeof input.qunsState === 'function' ? input.qunsState() : input.qunsState) || 0;
-  if (quns === 3 || quns === 4) return true;
+  if (quns === 2 || quns === 3 || quns === 4) return true;
 
   // Normal maximized WS_THICKFRAME windows on Win10/11 overhang monRect by ~7-8px invisible resize border,
   // whereas F11/fullscreen apps sit flush with monRect.
@@ -914,56 +934,80 @@ function queryUserNotificationState() {
   return cachedQunsVal;
 }
 
-/**
- * Accurate fullscreen detection that catches F11/video/game fullscreen, never false-triggers on
- * normal maximized windows, and never hides Dock on screen-recording overlays.
- */
-function isWindowFullscreen(hwnd, screenRect, opts = {}) {
-  if (!hwnd || !fn.IsWindow(hwnd)) return false;
-  if (!fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd)) return false;
+function resolveExeBaseFast(hwnd, fallbackExe = '') {
+  if (fallbackExe) return String(fallbackExe).toLowerCase();
+  try {
+    const pid = getPid(hwnd);
+    const p = pid ? getProcessPath(pid) : '';
+    if (!p) return '';
+    const idx = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'));
+    return idx >= 0 ? p.slice(idx + 1).toLowerCase() : p.toLowerCase();
+  } catch (e) {
+    return '';
+  }
+}
 
-  const monInfo = opts.monitorInfo || getPrimaryMonitorInfo();
-  const monRect = (monInfo && monInfo.monitor) || screenRect;
-  const workRect = (monInfo && monInfo.work) || opts.workRect || null;
-  if (!monRect) return false;
+function isWindowOnPrimaryMonitor(hwnd, monInfo) {
+  if (!hwnd || !monInfo || !monInfo.hMonitor) return true;
+  try {
+    const hWinMon = Number(fn.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+    return !hWinMon || hWinMon === Number(monInfo.hMonitor);
+  } catch (e) {
+    return true;
+  }
+}
+
+function collectFullscreenCandidateChain(hwnd) {
+  const out = [];
+  const seen = new Set();
+  const add = (h) => {
+    const n = Number(h) || 0;
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    out.push(n);
+  };
+  add(hwnd);
+  try {
+    const own = fn.GetWindow(hwnd, GW_OWNER);
+    add(own);
+    if (own) add(fn.GetWindow(own, GW_OWNER));
+  } catch (e) {}
+  try { add(fn.GetAncestor(hwnd, GA_ROOTOWNER)); } catch (e) {}
+  try { add(fn.GetAncestor(hwnd, GA_ROOT)); } catch (e) {}
+  return out;
+}
+
+function inspectSingleFullscreenHwnd(hwnd, monRect, workRect, monInfo, opts = {}) {
+  if (!hwnd || !fn.IsWindow(hwnd)) return null;
+  if (!fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd)) return null;
+  if (opts.excludePids && opts.excludePids.has(getPid(hwnd))) return null;
 
   // Fast in-kernel style & GetWindowRect pre-filter BEFORE any cross-process DWM IPC!
-  // On Windows, GetWindowRect is always >= DWMWA_EXTENDED_FRAME_BOUNDS; a generous 24px slack
-  // rejects ~98% of regular non-fullscreen windows with 0 DWM RPC calls per 280ms tick.
   const exStyle = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
-  if ((exStyle & WS_EX_TRANSPARENT) !== 0) return false;
+  if ((exStyle & WS_EX_TRANSPARENT) !== 0) return null;
   if ((exStyle & WS_EX_LAYERED) !== 0 && ((exStyle & WS_EX_TOOLWINDOW) !== 0 || (exStyle & WS_EX_NOACTIVATE) !== 0)) {
-    return false;
+    return null;
   }
   const rawRect = windowRect(hwnd);
-  if (!rawRect) return false;
-  if (rawRect.left > monRect.left + 24 || rawRect.top > monRect.top + 24
-    || rawRect.right < monRect.right - 24 || rawRect.bottom < monRect.bottom - 24) {
-    return false;
+  if (!rawRect) return null;
+  if (rawRect.left > monRect.left + 32 || rawRect.top > monRect.top + 32
+    || rawRect.right < monRect.right - 32 || rawRect.bottom < monRect.bottom - 32) {
+    return null;
   }
+  const onPrimaryMonitor = isWindowOnPrimaryMonitor(hwnd, monInfo);
+  if (!onPrimaryMonitor) return null;
 
   const cls = getClass(hwnd);
-  if (IGNORED_CLASSES.has(cls) || FULLSCREEN_IGNORED_CLASSES.has(cls)) return false;
-  if (isCloaked(hwnd)) return false;
+  if (IGNORED_CLASSES.has(cls) || FULLSCREEN_IGNORED_CLASSES.has(cls)) return null;
+  if (isCloaked(hwnd)) return null;
 
   const rect = extendedBounds(hwnd);
-  if (!rect) return false;
+  if (!rect) return null;
   const style = Number(fn.GetWindowLongPtrW(hwnd, GWL_STYLE));
   const isZoomed = Boolean(fn.IsZoomed(hwnd));
+  const exeName = resolveExeBaseFast(hwnd, opts.exeName || '');
 
-  let exeName = opts.exeName || '';
-  if (!exeName && ((exStyle & WS_EX_LAYERED) !== 0 || (exStyle & WS_EX_TOOLWINDOW) !== 0 || (exStyle & WS_EX_NOACTIVATE) !== 0)) {
-    try {
-      const pid = getPid(hwnd);
-      const p = pid ? getProcessPath(pid) : '';
-      if (p) {
-        const idx = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'));
-        exeName = idx >= 0 ? p.slice(idx + 1).toLowerCase() : p.toLowerCase();
-      }
-    } catch (e) {}
-  }
-
-  return evaluateFullscreenState({
+  const ok = evaluateFullscreenState({
     hwnd,
     cls,
     exeName,
@@ -974,9 +1018,84 @@ function isWindowFullscreen(hwnd, screenRect, opts = {}) {
     rawRect,
     monRect,
     workRect,
+    baselineWorkRect: opts.baselineWorkRect || null,
+    appBarFullscreenHint: Boolean(opts.appBarFullscreenHint),
+    onPrimaryMonitor,
     qunsState: queryUserNotificationState,
     prevFullscreenHwnd: opts.prevFullscreenHwnd || 0,
   });
+  if (!ok) return null;
+  return { hwnd, cls, exeName, style, exStyle, isZoomed, rect, rawRect };
+}
+
+/**
+ * Inspect foreground HWND + its owner/ancestor chain (catches CEF/Electron/Douyin owned fullscreen popups & toolbars!).
+ * Returns matched candidate metadata object or null.
+ */
+function inspectFullscreenCandidate(hwnd, screenRect, opts = {}) {
+  if (!hwnd || !fn.IsWindow(hwnd)) return null;
+  const monInfo = opts.monitorInfo || getPrimaryMonitorInfo();
+  const monRect = (monInfo && monInfo.monitor) || screenRect;
+  const workRect = (monInfo && monInfo.work) || opts.workRect || null;
+  if (!monRect) return null;
+
+  const chain = collectFullscreenCandidateChain(hwnd);
+  for (let i = 0; i < chain.length; i++) {
+    const cand = chain[i];
+    const hit = inspectSingleFullscreenHwnd(cand, monRect, workRect, monInfo, {
+      ...opts,
+      exeName: i === 0 ? (opts.exeName || '') : '',
+    });
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Scan visible top-level Z-order on primary monitor for an active fullscreen window behind transient popups/IME
+ * or when ABN_FULLSCREENAPP fired while foreground briefly shifted. Stops at the first real non-fullscreen window
+ * covering the primary monitor so normal apps in front immediately release fullscreen mode!
+ */
+function findFullscreenWindowOnPrimary(excludePids, monInfo, opts = {}) {
+  const mi = monInfo || getPrimaryMonitorInfo();
+  const monRect = mi && mi.monitor;
+  if (!monRect) return null;
+  const workRect = (mi && mi.work) || null;
+  const hwnds = collectTopLevelHwnds();
+  for (const hwnd of hwnds) {
+    try {
+      if (!fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd)) continue;
+      const pid = getPid(hwnd);
+      if (!pid || pid === process.pid || (excludePids && excludePids.has(pid))) continue;
+      const exStyle = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+      if ((exStyle & WS_EX_TRANSPARENT) !== 0) continue;
+      if ((exStyle & WS_EX_LAYERED) !== 0 && ((exStyle & WS_EX_TOOLWINDOW) !== 0 || (exStyle & WS_EX_NOACTIVATE) !== 0)) continue;
+      const cls = getClass(hwnd);
+      if (IGNORED_CLASSES.has(cls) || FULLSCREEN_IGNORED_CLASSES.has(cls)) continue;
+      if (!isWindowOnPrimaryMonitor(hwnd, mi)) continue;
+      if (isCloaked(hwnd)) continue;
+
+      const hit = inspectSingleFullscreenHwnd(hwnd, monRect, workRect, mi, { ...opts, excludePids });
+      if (hit) return hit;
+
+      // Stop walking behind a substantial normal app window on the primary monitor (user switched to a normal window!)
+      if ((exStyle & WS_EX_TOOLWINDOW) === 0 && (exStyle & WS_EX_NOACTIVATE) === 0) {
+        const rc = windowRect(hwnd);
+        if (rc && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 220) {
+          return null;
+        }
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+/**
+ * Accurate fullscreen detection that catches F11/video/game/Electron/CEF fullscreen, never false-triggers on
+ * normal maximized windows, and never hides Dock on screen-recording overlays.
+ */
+function isWindowFullscreen(hwnd, screenRect, opts = {}) {
+  return Boolean(inspectFullscreenCandidate(hwnd, screenRect, opts));
 }
 
 // ---------- Recycle bin ----------
@@ -1035,27 +1154,27 @@ function setExactBounds(hwnd, x, y, w, h) {
   return true;
 }
 
-// Re-assert HWND_TOPMOST without activating — coalesced & deduplicated per HWND so Win+D/layout storms never churn DWM!
+// Re-assert HWND_TOPMOST on ALREADY-VISIBLE windows without activating.
+// NEVER calls ShowWindowAsync / SWP_SHOWWINDOW so hidden shell bars (e.g. during fullscreen) can NEVER be resurrected!
 const pendingTopMost = new Set();
 const lastTopMostAt = new Map();
 function keepOnTop(hwnd, force = false) {
-  if (!hwnd) return false;
-  const hiddenOrIconic = fn.IsIconic(hwnd) || !fn.IsWindowVisible(hwnd);
-  if (hiddenOrIconic) fn.ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+  if (!hwnd || !fn.IsWindow(hwnd)) return false;
+  if (!fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd)) return false;
   const now = Date.now();
-  if (!force && !hiddenOrIconic && isTopMost(hwnd) && (now - (lastTopMostAt.get(hwnd) || 0)) < 1200) {
+  if (!force && isTopMost(hwnd) && (now - (lastTopMostAt.get(hwnd) || 0)) < 1200) {
     return true;
   }
   if (pendingTopMost.has(hwnd)) return true;
   pendingTopMost.add(hwnd);
   lastTopMostAt.set(hwnd, now);
   const HWND_TOPMOST = -1;
-  const SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040, SWP_ASYNCWINDOWPOS = 0x4000;
+  const SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_ASYNCWINDOWPOS = 0x4000;
   enqueueUiOp(async () => {
     pendingTopMost.delete(hwnd);
-    if (!fn.IsWindow(hwnd)) return;
+    if (!fn.IsWindow(hwnd) || !fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd)) return;
     await callAsyncTimeout(fn.SetWindowPos, 900, hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-      SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+      SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
   });
   return true;
 }
@@ -1380,11 +1499,14 @@ function listVisiblePidWindows(targetPid) {
 }
 
 module.exports = {
-  fn, VK, listAppWindows, foregroundHwnd, foreground, forceForeground, minimize, closeWindow, toggleMaximize, windowRect,
+  fn, VK, getPid, listAppWindows, foregroundHwnd, foreground, forceForeground, minimize, closeWindow, toggleMaximize, windowRect,
   extendedBounds, getProcessPath, getClass, sendKeys, winKey, appBarSet, appBarRemove, appBarRemoveAll, resetAppBars, appBarList,
   getTaskbarAutoHide, getTaskbarAutoHideAsync, setTaskbarAutoHide, setTaskbarVisible, isTaskbarVisible, hasTaskbarWindow, taskbarRect,
   desktopIconsVisible, setDesktopIcons, broadcastSetting, setWallpaper, getWallpaper, setBlur, setDarkTitleBar,
-  getBatteryStatus, getPrimaryMonitorInfo, evaluateFullscreenState, isWindowFullscreen, getNativePopupMenuRect, getNativePopupMenus, pollMouseButtons,
+  getBatteryStatus, getPrimaryMonitorInfo, isRectSmallerThanMonitor, evaluateFullscreenState,
+  inspectFullscreenCandidate, findFullscreenWindowOnPrimary, isWindowFullscreen, isWindowOnPrimaryMonitor,
+  APPBAR_CALLBACK_MSG, ABN_POSCHANGED, ABN_FULLSCREENAPP,
+  getNativePopupMenuRect, getNativePopupMenus, pollMouseButtons,
   handoffForegroundToTrayOwner, dismissNativeMenus, listVisiblePidWindows, flushNativeOps,
   recycleBinCount, recycleBinCountAsync, emptyRecycleBin, sleep, hwndOf, setExactBounds, keepOnTop, isIconic, isTopMost, isWindowBuried, sendToBottom,
   snapWindow, toggleWindowPinTop, sampleScreenColor, applyNightShift, setSoftBrightness, getSoftBrightness,
