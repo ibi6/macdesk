@@ -1001,8 +1001,19 @@
           <div class="card">
             <div class="row">
               <div class="row-info">
-                <strong>AI 额度低额提醒（Claude Code）</strong>
-                <span>打开额度卡也可单独关闭提醒；每个重置窗口低于阈值时仅提醒一次</span>
+                <strong>AI 额度数据来源</strong>
+                <span>支持自动检测本机 Codex CLI 会话（零配置）与 Claude Code 状态栏；关闭 AI 额度模块后立即 0 文件读取</span>
+              </div>
+              <select class="mac-select" id="sel-isl-ai-source" style="width:196px;">
+                <option value="auto">自动检测（Claude / Codex）</option>
+                <option value="codex">仅 Codex CLI（零配置）</option>
+                <option value="claude-code">仅 Claude Code</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>AI 额度低额提醒</strong>
+                <span>打开额度卡也可单独关闭提醒；每个未过期的重置窗口低于阈值时仅提醒一次（跨重启去重）</span>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
                 <select class="mac-select" id="sel-isl-ai-thr" style="width:118px;">
@@ -1016,13 +1027,24 @@
             </div>
             <div class="row">
               <div class="row-info">
-                <strong>Claude Code 状态栏数据来源</strong>
-                <span id="isl-ai-file-desc">默认自动读取 ~/.claude/macdesk-statusline.json（关闭 AI 额度后停止读取）</span>
+                <strong>Claude Code 无损状态栏接入</strong>
+                <span id="isl-ai-claude-desc">检测中…（采用独立 tee 包装脚本，完整保留 ccline 等现有状态栏输出，可随时一键还原）</span>
               </div>
               <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;">
-                <button class="btn" id="btn-isl-ai-pick">选择文件…</button>
-                <button class="btn" id="btn-isl-ai-copy">复制配置命令</button>
+                <button class="btn primary" id="btn-isl-ai-install">一键无损接入</button>
+                <button class="btn" id="btn-isl-ai-uninstall" style="display:none;">卸载并还原</button>
+                <button class="btn danger" id="btn-isl-ai-restore" style="display:none;">强制恢复原配置</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>AI 额度实时诊断与手动文件</strong>
+                <span id="isl-ai-file-desc">默认自动检测 Codex 会话与 ~/.claude/macdesk-statusline.json（关闭 AI 额度后停止读取）</span>
+              </div>
+              <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;">
                 <button class="btn" id="btn-isl-ai-refresh">立即刷新</button>
+                <button class="btn" id="btn-isl-ai-pick">选择文件…</button>
+                <button class="btn" id="btn-isl-ai-copy">复制配置片段</button>
               </div>
             </div>
             <div class="row">

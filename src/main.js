@@ -1179,7 +1179,22 @@ function pushIslandUpdate(force = false) {
   const full = isExp || force;
   const p = islandStatePayload(full);
   const rx = (p.audio && p.audio.rxBps) || 0;
-  const aiSig = p.aiQuota ? [p.aiQuota.hasData, p.aiQuota.compactText, p.aiQuota.updatedAtMs, p.aiQuota.isLow, (p.aiQuota.windows || []).length] : null;
+  const aiSig = p.aiQuota
+    ? [
+      p.aiQuota.revision,
+      p.aiQuota.source,
+      p.aiQuota.status,
+      p.aiQuota.hasData,
+      p.aiQuota.compactText,
+      p.aiQuota.model,
+      p.aiQuota.planType,
+      p.aiQuota.updatedAtMs,
+      p.aiQuota.isLow,
+      p.aiQuota.contextWindow && p.aiQuota.contextWindow.remainingPct,
+      p.aiQuota.diagnostics && p.aiQuota.diagnostics.code,
+      (p.aiQuota.windows || []).map((w) => [w.id, w.remainingPct, w.resetsAtMs, w.expired]),
+    ]
+    : null;
   const hash = full
     ? JSON.stringify([
       1, islandCfgVersion, p.placement, p.themeDark, p.desktopIcons, mediaDigest(p.media), p.privacy,
@@ -5107,9 +5122,45 @@ function setupIpc() {
   });
   ipcMain.handle('aiQuota:refresh', () => {
     if (!aiQuota) return null;
+    if (!aiQuota.isEnabled()) return aiQuota.getSnapshot();
     const snap = aiQuota.poll(true);
     pushIslandUpdate(true);
     return snap;
+  });
+  ipcMain.handle('aiQuota:diagnose', () => {
+    if (!aiQuota) return null;
+    return aiQuota.diagnose();
+  });
+  ipcMain.handle('aiQuota:claudeStatus', () => {
+    if (!aiQuota) return null;
+    return aiQuota.getClaudeTeeStatus();
+  });
+  ipcMain.handle('aiQuota:claudeInstall', () => {
+    if (!aiQuota) return { ok: false, error: 'AI 额度模块未就绪' };
+    const res = aiQuota.installClaudeTee();
+    if (res && res.ok) {
+      if (aiQuota.isEnabled()) aiQuota.poll(true);
+      pushIslandUpdate(true);
+    }
+    return res;
+  });
+  ipcMain.handle('aiQuota:claudeUninstall', () => {
+    if (!aiQuota) return { ok: false, error: 'AI 额度模块未就绪' };
+    const res = aiQuota.uninstallClaudeTee();
+    if (res && res.ok) {
+      if (aiQuota.isEnabled()) aiQuota.poll(true);
+      pushIslandUpdate(true);
+    }
+    return res;
+  });
+  ipcMain.handle('aiQuota:claudeRestore', () => {
+    if (!aiQuota) return { ok: false, error: 'AI 额度模块未就绪' };
+    const res = aiQuota.restoreClaudeStatusLine();
+    if (res && res.ok) {
+      if (aiQuota.isEnabled()) aiQuota.poll(true);
+      pushIslandUpdate(true);
+    }
+    return res;
   });
   ipcMain.handle('aiQuota:pickFile', async () => {
     islandLocked = true;
@@ -5124,6 +5175,7 @@ function setupIpc() {
       });
       if (res.canceled || !res.filePaths || !res.filePaths[0]) return { ok: false };
       config.set('island.ai.statusFile', res.filePaths[0]);
+      config.save(true);
       syncAiQuotaTracker();
       pushIslandUpdate(true);
       broadcast('config:update', cfg);
@@ -5134,18 +5186,24 @@ function setupIpc() {
   });
   ipcMain.handle('aiQuota:getSetup', () => {
     const targetPath = aiQuota ? aiQuota.getDefaultSyncTarget() : path.join(app.getPath('userData'), 'ai-quota.json');
-    const escapedTarget = targetPath.replace(/\\/g, '\\\\');
+    const st = aiQuota ? aiQuota.getClaudeTeeStatus() : null;
+    const nodeArg = st && st.nodeBin ? `"${st.nodeBin.replace(/\\/g, '/')}"` : 'node';
+    const scriptPath = (st && st.teeScriptPath) ? st.teeScriptPath : path.join(path.dirname(targetPath), 'macdesk-statusline-tee.js');
     const snippet = JSON.stringify({
       statusLine: {
         type: 'command',
-        command: `node -e "const fs=require('fs'),p='${escapedTarget}';let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{fs.mkdirSync(require('path').dirname(p),{recursive:true});fs.writeFileSync(p,s)}catch{}})"`,
+        command: `${nodeArg} "${scriptPath.replace(/\\/g, '/')}"`,
       },
     }, null, 2);
-    return { targetPath, snippet };
+    return { targetPath, scriptPath, snippet, status: st };
   });
-  ipcMain.handle('aiQuota:ingest', (_e, data) => {
-    if (!aiQuota) return null;
-    const snap = aiQuota.ingest(data);
+  ipcMain.handle('aiQuota:ingest', (_e, data, hintSource) => {
+    if (!aiQuota || !aiQuota.isEnabled()) return null;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    try {
+      if (JSON.stringify(data).length > 512 * 1024) return null;
+    } catch (e) { return null; }
+    const snap = aiQuota.ingest(data, typeof hintSource === 'string' ? hintSource : '');
     pushIslandUpdate(true);
     return snap;
   });
@@ -5680,12 +5738,13 @@ app.whenReady().then(async () => {
   aiQuota = createAiQuotaTracker({
     userDataDir: app.getPath('userData'),
     onUpdate: () => pushIslandUpdate(true),
-    onLowQuota: (alert) => {
+    onLowQuota: (alert, snap) => {
+      const srcName = (alert && alert.sourceLabel) || (snap && snap.sourceLabel) || 'AI';
       showOsdPayload({
         kind: 'toast',
         icon: 'ai',
         text: alert.text,
-        subText: 'Claude Code 额度偏低 · 本窗口仅提醒一次',
+        subText: `${srcName} 额度偏低 · 本窗口仅提醒一次`,
         duration: 4200,
         themeDark: isDark(),
       });

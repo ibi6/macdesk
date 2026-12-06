@@ -468,7 +468,7 @@
     { id: 'notif',   name: '通知',     desc: 'Windows 实时通知列表与麦克风/摄像头隐私指示', defaultEnabled: true, defaultDisplay: 'compact' },
     { id: 'shelf',   name: '暂存架',   desc: '拖入文件中转与最近下载速取卡片', defaultEnabled: true, defaultDisplay: 'expanded' },
     { id: 'note',    name: '速记',     desc: '自动保存的随手备忘录', defaultEnabled: true, defaultDisplay: 'expanded' },
-    { id: 'aiQuota', name: 'AI 额度',  desc: 'Claude Code 用量窗口与重置时间（默认关闭，关闭后停止更新）', defaultEnabled: false, defaultDisplay: 'compact' },
+    { id: 'aiQuota', name: 'AI 额度',  desc: 'Claude Code / Codex CLI 用量窗口与重置时间（默认关闭，关闭后停止读取）', defaultEnabled: false, defaultDisplay: 'compact' },
     { id: 'quick',   name: '快捷操作', desc: '切换屏幕、取色、常亮、夜览与系统遥测', defaultEnabled: true, defaultDisplay: 'expanded' },
   ];
   const ISLAND_QA_DEFS = [
@@ -512,11 +512,15 @@
     const impRaw = raw.importantDot || {};
     const impApps = Array.isArray(impRaw.apps) ? impRaw.apps.map((s) => String(s || '').trim()).filter(Boolean) : ['微信', 'QQ'];
     const aiRaw = raw.ai || {};
+    const rawAiSrc = String(aiRaw.source || '').trim().toLowerCase();
+    const aiSource = (rawAiSrc === 'auto' || rawAiSrc === 'claude-code' || rawAiSrc === 'codex') ? rawAiSrc : 'auto';
     return {
       order,
       modules,
       ai: {
+        source: aiSource,
         statusFile: aiRaw.statusFile || '',
+        codexRoot: aiRaw.codexRoot || '',
         lowAlert: aiRaw.lowAlert !== false,
         lowThreshold: Number(aiRaw.lowThreshold ?? 20) || 20,
       },
@@ -584,9 +588,16 @@
       const chk = row.querySelector('[data-act="toggle"]');
       chk.checked = st.enabled;
       chk.onchange = async () => {
-        await window.macdesk.setConfig(`island.modules.${id}.enabled`, chk.checked);
-        if (id === 'aiQuota') {
-          toast(chk.checked ? '已开启 AI 额度卡' : '已关闭 AI 额度卡并停止更新');
+        const nextVal = chk.checked;
+        try {
+          await window.macdesk.setConfig(`island.modules.${id}.enabled`, nextVal);
+          if (id === 'aiQuota') {
+            toast(nextVal ? '已开启 AI 额度卡' : '已关闭 AI 额度卡并停止文件读取');
+            refreshAiDiagnostics();
+          }
+        } catch (e) {
+          chk.checked = !nextVal;
+          toast('保存开关状态失败，已回滚');
         }
       };
       box.appendChild(row);
@@ -685,6 +696,80 @@
     });
   }
 
+  async function copyTextFallback(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (e) {}
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return Boolean(ok);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  let aiDiagBusy = false;
+  async function refreshAiDiagnostics() {
+    if (typeof window.macdesk.aiQuotaDiagnose !== 'function') return;
+    try {
+      const d = await window.macdesk.aiQuotaDiagnose();
+      if (!d) return;
+      const tee = d.claudeTee || {};
+      const claudeDesc = document.getElementById('isl-ai-claude-desc');
+      const btnInst = document.getElementById('btn-isl-ai-install');
+      const btnUninst = document.getElementById('btn-isl-ai-uninstall');
+      const btnRest = document.getElementById('btn-isl-ai-restore');
+      if (claudeDesc) {
+        if (tee.conflict) {
+          claudeDesc.textContent = `状态冲突：${tee.conflictReason || 'settings.json 已被外部修改'}（原状态栏：${tee.originalSummary || '无'}）`;
+        } else if (tee.installed) {
+          claudeDesc.textContent = `已无损接入（原状态栏：${tee.originalSummary || '无'}）— 实时镜像写入 ~/.claude/macdesk-statusline.json`;
+        } else if (!tee.nodeAvailable) {
+          claudeDesc.textContent = '未检测到 Node.js 环境，暂无法启用无损 tee 包装脚本';
+        } else {
+          claudeDesc.textContent = `未接入（当前 Claude 状态栏：${tee.currentSummary || '无'}）— 点击一键无损接入不会覆盖原状态栏`;
+        }
+      }
+      if (btnInst) {
+        btnInst.textContent = tee.installed ? '刷新包装脚本' : '一键无损接入';
+        btnInst.classList.toggle('primary', !tee.installed);
+      }
+      if (btnUninst) btnUninst.style.display = tee.installed ? '' : 'none';
+      if (btnRest) btnRest.style.display = (tee.conflict && tee.hasBackup) ? '' : 'none';
+
+      const fileDesc = document.getElementById('isl-ai-file-desc');
+      if (fileDesc) {
+        if (!d.enabled) {
+          fileDesc.textContent = 'AI 额度模块当前已关闭（0 文件读取 / 0 定时轮询）';
+        } else if (d.hasData) {
+          const ts = d.updatedAtMs ? new Date(d.updatedAtMs).toLocaleTimeString('zh-CN', { hour12: false }) : '--';
+          const shortFile = d.filePath ? d.filePath.split(/[\\/]/).pop() : '';
+          fileDesc.textContent = `当前来源：${d.activeSourceLabel}（${d.compactText}）| 更新 ${ts}${shortFile ? ` | 文件 ${shortFile}` : ''}`;
+        } else {
+          const reason = (d.diagnostics && d.diagnostics.message) ? d.diagnostics.message : '暂无可用额度数据';
+          fileDesc.textContent = `暂无数据：${reason}`;
+        }
+      }
+    } catch (e) {}
+  }
+
+  const selAiSource = document.getElementById('sel-isl-ai-source');
+  if (selAiSource) {
+    selAiSource.onchange = async () => {
+      const val = selAiSource.value || 'auto';
+      await window.macdesk.setConfig('island.ai.source', val);
+      const labels = { auto: '自动检测（Claude / Codex）', codex: 'Codex CLI', 'claude-code': 'Claude Code' };
+      toast(`AI 额度来源已切换为：${labels[val] || val}`);
+      refreshAiDiagnostics();
+    };
+  }
   const selAiThr = document.getElementById('sel-isl-ai-thr');
   if (selAiThr) {
     selAiThr.onchange = async () => {
@@ -692,24 +777,93 @@
       toast(`AI 额度低额提醒阈值已设为 ≤ ${selAiThr.value}%`);
     };
   }
+  bindClick('btn-isl-ai-install', async () => {
+    if (aiDiagBusy || typeof window.macdesk.aiQuotaClaudeInstall !== 'function') return;
+    aiDiagBusy = true;
+    const btn = document.getElementById('btn-isl-ai-install');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await window.macdesk.aiQuotaClaudeInstall();
+      if (res && res.ok) {
+        toast('已无损接入 Claude Code（原有状态栏已自动保留并备份）');
+      } else {
+        toast((res && res.error) || 'Claude Code 接入失败');
+      }
+      await refreshAiDiagnostics();
+    } finally {
+      aiDiagBusy = false;
+      if (btn) btn.disabled = false;
+    }
+  });
+  bindClick('btn-isl-ai-uninstall', async () => {
+    if (aiDiagBusy || typeof window.macdesk.aiQuotaClaudeUninstall !== 'function') return;
+    aiDiagBusy = true;
+    const btn = document.getElementById('btn-isl-ai-uninstall');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await window.macdesk.aiQuotaClaudeUninstall();
+      if (res && res.ok) {
+        toast(res.restoredOriginal ? '已卸载 MacDesk 包装并还原原状态栏配置' : '已卸载 Claude Code 包装脚本');
+      } else {
+        toast((res && res.error) || '卸载失败');
+      }
+      await refreshAiDiagnostics();
+    } finally {
+      aiDiagBusy = false;
+      if (btn) btn.disabled = false;
+    }
+  });
+  bindClick('btn-isl-ai-restore', async () => {
+    if (aiDiagBusy || typeof window.macdesk.aiQuotaClaudeRestore !== 'function') return;
+    aiDiagBusy = true;
+    const btn = document.getElementById('btn-isl-ai-restore');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await window.macdesk.aiQuotaClaudeRestore();
+      toast(res && res.ok ? '已恢复原始 Claude Code statusLine 配置' : ((res && res.error) || '恢复失败'));
+      await refreshAiDiagnostics();
+    } finally {
+      aiDiagBusy = false;
+      if (btn) btn.disabled = false;
+    }
+  });
   bindClick('btn-isl-ai-pick', async () => {
     const res = await window.macdesk.aiQuotaPickFile();
-    if (res && res.ok) toast('已选择 Claude Code 状态栏 JSON 文件');
+    if (res && res.ok) {
+      toast('已选择 Claude Code 状态栏 JSON 文件');
+      refreshAiDiagnostics();
+    }
   });
   bindClick('btn-isl-ai-copy', async () => {
     try {
       const info = await window.macdesk.aiQuotaGetSetup();
       if (info && info.snippet) {
-        await navigator.clipboard.writeText(info.snippet);
-        toast('已复制 Claude Code settings.json statusLine 配置');
+        const ok = await copyTextFallback(info.snippet);
+        toast(ok ? '已复制 Claude Code statusLine 包装配置片段' : `复制失败，目标文件：${info.targetPath}`);
       }
     } catch (e) {
-      toast('复制失败，请手动配置 ~/.claude/macdesk-statusline.json');
+      toast('复制失败，请使用上方「一键无损接入」');
     }
   });
   bindClick('btn-isl-ai-refresh', async () => {
-    const snap = await window.macdesk.aiQuotaRefresh();
-    toast(snap && snap.hasData ? `已刷新：${snap.compactText}` : '暂无数据（请先连接 Claude Code 状态栏数据）');
+    if (aiDiagBusy) return;
+    aiDiagBusy = true;
+    const btn = document.getElementById('btn-isl-ai-refresh');
+    if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+    try {
+      const snap = await window.macdesk.aiQuotaRefresh();
+      await refreshAiDiagnostics();
+      if (snap && snap.status === 'disabled') {
+        toast('请先在上方开启「AI 额度」模块开关');
+      } else if (snap && snap.hasData) {
+        toast(`已刷新（${snap.sourceLabel}）：${snap.compactText}`);
+      } else {
+        toast((snap && snap.diagnostics && snap.diagnostics.message) || '暂无数据');
+      }
+    } finally {
+      aiDiagBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = '立即刷新'; }
+    }
   });
   const addImpApp = async () => {
     const inp = document.getElementById('inp-isl-imp-app');
@@ -1489,15 +1643,11 @@
     const chkNotifBadge = document.getElementById('chk-isl-notif-badge');
     if (chkNotifBadge) chkNotifBadge.checked = isl.notifBadge !== false;
     const islNorm = normalizedIslandFromCfg();
+    setSelect('sel-isl-ai-source', islNorm.ai.source || 'auto');
     const chkAiAlert = document.getElementById('chk-isl-ai-alert');
     if (chkAiAlert) chkAiAlert.checked = islNorm.ai.lowAlert !== false;
     setSelect('sel-isl-ai-thr', String(islNorm.ai.lowThreshold || 20));
-    const aiFileDesc = document.getElementById('isl-ai-file-desc');
-    if (aiFileDesc) {
-      aiFileDesc.textContent = islNorm.ai.statusFile
-        ? `当前文件：${islNorm.ai.statusFile}`
-        : '默认自动读取 ~/.claude/macdesk-statusline.json（关闭 AI 额度后停止读取）';
-    }
+    refreshAiDiagnostics();
     const chkImp = document.getElementById('chk-isl-imp-enabled');
     if (chkImp) chkImp.checked = Boolean(islNorm.importantDot.enabled);
     renderIslandModules();

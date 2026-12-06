@@ -131,9 +131,14 @@ contextBridge.exposeInMainWorld('macdesk', {
   islandDemoActivity: () => ipcRenderer.invoke('island:demo'),
   islandClearImportantDot: () => ipcRenderer.invoke('island:clearImportantDot'),
   aiQuotaRefresh: () => ipcRenderer.invoke('aiQuota:refresh'),
+  aiQuotaDiagnose: () => ipcRenderer.invoke('aiQuota:diagnose'),
+  aiQuotaClaudeStatus: () => ipcRenderer.invoke('aiQuota:claudeStatus'),
+  aiQuotaClaudeInstall: () => ipcRenderer.invoke('aiQuota:claudeInstall'),
+  aiQuotaClaudeUninstall: () => ipcRenderer.invoke('aiQuota:claudeUninstall'),
+  aiQuotaClaudeRestore: () => ipcRenderer.invoke('aiQuota:claudeRestore'),
   aiQuotaPickFile: () => ipcRenderer.invoke('aiQuota:pickFile'),
   aiQuotaGetSetup: () => ipcRenderer.invoke('aiQuota:getSetup'),
-  aiQuotaIngest: (data) => ipcRenderer.invoke('aiQuota:ingest', data),
+  aiQuotaIngest: (data, hintSource) => ipcRenderer.invoke('aiQuota:ingest', data, hintSource),
 
   // Desktop Widgets, Switcher, Timer & Color Picker
   getWidgetsState: () => ipcRenderer.invoke('widgets:state'),

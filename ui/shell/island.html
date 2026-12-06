@@ -591,10 +591,23 @@
       padding: 2.5px 9px; border-radius: 99px; font-size: 10.5px; font-weight: 600;
       background: rgba(191, 90, 242, 0.2); color: #e2a6ff;
       border: 0.5px solid rgba(191, 90, 242, 0.42);
+      flex-shrink: 0;
     }
+    .ai-src-badge.codex {
+      background: rgba(48, 209, 88, 0.18); color: #7ef2a0;
+      border-color: rgba(48, 209, 88, 0.4);
+    }
+    .ai-plan-tag {
+      display: none;
+      padding: 1.5px 6px; border-radius: 99px; font-size: 9.5px; font-weight: 600;
+      background: rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.8);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+      flex-shrink: 0;
+    }
+    .ai-plan-tag.show { display: inline-flex; }
     .ai-model-tag {
       font-size: 10px; color: rgba(255, 255, 255, 0.54);
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 118px;
     }
     .ai-win-list {
       flex: 1; display: flex; flex-direction: column; gap: 6px; overflow-y: auto; padding-right: 2px;
@@ -609,6 +622,10 @@
       background: rgba(255, 69, 58, 0.14);
       border-color: rgba(255, 69, 58, 0.42);
     }
+    .ai-win-card.expired {
+      background: rgba(255, 214, 10, 0.08);
+      border: 0.5px dashed rgba(255, 214, 10, 0.36);
+    }
     .ai-win-head {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
       font-size: 11px;
@@ -617,11 +634,20 @@
     .ai-win-pct { font-weight: 700; font-variant-numeric: tabular-nums; color: #63e686; }
     .ai-win-pct.warn { color: #ffd60a; }
     .ai-win-pct.low { color: #ff6961; }
+    .ai-win-pct.expired { color: rgba(255, 214, 10, 0.85); }
     .ai-bar { height: 5px; border-radius: 99px; background: rgba(255, 255, 255, 0.14); overflow: hidden; }
     .ai-bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #30d158, #63e686); transition: width 0.25s ease; }
     .ai-bar-fill.warn { background: linear-gradient(90deg, #ff9f0a, #ffd60a); }
     .ai-bar-fill.low { background: linear-gradient(90deg, #ff453a, #ff6961); }
-    .ai-win-reset { font-size: 10px; color: rgba(255, 255, 255, 0.5); font-variant-numeric: tabular-nums; }
+    .ai-bar-fill.expired { background: rgba(255, 214, 10, 0.42); }
+    .ai-win-reset { font-size: 10px; color: rgba(255, 255, 255, 0.54); font-variant-numeric: tabular-nums; }
+    .ai-ctx-chip {
+      display: none; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 4px 10px; border-radius: 9px;
+      background: rgba(255, 255, 255, 0.045); border: 0.5px solid rgba(255, 255, 255, 0.08);
+      font-size: 10px; color: rgba(255, 255, 255, 0.6); font-variant-numeric: tabular-nums;
+    }
+    .ai-ctx-chip.show { display: flex; }
     .ai-empty {
       flex: 1; border-radius: 14px; padding: 10px 14px;
       border: 1px dashed rgba(255, 255, 255, 0.18);
@@ -923,11 +949,12 @@
           <div class="notif-list" id="notif-list" style="display:none"></div>
         </div>
 
-        <!-- Tab 4b: AI Quota Card (Claude Code statusline data) -->
+        <!-- Tab 4b: AI Quota Card (Claude Code + Codex CLI multi-source) -->
         <div class="panel p-ai" id="p-ai">
           <div class="ai-top">
             <div class="ai-src-wrap">
-              <span class="ai-src-badge" id="ai-src-badge">Claude Code</span>
+              <span class="ai-src-badge" id="ai-src-badge">AI 额度</span>
+              <span class="ai-plan-tag" id="ai-plan-tag"></span>
               <span class="ai-model-tag" id="ai-model-tag"></span>
             </div>
             <div class="shelf-top-acts">
@@ -937,13 +964,18 @@
           </div>
           <div class="ai-empty" id="ai-empty">
             <div>暂无数据</div>
-            <small>连接 Claude Code 状态栏 JSON 后显示用量窗口与重置时间</small>
+            <small id="ai-empty-reason">支持自动读取 Codex CLI 会话或一键无损接入 Claude Code（保留原状态栏）</small>
             <div class="ai-empty-acts">
-              <button class="mini-link-btn" id="btn-ai-pick">选择数据文件</button>
-              <button class="mini-link-btn" id="btn-ai-copy-cmd">复制配置命令</button>
+              <button class="mini-link-btn" id="btn-ai-install">无损接入 Claude</button>
+              <button class="mini-link-btn" id="btn-ai-pick">选择文件</button>
+              <button class="mini-link-btn" id="btn-ai-copy-cmd">复制配置</button>
             </div>
           </div>
           <div class="ai-win-list" id="ai-win-list" style="display:none"></div>
+          <div class="ai-ctx-chip" id="ai-ctx-chip">
+            <span id="ai-ctx-label">会话上下文</span>
+            <span id="ai-ctx-val"></span>
+          </div>
           <div class="ai-foot">
             <span id="ai-updated">上次更新：--</span>
             <span id="ai-alert-hint">低额提醒：开</span>
@@ -1109,6 +1141,8 @@
     let activeNotifClickItem = null;
     let hoverCloseTimer = null;
     let progTicker = null;
+    let aiCountdownTicker = null;
+    let aiExpiredAutoRefreshedKey = '';
     let noteSaveTimer = null;
     let dragWatchdogTimer = null;
     let noteCopyTimer = null;
@@ -1600,9 +1634,37 @@
     function stopProgressTicker() {
       if (progTicker) { clearInterval(progTicker); progTicker = null; }
     }
+    function startAiCountdownTicker() {
+      if (aiCountdownTicker) return;
+      aiCountdownTicker = setInterval(() => {
+        if (!expanded || activeTab !== 'ai') return;
+        const q = state.aiQuota;
+        if (!q || !q.hasData || !Array.isArray(q.windows) || !q.windows.length) return;
+        const now = Date.now();
+        let justExpiredKey = '';
+        for (const w of q.windows) {
+          if (w && !w.expired && w.resetsAtMs && w.resetsAtMs <= now) {
+            justExpiredKey = `${q.source}|${w.id}|${w.resetsAtMs}`;
+            break;
+          }
+        }
+        renderAiQuota(true);
+        if (justExpiredKey && justExpiredKey !== aiExpiredAutoRefreshedKey) {
+          aiExpiredAutoRefreshedKey = justExpiredKey;
+          window.macdesk.aiQuotaRefresh().then((snap) => {
+            if (snap) { state.aiQuota = snap; render(); }
+          }).catch(() => {});
+        }
+      }, 1000);
+    }
+    function stopAiCountdownTicker() {
+      if (aiCountdownTicker) { clearInterval(aiCountdownTicker); aiCountdownTicker = null; }
+    }
     function syncProgressTicker() {
       if (expanded && activeTab === 'media') startProgressTicker();
       else stopProgressTicker();
+      if (expanded && activeTab === 'ai') startAiCountdownTicker();
+      else stopAiCountdownTicker();
     }
 
     let shelfSig = null;
@@ -1816,14 +1878,15 @@
       }
     }
 
-    function fmtResetTime(ms) {
+    function fmtResetTime(ms, isExpired = false) {
       if (!ms || !Number.isFinite(ms)) return '重置时间未知';
       const diffSec = Math.round((ms - Date.now()) / 1000);
       const d = new Date(ms);
       const hh = String(d.getHours()).padStart(2, '0');
       const mm = String(d.getMinutes()).padStart(2, '0');
       const clock = `${hh}:${mm}`;
-      if (diffSec <= 0) return `即将重置（${clock}）`;
+      if (isExpired || diffSec <= 0) return `已过期，等待新窗口数据（原定 ${clock} 重置）`;
+      if (diffSec < 60) return `${diffSec} 秒后重置（${clock}）`;
       const mins = Math.ceil(diffSec / 60);
       if (mins < 60) return `${mins} 分钟后重置（${clock}）`;
       const hrs = Math.floor(mins / 60);
@@ -1841,70 +1904,110 @@
       const hh = String(d.getHours()).padStart(2, '0');
       const mm = String(d.getMinutes()).padStart(2, '0');
       const ss = String(d.getSeconds()).padStart(2, '0');
-      return `上次更新：${hh}:${mm}:${ss}`;
+      const ageSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+      let ageTxt = '';
+      if (ageSec < 60) ageTxt = '刚刚';
+      else if (ageSec < 3600) ageTxt = `${Math.floor(ageSec / 60)} 分钟前`;
+      else if (ageSec < 86400) ageTxt = `${Math.floor(ageSec / 3600)} 小时前`;
+      else ageTxt = `${Math.floor(ageSec / 86400)} 天前`;
+      return `更新：${hh}:${mm}:${ss}（${ageTxt}）`;
+    }
+
+    function clampPctUI(v) {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return 0;
+      return Math.max(0, Math.min(100, Math.round(n)));
     }
 
     let aiSig = '';
-    function renderAiQuota() {
+    function renderAiQuota(forceTick = false) {
       const q = state.aiQuota || { hasData: false, windows: [], updatedAtMs: null };
       const ic = state.islandCfg || {};
       const aiCfg = ic.ai || { lowAlert: true, lowThreshold: 20 };
-      document.getElementById('ai-src-badge').textContent = q.sourceLabel || 'Claude Code';
+
+      const srcBadge = document.getElementById('ai-src-badge');
+      srcBadge.textContent = q.sourceLabel || 'AI 额度';
+      srcBadge.classList.toggle('codex', q.source === 'codex');
+
+      const planEl = document.getElementById('ai-plan-tag');
+      const planParts = [];
+      if (q.planType) planParts.push(q.planType);
+      if (q.credits && q.credits.unlimited) planParts.push('无限额');
+      else if (q.credits && q.credits.hasCredits && q.credits.balance !== null && q.credits.balance !== undefined) {
+        planParts.push(`余额 ${q.credits.balance}`);
+      }
+      if (planEl) {
+        planEl.textContent = planParts.join(' / ');
+        planEl.classList.toggle('show', planParts.length > 0);
+      }
+
       document.getElementById('ai-model-tag').textContent = q.model || '';
       document.getElementById('ai-updated').textContent = fmtUpdatedAt(q.updatedAtMs);
       document.getElementById('ai-alert-hint').textContent = aiCfg.lowAlert !== false
         ? `低额提醒：≤${aiCfg.lowThreshold || 20}%`
         : '低额提醒：已关闭';
 
+      // Independent session context chip (never mixed into quota cards or low-quota alerts)
+      const ctxChip = document.getElementById('ai-ctx-chip');
+      const ctxVal = document.getElementById('ai-ctx-val');
+      if (ctxChip && ctxVal) {
+        if (q.contextWindow && typeof q.contextWindow.remainingPct === 'number') {
+          const cRem = clampPctUI(q.contextWindow.remainingPct);
+          const cUsed = clampPctUI(q.contextWindow.usedPct ?? (100 - cRem));
+          const kTxt = q.contextWindow.size ? ` / ${Math.round(q.contextWindow.size / 1000)}K` : '';
+          ctxVal.textContent = `已用 ${cUsed}%（剩 ${cRem}%${kTxt}）`;
+          ctxChip.classList.add('show');
+        } else {
+          ctxChip.classList.remove('show');
+        }
+      }
+
       const emptyEl = document.getElementById('ai-empty');
+      const emptyReasonEl = document.getElementById('ai-empty-reason');
       const listEl = document.getElementById('ai-win-list');
       const wins = Array.isArray(q.windows) ? q.windows : [];
-      const hasAny = Boolean(q.hasData && (wins.length > 0 || q.contextWindow));
+      const hasAny = Boolean(q.hasData && wins.length > 0);
       if (!hasAny) {
         emptyEl.style.display = 'flex';
         listEl.style.display = 'none';
+        if (emptyReasonEl) {
+          emptyReasonEl.textContent = (q.diagnostics && q.diagnostics.message)
+            ? q.diagnostics.message
+            : '支持自动读取 Codex CLI 会话或一键无损接入 Claude Code（保留原状态栏）';
+        }
         aiSig = '';
         return;
       }
       emptyEl.style.display = 'none';
       listEl.style.display = 'flex';
 
+      const now = Date.now();
       const thr = aiCfg.lowThreshold || 20;
-      const sig = Math.floor(Date.now() / 60000) + '|' + JSON.stringify([wins, q.contextWindow, thr]);
+      const tickBucket = forceTick ? Math.floor(now / 1000) : Math.floor(now / 15000);
+      const sig = tickBucket + '|' + JSON.stringify([q.revision, wins, thr]);
       if (sig === aiSig) return;
       aiSig = sig;
       listEl.innerHTML = '';
 
-      const cards = wins.map((w) => ({
-        label: w.label,
-        remainingPct: w.remainingPct,
-        sub: fmtResetTime(w.resetsAtMs),
-        isLow: w.remainingPct <= thr,
-      }));
-      if (!cards.length && q.contextWindow) {
-        cards.push({
-          label: '当前会话上下文',
-          remainingPct: q.contextWindow.remainingPct,
-          sub: q.contextWindow.size ? `窗口上限 ${Math.round(q.contextWindow.size / 1000)}K tokens` : '实时会话状态',
-          isLow: q.contextWindow.remainingPct <= thr,
-        });
-      }
-
-      for (const c of cards) {
-        const lvl = c.isLow ? 'low' : (c.remainingPct <= 40 ? 'warn' : '');
+      for (const w of wins) {
+        const rem = clampPctUI(w.remainingPct);
+        const used = clampPctUI(w.usedPct ?? (100 - rem));
+        const isExpired = Boolean(w.expired || (w.resetsAtMs && w.resetsAtMs <= now));
+        const isLow = !isExpired && rem <= thr;
+        const lvl = isExpired ? 'expired' : (isLow ? 'low' : (rem <= 40 ? 'warn' : ''));
         const card = document.createElement('div');
-        card.className = 'ai-win-card' + (c.isLow ? ' low' : '');
+        card.className = 'ai-win-card' + (isExpired ? ' expired' : (isLow ? ' low' : ''));
         card.innerHTML = `
           <div class="ai-win-head">
             <span class="ai-win-name"></span>
             <span class="ai-win-pct ${lvl}"></span>
           </div>
-          <div class="ai-bar"><div class="ai-bar-fill ${lvl}" style="width:${c.remainingPct}%"></div></div>
+          <div class="ai-bar"><div class="ai-bar-fill ${lvl}" style="width:${rem}%"></div></div>
           <div class="ai-win-reset"></div>
         `;
-        card.querySelector('.ai-win-name').textContent = c.label;
-        card.querySelector('.ai-win-pct').textContent = `剩 ${c.remainingPct}%`;
-        card.querySelector('.ai-win-reset').textContent = c.sub;
+        card.querySelector('.ai-win-name').textContent = w.label || '额度窗口';
+        card.querySelector('.ai-win-pct').textContent = isExpired ? `待刷新（原剩 ${rem}%）` : `已用 ${used}% / 剩 ${rem}%`;
+        card.querySelector('.ai-win-reset').textContent = fmtResetTime(w.resetsAtMs, isExpired);
         listEl.appendChild(card);
       }
     }
@@ -1946,6 +2049,8 @@
             text: (q && q.compactText) ? q.compactText : '暂无数据',
             isLow: Boolean(q && q.isLow),
             hasData,
+            expired: Boolean(q && q.status === 'expired'),
+            source: (q && q.source) || 'auto',
           };
         }
         if (id === 'notif') {
@@ -2051,7 +2156,10 @@
         cLens.style.display = 'none';
       } else if (slot.slot === 'aiQuota') {
         cDot.style.display = '';
-        cDot.className = 'pulse-dot ' + (slot.isLow ? 'crimson' : (slot.hasData ? 'purple' : 'blue'));
+        const dotCol = slot.isLow
+          ? 'crimson'
+          : (slot.expired ? 'amber' : (slot.hasData ? (slot.source === 'codex' ? 'green' : 'purple') : 'blue'));
+        cDot.className = 'pulse-dot ' + dotCol;
         cArt.style.display = 'none';
         cTitle.textContent = slot.text || '暂无数据';
         cEq.style.display = 'none';
@@ -2754,13 +2862,46 @@
     };
 
     // AI Quota Tab Controls
+    let aiActionBusy = false;
     document.getElementById('btn-ai-refresh').onclick = async () => {
-      const snap = await window.macdesk.aiQuotaRefresh();
-      if (snap) { state.aiQuota = snap; render(); }
+      if (aiActionBusy) return;
+      aiActionBusy = true;
+      const btn = document.getElementById('btn-ai-refresh');
+      if (btn) btn.textContent = '刷新中…';
+      try {
+        const snap = await window.macdesk.aiQuotaRefresh();
+        if (snap) { state.aiQuota = snap; render(); }
+      } finally {
+        aiActionBusy = false;
+        if (btn) btn.textContent = '刷新';
+      }
     };
     document.getElementById('btn-ai-config').onclick = () => {
       setExpanded(false, null, true);
       window.macdesk.openSettings('extras');
+    };
+    document.getElementById('btn-ai-install').onclick = async () => {
+      if (aiActionBusy || typeof window.macdesk.aiQuotaClaudeInstall !== 'function') return;
+      aiActionBusy = true;
+      const btn = document.getElementById('btn-ai-install');
+      const reasonEl = document.getElementById('ai-empty-reason');
+      if (btn) btn.textContent = '接入中…';
+      try {
+        const res = await window.macdesk.aiQuotaClaudeInstall();
+        if (res && res.ok) {
+          if (btn) btn.textContent = '已无损接入';
+          if (reasonEl) reasonEl.textContent = '已无损接入 Claude Code（原状态栏已保留），下次对话后自动显示额度';
+        } else {
+          if (btn) btn.textContent = '接入失败';
+          if (reasonEl && res && res.error) reasonEl.textContent = res.error;
+        }
+      } catch (e) {
+        if (btn) btn.textContent = '接入失败';
+      } finally {
+        aiActionBusy = false;
+        clearTimeout(aiCopyTimer);
+        aiCopyTimer = setTimeout(() => { if (btn) btn.textContent = '无损接入 Claude'; }, 2400);
+      }
     };
     document.getElementById('btn-ai-pick').onclick = async () => {
       draggingFiles = true;
@@ -2781,9 +2922,13 @@
           await navigator.clipboard.writeText(info.snippet);
           btn.textContent = '已复制配置';
           clearTimeout(aiCopyTimer);
-          aiCopyTimer = setTimeout(() => { btn.textContent = '复制配置命令'; }, 1400);
+          aiCopyTimer = setTimeout(() => { btn.textContent = '复制配置'; }, 1400);
         }
-      } catch (e) {}
+      } catch (e) {
+        btn.textContent = '复制失败';
+        clearTimeout(aiCopyTimer);
+        aiCopyTimer = setTimeout(() => { btn.textContent = '复制配置'; }, 1400);
+      }
     };
 
     // Quick Deck Tiles
