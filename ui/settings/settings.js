@@ -1217,14 +1217,16 @@
     }
   }
 
-  function initWallpapers() {
+  async function initWallpapers() {
     if (wallpapersInited) return;
     wallpapersInited = true;
     const grid = document.getElementById('wp-grid');
     grid.innerHTML = '';
     const tmpCanvas = document.createElement('canvas');
     try {
-      for (const wp of window.MacDeskWallpapers.list) {
+      const list = window.MacDeskWallpapers.list;
+      for (let i = 0; i < list.length; i++) {
+        const wp = list[i];
         const card = document.createElement('div');
         card.className = 'wp-card';
         window.MacDeskWallpapers.render(wp.id, tmpCanvas, 360, 225);
@@ -1238,6 +1240,10 @@
         card.appendChild(meta);
         card.onclick = () => generateAndApplyWallpaper(wp.id);
         grid.appendChild(card);
+        // Yield every 2 cards so Dock/MenuBar on the shared renderer never drop a frame!
+        if ((i & 1) === 1 && i < list.length - 1) {
+          await new Promise((r) => requestAnimationFrame(r));
+        }
       }
     } finally {
       tmpCanvas.width = 0;

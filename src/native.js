@@ -722,10 +722,16 @@ function evaluateFullscreenState(input) {
   return false;
 }
 
+let cachedQunsVal = 0;
+let cachedQunsAt = 0;
 function queryUserNotificationState() {
+  const now = Date.now();
+  if (cachedQunsAt && now - cachedQunsAt < 500) return cachedQunsVal;
   try {
     if (fn.SHQueryUserNotificationState(notifyBuf) === 0) {
-      return notifyBuf.readInt32LE(0);
+      cachedQunsVal = notifyBuf.readInt32LE(0);
+      cachedQunsAt = now;
+      return cachedQunsVal;
     }
   } catch (e) {}
   return 0;

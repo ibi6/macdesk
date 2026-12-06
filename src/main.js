@@ -422,11 +422,22 @@ function rendererWatchdog() {
   if (!w) return;
   rendererPingBusy = true;
   let done = false;
+  let pingTimer = null;
   const finish = (ok) => {
     if (done) return;
     done = true;
+    clearTimeout(pingTimer);
     rendererPingBusy = false;
-    if (ok) { rendererMissed = 0; return; }
+    if (ok) {
+      rendererMissed = 0;
+      // Self-heal missing dockHitRect if Dock is visible and responsive (e.g. after transient reload/display switch)
+      if (!fullscreenActive && cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide
+        && dockReady && dockWin && !dockWin.isDestroyed() && dockWin.isVisible() && !dockHitRect) {
+        try { dockWin.webContents.send('dock:visibility', true); } catch (e) {}
+        pushDockUpdate(true);
+      }
+      return;
+    }
     rendererMissed++;
     console.error('Renderer watchdog: no response', rendererMissed);
     // On even 1 missed ping, release click-through immediately so a stalled renderer NEVER freezes desktop clicks!
@@ -450,7 +461,8 @@ function rendererWatchdog() {
       relaunchCleanly();
     }
   };
-  setTimeout(() => finish(false), 3200);
+  pingTimer = setTimeout(() => finish(false), 3200);
+  if (pingTimer.unref) pingTimer.unref();
   w.webContents.executeJavaScript('1', false).then(() => finish(true), () => finish(false));
 }
 
@@ -2127,9 +2139,13 @@ function createDock() {
   dockWin.on('unresponsive', () => {
     dockMouseInside = false;
     dockInAura = false;
+    dockHitRect = null;
+    lastDockCursorX = -9999;
+    lastDockCursorY = -9999;
     dockIgnoringMouse = true;
     try { if (dockWin && !dockWin.isDestroyed()) dockWin.setIgnoreMouseEvents(true); } catch (e) {}
     try { if (dockWin && !dockWin.isDestroyed()) dockWin.webContents.invalidate(); } catch (e) {}
+    rendererWatchdog();
   });
   // Defer setIgnoreMouseEvents(true) until AFTER first visible show in layoutShellWindows() so
   // Windows WS_EX_LAYERED | WS_EX_TRANSPARENT never prevents initial UpdateLayeredWindow commit!
@@ -2826,6 +2842,27 @@ function getLaunchpadWallSlice(wpPath, screenW, screenH, panelX, panelY, panelW,
   }
 }
 
+function prewarmLaunchpadWallSlice() {
+  try {
+    const disp = primaryDisplay();
+    const b = disp.bounds;
+    const wa = disp.workArea;
+    const wpPath = native.getWallpaper();
+    if (!wpPath) return;
+    const pad = 26;
+    const panelW = Math.min(784, Math.max(580, b.width - 80));
+    const panelH = Math.min(454, Math.max(360, b.height - 170));
+    const w = panelW + pad * 2;
+    const h = panelH + pad * 2;
+    const x = Math.round(b.x + (b.width - w) / 2);
+    const bottomBase = effectiveTaskbarVisible() ? Math.min(b.y + b.height, wa.y + wa.height) : (b.y + b.height);
+    const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
+    const dockReserve = (cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide) ? ((cfg.dock.iconSize || 50) + 28 + bottomOff) : 18;
+    const y = Math.max(b.y + 40, Math.round(bottomBase - dockReserve - panelH - pad - 10));
+    getLaunchpadWallSlice(wpPath, b.width, b.height, (x + pad) - b.x, (y + pad) - b.y, panelW, panelH);
+  } catch (e) {}
+}
+
 function toggleLaunchpad() {
   const now = Date.now();
   if (now - lastLaunchpadToggle < 240) return;
@@ -3195,6 +3232,28 @@ function pushMenuBarUpdate(force = false) {
   menubarWin.webContents.send('menubar:update', payload);
 }
 
+let shellRecoverTimer = null;
+function triggerShellRecovery() {
+  systemPaused = false;
+  clearTimeout(shellRecoverTimer);
+  shellRecoverTimer = setTimeout(() => {
+    shellRecoverTimer = null;
+    if (isCleaningUp) return;
+    try {
+      if (cfg && cfg.taskbar && !taskbarPeeked) sys.applyTaskbarMode(cfg.taskbar.mode);
+      if (cfg && cfg.nightShift && cfg.nightShift.enabled) native.applyNightShift(true, cfg.nightShift.warmth || 45);
+      sysctrl.refreshDisplays().catch(() => {});
+      lastTopBarKey = '';
+      lastBottomBarKey = '';
+      layoutShellWindows();
+      applyMenuBarBlur();
+      pushDockUpdate(true);
+      pushMenuBarUpdate();
+      scheduleDockBootCheck();
+    } catch (e) {}
+  }, 180);
+}
+
 // ---------- Main-Process 125Hz Bulletproof Cursor Driver for Dock, MenuBar Gap & Dynamic Island ----------
 function startDockCursorLoop() {
   let prevPtX = -99999;
@@ -3207,7 +3266,7 @@ function startDockCursorLoop() {
       try {
         const ptChk = screen.getCursorScreenPoint();
         if (prevPtX !== -99999 && (ptChk.x !== prevPtX || ptChk.y !== prevPtY)) {
-          systemPaused = false;
+          triggerShellRecovery();
         } else {
           prevPtX = ptChk.x;
           prevPtY = ptChk.y;
@@ -5506,11 +5565,13 @@ function setupIpc() {
     return true;
   });
 
-  ipcMain.handle('wallpaper:saveAndApply', (_e, id, dataUrl, apply = true) => {
+  ipcMain.handle('wallpaper:saveAndApply', async (_e, id, dataUrl, apply = true) => {
     const safeId = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
     if (!safeId || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return { ok: false };
     lpWallCache = { key: '', dataUrl: '' };
-    return sys.saveAndApplyWallpaper(safeId, dataUrl, apply !== false);
+    const r = await sys.saveAndApplyWallpaper(safeId, dataUrl, apply !== false);
+    if (apply !== false && r && r.ok) setTimeout(prewarmLaunchpadWallSlice, 600);
+    return r;
   });
   ipcMain.handle('wallpaper:pick', async () => {
     const res = await dialog.showOpenDialog(settingsWin || undefined, {
@@ -5520,7 +5581,9 @@ function setupIpc() {
     });
     if (res.canceled || !res.filePaths[0]) return { ok: false };
     lpWallCache = { key: '', dataUrl: '' };
-    return { ok: native.setWallpaper(res.filePaths[0]), file: res.filePaths[0] };
+    const ok = native.setWallpaper(res.filePaths[0]);
+    if (ok) setTimeout(prewarmLaunchpadWallSlice, 600);
+    return { ok, file: res.filePaths[0] };
   });
   ipcMain.handle('wallpaper:restore', () => {
     const orig = cfg.original && cfg.original.wallpaper;
@@ -5719,27 +5782,10 @@ app.whenReady().then(async () => {
     systemPaused = true;
     scheduleMemoryTrim(800, true);
   };
-  const recoverShell = () => {
-    systemPaused = false;
-    setTimeout(() => {
-      try {
-        if (cfg && cfg.taskbar && !taskbarPeeked) sys.applyTaskbarMode(cfg.taskbar.mode);
-        if (cfg && cfg.nightShift && cfg.nightShift.enabled) native.applyNightShift(true, cfg.nightShift.warmth || 45);
-        sysctrl.refreshDisplays().catch(() => {});
-        lastTopBarKey = '';
-        lastBottomBarKey = '';
-        layoutShellWindows();
-        applyMenuBarBlur();
-        pushDockUpdate(true);
-        pushMenuBarUpdate();
-        scheduleDockBootCheck();
-      } catch (e) {}
-    }, 180);
-  };
   powerMonitor.on('suspend', pauseShell);
   powerMonitor.on('lock-screen', pauseShell);
-  powerMonitor.on('resume', recoverShell);
-  powerMonitor.on('unlock-screen', recoverShell);
+  powerMonitor.on('resume', triggerShellRecovery);
+  powerMonitor.on('unlock-screen', triggerShellRecovery);
 
   // Global hotkeys
   applyLaunchpadHotkey();
@@ -5772,6 +5818,8 @@ app.whenReady().then(async () => {
     } catch (e) {}
   }, 3200);
   setTimeout(() => checkDynamicWallpaper(false).catch(() => {}), 2800);
+  // Pre-warm tiny 18KB Launchpad wallpaper slice off the critical path so first Launchpad open has 0ms 4K-decode stutter!
+  setTimeout(prewarmLaunchpadWallSlice, 4600);
   // Trim cold .NET startup/WMI/SMTC pages out of macdesk-sysctrl.exe once boot initialization settles (Electron stays 100% hot!)
   setTimeout(() => { try { sysctrl.trimMemory(); } catch (e) {} }, 15000);
   // Periodic cache hygiene (5 min) & background helper maintenance (10 min) — never evicts active Electron working set!

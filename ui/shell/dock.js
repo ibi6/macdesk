@@ -31,6 +31,8 @@
   let proxVel = 0;
   let rafId = null;
   let dragPinId = null;
+  let dragPinWatchTimer = null;
+  let pendingSync = false;
   let pointerDown = false;
   let lastTrashFull = null;
   let lastHoveredUid = '';
@@ -400,6 +402,12 @@
       return;
     }
 
+    // Never destroy the dragged DOM node mid-drag (otherwise dragend never fires and dragPinId freezes Dock!)
+    if (dragPinId) {
+      pendingSync = true;
+      return;
+    }
+
     // Structural change: rebuild DOM cleanly while preserving current scale
     structKey = nextStruct;
     hoveredItemEl = null;
@@ -433,10 +441,10 @@
         if (meta.kind === 'trash') lastTrashFull = meta.trashFull;
       } else if (meta.icon) {
         const img = document.createElement('img');
-        img.decoding = 'sync';
+        img.decoding = 'async';
         img.src = meta.icon;
         img.draggable = false;
-        img.onerror = () => { slot.innerHTML = svgFallbackApp(meta.name); };
+        img.onerror = () => { slot.innerHTML = svgFallbackApp(meta.baseName || meta.name); };
         slot.appendChild(img);
       } else {
         slot.innerHTML = svgFallbackApp(meta.name);
@@ -538,6 +546,8 @@
         el.draggable = true;
         el.addEventListener('dragstart', (e) => {
           dragPinId = rec.raw.id;
+          clearTimeout(dragPinWatchTimer);
+          dragPinWatchTimer = setTimeout(() => { clearPinDragState(); }, 15000);
           el.classList.add('dragging');
           clearHoverState(true);
           startAnim();
@@ -546,17 +556,12 @@
         });
         el.addEventListener('dragend', (e) => {
           const endedId = dragPinId;
-          dragPinId = null;
-          pointerDown = false;
-          el.classList.remove('dragging');
-          bar.classList.remove('drag-over');
-          bar.querySelectorAll('.drop-left, .drop-right').forEach((n) => n.classList.remove('drop-left', 'drop-right'));
+          clearPinDragState();
           // macOS Dock gesture: dragging a pinned icon clearly above the Dock window unpins it!
           // (-24px guards compact 132px Dock windows from accidental unpins during horizontal reorder)
           if (endedId && e && typeof e.clientY === 'number' && e.clientY < -24 && e.dataTransfer && e.dataTransfer.dropEffect === 'none') {
             window.macdesk.dockUnpin(endedId);
           }
-          startAnim();
         });
         const dropAfter = (e) => {
           const r = el.getBoundingClientRect();
@@ -711,146 +716,126 @@
   }
 
   function tick(nowTs) {
-    const ts = typeof nowTs === 'number' ? nowTs : performance.now();
-    // Preserve exact physics from 60Hz up to 240Hz+
-    const dt = Math.min(0.032, Math.max(0.001, (ts - lastTickTs) / 1000));
-    lastTickTs = ts;
-    const speed = Math.max(8, Math.min(34, Number(cfg.magnifySpeed ?? 18)));
-    // Soft velvet spring on departure, responsive liquid silk on approach & horizontal glide
-    // While dragging a pinned icon, smoothly neutralize wave magnification so drop targets stay rock-steady!
-    const effectiveTargetProx = dragPinId ? 0 : targetProx;
-    const activeProx = effectiveTargetProx > 0.01;
-    const omega = speed * (activeProx ? 1.24 : 1.04);
-    const zeta = activeProx ? 0.85 : 0.90;
-
+    // Clear rafId FIRST so an unexpected exception can NEVER permanently lock startAnim()!
+    rafId = null;
     let needsMore = false;
+    try {
+      const ts = typeof nowTs === 'number' ? nowTs : performance.now();
+      // Preserve exact physics from 60Hz up to 240Hz+
+      const dt = Math.min(0.032, Math.max(0.001, (ts - lastTickTs) / 1000));
+      lastTickTs = ts;
+      const speed = Math.max(8, Math.min(34, Number(cfg.magnifySpeed ?? 18)));
+      // Soft velvet spring on departure, responsive liquid silk on approach & horizontal glide
+      // While dragging a pinned icon, smoothly neutralize wave magnification so drop targets stay rock-steady!
+      const effectiveTargetProx = dragPinId ? 0 : targetProx;
+      const activeProx = effectiveTargetProx > 0.01;
+      const omega = speed * (activeProx ? 1.24 : 1.04);
+      const zeta = activeProx ? 0.85 : 0.90;
 
-    // Smooth proximity aura factor (wave gently blooms on approach & recedes with mouse on exit!)
-    if (Math.abs(curProx - effectiveTargetProx) > 0.002 || Math.abs(proxVel) > 0.01) {
-      [curProx, proxVel] = stepSpring(curProx, proxVel, effectiveTargetProx, activeProx ? 16.5 : 13.0, activeProx ? 0.86 : 0.92, dt);
-      curProx = Math.max(0, Math.min(1.06, curProx));
-      needsMore = true;
-    } else {
-      curProx = effectiveTargetProx;
-      proxVel = 0;
-    }
-
-    // Ultra-fast sub-pixel cursor X micro-filter (eliminates 125Hz mouse stepping on 180Hz screens, <8ms!)
-    if (mouseX !== null) {
-      if (smoothMouseX === null) smoothMouseX = mouseX;
-      else if (Math.abs(mouseX - smoothMouseX) > 0.15) {
-        smoothMouseX += (mouseX - smoothMouseX) * (1 - Math.exp(-dt * 44));
+      // Smooth proximity aura factor (wave gently blooms on approach & recedes with mouse on exit!)
+      if (Math.abs(curProx - effectiveTargetProx) > 0.002 || Math.abs(proxVel) > 0.01) {
+        [curProx, proxVel] = stepSpring(curProx, proxVel, effectiveTargetProx, activeProx ? 16.5 : 13.0, activeProx ? 0.86 : 0.92, dt);
+        curProx = Math.max(0, Math.min(1.06, curProx));
         needsMore = true;
       } else {
-        smoothMouseX = mouseX;
-      }
-    }
-
-    const base = baseSize(items.length);
-    const gap = effectiveGap();
-    const hs = effectiveHoverStyle();
-    const usesMag = hs === 'wave' || hs === 'pop';
-    const maxMag = usesMag ? Math.max(1, (cfg.magnifySize || 84) / base) : 1;
-    const rangeMul = Math.max(1.0, Math.min(3.2, Number(cfg.magnifyRange ?? 1.95)));
-    const sigma = base * (hs === 'pop' ? Math.max(0.75, rangeMul * 0.5) : rangeMul);
-    const invTwoSigmaSq = 1 / (2 * sigma * sigma);
-    const centerX = window.innerWidth / 2;
-
-    // 1) Pure math pass using velvet harmonic spring modulated by smooth proximity aura
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (curProx > 0.002 && smoothMouseX !== null && usesMag) {
-        const dx = smoothMouseX - (centerX + (restCenters[i] || 0));
-        it.targetScale = 1 + (maxMag - 1) * Math.exp(-(dx * dx) * invTwoSigmaSq) * curProx;
-      } else {
-        it.targetScale = 1;
+        curProx = effectiveTargetProx;
+        proxVel = 0;
       }
 
-      const x0 = it.curScale - it.targetScale;
-      const v0 = it.vel || 0;
-      if (Math.abs(x0) > 0.0012 || Math.abs(v0) > 0.012) {
-        [it.curScale, it.vel] = stepSpring(it.curScale, v0, it.targetScale, omega, zeta, dt);
-        if (it.curScale < 1) it.curScale = 1;
-        needsMore = true;
-      } else {
-        it.curScale = it.targetScale;
-        it.vel = 0;
-      }
-    }
-
-    // 2) Zero-reflow compositor transform pass (0 layout passes, 0 shadow re-blurs, native-sharp 180Hz!)
-    const totalW = applyWaveTransforms(base, gap);
-
-    // 3) Zero-DOM-traversal pure-math hover hit & silky gliding tooltip (only when truly over Dock!)
-    let hoveredSlot = null;
-    const bottomY = window.innerHeight - effectiveBottomOffset();
-    const trayTopY = bottomY - (base + 19);
-    const activeTopY = usesMag
-      ? Math.min(trayTopY, bottomY - maxIconSize(base) - 18)
-      : (hs === 'lift' ? trayTopY - 10 : trayTopY - 2);
-    const withinY = mouseY === null || (mouseY >= activeTopY && mouseY <= window.innerHeight + 2);
-    if (insideBar && mouseX !== null && withinY) {
-      const nLen = layoutNodes.length;
-      let curX = centerX - totalW / 2;
-      for (let j = 0; j < nLen; j++) {
-        const idx = layoutNodes[j];
-        if (idx < 0) { curX += 13; continue; }
-        const w = base * items[idx].curScale + gap;
-        if (mouseX >= curX && mouseX <= curX + w) {
-          hoveredSlot = { idx, cx: curX + w / 2 };
-          break;
+      // Ultra-fast sub-pixel cursor X micro-filter (eliminates 125Hz mouse stepping on 180Hz screens, <8ms!)
+      if (mouseX !== null) {
+        if (smoothMouseX === null) smoothMouseX = mouseX;
+        else if (Math.abs(mouseX - smoothMouseX) > 0.15) {
+          smoothMouseX += (mouseX - smoothMouseX) * (1 - Math.exp(-dt * 44));
+          needsMore = true;
+        } else {
+          smoothMouseX = mouseX;
         }
-        curX += w;
       }
-    }
 
-    const nextHoverEl = hoveredSlot ? items[hoveredSlot.idx].el : null;
-    if (hoveredItemEl !== nextHoverEl) {
-      if (hoveredItemEl) hoveredItemEl.classList.remove('is-hovered');
-      hoveredItemEl = nextHoverEl;
-      if (hoveredItemEl) hoveredItemEl.classList.add('is-hovered');
-    }
+      const base = baseSize(items.length);
+      const gap = effectiveGap();
+      const hs = effectiveHoverStyle();
+      const usesMag = hs === 'wave' || hs === 'pop';
+      const maxMag = usesMag ? Math.max(1, (cfg.magnifySize || 84) / base) : 1;
+      const rangeMul = Math.max(1.0, Math.min(3.2, Number(cfg.magnifyRange ?? 1.95)));
+      const sigma = base * (hs === 'pop' ? Math.max(0.75, rangeMul * 0.5) : rangeMul);
+      const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+      const centerX = window.innerWidth / 2;
 
-    if (hoveredSlot && !dragPinId) {
-      const target = items[hoveredSlot.idx];
-      const sz = base * target.curScale + (hs === 'lift' ? 9 : 0);
-      const canPreview = Boolean(cfg.showPreview !== false && target.running && target.windows && target.windows.length > 0 && !dragPinId && !pointerDown);
-      const curWinSig = canPreview
-        ? `${target.uid}:${state.activeHwnd}:${target.windows.map((w) => w.hwnd).join(',')}`
-        : '';
-      if (lastHoveredUid !== target.uid || tooltip.textContent !== target.name) {
-        const changedItem = lastHoveredUid !== target.uid;
-        lastHoveredUid = target.uid;
-        tooltip.textContent = target.name;
-        if (changedItem) {
-          clearTimeout(previewTimer);
-          if (canPreview && previewUid === target.uid) {
-            // Re-entered the exact icon whose preview card is still open: keep card alive with 0ms flicker!
-            previewWinSig = curWinSig;
-            const r = target.el.getBoundingClientRect();
-            const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : Math.round(hoveredSlot.cx);
-            window.macdesk.dockPreviewShow({
-              uid: target.uid,
-              kind: target.kind,
-              name: target.baseName || target.name,
-              icon: target.icon || null,
-              path: (target.raw && target.raw.path) || '',
-              raw: target.raw || null,
-              windows: target.windows || [],
-              activeHwnd: state.activeHwnd,
-              anchorX: liveCx,
-            });
-          } else if (canPreview) {
-            const delay = previewUid ? 65 : 260;
-            const anchorCx = Math.round(hoveredSlot.cx);
-            previewTimer = setTimeout(() => {
-              if (lastHoveredUid !== target.uid || !insideBar || dragPinId || pointerDown) return;
-              previewUid = target.uid;
-              previewWinSig = `${target.uid}:${state.activeHwnd}:${(target.windows || []).map((w) => w.hwnd).join(',')}`;
-              tipVisible = false;
-              tooltip.classList.remove('visible');
+      // 1) Pure math pass using velvet harmonic spring modulated by smooth proximity aura
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (curProx > 0.002 && smoothMouseX !== null && usesMag) {
+          const dx = smoothMouseX - (centerX + (restCenters[i] || 0));
+          it.targetScale = 1 + (maxMag - 1) * Math.exp(-(dx * dx) * invTwoSigmaSq) * curProx;
+        } else {
+          it.targetScale = 1;
+        }
+
+        const x0 = it.curScale - it.targetScale;
+        const v0 = it.vel || 0;
+        if (Math.abs(x0) > 0.0012 || Math.abs(v0) > 0.012) {
+          [it.curScale, it.vel] = stepSpring(it.curScale, v0, it.targetScale, omega, zeta, dt);
+          if (it.curScale < 1) it.curScale = 1;
+          needsMore = true;
+        } else {
+          it.curScale = it.targetScale;
+          it.vel = 0;
+        }
+      }
+
+      // 2) Zero-reflow compositor transform pass (0 layout passes, 0 shadow re-blurs, native-sharp 180Hz!)
+      const totalW = applyWaveTransforms(base, gap);
+
+      // 3) Zero-DOM-traversal pure-math hover hit & silky gliding tooltip (only when truly over Dock!)
+      let hoveredSlot = null;
+      const bottomY = window.innerHeight - effectiveBottomOffset();
+      const trayTopY = bottomY - (base + 19);
+      const activeTopY = usesMag
+        ? Math.min(trayTopY, bottomY - maxIconSize(base) - 18)
+        : (hs === 'lift' ? trayTopY - 10 : trayTopY - 2);
+      const withinY = mouseY === null || (mouseY >= activeTopY && mouseY <= window.innerHeight + 2);
+      if (insideBar && mouseX !== null && withinY) {
+        const nLen = layoutNodes.length;
+        let curX = centerX - totalW / 2;
+        for (let j = 0; j < nLen; j++) {
+          const idx = layoutNodes[j];
+          if (idx < 0) { curX += 13; continue; }
+          const w = base * items[idx].curScale + gap;
+          if (mouseX >= curX && mouseX <= curX + w) {
+            hoveredSlot = { idx, cx: curX + w / 2 };
+            break;
+          }
+          curX += w;
+        }
+      }
+
+      const nextHoverEl = hoveredSlot ? items[hoveredSlot.idx].el : null;
+      if (hoveredItemEl !== nextHoverEl) {
+        if (hoveredItemEl) hoveredItemEl.classList.remove('is-hovered');
+        hoveredItemEl = nextHoverEl;
+        if (hoveredItemEl) hoveredItemEl.classList.add('is-hovered');
+      }
+
+      if (hoveredSlot && !dragPinId) {
+        const target = items[hoveredSlot.idx];
+        const sz = base * target.curScale + (hs === 'lift' ? 9 : 0);
+        const canPreview = Boolean(cfg.showPreview !== false && target.running && target.windows && target.windows.length > 0 && !dragPinId && !pointerDown);
+        const curWinSig = canPreview
+          ? `${target.uid}:${state.activeHwnd}:${target.windows.map((w) => w.hwnd).join(',')}`
+          : '';
+        if (lastHoveredUid !== target.uid || tooltip.textContent !== target.name) {
+          const changedItem = lastHoveredUid !== target.uid;
+          lastHoveredUid = target.uid;
+          tooltip.textContent = target.name;
+          if (changedItem) {
+            clearTimeout(previewTimer);
+            if (canPreview && previewUid === target.uid) {
+              // Re-entered the exact icon whose preview card is still open: keep card alive with 0ms flicker!
+              previewWinSig = curWinSig;
               const r = target.el.getBoundingClientRect();
-              const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : anchorCx;
+              const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : Math.round(hoveredSlot.cx);
               window.macdesk.dockPreviewShow({
                 uid: target.uid,
                 kind: target.kind,
@@ -862,73 +847,97 @@
                 activeHwnd: state.activeHwnd,
                 anchorX: liveCx,
               });
-            }, delay);
-          } else if (previewUid) {
-            window.macdesk.dockPreviewHide(false);
+            } else if (canPreview) {
+              const delay = previewUid ? 65 : 260;
+              const anchorCx = Math.round(hoveredSlot.cx);
+              previewTimer = setTimeout(() => {
+                if (lastHoveredUid !== target.uid || !insideBar || dragPinId || pointerDown) return;
+                previewUid = target.uid;
+                previewWinSig = `${target.uid}:${state.activeHwnd}:${(target.windows || []).map((w) => w.hwnd).join(',')}`;
+                tipVisible = false;
+                tooltip.classList.remove('visible');
+                const r = target.el.getBoundingClientRect();
+                const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : anchorCx;
+                window.macdesk.dockPreviewShow({
+                  uid: target.uid,
+                  kind: target.kind,
+                  name: target.baseName || target.name,
+                  icon: target.icon || null,
+                  path: (target.raw && target.raw.path) || '',
+                  raw: target.raw || null,
+                  windows: target.windows || [],
+                  activeHwnd: state.activeHwnd,
+                  anchorX: liveCx,
+                });
+              }, delay);
+            } else if (previewUid) {
+              window.macdesk.dockPreviewHide(false);
+            }
           }
+        } else if (canPreview && previewUid === target.uid && curWinSig !== previewWinSig) {
+          // Keep an already-open preview card live-synced if windows open/close or focus switches!
+          previewWinSig = curWinSig;
+          const r = target.el.getBoundingClientRect();
+          const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : Math.round(hoveredSlot.cx);
+          window.macdesk.dockPreviewShow({
+            uid: target.uid,
+            kind: target.kind,
+            name: target.baseName || target.name,
+            icon: target.icon || null,
+            path: (target.raw && target.raw.path) || '',
+            raw: target.raw || null,
+            windows: target.windows || [],
+            activeHwnd: state.activeHwnd,
+            anchorX: liveCx,
+          });
         }
-      } else if (canPreview && previewUid === target.uid && curWinSig !== previewWinSig) {
-        // Keep an already-open preview card live-synced if windows open/close or focus switches!
-        previewWinSig = curWinSig;
-        const r = target.el.getBoundingClientRect();
-        const liveCx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : Math.round(hoveredSlot.cx);
-        window.macdesk.dockPreviewShow({
-          uid: target.uid,
-          kind: target.kind,
-          name: target.baseName || target.name,
-          icon: target.icon || null,
-          path: (target.raw && target.raw.path) || '',
-          raw: target.raw || null,
-          windows: target.windows || [],
-          activeHwnd: state.activeHwnd,
-          anchorX: liveCx,
-        });
-      }
-      if (previewUid === target.uid || cfg.showTooltip === false) {
-        if (tipVisible) { tipVisible = false; tooltip.classList.remove('visible'); }
-      } else {
-        const goalX = Math.max(88, Math.min(window.innerWidth - 88, hoveredSlot.cx));
-        const goalY = Math.max(4, window.innerHeight - effectiveBottomOffset() - 56 - sz);
-        if (!tipVisible || tipX === null) {
-          tipX = goalX;
-          tipY = goalY + 6;
-          tipScale = 0.90;
-          tipVisible = true;
-          tooltip.classList.add('visible');
-          needsMore = true;
+        if (previewUid === target.uid || cfg.showTooltip === false) {
+          if (tipVisible) { tipVisible = false; tooltip.classList.remove('visible'); }
         } else {
-          const tipSmooth = 1 - Math.exp(-dt * 26);
-          if (Math.abs(goalX - tipX) > 0.18 || Math.abs(goalY - tipY) > 0.18 || Math.abs(1 - tipScale) > 0.004) {
-            tipX += (goalX - tipX) * tipSmooth;
-            tipY += (goalY - tipY) * tipSmooth;
-            tipScale += (1 - tipScale) * (1 - Math.exp(-dt * 30));
+          const goalX = Math.max(88, Math.min(window.innerWidth - 88, hoveredSlot.cx));
+          const goalY = Math.max(4, window.innerHeight - effectiveBottomOffset() - 56 - sz);
+          if (!tipVisible || tipX === null) {
+            tipX = goalX;
+            tipY = goalY + 6;
+            tipScale = 0.90;
+            tipVisible = true;
+            tooltip.classList.add('visible');
             needsMore = true;
           } else {
-            tipX = goalX;
-            tipY = goalY;
-            tipScale = 1;
+            const tipSmooth = 1 - Math.exp(-dt * 26);
+            if (Math.abs(goalX - tipX) > 0.18 || Math.abs(goalY - tipY) > 0.18 || Math.abs(1 - tipScale) > 0.004) {
+              tipX += (goalX - tipX) * tipSmooth;
+              tipY += (goalY - tipY) * tipSmooth;
+              tipScale += (1 - tipScale) * (1 - Math.exp(-dt * 30));
+              needsMore = true;
+            } else {
+              tipX = goalX;
+              tipY = goalY;
+              tipScale = 1;
+            }
           }
+          tooltip.style.transform = `translate3d(${tipX.toFixed(1)}px, ${tipY.toFixed(1)}px, 0) translateX(-50%) scale(${tipScale.toFixed(4)})`;
         }
-        tooltip.style.transform = `translate3d(${tipX.toFixed(1)}px, ${tipY.toFixed(1)}px, 0) translateX(-50%) scale(${tipScale.toFixed(4)})`;
+      } else if (lastHoveredUid || tipVisible) {
+        lastHoveredUid = '';
+        if (tipVisible && tipX !== null && tipY !== null) {
+          // Gentle downward drift & fade instead of snapping off!
+          tooltip.style.transform = `translate3d(${tipX.toFixed(1)}px, ${(tipY + 5).toFixed(1)}px, 0) translateX(-50%) scale(0.95)`;
+        }
+        tipVisible = false;
+        clearTimeout(previewTimer);
+        tooltip.classList.remove('visible');
+        if (previewUid) {
+          window.macdesk.dockPreviewHide(false);
+        }
       }
-    } else if (lastHoveredUid || tipVisible) {
-      lastHoveredUid = '';
-      if (tipVisible && tipX !== null && tipY !== null) {
-        // Gentle downward drift & fade instead of snapping off!
-        tooltip.style.transform = `translate3d(${tipX.toFixed(1)}px, ${(tipY + 5).toFixed(1)}px, 0) translateX(-50%) scale(0.95)`;
-      }
-      tipVisible = false;
-      clearTimeout(previewTimer);
-      tooltip.classList.remove('visible');
-      if (previewUid) {
-        window.macdesk.dockPreviewHide(false);
-      }
+    } catch (e) {
+      needsMore = false;
     }
 
     if (needsMore) {
       rafId = requestAnimationFrame(tick);
     } else {
-      rafId = null;
       if (curProx <= 0.002 && !insideBar) {
         smoothMouseX = null;
         tipX = null;
@@ -955,11 +964,27 @@
     }
   }
 
+  function clearPinDragState() {
+    clearTimeout(dragPinWatchTimer);
+    dragPinWatchTimer = null;
+    const hadDrag = Boolean(dragPinId);
+    dragPinId = null;
+    pointerDown = false;
+    bar.classList.remove('drag-over');
+    for (const it of items) it.el.classList.remove('dragging', 'drop-left', 'drop-right', 'trash-drop');
+    if (pendingSync) {
+      pendingSync = false;
+      syncDock();
+    }
+    if (hadDrag) startAnim();
+  }
+
   // ---------- Main-process cursor & proximity aura driver (silky approach + departure!) ----------
   window.macdesk.onDockCursor((ev) => {
     if (!ev) return;
     if (!ev.inside && !ev.aura) {
       mouseY = null;
+      if (pointerDown && !dragPinId) pointerDown = false;
       if (insideBar || targetProx > 0 || hoveredItemEl) {
         insideBar = false;
         targetProx = 0;
@@ -970,6 +995,7 @@
     }
     const prevInside = insideBar;
     insideBar = Boolean(ev.inside);
+    if (!insideBar && pointerDown && !dragPinId) pointerDown = false;
     targetProx = insideBar ? 1 : Math.max(0, Math.min(1, Number(ev.prox || 0)));
     if (prevInside && !insideBar) {
       clearHoverState(false);
@@ -986,6 +1012,11 @@
   // which previously froze magnification / hover state!
   bar.addEventListener('mousemove', (e) => {
     if (!insideBar) return;
+    // Self-heal pointerDown / dragPinId if mouse button was released outside Dock window!
+    if ((e.buttons & 1) === 0) {
+      if (pointerDown) pointerDown = false;
+      if (dragPinId) clearPinDragState();
+    }
     lastLocalMoveTs = performance.now();
     mouseX = e.clientX;
     mouseY = e.clientY;
@@ -996,18 +1027,13 @@
     pointerDown = true;
     clearTimeout(previewTimer);
   });
-  window.addEventListener('mouseup', () => {
-    pointerDown = false;
-  });
+  window.addEventListener('mouseup', () => { pointerDown = false; });
+  window.addEventListener('pointerup', () => { pointerDown = false; });
+  window.addEventListener('pointercancel', () => { pointerDown = false; if (dragPinId) clearPinDragState(); });
 
   window.addEventListener('blur', () => {
     pointerDown = false;
-    if (dragPinId) {
-      dragPinId = null;
-      bar.classList.remove('drag-over');
-      for (const it of items) it.el.classList.remove('dragging', 'drop-left', 'drop-right', 'trash-drop');
-      startAnim();
-    }
+    if (dragPinId) clearPinDragState();
   });
 
   // Right-click empty area / divider of Dock opens Dock context menu

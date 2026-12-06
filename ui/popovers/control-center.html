@@ -508,10 +508,12 @@
     const wpStrip = document.getElementById('wp-strip');
     let wpBusy = false;
     let wpStatusTimer = null;
-    {
+    (async () => {
       const tmp = document.createElement('canvas');
       try {
-        for (const wp of window.MacDeskWallpapers.list) {
+        const list = window.MacDeskWallpapers.list;
+        for (let i = 0; i < list.length; i++) {
+          const wp = list[i];
           const d = document.createElement('div');
           d.className = 'wp-dot';
           d.title = `点击应用：${wp.name}`;
@@ -542,12 +544,16 @@
             wpStatusTimer = setTimeout(() => { stEl.textContent = ''; }, 2000);
           };
           wpStrip.appendChild(d);
+          // Yield every 2 thumbnails so shared-renderer Dock stays 180Hz butter-smooth!
+          if ((i & 1) === 1 && i < list.length - 1) {
+            await new Promise((r) => requestAnimationFrame(r));
+          }
         }
       } finally {
         tmp.width = 0;
         tmp.height = 0;
       }
-    }
+    })();
 
     let pollTimer = null;
     function startPoll() {
