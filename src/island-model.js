@@ -72,9 +72,12 @@ function normalizeIslandConfig(rawIsland) {
 
   const rawAi = (src.ai && typeof src.ai === 'object') ? src.ai : {};
   const lowThreshold = Math.max(5, Math.min(80, Math.round(Number(rawAi.lowThreshold ?? 20) || 20)));
+  const rawSrc = String(rawAi.source || '').trim().toLowerCase();
+  const source = (rawSrc === 'auto' || rawSrc === 'claude-code' || rawSrc === 'codex') ? rawSrc : 'auto';
   const ai = {
-    source: rawAi.source === 'claude-code' ? 'claude-code' : 'claude-code',
+    source,
     statusFile: typeof rawAi.statusFile === 'string' ? rawAi.statusFile.trim() : '',
+    codexRoot: typeof rawAi.codexRoot === 'string' ? rawAi.codexRoot.trim() : '',
     lowAlert: rawAi.lowAlert !== false,
     lowThreshold,
   };
@@ -198,6 +201,7 @@ function resolveCompactSlot(rawIsland, runtimeState) {
       const text = (aiQuota && aiQuota.compactText) ? aiQuota.compactText : '暂无数据';
       const isLow = Boolean(aiQuota && aiQuota.isLow);
       const hasData = Boolean(aiQuota && aiQuota.hasData);
+      const expired = Boolean(aiQuota && aiQuota.status === 'expired');
       return {
         slot: 'aiQuota',
         width: hasData ? 196 : 162,
@@ -205,6 +209,8 @@ function resolveCompactSlot(rawIsland, runtimeState) {
         text,
         isLow,
         hasData,
+        expired,
+        source: (aiQuota && aiQuota.source) || ic.ai.source || 'auto',
       };
     }
     if (id === 'notif') {

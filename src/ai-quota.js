@@ -3,170 +3,52 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const WINDOW_LABELS = {
-  five_hour: { compactPrefix: '5 小时', label: '5 小时窗口' },
-  seven_day: { compactPrefix: '7 天', label: '7 天窗口' },
-  seven_day_opus: { compactPrefix: 'Opus 7 天', label: '7 天 Opus 窗口' },
-  seven_day_sonnet: { compactPrefix: 'Sonnet 7 天', label: '7 天 Sonnet 窗口' },
-  daily: { compactPrefix: '今日', label: '今日窗口' },
-  monthly: { compactPrefix: '本月', label: '本月窗口' },
-};
+const claudeSrcMod = require('./ai-quota/claude-source');
+const codexSrcMod = require('./ai-quota/codex-source');
+const claudeTeeMod = require('./ai-quota/claude-tee');
+const { createAlertStore } = require('./ai-quota/alert-store');
 
-function parseTimestampMs(raw) {
-  if (raw === undefined || raw === null || raw === '') return null;
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    // Claude Code statusline `resets_at` uses Unix epoch seconds; support ms too.
-    if (raw > 1e12) return Math.round(raw);
-    if (raw > 1e9) return Math.round(raw * 1000);
-    return null;
-  }
-  const num = Number(raw);
-  if (Number.isFinite(num) && num > 1e9) {
-    return num > 1e12 ? Math.round(num) : Math.round(num * 1000);
-  }
-  const parsed = Date.parse(String(raw));
-  return Number.isFinite(parsed) ? parsed : null;
+const VALID_SOURCES = new Set(['auto', 'claude-code', 'codex']);
+
+function normalizeSource(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return VALID_SOURCES.has(s) ? s : 'auto';
 }
 
-function clampPct(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return null;
-  return Math.max(0, Math.min(100, Math.round(n)));
+function sourceLabelOf(src) {
+  if (src === 'codex') return 'Codex CLI';
+  if (src === 'claude-code') return 'Claude Code';
+  return 'AI 额度';
 }
 
-function parseWindowEntry(id, entry) {
-  if (!entry || typeof entry !== 'object') return null;
-  let remainingPct = null;
-  let usedPct = null;
-  if (entry.remaining_percentage !== undefined && entry.remaining_percentage !== null) {
-    remainingPct = clampPct(entry.remaining_percentage);
-    if (remainingPct !== null) usedPct = 100 - remainingPct;
-  } else if (entry.used_percentage !== undefined && entry.used_percentage !== null) {
-    usedPct = clampPct(entry.used_percentage);
-    if (usedPct !== null) remainingPct = 100 - usedPct;
-  } else if (entry.utilization !== undefined && entry.utilization !== null) {
-    const raw = Number(entry.utilization);
-    if (Number.isFinite(raw)) {
-      usedPct = clampPct(raw <= 1 ? raw * 100 : raw);
-      if (usedPct !== null) remainingPct = 100 - usedPct;
-    }
-  }
-  if (remainingPct === null) return null;
-
-  const meta = WINDOW_LABELS[id] || { compactPrefix: id, label: id };
-  const resetsAtMs = parseTimestampMs(entry.resets_at ?? entry.resetsAt ?? entry.reset_at);
+function emptyQuotaSnapshot(source = 'auto', diagnostics = null) {
+  const norm = normalizeSource(source);
   return {
-    id,
-    label: meta.label,
-    compactPrefix: meta.compactPrefix,
-    remainingPct,
-    usedPct,
-    resetsAtMs,
-  };
-}
-
-/**
- * Parses Claude Code statusline JSON data:
- * https://code.claude.com/docs/en/statusline#available-data
- */
-function parseClaudeStatusData(raw, fallbackUpdatedAtMs = null, lowThreshold = 20) {
-  if (!raw || typeof raw !== 'object') {
-    return emptyQuotaSnapshot('claude-code');
-  }
-  const windows = [];
-  const rl = raw.rate_limits && typeof raw.rate_limits === 'object' ? raw.rate_limits : null;
-  if (rl) {
-    const preferredKeys = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet'];
-    const orderedKeys = [
-      ...preferredKeys.filter((k) => k in rl),
-      ...Object.keys(rl).filter((k) => !preferredKeys.includes(k)),
-    ];
-    for (const k of orderedKeys) {
-      const parsed = parseWindowEntry(k, rl[k]);
-      if (parsed) windows.push(parsed);
-    }
-  }
-
-  let contextWindow = null;
-  if (raw.context_window && typeof raw.context_window === 'object') {
-    const cw = raw.context_window;
-    const rem = clampPct(
-      cw.remaining_percentage !== undefined
-        ? cw.remaining_percentage
-        : (cw.used_percentage !== undefined ? (100 - Number(cw.used_percentage)) : null)
-    );
-    if (rem !== null) {
-      contextWindow = {
-        remainingPct: rem,
-        usedPct: 100 - rem,
-        size: Number(cw.context_window_size) || 0,
-      };
-    }
-  }
-
-  const modelName = (raw.model && (raw.model.display_name || raw.model.id)) || '';
-  const updatedAtMs = parseTimestampMs(raw.updated_at ?? raw.updatedAt ?? raw.timestamp)
-    || (Number.isFinite(fallbackUpdatedAtMs) ? fallbackUpdatedAtMs : null);
-
-  if (windows.length === 0 && !contextWindow) {
-    return {
-      ...emptyQuotaSnapshot('claude-code'),
-      model: modelName,
-      updatedAtMs,
-    };
-  }
-
-  // Pick primary compact window: prefer `five_hour`, unless another rate-limit window is critically low while five_hour is healthy
-  let primary = windows.find((w) => w.id === 'five_hour') || windows[0] || null;
-  if (primary && primary.remainingPct > lowThreshold) {
-    const lowWin = windows.find((w) => w.remainingPct <= lowThreshold);
-    if (lowWin) primary = lowWin;
-  }
-
-  const compactText = primary
-    ? `${primary.compactPrefix}剩 ${primary.remainingPct}%`
-    : (contextWindow ? `上下文剩 ${contextWindow.remainingPct}%` : '暂无数据');
-  const isLow = Boolean(
-    windows.some((w) => w.remainingPct <= lowThreshold)
-  );
-
-  return {
-    source: 'claude-code',
-    sourceLabel: 'Claude Code',
-    hasData: true,
-    model: modelName,
-    windows,
-    contextWindow,
-    primaryWindowId: primary ? primary.id : '',
-    compactText,
-    isLow,
-    updatedAtMs,
-  };
-}
-
-function emptyQuotaSnapshot(source = 'claude-code') {
-  return {
-    source,
-    sourceLabel: 'Claude Code',
+    schemaVersion: 2,
+    sourceRequested: norm,
+    source: norm === 'auto' ? 'auto' : norm,
+    sourceLabel: sourceLabelOf(norm),
+    status: diagnostics && diagnostics.code === 'disabled' ? 'disabled' : 'empty',
     hasData: false,
     model: '',
+    planType: '',
+    credits: null,
     windows: [],
     contextWindow: null,
     primaryWindowId: '',
     compactText: '暂无数据',
     isLow: false,
     updatedAtMs: null,
+    observedAtMs: null,
     filePath: '',
+    diagnostics,
+    sourcesSummary: null,
+    revision: 0,
   };
 }
 
 function defaultStatusPaths(userDataDir = '') {
-  const home = os.homedir();
-  const out = [];
-  if (home) out.push(path.join(home, '.claude', 'macdesk-statusline.json'));
-  if (userDataDir) out.push(path.join(userDataDir, 'ai-quota.json'));
-  if (home) out.push(path.join(home, '.claude', 'statusline-data.json'));
-  return out;
+  return claudeSrcMod.defaultClaudePaths(userDataDir);
 }
 
 function createAiQuotaTracker(opts = {}) {
@@ -176,127 +58,254 @@ function createAiQuotaTracker(opts = {}) {
   const clearIntervalFn = opts.clearInterval || clearInterval;
   const pollIntervalMs = opts.pollIntervalMs || 5000;
   const userDataDir = opts.userDataDir || '';
+  const homeDir = opts.homeDir !== undefined ? opts.homeDir : os.homedir();
+  const claudeDir = opts.claudeDir || (homeDir ? path.join(homeDir, '.claude') : '');
+  // If caller explicitly isolated `defaultPaths` without passing `codexSessionsDir`, avoid touching real host ~/.codex
+  const codexSessionsDir = opts.codexSessionsDir !== undefined
+    ? opts.codexSessionsDir
+    : (opts.defaultPaths ? '' : (homeDir ? path.join(homeDir, '.codex', 'sessions') : ''));
+
+  const alertStore = createAlertStore({
+    fs: fsImpl,
+    storePath: opts.alertStorePath !== undefined
+      ? opts.alertStorePath
+      : (userDataDir ? path.join(userDataDir, 'ai-quota-alerts.json') : ''),
+    now: nowFn,
+  });
+
+  const claudeSource = claudeSrcMod.createClaudeSource({
+    fs: fsImpl,
+    now: nowFn,
+    homeDir,
+    userDataDir,
+    defaultPaths: opts.defaultPaths,
+  });
+
+  const codexSource = codexSrcMod.createCodexSource({
+    fs: fsImpl,
+    now: nowFn,
+    homeDir,
+    codexSessionsDir,
+  });
 
   let enabled = false;
   let config = {
-    source: 'claude-code',
+    source: 'auto',
     statusFile: '',
+    codexRoot: '',
     lowAlert: true,
     lowThreshold: 20,
   };
   let onUpdate = typeof opts.onUpdate === 'function' ? opts.onUpdate : () => {};
   let onLowQuota = typeof opts.onLowQuota === 'function' ? opts.onLowQuota : () => {};
 
-  let snapshot = emptyQuotaSnapshot();
-  let lastMtimeKey = '';
+  let snapshot = emptyQuotaSnapshot('auto', { code: 'disabled', message: 'AI 额度已关闭' });
+  let revision = 0;
   let timer = null;
-  let alertedWindowKeys = new Set();
 
-  function candidatePaths() {
-    const custom = config.statusFile ? [config.statusFile] : [];
-    const defaults = opts.defaultPaths ? opts.defaultPaths : defaultStatusPaths(userDataDir);
-    return [...new Set([...custom, ...defaults].filter(Boolean))];
+  function summarizeSource(s) {
+    if (!s) return null;
+    return {
+      source: s.source,
+      sourceLabel: s.sourceLabel,
+      status: s.status,
+      hasData: Boolean(s.hasData),
+      compactText: s.compactText || '暂无数据',
+      model: s.model || '',
+      updatedAtMs: s.updatedAtMs || null,
+      filePath: s.filePath || '',
+      diagnostics: s.diagnostics || null,
+    };
   }
 
   function evaluateLowAlerts(snap) {
     if (!enabled || !config.lowAlert || !snap || !snap.hasData) return [];
-    const triggered = [];
+    const nowMs = nowFn();
     const thr = Math.max(1, Math.min(95, Number(config.lowThreshold) || 20));
+    const triggered = [];
+
+    // Prune expired alert keys FIRST so expired windows never oscillate
+    alertStore.prune(nowMs);
+
     for (const w of snap.windows || []) {
-      if (w.remainingPct <= thr) {
-        const key = `${w.id}:${w.resetsAtMs || 'none'}`;
-        if (!alertedWindowKeys.has(key)) {
-          alertedWindowKeys.add(key);
+      if (!w || w.expired) continue;
+      if (w.resetsAtMs !== null && w.resetsAtMs <= nowMs) continue;
+      if (typeof w.remainingPct !== 'number' || w.remainingPct > thr) continue;
+
+      const gen = w.generation || `file:${path.basename(snap.filePath || 'ingest')}`;
+      const key = alertStore.makeKey(snap.source, w.id, gen);
+      if (!alertStore.has(key, nowMs)) {
+        const recorded = alertStore.record(key, w.resetsAtMs || 0, nowMs);
+        if (recorded) {
           triggered.push({
+            source: snap.source,
+            sourceLabel: snap.sourceLabel || sourceLabelOf(snap.source),
             windowId: w.id,
             label: w.label,
             compactPrefix: w.compactPrefix,
             remainingPct: w.remainingPct,
             resetsAtMs: w.resetsAtMs,
             key,
-            text: `AI 额度较低 · ${w.compactPrefix}仅剩 ${w.remainingPct}%`,
+            text: `${snap.sourceLabel || 'AI'} 额度较低：${w.compactPrefix}仅剩 ${w.remainingPct}%`,
           });
         }
       }
     }
-    // Keep alertedWindowKeys bounded across long uptimes (prune keys whose reset time passed, plus hard cap)
-    const now = nowFn();
-    for (const k of [...alertedWindowKeys]) {
-      const tsPart = Number(k.split(':')[1]);
-      if (Number.isFinite(tsPart) && tsPart > 0 && tsPart < now - 60000) {
-        alertedWindowKeys.delete(k);
-      }
-    }
-    while (alertedWindowKeys.size > 64) {
-      const oldest = alertedWindowKeys.values().next().value;
-      if (oldest === undefined) break;
-      alertedWindowKeys.delete(oldest);
-    }
+
     for (const alert of triggered) {
       try { onLowQuota(alert, snap); } catch (e) {}
     }
     return triggered;
   }
 
-  function applyParsed(parsed, filePath = '') {
-    const next = { ...parsed, filePath };
-    const prevKey = JSON.stringify([snapshot.hasData, snapshot.compactText, snapshot.updatedAtMs, snapshot.windows, snapshot.model, snapshot.isLow]);
-    const nextKey = JSON.stringify([next.hasData, next.compactText, next.updatedAtMs, next.windows, next.model, next.isLow]);
+  function snapshotSig(s) {
+    if (!s) return '';
+    return JSON.stringify([
+      s.sourceRequested,
+      s.source,
+      s.status,
+      s.hasData,
+      s.compactText,
+      s.model,
+      s.planType,
+      s.credits,
+      s.isLow,
+      s.updatedAtMs,
+      s.filePath,
+      s.contextWindow,
+      s.diagnostics && s.diagnostics.code,
+      s.diagnostics && s.diagnostics.message,
+      (s.windows || []).map((w) => [w.id, w.remainingPct, w.usedPct, w.resetsAtMs, w.expired, w.windowMinutes]),
+    ]);
+  }
+
+  function applySnapshot(nextRaw) {
+    const next = {
+      ...nextRaw,
+      schemaVersion: 2,
+      sourceRequested: config.source,
+      revision,
+    };
+    const prevSig = snapshotSig(snapshot);
+    const nextSig = snapshotSig(next);
+    const changed = prevSig !== nextSig;
+    if (changed) {
+      revision++;
+      next.revision = revision;
+    }
     snapshot = next;
     evaluateLowAlerts(snapshot);
-    if (prevKey !== nextKey) {
+    if (changed) {
       try { onUpdate(snapshot); } catch (e) {}
       return true;
     }
     return false;
   }
 
+  function pickAutoSnapshot(claudeSnap, codexSnap, nowMs) {
+    const summary = {
+      claude: summarizeSource(claudeSnap),
+      codex: summarizeSource(codexSnap),
+    };
+
+    const cOk = Boolean(claudeSnap && claudeSnap.hasData);
+    const xOk = Boolean(codexSnap && codexSnap.hasData);
+    let chosen = null;
+
+    if (cOk && xOk) {
+      const cActive = claudeSnap.status === 'ok';
+      const xActive = codexSnap.status === 'ok';
+      if (cActive !== xActive) {
+        chosen = cActive ? claudeSnap : codexSnap;
+      } else {
+        chosen = (codexSnap.updatedAtMs || 0) > (claudeSnap.updatedAtMs || 0) ? codexSnap : claudeSnap;
+      }
+    } else if (cOk) {
+      chosen = claudeSnap;
+    } else if (xOk) {
+      chosen = codexSnap;
+    } else {
+      // Neither has real quota windows yet: surface the most informative empty/context snapshot
+      if (claudeSnap && claudeSnap.contextWindow) {
+        chosen = claudeSnap;
+      } else {
+        const msgParts = [];
+        if (codexSnap && codexSnap.diagnostics && codexSnap.diagnostics.code !== 'no_codex_dir') {
+          msgParts.push(`Codex：${codexSnap.diagnostics.message}`);
+        }
+        if (claudeSnap && claudeSnap.diagnostics) {
+          msgParts.push(`Claude：${claudeSnap.diagnostics.message}`);
+        }
+        chosen = emptyQuotaSnapshot('auto', {
+          code: 'no_data',
+          message: msgParts.length
+            ? msgParts.join('；')
+            : '暂未检测到 Claude Code 或 Codex CLI 额度数据',
+        });
+        chosen.observedAtMs = nowMs;
+      }
+    }
+
+    return {
+      ...chosen,
+      sourceRequested: 'auto',
+      sourcesSummary: summary,
+    };
+  }
+
   function poll(force = false) {
     if (!enabled) return snapshot;
-    const paths = candidatePaths();
-    let chosenPath = '';
-    let chosenStat = null;
-    for (const p of paths) {
-      try {
-        const st = fsImpl.statSync(p);
-        if (st && st.isFile()) {
-          chosenPath = p;
-          chosenStat = st;
-          break;
-        }
-      } catch (e) {}
-    }
+    const nowMs = nowFn();
+    const src = config.source;
 
-    if (!chosenPath || !chosenStat) {
-      lastMtimeKey = '';
-      applyParsed(emptyQuotaSnapshot(config.source), '');
+    if (src === 'claude-code') {
+      const cs = claudeSource.poll(config, force);
+      applySnapshot({
+        ...cs,
+        sourceRequested: 'claude-code',
+        sourcesSummary: { claude: summarizeSource(cs), codex: null },
+      });
       return snapshot;
     }
 
-    const mtimeKey = `${chosenPath}|${chosenStat.mtimeMs}|${chosenStat.size}`;
-    if (!force && mtimeKey === lastMtimeKey) return snapshot;
-    lastMtimeKey = mtimeKey;
-
-    if (chosenStat.size > 512 * 1024) {
-      applyParsed(emptyQuotaSnapshot(config.source), chosenPath);
+    if (src === 'codex') {
+      const xs = codexSource.poll(config, force);
+      applySnapshot({
+        ...xs,
+        sourceRequested: 'codex',
+        sourcesSummary: { claude: null, codex: summarizeSource(xs) },
+      });
       return snapshot;
     }
 
-    try {
-      const rawText = fsImpl.readFileSync(chosenPath, 'utf8');
-      const parsedJson = JSON.parse(rawText);
-      const snap = parseClaudeStatusData(parsedJson, chosenStat.mtimeMs, config.lowThreshold);
-      applyParsed(snap, chosenPath);
-    } catch (e) {
-      applyParsed(emptyQuotaSnapshot(config.source), chosenPath);
-    }
+    // `auto`: poll both lightweight local sources and choose the freshest valid snapshot
+    const cs = claudeSource.poll(config, force);
+    const xs = codexSource.poll(config, force);
+    const merged = pickAutoSnapshot(cs, xs, nowMs);
+    applySnapshot(merged);
     return snapshot;
   }
 
-  function ingest(payload) {
+  function ingest(payload, hintSource = '') {
     if (!enabled) return null;
-    const snap = parseClaudeStatusData(payload, nowFn(), config.lowThreshold);
-    applyParsed(snap, snapshot.filePath || '');
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const nowMs = nowFn();
+    const lowThreshold = config.lowThreshold;
+
+    // Auto-detect Codex token_count event vs Claude statusline JSON
+    const isCodexEvent = hintSource === 'codex'
+      || Boolean(payload.payload && payload.payload.type === 'token_count' && payload.payload.rate_limits)
+      || Boolean(payload.rate_limits && (payload.rate_limits.primary || payload.rate_limits.secondary));
+
+    let snap;
+    if (isCodexEvent) {
+      snap = codexSrcMod.parseCodexRateLimitsEvent(payload, '', nowMs, lowThreshold, nowMs)
+        || codexSrcMod.emptyCodexSnapshot({ code: 'invalid_ingest', message: '无效的 Codex 额度数据' });
+    } else {
+      snap = claudeSrcMod.parseClaudeStatusData(payload, nowMs, lowThreshold, nowMs);
+    }
+    snap.filePath = snapshot.filePath || '';
+    applySnapshot(snap);
     return snapshot;
   }
 
@@ -317,30 +326,47 @@ function createAiQuotaTracker(opts = {}) {
 
   function configure(nextEnabled, nextAiCfg = {}) {
     const prevEnabled = enabled;
+    const prevSource = config.source;
     const prevFile = config.statusFile;
+    const prevCodexRoot = config.codexRoot;
+    const prevLowAlert = config.lowAlert;
     const prevThreshold = config.lowThreshold;
+
     enabled = Boolean(nextEnabled);
     config = {
-      source: nextAiCfg.source === 'claude-code' ? 'claude-code' : 'claude-code',
+      source: normalizeSource(nextAiCfg.source !== undefined ? nextAiCfg.source : config.source),
       statusFile: typeof nextAiCfg.statusFile === 'string' ? nextAiCfg.statusFile.trim() : '',
+      codexRoot: typeof nextAiCfg.codexRoot === 'string' ? nextAiCfg.codexRoot.trim() : '',
       lowAlert: nextAiCfg.lowAlert !== false,
       lowThreshold: Math.max(5, Math.min(80, Math.round(Number(nextAiCfg.lowThreshold ?? 20) || 20))),
     };
 
     if (!enabled) {
-      // Strictly stop polling and discard cached quota state when turned off!
+      // Strictly stop polling, reset adapter cursors, and discard cached state (0 fs reads while OFF!)
       stopTimer();
-      lastMtimeKey = '';
-      snapshot = emptyQuotaSnapshot(config.source);
+      claudeSource.reset();
+      codexSource.reset();
+      snapshot = emptyQuotaSnapshot(config.source, { code: 'disabled', message: 'AI 额度已关闭' });
       if (prevEnabled) {
+        revision++;
+        snapshot.revision = revision;
         try { onUpdate(snapshot); } catch (e) {}
       }
       return snapshot;
     }
 
+    const sourceChanged = prevSource !== config.source;
+    if (sourceChanged || prevFile !== config.statusFile) claudeSource.reset();
+    if (sourceChanged || prevCodexRoot !== config.codexRoot) codexSource.reset();
+
     startTimer();
-    const shouldForce = !prevEnabled || prevFile !== config.statusFile || prevThreshold !== config.lowThreshold;
-    if (shouldForce) lastMtimeKey = '';
+    const shouldForce = !prevEnabled
+      || sourceChanged
+      || prevFile !== config.statusFile
+      || prevCodexRoot !== config.codexRoot
+      || prevLowAlert !== config.lowAlert
+      || prevThreshold !== config.lowThreshold;
+
     return poll(shouldForce);
   }
 
@@ -350,7 +376,9 @@ function createAiQuotaTracker(opts = {}) {
   }
 
   function getSnapshot() {
-    return enabled ? snapshot : emptyQuotaSnapshot(config.source);
+    return enabled
+      ? snapshot
+      : emptyQuotaSnapshot(config.source, { code: 'disabled', message: 'AI 额度已关闭' });
   }
 
   function isEnabled() {
@@ -360,12 +388,34 @@ function createAiQuotaTracker(opts = {}) {
   function stop() {
     enabled = false;
     stopTimer();
-    lastMtimeKey = '';
+    claudeSource.reset();
+    codexSource.reset();
   }
 
   function getDefaultSyncTarget() {
-    const home = os.homedir();
-    return home ? path.join(home, '.claude', 'macdesk-statusline.json') : path.join(userDataDir || '.', 'ai-quota.json');
+    return claudeDir
+      ? path.join(claudeDir, 'macdesk-statusline.json')
+      : path.join(userDataDir || '.', 'ai-quota.json');
+  }
+
+  function diagnose() {
+    const teeStatus = claudeTeeMod.getClaudeTeeStatus({ claudeDir });
+    const snap = getSnapshot();
+    return {
+      enabled,
+      sourceRequested: config.source,
+      activeSource: snap.source,
+      activeSourceLabel: snap.sourceLabel,
+      status: snap.status,
+      hasData: snap.hasData,
+      compactText: snap.compactText,
+      filePath: snap.filePath,
+      updatedAtMs: snap.updatedAtMs,
+      diagnostics: snap.diagnostics,
+      sourcesSummary: snap.sourcesSummary,
+      claudeTee: teeStatus,
+      codexSessionsDir: config.codexRoot || codexSessionsDir,
+    };
   }
 
   return {
@@ -376,7 +426,12 @@ function createAiQuotaTracker(opts = {}) {
     getSnapshot,
     isEnabled,
     stop,
+    diagnose,
     getDefaultSyncTarget,
+    getClaudeTeeStatus: () => claudeTeeMod.getClaudeTeeStatus({ claudeDir }),
+    installClaudeTee: () => claudeTeeMod.installClaudeTee({ claudeDir }),
+    uninstallClaudeTee: () => claudeTeeMod.uninstallClaudeTee({ claudeDir }),
+    restoreClaudeStatusLine: () => claudeTeeMod.restoreClaudeStatusLine({ claudeDir }),
   };
 }
 
@@ -385,7 +440,10 @@ const defaultTracker = createAiQuotaTracker();
 module.exports = {
   ...defaultTracker,
   createAiQuotaTracker,
-  parseClaudeStatusData,
+  parseClaudeStatusData: claudeSrcMod.parseClaudeStatusData,
+  parseCodexRateLimitsEvent: codexSrcMod.parseCodexRateLimitsEvent,
   emptyQuotaSnapshot,
   defaultStatusPaths,
+  normalizeSource,
+  claudeTee: claudeTeeMod,
 };

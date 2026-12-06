@@ -1,10 +1,11 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { app } = require('electron');
+let electronApp = null;
+try { ({ app: electronApp } = require('electron')); } catch (e) {}
 
 const DEFAULTS = {
-  version: 1,
+  version: 2,
   firstRun: true,
   theme: 'auto', // auto | light | dark  (MacDesk UI only)
   brandStyle: 'clean', // clean (纯净原创无苹果标) | classic (经典苹果生态风格)
@@ -79,8 +80,9 @@ const DEFAULTS = {
       quick: { enabled: true, display: 'expanded' },
     },
     ai: {
-      source: 'claude-code',
+      source: 'auto', // auto (自动检测 Claude Code / Codex CLI) | claude-code | codex
       statusFile: '',
+      codexRoot: '',
       lowAlert: true,
       lowThreshold: 20,
     },
@@ -137,8 +139,9 @@ function deepMerge(base, over) {
   return out;
 }
 
-function load() {
-  const ud = app.getPath('userData');
+function load(overrideUserDataDir = '') {
+  const ud = overrideUserDataDir || (electronApp ? electronApp.getPath('userData') : '');
+  if (!ud) throw new Error('config.load() requires Electron app or overrideUserDataDir');
   file = path.join(ud, 'config.json');
   origFile = path.join(ud, 'original.json');
   const tryRead = (f) => {
@@ -156,7 +159,17 @@ function load() {
     }
     try { parsed = tryRead(`${file}.bak`); } catch (e3) { parsed = null; }
   }
+  const prevVersion = parsed ? (Number(parsed.version) || 1) : DEFAULTS.version;
   data = parsed ? deepMerge(DEFAULTS, parsed) : JSON.parse(JSON.stringify(DEFAULTS));
+  // v1 -> v2 migration: preserve legacy explicit Claude Code statusFile behavior while defaulting fresh installs to `auto`
+  if (parsed && prevVersion < 2) {
+    const hadExplicitAiSource = Boolean(parsed.island && parsed.island.ai && parsed.island.ai.source);
+    const hadLegacyClaudeFile = Boolean(parsed.island && parsed.island.ai && parsed.island.ai.statusFile);
+    if (!hadExplicitAiSource && hadLegacyClaudeFile) {
+      data.island.ai.source = 'claude-code';
+    }
+    data.version = 2;
+  }
   // One-time upgrade for existing users who had Win key mapped to Launchpad -> switch to compact Power Menu
   if (parsed && !data.winMenuMigrated && data.keys && data.keys.winKeyAction === 'launchpad') {
     data.keys.winKeyAction = 'powermenu';
