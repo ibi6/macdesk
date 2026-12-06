@@ -340,3 +340,52 @@ test('lunar calendar helper resolves festivals, leap months, and solar terms acc
   const qingming2026 = lunar.getLunarInfo(2026, 4, 5);
   assert.equal(qingming2026.solarTerm, '清明');
 });
+
+test('collapsed shelf slot honors lean shelfCount payload and importantDot tracker caps pending map at 50', () => {
+  const ic = islandModel.normalizeIslandConfig({
+    enabled: true,
+    order: ['shelf', 'media', 'timer', 'notif', 'note', 'aiQuota', 'quick'],
+    modules: {
+      shelf: { enabled: true, display: 'compact' },
+    },
+    importantDot: { enabled: true, apps: ['微信'] },
+  });
+
+  // Collapsed Island payload omits full `shelf` array and sends only `shelfCount`
+  const slot = islandModel.resolveCompactSlot(ic, { shelfCount: 3 });
+  assert.equal(slot.slot, 'shelf');
+  assert.equal(slot.count, 3);
+
+  const zeroSlot = islandModel.resolveCompactSlot(ic, { shelfCount: 0 });
+  assert.equal(zeroSlot.slot, 'idle');
+
+  const tracker = islandModel.createImportantDotTracker();
+  const batch = Array.from({ length: 65 }, (_, i) => ({
+    id: `msg-${i + 1}`,
+    app: '微信',
+    title: `消息 ${i + 1}`,
+    time: 1000 + i,
+  }));
+  tracker.recordNewItems(batch, ic, false);
+  const st = tracker.getState(ic, false);
+  assert.equal(st.active, true);
+  assert.equal(st.count, 50, 'importantDot pending map must stay bounded at 50 entries');
+  assert.equal(st.latest.id, 'msg-65');
+});
+
+test('AI quota tracker safely skips oversized (>512KB) statusline files without heap bloat', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'macdesk-ai-big-'));
+  const bigFile = path.join(tmpDir, 'huge.json');
+  fs.writeFileSync(bigFile, '{' + ' '.repeat(600 * 1024) + '}', 'utf8');
+  let readCalled = 0;
+  const fakeFs = {
+    statSync: (p) => fs.statSync(p),
+    readFileSync: (p, enc) => { readCalled++; return fs.readFileSync(p, enc); },
+  };
+  const tracker = createAiQuotaTracker({ fs: fakeFs, defaultPaths: [bigFile] });
+  const snap = tracker.configure(true, { statusFile: bigFile });
+  assert.equal(readCalled, 0, 'Must not read files exceeding 512KB safety cap');
+  assert.equal(snap.hasData, false);
+  tracker.stop();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

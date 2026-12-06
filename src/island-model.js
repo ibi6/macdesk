@@ -180,7 +180,7 @@ function resolveCompactSlot(rawIsland, runtimeState) {
   const hasCam = (priv.cam || []).length > 0;
   const hasMic = (priv.mic || []).length > 0;
   const rx = st.audio ? (st.audio.rxBps || 0) : 0;
-  const shelf = Array.isArray(st.shelf) ? st.shelf : [];
+  const shelfCount = Array.isArray(st.shelf) ? st.shelf.length : Math.max(0, Number(st.shelfCount) || 0);
   const noteText = typeof st.note === 'string' ? st.note.trim() : '';
   const aiQuota = st.aiQuota || null;
 
@@ -215,8 +215,8 @@ function resolveCompactSlot(rawIsland, runtimeState) {
         return { slot: 'notif', width: 168, tab: 'notif', count: st.notifUnread };
       }
     }
-    if (id === 'shelf' && shelf.length > 0) {
-      return { slot: 'shelf', width: 174, tab: 'shelf', count: shelf.length };
+    if (id === 'shelf' && shelfCount > 0) {
+      return { slot: 'shelf', width: 174, tab: 'shelf', count: shelfCount };
     }
     if (id === 'note' && noteText) {
       const firstLine = noteText.split(/\r?\n/)[0].trim().slice(0, 18);
@@ -284,6 +284,11 @@ function createImportantDotTracker() {
             title: item.title || '',
             time: item.time || Date.now(),
           });
+          while (pending.size > 50) {
+            const oldestKey = pending.keys().next().value;
+            if (oldestKey === undefined) break;
+            pending.delete(oldestKey);
+          }
           added = true;
         }
       }

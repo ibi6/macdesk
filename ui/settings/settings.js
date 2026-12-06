@@ -215,7 +215,9 @@
       if (res && res.health) renderHealth(res.health);
       if (res && typeof res.beforeMB === 'number' && typeof res.afterMB === 'number') {
         const diff = Math.max(0, Math.round((res.beforeMB - res.afterMB) * 10) / 10);
-        toast(diff > 0.2 ? `已完成空闲内存释放，减少 ${diff} MB` : `已完成安全清理（当前 ${res.afterMB.toFixed(1)} MB）`);
+        const reaped = Number(res.reapedWindows) || 0;
+        const reapedTxt = reaped > 0 ? `，回收 ${reaped} 个闲置浮窗` : '';
+        toast(diff > 0.2 ? `已完成空闲内存释放${reapedTxt}，减少 ${diff} MB` : `已完成安全清理${reapedTxt}（当前 ${res.afterMB.toFixed(1)} MB）`);
       } else {
         toast('已完成安全内存释放');
       }
