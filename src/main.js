@@ -479,13 +479,13 @@ function rendererWatchdog() {
 app.on('web-contents-created', (_e, wc) => {
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   wc.on('will-navigate', (ev, url) => { if (!/^file:/i.test(url)) ev.preventDefault(); });
-  wc.on('console-message', (ev, legacyLevel, legacyMsg, legacyLine, legacySrc) => {
+  wc.on('console-message', (ev) => {
     try {
-      const isObj = ev && typeof ev === 'object' && ('level' in ev || 'message' in ev);
-      const rawLevel = isObj ? ev.level : legacyLevel;
-      const msg = String(isObj ? (ev.message || '') : (legacyMsg || '')).slice(0, 320);
-      const lineNo = isObj ? (ev.lineNumber || 0) : (legacyLine || 0);
-      const src = String(isObj ? (ev.sourceId || '') : (legacySrc || ''));
+      if (!ev || typeof ev !== 'object') return;
+      const rawLevel = ev.level;
+      const msg = String(ev.message || '').slice(0, 320);
+      const lineNo = ev.lineNumber || 0;
+      const src = String(ev.sourceId || '');
       const isErr = rawLevel === 'error' || rawLevel === 3;
       const isWarn = rawLevel === 'warning' || rawLevel === 2;
       if (!isErr && !isWarn) return;
