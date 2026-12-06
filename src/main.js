@@ -24,6 +24,7 @@ const dockMetrics = require('./dock-metrics');
 const logger = require('./logger');
 const { createPerfGuard } = require('./perf-guard');
 const updaterMod = require('./updater');
+const liveWallpaperMod = require('./live-wallpaper');
 
 // Ultra-lean & 180Hz-silky profile (2 Electron processes total via --in-process-gpu + shared renderer + V8 96MB cap)
 if (!process.argv.includes('--hw-accel')) {
@@ -165,6 +166,7 @@ function attachWindowModalHooks(win) {
 let cfg = null;
 let aiQuota = null;
 let updater = null;
+let liveWall = null;
 const importantDotTracker = islandModel.createImportantDotTracker();
 let tray = null;
 let dockWin = null;
@@ -2336,19 +2338,158 @@ async function checkDynamicWallpaper(force = false) {
   lastDynamicPeriod = period;
   const targetDark = !isDay;
   await sys.setWindowsDarkMode(targetDark);
-  const wpId = isDay ? (cfg.dynamicWallpaper.dayId || 'sonoma-horizon') : (cfg.dynamicWallpaper.nightId || 'sequoia-twilight');
-  const wpDir = path.join(app.getPath('userData'), 'wallpapers');
-  const wpPng = path.join(wpDir, `${wpId}.png`);
-  const wpJpg = path.join(wpDir, `${wpId}.jpg`);
-  const wpFile = fs.existsSync(wpPng) ? wpPng : (fs.existsSync(wpJpg) ? wpJpg : '');
-  if (wpFile) {
-    lpWallCache = { key: '', dataUrl: '' };
-    native.setWallpaper(wpFile);
+  if (!(cfg.liveWallpaper && cfg.liveWallpaper.enabled)) {
+    const wpId = isDay ? (cfg.dynamicWallpaper.dayId || 'sonoma-horizon') : (cfg.dynamicWallpaper.nightId || 'sequoia-twilight');
+    const wpDir = path.join(app.getPath('userData'), 'wallpapers');
+    const wpPng = path.join(wpDir, `${wpId}.png`);
+    const wpJpg = path.join(wpDir, `${wpId}.jpg`);
+    const wpFile = fs.existsSync(wpPng) ? wpPng : (fs.existsSync(wpJpg) ? wpJpg : '');
+    if (wpFile) {
+      lpWallCache = { key: '', dataUrl: '' };
+      native.setWallpaper(wpFile);
+    }
   }
   broadcast('theme:update', isDark());
   applyMenuBarBlur();
   pushDockUpdate(true);
   pushMenuBarUpdate();
+}
+
+// ---------- Built-in HD Live Video Wallpaper Controller ----------
+function getPrimaryPhysRectForLiveWall() {
+  try {
+    const mi = native.getPrimaryMonitorInfo();
+    if (mi && mi.monitor) {
+      return {
+        x: mi.monitor.left,
+        y: mi.monitor.top,
+        width: Math.max(64, mi.monitor.right - mi.monitor.left),
+        height: Math.max(64, mi.monitor.bottom - mi.monitor.top),
+      };
+    }
+  } catch (e) {}
+  const d = primaryDisplay();
+  const sf = (d && d.scaleFactor) || 1;
+  return {
+    x: Math.round(((d && d.bounds && d.bounds.x) || 0) * sf),
+    y: Math.round(((d && d.bounds && d.bounds.y) || 0) * sf),
+    width: Math.max(64, Math.round(((d && d.bounds && d.bounds.width) || 1920) * sf)),
+    height: Math.max(64, Math.round(((d && d.bounds && d.bounds.height) || 1080) * sf)),
+  };
+}
+
+function getLiveWallPlayOpts() {
+  const lw = (cfg && cfg.liveWallpaper) || {};
+  return {
+    fit: lw.fit || 'cover',
+    muted: lw.muted !== false,
+    volume: Number(lw.volume) || 0,
+    speedPct: Number(lw.speedPct) || 100,
+  };
+}
+
+function effectiveWallpaperImagePath() {
+  try {
+    if (liveWall) {
+      const st = liveWall.getState();
+      if (st && st.active && st.activeThumb && fs.existsSync(st.activeThumb)) {
+        return st.activeThumb;
+      }
+    }
+  } catch (e) {}
+  return native.getWallpaper();
+}
+
+function isOnBatteryForLiveWall() {
+  try {
+    if (powerMonitor && typeof powerMonitor.isOnBatteryPower === 'function') {
+      return Boolean(powerMonitor.isOnBatteryPower());
+    }
+  } catch (e) {}
+  try {
+    const b = native.getBatteryStatus();
+    if (b && b.hasBattery) return !b.charging;
+  } catch (e) {}
+  return false;
+}
+
+function syncLiveWallpaperPolicies() {
+  if (!liveWall) return;
+  const lw = (cfg && cfg.liveWallpaper) || {};
+  liveWall.updateSettings(getLiveWallPlayOpts());
+  liveWall.setPauseReason('fullscreen', Boolean(fullscreenActive) && lw.pauseOnFullscreen !== false);
+  liveWall.setPauseReason('battery', isOnBatteryForLiveWall() && lw.pauseOnBattery !== false);
+  if (lw.pauseOnMaximized === false) {
+    liveWall.setPauseReason('maximized', false);
+  }
+}
+
+function syncLiveWallpaperMaximizedPause(hwnd, cls, monInfo) {
+  if (!liveWall) return;
+  const st = liveWall.getState();
+  if (!st || !st.active) return;
+  const lw = (cfg && cfg.liveWallpaper) || {};
+  if (lw.pauseOnMaximized === false) {
+    liveWall.setPauseReason('maximized', false);
+    return;
+  }
+  if (!hwnd || cls === 'WorkerW' || cls === 'Progman' || cls === 'Shell_TrayWnd' || cls === 'Shell_SecondaryTrayWnd') {
+    liveWall.setPauseReason('maximized', false);
+    return;
+  }
+  let zoomed = false;
+  try {
+    zoomed = Boolean(native.fn.IsZoomed(hwnd)) && native.isWindowOnPrimaryMonitor(hwnd, monInfo);
+  } catch (e) {}
+  liveWall.setPauseReason('maximized', zoomed);
+}
+
+function stopLiveWallpaperAndPersist() {
+  if (liveWall) liveWall.stop(false);
+  if (cfg && cfg.liveWallpaper && cfg.liveWallpaper.enabled) {
+    config.set('liveWallpaper.enabled', false);
+    broadcast('config:update', cfg);
+  }
+}
+
+function restoreSavedLiveWallpaper() {
+  if (isCleaningUp || !liveWall || !cfg || !cfg.liveWallpaper || !cfg.liveWallpaper.enabled) return;
+  const lw = cfg.liveWallpaper;
+  const id = String(lw.activeId || '');
+  let filePath = String(lw.activeFile || '');
+  let thumbPath = '';
+  let name = '';
+
+  const builtin = id ? liveWall.getCatalogItem(id) : null;
+  if (builtin) {
+    if (!filePath || !fs.existsSync(filePath)) filePath = liveWall.getCachedVideoPath(builtin.id);
+    thumbPath = liveWall.getThumbPathForBuiltin(builtin.id);
+    name = builtin.name;
+  } else {
+    const custom = Array.isArray(lw.customItems) ? lw.customItems.find((x) => x && x.id === id) : null;
+    if (custom) {
+      if (!filePath || !fs.existsSync(filePath)) filePath = String(custom.filePath || '');
+      thumbPath = String(custom.thumbPath || '');
+      name = String(custom.name || '');
+    }
+  }
+
+  if (!filePath || !fs.existsSync(filePath)) {
+    config.set('liveWallpaper.enabled', false);
+    return;
+  }
+  const r = liveWall.playFile({
+    ...getLiveWallPlayOpts(),
+    id,
+    name,
+    filePath,
+    thumbPath: thumbPath && fs.existsSync(thumbPath) ? thumbPath : '',
+  });
+  if (r && r.ok) {
+    syncLiveWallpaperPolicies();
+    lpWallCache = { key: '', dataUrl: '' };
+    setTimeout(prewarmLaunchpadWallSlice, 1200);
+  }
 }
 
 // ---------- Hot Corners Engine ----------
@@ -3150,7 +3291,7 @@ function prewarmLaunchpadWallSlice() {
     const disp = primaryDisplay();
     const b = disp.bounds;
     const wa = disp.workArea;
-    const wpPath = native.getWallpaper();
+    const wpPath = effectiveWallpaperImagePath();
     if (!wpPath) return;
     const pad = 26;
     const panelW = Math.min(784, Math.max(580, b.width - 80));
@@ -3178,7 +3319,7 @@ function toggleLaunchpad() {
   const disp = primaryDisplay();
   const b = disp.bounds;
   const wa = disp.workArea;
-  const wpPath = native.getWallpaper();
+  const wpPath = effectiveWallpaperImagePath();
 
   // Floating macOS Tahoe Liquid-Glass Popover Launchpad positioned cleanly above the Dock
   const pad = 26;
@@ -3602,6 +3743,11 @@ function triggerShellRecovery() {
       pushDockUpdate(true);
       pushMenuBarUpdate();
       scheduleDockBootCheck();
+      if (liveWall) {
+        liveWall.setPauseReason('system', false);
+        liveWall.reattach();
+        liveWall.updateBounds();
+      }
     } catch (e) {}
   }, 180);
 }
@@ -3890,6 +4036,10 @@ function startLoops() {
       ...(meta ? { exe: meta.exeName || '', cls: meta.cls || '', isZoomed: Boolean(meta.isZoomed), rect: meta.rect } : {}),
     });
     layoutShellWindows();
+    if (liveWall) {
+      const pauseFs = !cfg || !cfg.liveWallpaper || cfg.liveWallpaper.pauseOnFullscreen !== false;
+      liveWall.setPauseReason('fullscreen', want && pauseFs);
+    }
     if (!want && cfg && cfg.dock && cfg.dock.enabled) {
       const exitGen = fullscreenGeneration;
       setTimeout(() => {
@@ -4014,6 +4164,7 @@ function startLoops() {
       if (lastFgHwnd && lastFgCls !== 'WorkerW' && lastFgCls !== 'Progman') {
         resolveFullscreenState(rawHwnd, monInfo, '');
       }
+      syncLiveWallpaperMaximizedPause(lastFgHwnd, lastFgCls, monInfo);
       return;
     }
 
@@ -4046,6 +4197,7 @@ function startLoops() {
     // Evaluate fullscreen FIRST before any taskbar hide or Z-order touch so a hidden Dock is NEVER resurrected!
     const fgExe = fg.path ? path.basename(fg.path).toLowerCase() : '';
     const isFs = resolveFullscreenState(fg.hwnd, monInfo, fgExe);
+    syncLiveWallpaperMaximizedPause(fg.hwnd, fg.cls, monInfo);
 
     // Edge-triggered hidden taskbar re-hide with 1.5s cooldown so Explorer's async visibility transition NEVER loops!
     if (cfg && cfg.taskbar.mode === 'hidden' && !taskbarPeeked) {
@@ -4362,6 +4514,7 @@ async function executeCommand(cmdId) {
     }
     case 'restore-default': {
       taskbarPeeked = false;
+      stopLiveWallpaperAndPersist();
       await sys.restoreOriginalState(cfg.original);
       sys.syncSessionAfterRestoreOriginal(cfg.original);
       config.set('taskbar.mode', cfg.original && cfg.original.taskbarAutoHide ? 'autohide' : 'normal');
@@ -4935,6 +5088,7 @@ function setupIpc() {
     }
     if (key === 'launchpad.hotkey') applyLaunchpadHotkey();
     if (key.startsWith('dynamicWallpaper.')) checkDynamicWallpaper(true);
+    if (key === 'liveWallpaper' || key.startsWith('liveWallpaper.')) syncLiveWallpaperPolicies();
     if (key === 'nightShift.autoSchedule') { lastNightShiftAuto = null; checkNightShiftSchedule(); }
     if (key === 'island' || key.startsWith('island.')) {
       islandCfgVersion++;
@@ -6350,6 +6504,7 @@ function setupIpc() {
   ipcMain.handle('wallpaper:saveAndApply', async (_e, id, dataUrl, apply = true) => {
     const safeId = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
     if (!safeId || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return { ok: false };
+    if (apply !== false) stopLiveWallpaperAndPersist();
     lpWallCache = { key: '', dataUrl: '' };
     const r = await sys.saveAndApplyWallpaper(safeId, dataUrl, apply !== false);
     if (apply !== false && r && r.ok) setTimeout(prewarmLaunchpadWallSlice, 600);
@@ -6362,16 +6517,192 @@ function setupIpc() {
       filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }],
     });
     if (res.canceled || !res.filePaths[0]) return { ok: false };
+    stopLiveWallpaperAndPersist();
     lpWallCache = { key: '', dataUrl: '' };
     const ok = native.setWallpaper(res.filePaths[0]);
     if (ok) setTimeout(prewarmLaunchpadWallSlice, 600);
     return { ok, file: res.filePaths[0] };
   });
   ipcMain.handle('wallpaper:restore', () => {
+    stopLiveWallpaperAndPersist();
     const orig = cfg.original && cfg.original.wallpaper;
     if (!orig || !fs.existsSync(orig)) return { ok: false };
     lpWallCache = { key: '', dataUrl: '' };
     return { ok: native.setWallpaper(orig) };
+  });
+
+  // Live video wallpaper IPC (built-in HD on-demand cache + local MP4/MOV/WMV/AVI/MKV import)
+  ipcMain.handle('livewall:catalog', () => {
+    if (!liveWall) return { builtin: [], custom: [], cacheDir: '', cachedCount: 0, totalCacheBytes: 0, state: {} };
+    const customItems = (cfg && cfg.liveWallpaper && cfg.liveWallpaper.customItems) || [];
+    return liveWall.getCatalogWithStatus(customItems);
+  });
+  ipcMain.handle('livewall:downloadBuiltin', async (_e, id) => {
+    if (!liveWall) return { ok: false, error: '动态壁纸模块未就绪' };
+    return liveWall.downloadBuiltin(String(id || ''));
+  });
+  ipcMain.handle('livewall:applyBuiltin', async (_e, id) => {
+    if (!liveWall) return { ok: false, error: '动态壁纸模块未就绪' };
+    const res = await liveWall.applyBuiltin(String(id || ''), getLiveWallPlayOpts());
+    if (res && res.ok && res.state) {
+      config.set('liveWallpaper.enabled', true);
+      config.set('liveWallpaper.activeId', res.state.activeId);
+      config.set('liveWallpaper.activeFile', res.state.activeFile);
+      syncLiveWallpaperPolicies();
+      lpWallCache = { key: '', dataUrl: '' };
+      setTimeout(prewarmLaunchpadWallSlice, 500);
+      broadcast('config:update', cfg);
+    }
+    return res;
+  });
+  ipcMain.handle('livewall:cancelDownload', () => {
+    if (!liveWall) return { ok: true };
+    return liveWall.cancelDownload();
+  });
+  ipcMain.handle('livewall:importLocal', async () => {
+    if (!liveWall) return { ok: false, error: '动态壁纸模块未就绪' };
+    const res = await modalDialog.showOpenDialog(settingsWin || undefined, {
+      title: '导入本地高清动态壁纸视频（支持 MP4 / MOV / WMV / MKV 等）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '高清视频壁纸', extensions: ['mp4', 'mov', 'wmv', 'avi', 'm4v', 'mkv', 'webm'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths.length) return { ok: false, canceled: true };
+    const existing = Array.isArray(cfg.liveWallpaper && cfg.liveWallpaper.customItems)
+      ? [...cfg.liveWallpaper.customItems]
+      : [];
+    const added = [];
+    for (const fp of res.filePaths) {
+      const entry = liveWall.createCustomEntry(fp);
+      if (!entry) continue;
+      const idx = existing.findIndex((x) => x && (x.id === entry.id || String(x.filePath || '').toLowerCase() === entry.filePath.toLowerCase()));
+      if (idx >= 0) {
+        existing[idx] = { ...existing[idx], sizeBytes: entry.sizeBytes, addedAt: entry.addedAt };
+        added.push(existing[idx]);
+      } else {
+        existing.unshift(entry);
+        added.push(entry);
+      }
+    }
+    if (!added.length) return { ok: false, error: '所选文件不是受支持的视频格式' };
+    config.set('liveWallpaper.customItems', existing.slice(0, 60));
+    broadcast('config:update', cfg);
+    // Auto-apply the first imported video immediately for instant delight!
+    const first = added[0];
+    const playRes = liveWall.playFile({
+      ...getLiveWallPlayOpts(),
+      id: first.id,
+      name: first.name,
+      filePath: first.filePath,
+      thumbPath: first.thumbPath || '',
+    });
+    if (playRes && playRes.ok) {
+      config.set('liveWallpaper.enabled', true);
+      config.set('liveWallpaper.activeId', first.id);
+      config.set('liveWallpaper.activeFile', first.filePath);
+      syncLiveWallpaperPolicies();
+      broadcast('config:update', cfg);
+    }
+    return { ok: true, added, applied: Boolean(playRes && playRes.ok), error: (playRes && playRes.error) || '' };
+  });
+  ipcMain.handle('livewall:applyCustom', (_e, id) => {
+    if (!liveWall) return { ok: false, error: '动态壁纸模块未就绪' };
+    const list = (cfg && cfg.liveWallpaper && cfg.liveWallpaper.customItems) || [];
+    const item = list.find((x) => x && x.id === id);
+    if (!item) return { ok: false, error: '未找到该本地视频壁纸' };
+    const res = liveWall.playFile({
+      ...getLiveWallPlayOpts(),
+      id: item.id,
+      name: item.name,
+      filePath: item.filePath,
+      thumbPath: item.thumbPath || '',
+    });
+    if (res && res.ok) {
+      config.set('liveWallpaper.enabled', true);
+      config.set('liveWallpaper.activeId', item.id);
+      config.set('liveWallpaper.activeFile', item.filePath);
+      syncLiveWallpaperPolicies();
+      lpWallCache = { key: '', dataUrl: '' };
+      setTimeout(prewarmLaunchpadWallSlice, 500);
+      broadcast('config:update', cfg);
+    }
+    return res;
+  });
+  ipcMain.handle('livewall:removeCustom', (_e, id) => {
+    if (!liveWall) return { ok: false };
+    const list = Array.isArray(cfg.liveWallpaper && cfg.liveWallpaper.customItems)
+      ? cfg.liveWallpaper.customItems
+      : [];
+    const next = list.filter((x) => x && x.id !== id);
+    if (cfg.liveWallpaper && cfg.liveWallpaper.activeId === id) {
+      stopLiveWallpaperAndPersist();
+      config.set('liveWallpaper.activeId', '');
+      config.set('liveWallpaper.activeFile', '');
+    }
+    liveWall.removeCustomThumb(id);
+    config.set('liveWallpaper.customItems', next);
+    broadcast('config:update', cfg);
+    return { ok: true };
+  });
+  ipcMain.handle('livewall:saveCustomThumb', (_e, id, dataUrl) => {
+    if (!liveWall) return { ok: false };
+    const thumbPath = liveWall.saveCustomThumb(id, dataUrl);
+    if (!thumbPath) return { ok: false };
+    const list = Array.isArray(cfg.liveWallpaper && cfg.liveWallpaper.customItems)
+      ? [...cfg.liveWallpaper.customItems]
+      : [];
+    const idx = list.findIndex((x) => x && x.id === id);
+    if (idx >= 0) {
+      list[idx] = { ...list[idx], thumbPath };
+      config.set('liveWallpaper.customItems', list);
+    }
+    return { ok: true, thumbPath };
+  });
+  ipcMain.handle('livewall:stop', () => {
+    stopLiveWallpaperAndPersist();
+    lpWallCache = { key: '', dataUrl: '' };
+    setTimeout(prewarmLaunchpadWallSlice, 400);
+    return { ok: true };
+  });
+  ipcMain.handle('livewall:togglePause', () => {
+    if (!liveWall) return { ok: false };
+    const st = liveWall.getState();
+    if (!st.active) return { ok: false };
+    const isManualPaused = Array.isArray(st.pauseReasons) && st.pauseReasons.includes('manual');
+    liveWall.setPauseReason('manual', !isManualPaused);
+    return { ok: true, paused: !isManualPaused };
+  });
+  ipcMain.handle('livewall:deleteCache', (_e, id) => {
+    if (!liveWall) return { ok: false };
+    if (cfg.liveWallpaper && cfg.liveWallpaper.activeId === id) {
+      config.set('liveWallpaper.enabled', false);
+      config.set('liveWallpaper.activeId', '');
+      config.set('liveWallpaper.activeFile', '');
+      broadcast('config:update', cfg);
+    }
+    return liveWall.deleteCached(id);
+  });
+  ipcMain.handle('livewall:clearCache', () => {
+    if (!liveWall) return { ok: false };
+    if (cfg.liveWallpaper && cfg.liveWallpaper.activeId && liveWall.getCatalogItem(cfg.liveWallpaper.activeId)) {
+      config.set('liveWallpaper.enabled', false);
+      config.set('liveWallpaper.activeId', '');
+      config.set('liveWallpaper.activeFile', '');
+      broadcast('config:update', cfg);
+    }
+    return liveWall.clearAllCache();
+  });
+  ipcMain.handle('livewall:openCacheDir', () => {
+    if (!liveWall) return false;
+    try { shell.openPath(liveWall.getCacheDir()); return true; } catch (e) { return false; }
+  });
+  ipcMain.handle('livewall:reattach', () => {
+    if (!liveWall) return { ok: false };
+    liveWall.reattach();
+    liveWall.updateBounds();
+    return { ok: true };
   });
 
   ipcMain.handle('ecosystem:meta', () => ({ tools: sys.ECOSYSTEM_TOOLS }));
@@ -6398,6 +6729,7 @@ function cleanupSystem(isRelaunch = false) {
   try { if (aiQuota) aiQuota.stop(); } catch (e) {}
   try { if (typeof perfGuard.stop === 'function') perfGuard.stop(); } catch (e) {}
   try { if (updater) updater.cancelDownload(); } catch (e) {}
+  try { if (liveWall) liveWall.destroy(); } catch (e) {}
   try { notifications.cleanupSnapshots(); } catch (e) {}
   try { globalShortcut.unregisterAll(); } catch (e) {}
   try { native.appBarRemoveAll(true); } catch (e) {}
@@ -6504,6 +6836,16 @@ app.whenReady().then(async () => {
     currentVersion: app.getVersion(),
     getDownloadDir: () => app.getPath('downloads'),
     onState: (st) => broadcast('update:state', st),
+  });
+  liveWall = liveWallpaperMod.createLiveWallpaperManager({
+    getUserDataDir: () => app.getPath('userData'),
+    getPrimaryPhysBounds: getPrimaryPhysRectForLiveWall,
+    onStateChange: (st) => broadcast('livewall:state', st),
+    onDownloadChange: (dl) => broadcast('livewall:download', dl),
+    onError: (friendly) => {
+      if (friendly) showOsdToast(friendly, 'warn', 3400);
+    },
+    logger,
   });
   aiQuota = createAiQuotaTracker({
     userDataDir: app.getPath('userData'),
@@ -6624,6 +6966,7 @@ app.whenReady().then(async () => {
     if (systemPaused) return;
     systemPaused = true;
     logger.info('power', 'shell paused (suspend/lock)');
+    if (liveWall) liveWall.setPauseReason('system', true);
     scheduleMemoryTrim(800, true);
   };
   powerMonitor.on('suspend', pauseShell);
@@ -6632,6 +6975,7 @@ app.whenReady().then(async () => {
   powerMonitor.on('unlock-screen', triggerShellRecovery);
   const refreshBatteryOnPowerChange = () => {
     try { if (typeof native.refreshBatteryStatusAsync === 'function') native.refreshBatteryStatusAsync(); } catch (e) {}
+    try { syncLiveWallpaperPolicies(); } catch (e) {}
   };
   powerMonitor.on('on-ac', refreshBatteryOnPowerChange);
   powerMonitor.on('on-battery', refreshBatteryOnPowerChange);
@@ -6675,6 +7019,7 @@ app.whenReady().then(async () => {
     } catch (e) {}
   }, 3200);
   setTimeout(() => checkDynamicWallpaper(false).catch(() => {}), 2800);
+  setTimeout(() => restoreSavedLiveWallpaper(), 900);
   // Pre-warm tiny 18KB Launchpad wallpaper slice off the critical path so first Launchpad open has 0ms 4K-decode stutter!
   setTimeout(prewarmLaunchpadWallSlice, 4600);
   // Trim cold .NET startup/WMI/SMTC pages out of macdesk-sysctrl.exe once boot initialization settles (Electron stays 100% hot!)
@@ -6723,6 +7068,7 @@ app.whenReady().then(async () => {
       checkDynamicWallpaper(false).catch(() => {});
       checkNightShiftSchedule();
       try { sysctrl.trimMemory(); } catch (e) {}
+      try { if (liveWall) liveWall.trimMemory(); } catch (e) {}
     }
     });
   }, 300000);
@@ -6738,6 +7084,7 @@ app.whenReady().then(async () => {
         fullscreenBaselineWorkRect = null;
       }
       layoutShellWindows();
+      if (liveWall) liveWall.updateBounds();
     });
   });
   screen.on('display-added', () => {
@@ -6746,6 +7093,7 @@ app.whenReady().then(async () => {
     lastBottomBarKey = '';
     fullscreenBaselineWorkRect = null;
     layoutShellWindows();
+    if (liveWall) liveWall.updateBounds();
     sysctrl.refreshDisplays().catch(() => {});
   });
   screen.on('display-removed', () => {
@@ -6754,6 +7102,7 @@ app.whenReady().then(async () => {
     lastBottomBarKey = '';
     fullscreenBaselineWorkRect = null;
     layoutShellWindows();
+    if (liveWall) liveWall.updateBounds();
     sysctrl.refreshDisplays().catch(() => {});
   });
   let themeSyncTimer = null;

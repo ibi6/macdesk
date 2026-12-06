@@ -225,7 +225,7 @@
     .preset strong { font-size: 13.5px; font-weight: 600; }
     .preset p { font-size: 11.5px; color: var(--text-secondary); line-height: 1.45; flex: 1; }
 
-    /* Wallpapers grid (2 balanced gallery columns for 8 wallpapers) */
+    /* Wallpapers grid (2 balanced gallery columns) */
     .wp-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
     .wp-card {
       background: var(--bg-card);
@@ -233,18 +233,117 @@
       border-radius: 12px;
       overflow: hidden;
       cursor: pointer;
-      transition: transform 0.15s ease, border-color 0.15s ease;
+      transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.16s ease;
     }
     .wp-card:hover { transform: translateY(-2px); border-color: var(--accent); }
+    .wp-card.lw-active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.22);
+    }
     .wp-card canvas, .wp-card img { width: 100%; aspect-ratio: 16/10; display: block; object-fit: cover; }
     .wp-meta {
       padding: 8px 10px;
-      display: flex; align-items: center; justify-content: space-between;
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
     }
-    .wp-meta strong { font-size: 12.5px; font-weight: 600; }
+    .wp-meta strong { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .wp-meta span {
       font-size: 10.5px; padding: 2px 6px; border-radius: 5px;
-      background: var(--bg-input); color: var(--text-secondary);
+      background: var(--bg-input); color: var(--text-secondary); flex-shrink: 0;
+    }
+
+    /* Live video wallpaper gallery & controls */
+    .lw-thumb-wrap {
+      position: relative; width: 100%; aspect-ratio: 16/9; overflow: hidden;
+      background: linear-gradient(135deg, #0b1220, #1a2438);
+    }
+    .lw-thumb-wrap img { width: 100%; height: 100%; aspect-ratio: auto; object-fit: cover; display: block; }
+    .lw-thumb-fallback {
+      width: 100%; height: 100%; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 6px;
+      color: rgba(255, 255, 255, 0.78); font-size: 12px;
+      background: radial-gradient(circle at 30% 30%, rgba(56, 189, 248, 0.24), transparent 55%),
+                  linear-gradient(135deg, #0f172a, #1e293b);
+    }
+    .lw-badge-tl, .lw-badge-tr {
+      position: absolute; top: 8px; padding: 2px 7px; border-radius: 999px;
+      font-size: 10.5px; font-weight: 600; line-height: 1.4;
+      background: rgba(10, 14, 22, 0.68); color: #fff;
+      border: 0.5px solid rgba(255, 255, 255, 0.16);
+      pointer-events: none;
+    }
+    .lw-badge-tl { left: 8px; }
+    .lw-badge-tr { right: 8px; }
+    .lw-badge-tr.cached { background: rgba(22, 163, 74, 0.86); border-color: rgba(187, 247, 208, 0.35); }
+    .lw-badge-tl.playing { background: rgba(0, 122, 255, 0.92); border-color: rgba(191, 219, 254, 0.45); }
+    .lw-badge-tr.missing { background: rgba(220, 38, 38, 0.86); }
+    .lw-overlay {
+      position: absolute; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(0, 0, 0, 0.28);
+      opacity: 0; transition: opacity 0.16s ease;
+    }
+    .wp-card:hover .lw-overlay { opacity: 1; }
+    .lw-overlay-pill {
+      padding: 6px 13px; border-radius: 999px;
+      background: rgba(18, 22, 32, 0.86); color: #fff;
+      font-size: 12px; font-weight: 600;
+      border: 0.5px solid rgba(255, 255, 255, 0.24);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    }
+    .lw-card-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .lw-mini-btn {
+      border: 0.5px solid var(--border-strong); background: var(--bg-input);
+      color: var(--text-secondary); border-radius: 5px;
+      height: 21px; padding: 0 6px; font-size: 10.5px; cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    .lw-mini-btn:hover { background: var(--bg-card-hover); color: var(--text); border-color: var(--accent); }
+    .lw-mini-btn.danger:hover { color: #ff3b30; border-color: rgba(255, 59, 48, 0.5); }
+    .lw-filter-row {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 8px;
+    }
+    .lw-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .lw-pill {
+      border: 0.5px solid var(--border-strong); background: var(--bg-card);
+      color: var(--text-secondary); border-radius: 999px;
+      padding: 4px 11px; font-size: 11.5px; font-weight: 500; cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .lw-pill:hover { color: var(--text); border-color: var(--accent); }
+    .lw-pill.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .lw-status-dot {
+      display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+      background: var(--text-secondary); margin-right: 6px; vertical-align: middle;
+    }
+    .lw-status-dot.playing { background: #30d158; box-shadow: 0 0 0 3px rgba(48, 209, 88, 0.22); }
+    .lw-status-dot.paused { background: #ff9f0a; box-shadow: 0 0 0 3px rgba(255, 159, 10, 0.22); }
+    .lw-dl-wrap {
+      display: none; padding: 11px 16px; border-top: 0.5px solid var(--border);
+      background: rgba(0, 122, 255, 0.05);
+    }
+    .lw-dl-wrap.show { display: block; }
+    .lw-dl-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      font-size: 12px; margin-bottom: 7px;
+    }
+    .lw-dl-bar {
+      width: 100%; height: 6px; border-radius: 999px; overflow: hidden;
+      background: var(--bg-input);
+    }
+    .lw-dl-fill {
+      height: 100%; width: 0%; border-radius: 999px;
+      background: linear-gradient(90deg, #0a84ff, #38bdf8);
+      transition: width 0.14s linear;
+    }
+    .lw-dl-meta {
+      margin-top: 5px; display: flex; justify-content: space-between;
+      font-size: 11px; color: var(--text-secondary);
+    }
+    .lw-empty {
+      padding: 18px 16px; border-radius: 12px; text-align: center;
+      border: 1px dashed var(--border-strong); background: var(--bg-card);
+      color: var(--text-secondary); font-size: 12px; line-height: 1.6;
     }
 
     /* Pinned apps list */
@@ -660,7 +759,7 @@
           <span class="badge-ic" style="background:linear-gradient(180deg,#5e8bff,#3b5bfd)"><svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 2a8 8 0 1 1-8 8 8 8 0 0 1 8-8zm3.6 4.4-4.4 3.4a1.2 1.2 0 1 0 1.4 1.8l3.9-4.1a.6.6 0 0 0-.9-1.1z"/></svg></span>AI 额度监控
         </button>
         <button class="nav-item" data-tab="wallpapers">
-          <span class="badge-ic" style="background:linear-gradient(180deg,#ffad33,#ff9500)"><svg viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg></span>Mac 风格壁纸
+          <span class="badge-ic" style="background:linear-gradient(180deg,#ffad33,#ff9500)"><svg viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg></span>高清动态壁纸
         </button>
         <button class="nav-item" data-tab="system">
           <span class="badge-ic" style="background:linear-gradient(180deg,#c86ef2,#af52de)"><svg viewBox="0 0 24 24"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg></span>系统微调与还原
@@ -1515,6 +1614,119 @@
 
         <!-- TAB 4: WALLPAPERS -->
         <section class="tab-pane" id="tab-wallpapers">
+          <div class="section-title">内置高清动态视频壁纸引擎（GPU 硬件解码 · 桌面底层无遮挡）</div>
+          <div class="card">
+            <div class="row" style="flex-wrap:wrap;gap:10px;">
+              <div class="row-info" style="flex:1;min-width:220px;">
+                <strong><span class="lw-status-dot" id="lw-status-dot"></span><span id="lw-status-title">动态壁纸未开启</span></strong>
+                <span id="lw-status-sub">点击下方任意 1080P 高清视频即可下载缓存并应用；退出 MacDesk 或切换静态壁纸时自动还原</span>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+                <button class="btn" id="btn-lw-pause" style="display:none;">暂停</button>
+                <button class="btn" id="btn-lw-reattach" style="display:none;" title="如果资源管理器重启导致动态壁纸消失，点此立即重挂桌面底层">修复层级</button>
+                <button class="btn danger" id="btn-lw-stop" style="display:none;">停止动态壁纸</button>
+              </div>
+            </div>
+            <div class="lw-dl-wrap" id="lw-dl-wrap">
+              <div class="lw-dl-head">
+                <strong id="lw-dl-title">正在下载高清动态壁纸…</strong>
+                <button class="btn" id="btn-lw-cancel-dl" style="height:24px;padding:0 10px;font-size:11.5px;">取消下载</button>
+              </div>
+              <div class="lw-dl-bar"><div class="lw-dl-fill" id="lw-dl-fill"></div></div>
+              <div class="lw-dl-meta">
+                <span id="lw-dl-left">准备连接…</span>
+                <span id="lw-dl-right">0%</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>画面填充模式</strong>
+                <span>推荐「充满裁切」自动铺满任意 16:9 / 16:10 / 带鱼屏而不留黑边</span>
+              </div>
+              <div class="segmented" id="seg-lw-fit">
+                <button data-val="cover">充满裁切</button>
+                <button data-val="contain">完整显示</button>
+                <button data-val="fill">拉伸铺满</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>播放倍速</strong>
+                <span>调慢至 0.75x 可让航拍/云海壁纸更加舒缓治愈</span>
+              </div>
+              <div class="segmented" id="seg-lw-speed">
+                <button data-val="50">0.5x</button>
+                <button data-val="75">0.75x</button>
+                <button data-val="100">1.0x</button>
+                <button data-val="125">1.25x</button>
+                <button data-val="150">1.5x</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>桌面静音（推荐开启）</strong>
+                <span>默认静音播放动态壁纸，取消静音后可通过右侧滑块调节背景音量</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px;">
+                <div class="range-wrap" id="lw-vol-wrap">
+                  <input type="range" id="rng-lw-vol" min="0" max="100" step="2" value="0" style="width:96px;" />
+                  <span class="range-val" id="val-lw-vol">0%</span>
+                </div>
+                <label class="mac-switch"><input type="checkbox" id="chk-lw-muted" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>全屏游戏 / 影音自动暂停</strong>
+                <span>检测到全屏应用时自动冻结动态壁纸，零帧率干扰</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-lw-pause-fs" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>窗口最大化遮挡桌面时自动暂停</strong>
+                <span>专注写代码或浏览网页时几乎 0% CPU / GPU 占用，切回桌面瞬间恢复</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-lw-pause-max" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <strong>笔记本电池供电时自动暂停</strong>
+                <span>拔掉电源使用电池时自动省电，接通电源自动恢复播放</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-lw-pause-bat" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="lw-filter-row" style="margin-top:4px;">
+            <div class="section-title" style="margin:0;">精选内置高清动态壁纸（免版权 1080P · 首次点击自动下载缓存）</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn primary" id="btn-lw-import">导入本地视频…</button>
+              <button class="btn" id="btn-lw-haowall" title="打开哲风壁纸官网挑选更多 2K/4K 动态 MP4，下载后点「导入本地视频…」即可设为壁纸">哲风壁纸资源 ↗</button>
+            </div>
+          </div>
+          <div class="lw-filter-row">
+            <div class="lw-pills" id="lw-filter-pills">
+              <button class="lw-pill active" data-filter="all">全部精选</button>
+              <button class="lw-pill" data-filter="dark">深色暗夜</button>
+              <button class="lw-pill" data-filter="light">自然浅色</button>
+              <button class="lw-pill" data-filter="cached">已缓存</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--text-secondary);">
+              <span id="lw-cache-summary">已缓存 0 个（0 MB）</span>
+              <button class="btn" id="btn-lw-open-cache" style="height:25px;padding:0 9px;font-size:11px;">缓存目录</button>
+              <button class="btn" id="btn-lw-clear-cache" style="height:25px;padding:0 9px;font-size:11px;">清理缓存</button>
+            </div>
+          </div>
+          <div class="wp-grid" id="lw-grid"></div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;">
+            <div class="section-title" style="margin:0;">我的本地动态壁纸（支持 MP4 / MOV / WMV / MKV 等）</div>
+            <button class="btn" id="btn-lw-import-2" style="height:26px;padding:0 10px;font-size:11.5px;">+ 添加本地视频</button>
+          </div>
+          <div id="lw-custom-wrap"></div>
+
+          <div class="section-title" style="margin-top:8px;">静态 Mac 风格高清壁纸与日夜自动切换</div>
           <div class="card">
             <div class="row">
               <div class="row-info">
@@ -1525,7 +1737,7 @@
             </div>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;">
-            <div class="section-title" style="margin:0;">内置高清 Mac 风格壁纸（点击即按屏幕分辨率生成并应用）</div>
+            <div class="section-title" style="margin:0;">内置静态 Mac 风格壁纸（点击即按屏幕分辨率生成并应用，自动停用动态视频）</div>
             <div style="display:flex;gap:8px;">
               <button class="btn" id="btn-pick-wp">选择本地图片…</button>
               <button class="btn" id="btn-restore-wp">还原原壁纸</button>

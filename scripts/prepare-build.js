@@ -11,12 +11,14 @@ const icons = require(path.join(ROOT, 'src', 'icons.js'));
 const sysctrl = require(path.join(ROOT, 'src', 'sysctrl.js'));
 const keyhook = require(path.join(ROOT, 'src', 'keyhook.js'));
 const traybridge = require(path.join(ROOT, 'src', 'traybridge.js'));
+const liveWallpaper = require(path.join(ROOT, 'src', 'live-wallpaper.js'));
 
 const bins = [
   ['icons', icons.ensureExtractor()],
   ['sysctrl', sysctrl.ensureBinary()],
   ['keyhook', keyhook.ensureBinary()],
   ['traybridge', traybridge.ensureHelper()],
+  ['livewall', liveWallpaper.ensureBinary()],
 ];
 
 fs.rmSync(OUT_DIR, { recursive: true, force: true });

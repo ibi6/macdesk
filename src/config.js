@@ -112,6 +112,19 @@ const DEFAULTS = {
   windowSnap: { enabled: true },
   nightShift: { enabled: false, warmth: 45, autoSchedule: false },
   dynamicWallpaper: { enabled: false, dayId: 'sonoma-horizon', nightId: 'sequoia-twilight' },
+  liveWallpaper: {
+    enabled: false,
+    activeId: '',
+    activeFile: '',
+    fit: 'cover', // cover | contain | fill
+    muted: true,
+    volume: 0,
+    speedPct: 100,
+    pauseOnFullscreen: true,
+    pauseOnMaximized: true,
+    pauseOnBattery: true,
+    customItems: [],
+  },
   widgets: {
     enabled: true,
     items: null, // auto-migrated to ordered widget instances on first load
