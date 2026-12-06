@@ -21,6 +21,7 @@ const islandModel = require('./island-model');
 const { createAiQuotaTracker } = require('./ai-quota');
 const dockMetrics = require('./dock-metrics');
 const logger = require('./logger');
+const { createPerfGuard } = require('./perf-guard');
 
 // Ultra-lean & 180Hz-silky profile (2 Electron processes total via --in-process-gpu + shared renderer + V8 96MB cap)
 if (!process.argv.includes('--hw-accel')) {
@@ -71,6 +72,91 @@ if (!acquireSingleInstanceLock()) {
 }
 
 app.on('window-all-closed', (e) => e.preventDefault());
+
+const perfGuard = createPerfGuard({
+  intervalMs: 2000,
+  stallThresholdMs: 650,
+  slowPhaseMs: 250,
+  resumeGraceMs: 8000,
+  modalGraceMs: 900,
+  onStall: (info) => {
+    logger.throttled('main-loop-stall', 5000, 'warn', 'perf', 'main event loop stalled', info);
+  },
+  onSlowPhase: (info) => {
+    logger.throttled(`slow-phase:${info.phase}`, 5000, 'warn', 'perf', 'slow main phase', info);
+  },
+});
+
+const modalDialog = {
+  showMessageBox: (...args) => perfGuard.withModal('dialog', () => dialog.showMessageBox(...args)),
+  showOpenDialog: (...args) => perfGuard.withModal('dialog', () => dialog.showOpenDialog(...args)),
+  showSaveDialog: (...args) => perfGuard.withModal('dialog', () => dialog.showSaveDialog(...args)),
+};
+
+function popupNativeMenu(menu, opts = {}, kind = 'menu') {
+  if (!menu) return;
+  const tok = perfGuard.beginModal(kind);
+  let closed = false;
+  const finish = () => {
+    if (closed) return;
+    closed = true;
+    perfGuard.endModal(tok);
+  };
+  try { menu.once('menu-will-close', finish); } catch (e) {}
+  const userCb = typeof opts.callback === 'function' ? opts.callback : null;
+  menu.popup({
+    ...opts,
+    callback: () => {
+      finish();
+      if (userCb) {
+        try { userCb(); } catch (e) {}
+      }
+    },
+  });
+}
+
+function attachWindowModalHooks(win) {
+  if (!win || win.isDestroyed() || typeof win.hookWindowMessage !== 'function') return;
+  const WM_ENTERMENULOOP = 0x0211;
+  const WM_EXITMENULOOP = 0x0212;
+  const WM_ENTERSIZEMOVE = 0x0231;
+  const WM_EXITSIZEMOVE = 0x0232;
+  let menuTok = 0;
+  let inMoveSize = false;
+  try {
+    win.hookWindowMessage(WM_ENTERSIZEMOVE, () => {
+      inMoveSize = true;
+      perfGuard.setMoveSize(true);
+    });
+    win.hookWindowMessage(WM_EXITSIZEMOVE, () => {
+      if (inMoveSize) {
+        inMoveSize = false;
+        perfGuard.setMoveSize(false);
+      }
+    });
+    win.hookWindowMessage(WM_ENTERMENULOOP, () => {
+      if (!menuTok) menuTok = perfGuard.beginModal('win32-menu');
+    });
+    win.hookWindowMessage(WM_EXITMENULOOP, () => {
+      if (menuTok) {
+        const t = menuTok;
+        menuTok = 0;
+        perfGuard.endModal(t);
+      }
+    });
+    win.once('closed', () => {
+      if (inMoveSize) {
+        inMoveSize = false;
+        perfGuard.setMoveSize(false);
+      }
+      if (menuTok) {
+        const t = menuTok;
+        menuTok = 0;
+        perfGuard.endModal(t);
+      }
+    });
+  } catch (e) {}
+}
 
 let cfg = null;
 let aiQuota = null;
@@ -309,27 +395,30 @@ let memTrimTimer = null;
 //   - Active desktop use (deep = false): light JS GC only — NEVER evict Electron working set so Dock/Island stay 0ms instant!
 //   - Screen locked / suspended (deep = true): also reap idle hidden popovers, clear cold caches & trim working-set pages while user is away!
 function trimAllMemory(deep = false) {
-  try {
-    const hostWin = [menubarWin, dockWin, islandWin, widgetsWin].find((w) => w && !w.isDestroyed());
-    if (hostWin) {
-      try { hostWin.webContents.send('app:purge-mem'); } catch (e) {}
-    }
-    if (typeof global.gc === 'function') global.gc();
-    if (deep) {
-      try { reapHiddenPopovers(); } catch (e) {}
-      try { lpWallCache = { key: '', dataUrl: '' }; } catch (e) {}
-      try { session.defaultSession.clearCache().catch(() => {}); } catch (e) {}
-      try { sysctrl.trimMemory(true); } catch (e) {}
-      try { winThumbCache.clear(); } catch (e) {}
-      try { native.pruneNativeCaches(); } catch (e) {}
-      try { native.trimProcessMemory(0); } catch (e) {}
-      try {
-        for (const m of app.getAppMetrics()) {
-          if (m && m.pid && m.pid !== process.pid) native.trimProcessMemory(m.pid);
-        }
-      } catch (e) {}
-    }
-  } catch (e) {}
+  return perfGuard.runPhase(deep ? 'trimAllMemory.deep' : 'trimAllMemory.light', () => {
+    try {
+      const hostWin = [menubarWin, dockWin, islandWin, widgetsWin].find((w) => w && !w.isDestroyed());
+      if (hostWin) {
+        try { hostWin.webContents.send('app:purge-mem'); } catch (e) {}
+      }
+      // Run stop-the-world V8 GC ONLY on explicit/idle deep trims (never during active popover closes!)
+      if (deep && typeof global.gc === 'function') global.gc();
+      if (deep) {
+        try { reapHiddenPopovers(); } catch (e) {}
+        try { lpWallCache = { key: '', dataUrl: '' }; } catch (e) {}
+        try { session.defaultSession.clearCache().catch(() => {}); } catch (e) {}
+        try { sysctrl.trimMemory(true); } catch (e) {}
+        try { winThumbCache.clear(); } catch (e) {}
+        try { native.pruneNativeCaches(); } catch (e) {}
+        try { native.trimProcessMemory(0); } catch (e) {}
+        try {
+          for (const m of app.getAppMetrics()) {
+            if (m && m.pid && m.pid !== process.pid) native.trimProcessMemory(m.pid);
+          }
+        } catch (e) {}
+      }
+    } catch (e) {}
+  });
 }
 function scheduleMemoryTrim(delayMs = 600, deep = false) {
   clearTimeout(memTrimTimer);
@@ -358,7 +447,7 @@ function updateCrashGuard() {
 async function confirmEmptyTrash() {
   const n = cachedRecycleCount || await native.recycleBinCountAsync();
   if (!n) return false;
-  const res = await dialog.showMessageBox(settingsWin || undefined, {
+  const res = await modalDialog.showMessageBox(settingsWin || undefined, {
     type: 'warning',
     title: '清空废纸篓',
     message: `确定要永久删除废纸篓中的 ${n} 个项目吗？`,
@@ -459,14 +548,26 @@ let rendererMissed = 0;
 let rendererPingBusy = false;
 function rendererWatchdog() {
   if (systemPaused || isCleaningUp || rendererPingBusy) return;
+  if (!perfGuard.canRunWatchdog({ paused: systemPaused, fullscreenActive })) return;
   // Cold-boot grace period so slow disk/AV warm-up never causes a spurious renderer kill
   if (Date.now() - bootStartedAt < 8000) return;
-  const w = [dockWin, menubarWin, islandWin, widgetsWin].find((x) => x && !x.isDestroyed());
-  if (!w) return;
+  const candidates = [
+    ['dock', dockWin],
+    ['menubar', menubarWin],
+    ['island', islandWin],
+    ['widgets', widgetsWin],
+  ];
+  const picked = candidates.find(([, x]) => (
+    x && !x.isDestroyed() && x.isVisible() && x.webContents && !x.webContents.isLoading() && !x.webContents.isCrashed()
+  ));
+  if (!picked) return;
+  const [targetName, w] = picked;
   rendererPingBusy = true;
+  const PING_TIMEOUT_MS = 3200;
+  const pingToken = perfGuard.beginWatchdogPing();
   let done = false;
   let pingTimer = null;
-  const finish = (ok) => {
+  const finish = (ok, fromTimeout = false) => {
     if (done) return;
     done = true;
     clearTimeout(pingTimer);
@@ -481,10 +582,19 @@ function rendererWatchdog() {
       }
       return;
     }
+    if (fromTimeout) {
+      const ignoreReason = perfGuard.shouldIgnoreWatchdogTimeout(pingToken, PING_TIMEOUT_MS);
+      if (ignoreReason) return;
+    }
+    if (!w || w.isDestroyed() || !w.isVisible() || fullscreenActive) return;
     rendererMissed++;
-    logger.warn('watchdog', 'renderer watchdog missed ping', { missed: rendererMissed });
-    console.error('Renderer watchdog: no response', rendererMissed);
-    // On even 1 missed ping, release click-through immediately so a stalled renderer NEVER freezes desktop clicks!
+    logger.warn('watchdog', 'renderer watchdog missed ping', {
+      missed: rendererMissed,
+      target: targetName,
+      visible: w.isVisible(),
+      loading: Boolean(w.webContents && w.webContents.isLoading()),
+    });
+    // On even 1 real renderer-only miss, release click-through immediately so a stalled renderer NEVER freezes desktop clicks!
     try {
       if (dockWin && !dockWin.isDestroyed() && !dockIgnoringMouse) {
         dockIgnoringMouse = true;
@@ -496,18 +606,18 @@ function rendererWatchdog() {
       }
       setMenuBarPassThrough(false);
     } catch (e) {}
-    if (rendererMissed === 2) {
+    if (rendererMissed === 3) {
       try { w.webContents.forcefullyCrashRenderer(); } catch (e) {}
       clearTimeout(rendererRecoverTimer);
       rendererRecoverTimer = setTimeout(recoverFromRendererCrash, 1200);
-    } else if (rendererMissed >= 4) {
+    } else if (rendererMissed >= 5) {
       rendererMissed = 0;
       relaunchCleanly();
     }
   };
-  pingTimer = setTimeout(() => finish(false), 3200);
+  pingTimer = setTimeout(() => finish(false, true), PING_TIMEOUT_MS);
   if (pingTimer.unref) pingTimer.unref();
-  w.webContents.executeJavaScript('1', false).then(() => finish(true), () => finish(false));
+  w.webContents.executeJavaScript('1', false).then(() => finish(true, false), () => finish(false, false));
 }
 
 // Local-only UI: never navigate away or open new windows from renderer content
@@ -696,7 +806,10 @@ function selfPids() {
   cachedSelfPidsAt = now;
   return s;
 }
-app.on('browser-window-created', invalidateSelfPids);
+app.on('browser-window-created', (_e, win) => {
+  invalidateSelfPids();
+  attachWindowModalHooks(win);
+});
 app.on('child-process-gone', invalidateSelfPids);
 
 function effectiveAudioState(raw) {
@@ -943,6 +1056,7 @@ function layoutShellWindows() {
   if (inLayout) { layoutPending = true; return; }
   inLayout = true;
   try {
+    perfGuard.runPhase('layoutShellWindows', () => {
     const disp = primaryDisplay();
     const b = disp.bounds;
     const wa = disp.workArea;
@@ -1163,6 +1277,7 @@ function layoutShellWindows() {
       syncWidgetsWindow();
       syncIslandWindow();
     }
+    });
   } finally {
     inLayout = false;
     if (layoutPending) {
@@ -2720,26 +2835,26 @@ async function captureWindowThumbs(windows) {
   // Single-flight + cooldown prevents concurrent desktopCapturer storms when sweeping across running Dock icons!
   if (!thumbCaptureInFlight && (now - lastThumbCaptureAt >= 900)) {
     lastThumbCaptureAt = now;
-    const allowedHwnds = new Set(need.map((w) => String(w.hwnd)));
-    for (const aw of lastAppWindows || []) {
-      if (aw && aw.hwnd && !aw.minimized) allowedHwnds.add(String(aw.hwnd));
-    }
+    const needHwnds = new Set(need.map((w) => String(w.hwnd)));
+    const reqSeqAtStart = dockPreviewReqSeq;
     thumbCaptureInFlight = Promise.race([
       desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 256, height: 160 } }),
       new Promise((resolve) => setTimeout(() => resolve([]), 850)),
     ]).then((sources) => {
       if (Array.isArray(sources) && sources.length) {
-        const ts = Date.now();
-        dockMetrics.pruneTtlMap(winThumbCache, THUMB_TTL_MS * 2, 24, ts);
-        for (const s of sources) {
-          if (!s || !s.thumbnail || s.thumbnail.isEmpty()) continue;
-          const m = /^window:(\d+):/.exec(String(s.id || ''));
-          if (!m) continue;
-          if (allowedHwnds.size > 0 && !allowedHwnds.has(m[1])) continue;
-          // Cache active app windows in one pass (256x160 q72 = 1.38x sharp supersample, ~40% lower RAM/IPC!)
-          winThumbCache.set(m[1], { at: ts, url: 'data:image/jpeg;base64,' + s.thumbnail.toJPEG(72).toString('base64') });
-        }
-        dockMetrics.pruneTtlMap(winThumbCache, THUMB_TTL_MS * 2, 24, ts);
+        perfGuard.runPhase('captureWindowThumbs.encode', () => {
+          const ts = Date.now();
+          dockMetrics.pruneTtlMap(winThumbCache, THUMB_TTL_MS * 2, 24, ts);
+          // Encode ONLY the currently hovered app's needed windows (1-4 instead of 15-24 desktop windows!)
+          for (const s of sources) {
+            if (dockPreviewReqSeq !== reqSeqAtStart) break;
+            if (!s || !s.thumbnail || s.thumbnail.isEmpty()) continue;
+            const m = /^window:(\d+):/.exec(String(s.id || ''));
+            if (!m || !needHwnds.has(m[1])) continue;
+            winThumbCache.set(m[1], { at: ts, url: 'data:image/jpeg;base64,' + s.thumbnail.toJPEG(72).toString('base64') });
+          }
+          dockMetrics.pruneTtlMap(winThumbCache, THUMB_TTL_MS * 2, 24, ts);
+        });
       }
       return sources || [];
     }).catch(() => []).finally(() => { thumbCaptureInFlight = null; });
@@ -2951,30 +3066,32 @@ function toggleDownloadsStack(anchorCenterX) {
 let lpWallCache = { key: '', dataUrl: '' };
 function getLaunchpadWallSlice(wpPath, screenW, screenH, panelX, panelY, panelW, panelH) {
   if (!wpPath || !fs.existsSync(wpPath)) return '';
-  try {
-    const st = fs.statSync(wpPath);
-    const key = `${wpPath}|${st.mtimeMs}|${screenW}x${screenH}|${panelX},${panelY},${panelW}x${panelH}`;
-    if (lpWallCache.key === key && lpWallCache.dataUrl) return lpWallCache.dataUrl;
-    const img = nativeImage.createFromPath(wpPath);
-    if (img.isEmpty()) return '';
-    const sz = img.getSize();
-    if (!sz.width || !sz.height) return '';
-    const scale = Math.max(screenW / sz.width, screenH / sz.height);
-    const dispW = sz.width * scale;
-    const dispH = sz.height * scale;
-    const offX = (dispW - screenW) / 2;
-    const offY = (dispH - screenH) / 2;
-    const sx = Math.max(0, Math.min(sz.width - 2, Math.round((panelX + offX) / scale)));
-    const sy = Math.max(0, Math.min(sz.height - 2, Math.round((panelY + offY) / scale)));
-    const sw = Math.max(2, Math.min(sz.width - sx, Math.round(panelW / scale)));
-    const sh = Math.max(2, Math.min(sz.height - sy, Math.round(panelH / scale)));
-    const cropped = img.crop({ x: sx, y: sy, width: sw, height: sh }).resize({ width: 420 });
-    const dataUrl = 'data:image/jpeg;base64,' + cropped.toJPEG(82).toString('base64');
-    lpWallCache = { key, dataUrl };
-    return dataUrl;
-  } catch (e) {
-    return '';
-  }
+  return perfGuard.runPhase('getLaunchpadWallSlice', () => {
+    try {
+      const st = fs.statSync(wpPath);
+      const key = `${wpPath}|${st.mtimeMs}|${screenW}x${screenH}|${panelX},${panelY},${panelW}x${panelH}`;
+      if (lpWallCache.key === key && lpWallCache.dataUrl) return lpWallCache.dataUrl;
+      const img = nativeImage.createFromPath(wpPath);
+      if (img.isEmpty()) return '';
+      const sz = img.getSize();
+      if (!sz.width || !sz.height) return '';
+      const scale = Math.max(screenW / sz.width, screenH / sz.height);
+      const dispW = sz.width * scale;
+      const dispH = sz.height * scale;
+      const offX = (dispW - screenW) / 2;
+      const offY = (dispH - screenH) / 2;
+      const sx = Math.max(0, Math.min(sz.width - 2, Math.round((panelX + offX) / scale)));
+      const sy = Math.max(0, Math.min(sz.height - 2, Math.round((panelY + offY) / scale)));
+      const sw = Math.max(2, Math.min(sz.width - sx, Math.round(panelW / scale)));
+      const sh = Math.max(2, Math.min(sz.height - sy, Math.round(panelH / scale)));
+      const cropped = img.crop({ x: sx, y: sy, width: sw, height: sh }).resize({ width: 420 });
+      const dataUrl = 'data:image/jpeg;base64,' + cropped.toJPEG(82).toString('base64');
+      lpWallCache = { key, dataUrl };
+      return dataUrl;
+    } catch (e) {
+      return '';
+    }
+  });
 }
 
 function prewarmLaunchpadWallSlice() {
@@ -3327,21 +3444,23 @@ function buildDockPayload() {
 function pushDockUpdate(force = false) {
   if (!dockWin || dockWin.isDestroyed()) return;
   if (!force && (!cfg || !cfg.dock.enabled || !dockWin.isVisible() || (cfg.dock.autoHide && !dockAutoShown))) return;
-  const payload = buildDockPayload();
-  const winSig = (arr) => (arr || []).map((w) => [w.hwnd, w.minimized ? 1 : 0, (w.title || '').slice(0, 40)]);
-  const hash = JSON.stringify({
-    p: payload.pinned.map((x) => [x.id, x.name, x.icon, winSig(x.windows), x.windows.some((w) => w.hwnd === payload.activeHwnd)]),
-    r: payload.running.map((x) => [x.key, x.name, x.icon, winSig(x.windows)]),
-    f: [payload.finderRunning, payload.finderActive, winSig(payload.finderWindows), payload.settingsOpen],
-    rb: payload.recycleCount,
-    a: payload.activeHwnd,
-    c: payload.cfg,
-    d: payload.themeDark,
+  perfGuard.runPhase('pushDockUpdate', () => {
+    const payload = buildDockPayload();
+    const winSig = (arr) => (arr || []).map((w) => [w.hwnd, w.minimized ? 1 : 0, (w.title || '').slice(0, 40)]);
+    const hash = JSON.stringify({
+      p: payload.pinned.map((x) => [x.id, x.name, x.icon, winSig(x.windows), x.windows.some((w) => w.hwnd === payload.activeHwnd)]),
+      r: payload.running.map((x) => [x.key, x.name, x.icon, winSig(x.windows)]),
+      f: [payload.finderRunning, payload.finderActive, winSig(payload.finderWindows), payload.settingsOpen],
+      rb: payload.recycleCount,
+      a: payload.activeHwnd,
+      c: payload.cfg,
+      d: payload.themeDark,
+    });
+    if (force || hash !== lastDockPayloadHash) {
+      lastDockPayloadHash = hash;
+      dockWin.webContents.send('dock:update', payload);
+    }
   });
-  if (force || hash !== lastDockPayloadHash) {
-    lastDockPayloadHash = hash;
-    dockWin.webContents.send('dock:update', payload);
-  }
 }
 
 function pushMenuBarUpdate(force = false) {
@@ -3370,6 +3489,7 @@ function pushMenuBarUpdate(force = false) {
 let shellRecoverTimer = null;
 function triggerShellRecovery() {
   systemPaused = false;
+  perfGuard.markResume(8000);
   clearTimeout(shellRecoverTimer);
   shellRecoverTimer = setTimeout(() => {
     shellRecoverTimer = null;
@@ -3714,7 +3834,7 @@ function startLoops() {
     }
     return fallback;
   };
-  const resolveFullscreenState = (fgHwnd, monInfo, fgExe = '') => {
+  const resolveFullscreenState = (fgHwnd, monInfo, fgExe = '') => perfGuard.runPhase('resolveFullscreenState', () => {
     const self = selfPids();
     const opts = {
       monitorInfo: monInfo,
@@ -3774,7 +3894,7 @@ function startLoops() {
       applyFullscreenTransition(false, 0);
     }
     return false;
-  };
+  });
   fullscreenCheckTrigger = () => {
     if (systemPaused) return;
     const rawHwnd = native.foregroundHwnd();
@@ -3905,15 +4025,14 @@ function startLoops() {
 
   // Refresh Menu Bar stats, Widgets rings, sync external volume/brightness HUD & explorer restart recovery (2000ms)
   let tickCount = 0;
-  let lastLoopTickAt = Date.now();
   setInterval(() => {
-    const nowTick = Date.now();
-    const gap = nowTick - lastLoopTickAt;
-    lastLoopTickAt = nowTick;
+    perfGuard.onHeartbeat({
+      paused: systemPaused,
+      fullscreenActive,
+      inColdBoot: (Date.now() - bootStartedAt) <= 6000,
+      wins: BrowserWindow.getAllWindows().length,
+    });
     if (systemPaused) return;
-    if (gap > 2650 && (nowTick - bootStartedAt) > 6000) {
-      logger.throttled('main-loop-stall', 5000, 'warn', 'perf', 'main event loop stalled', { blockedMs: gap - 2000 });
-    }
     tickCount++;
     if (tickCount % 2 === 0) {
       sysctrl.getState().then((st) => {
@@ -4074,7 +4193,7 @@ function toggleTaskbarPeek() {
 }
 
 async function confirmPowerAction(label, args) {
-  const res = await dialog.showMessageBox(settingsWin || undefined, {
+  const res = await modalDialog.showMessageBox(settingsWin || undefined, {
     type: 'question',
     buttons: [`确定${label}`, '取消'],
     defaultId: 1,
@@ -4253,7 +4372,7 @@ function showMenuBarPopup(menuId, x, y) {
   }
 
   return new Promise((resolve) => {
-    Menu.buildFromTemplate(template).popup({ window: menubarWin, x, y, callback: () => resolve(true) });
+    popupNativeMenu(Menu.buildFromTemplate(template), { window: menubarWin, x, y, callback: () => resolve(true) }, `menubar:${menuId}`);
   });
 }
 
@@ -4339,7 +4458,7 @@ function showDockContextMenu({ kind, raw }) {
   tpl.push({ type: 'separator' }, { label: '程序坞偏好设置…', click: () => openSettings('dock') });
   dockMenuOpen = true;
   dockMenuOpenAt = Date.now();
-  Menu.buildFromTemplate(tpl).popup({ window: dockWin, callback: () => { dockMenuOpen = false; } });
+  popupNativeMenu(Menu.buildFromTemplate(tpl), { window: dockWin, callback: () => { dockMenuOpen = false; } }, `dock:${kind || 'item'}`);
 }
 
 // ---------- Pin Operations ----------
@@ -4427,7 +4546,8 @@ function setupTray(allowRetry = true) {
   try {
     tray = new Tray(createTrayIcon());
     tray.setToolTip('MacDesk - 点击打开偏好设置');
-    tray.setContextMenu(Menu.buildFromTemplate([
+    let trayMenuTok = 0;
+    const trayContextMenu = Menu.buildFromTemplate([
       { label: '打开 MacDesk 偏好设置', click: () => openSettings('overview') },
       { type: 'separator' },
       { label: '启动台 (Alt+F1)', click: () => toggleLaunchpad() },
@@ -4443,7 +4563,18 @@ function setupTray(allowRetry = true) {
       { label: 'GitHub 开源主页 (github.com/ibi6/macdesk)', click: () => shell.openExternal(GITHUB_REPO_URL) },
       { label: '重新启动 MacDesk', click: () => relaunchCleanly() },
       { label: '退出 MacDesk (自动恢复任务栏)', click: () => quitCleanly() },
-    ]));
+    ]);
+    trayContextMenu.on('menu-will-show', () => {
+      if (!trayMenuTok) trayMenuTok = perfGuard.beginModal('tray-menu');
+    });
+    trayContextMenu.on('menu-will-close', () => {
+      if (trayMenuTok) {
+        const t = trayMenuTok;
+        trayMenuTok = 0;
+        perfGuard.endModal(t);
+      }
+    });
+    tray.setContextMenu(trayContextMenu);
     tray.on('click', () => openSettings('overview'));
     tray.on('double-click', () => openSettings('overview'));
     return true;
@@ -4546,7 +4677,25 @@ function applyLaunchpadHotkey() {
 }
 
 // ---------- IPC Handlers ----------
+let ipcTelemetryInstalled = false;
+function installIpcTelemetry() {
+  if (ipcTelemetryInstalled) return;
+  ipcTelemetryInstalled = true;
+  const origHandle = ipcMain.handle.bind(ipcMain);
+  const origOn = ipcMain.on.bind(ipcMain);
+  const HIGH_FREQ_CHANNELS = new Set(['dock:hitRect', 'island:hitRect', 'dock:cursor']);
+  ipcMain.handle = (channel, listener) => origHandle(channel, (...args) => {
+    perfGuard.setLastIpc(channel);
+    return listener(...args);
+  });
+  ipcMain.on = (channel, listener) => origOn(channel, (...args) => {
+    if (!HIGH_FREQ_CHANNELS.has(channel)) perfGuard.setLastIpc(channel);
+    return listener(...args);
+  });
+}
+
 function setupIpc() {
+  installIpcTelemetry();
   ipcMain.handle('config:get', () => cfg);
   const LAYOUT_KEYS = new Set([
     'dock.enabled', 'dock.autoHide', 'dock.reserve', 'dock.iconSize', 'dock.bottomOffset',
@@ -4616,7 +4765,7 @@ function setupIpc() {
   });
 
   ipcMain.handle('menubar:pickLogo', async () => {
-    const res = await dialog.showOpenDialog(settingsWin || undefined, {
+    const res = await modalDialog.showOpenDialog(settingsWin || undefined, {
       title: '选择顶部菜单栏自定义徽标图片',
       filters: [{ name: '图标 / 图片', extensions: ['png', 'svg', 'ico', 'jpg', 'jpeg', 'webp'] }],
       properties: ['openFile'],
@@ -4812,7 +4961,7 @@ function setupIpc() {
     const pins = cfg.pins || [];
     const hit = pins.find((p) => p.id === id);
     if (!hit) return null;
-    const res = await dialog.showOpenDialog(settingsWin || undefined, {
+    const res = await modalDialog.showOpenDialog(settingsWin || undefined, {
       title: `为「${hit.name}」选择自定义图标`,
       properties: ['openFile'],
       filters: [{ name: '图片与图标', extensions: ['png', 'ico', 'jpg', 'jpeg', 'webp', 'svg'] }],
@@ -4877,7 +5026,7 @@ function setupIpc() {
       const parent = (launchpadWin && !launchpadWin.isDestroyed() && launchpadWin.isVisible())
         ? launchpadWin
         : (settingsWin || undefined);
-      const res = await dialog.showOpenDialog(parent, {
+      const res = await modalDialog.showOpenDialog(parent, {
         title: '选择要添加的程序或快捷方式',
         properties: ['openFile'],
         filters: [{ name: '应用程序与快捷方式', extensions: ['exe', 'lnk', 'bat', 'cmd'] }, { name: '所有文件', extensions: ['*'] }],
@@ -5294,7 +5443,7 @@ function setupIpc() {
   ipcMain.handle('island:shelfPick', async () => {
     islandLocked = true;
     try {
-      const res = await dialog.showOpenDialog(islandWin || undefined, {
+      const res = await modalDialog.showOpenDialog(islandWin || undefined, {
         title: '添加文件到灵动岛暂存架',
         properties: ['openFile', 'multiSelections'],
       });
@@ -5414,7 +5563,7 @@ function setupIpc() {
       const parent = (settingsWin && !settingsWin.isDestroyed() && settingsWin.isVisible())
         ? settingsWin
         : (islandWin || undefined);
-      const res = await dialog.showOpenDialog(parent, {
+      const res = await modalDialog.showOpenDialog(parent, {
         title: '选择 Claude Code 状态栏 JSON 文件',
         properties: ['openFile'],
         filters: [{ name: 'JSON 数据文件', extensions: ['json'] }, { name: '所有文件', extensions: ['*'] }],
@@ -5522,7 +5671,7 @@ function setupIpc() {
     const parent = (widgetGalleryWin && !widgetGalleryWin.isDestroyed() && widgetGalleryWin.isVisible())
       ? widgetGalleryWin
       : (settingsWin || undefined);
-    const res = await dialog.showOpenDialog(parent, {
+    const res = await modalDialog.showOpenDialog(parent, {
       title: '选择桌面相框图片',
       properties: ['openFile'],
       filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] }],
@@ -5556,7 +5705,7 @@ function setupIpc() {
       { label: '复位到右上角', click: () => { config.set('widgets.x', null); config.set('widgets.y', null); syncWidgetsWindow(); } },
       { label: '小组件偏好设置…', click: () => openSettings('extras') },
     ];
-    Menu.buildFromTemplate(tpl).popup({ window: widgetsWin });
+    popupNativeMenu(Menu.buildFromTemplate(tpl), { window: widgetsWin }, 'widgets:context');
     return true;
   });
   ipcMain.on('widgets:move', (_e, dx, dy) => {
@@ -5583,7 +5732,7 @@ function setupIpc() {
   ipcMain.handle('config:export', async () => {
     const d = new Date();
     const p2 = (n) => String(n).padStart(2, '0');
-    const res = await dialog.showSaveDialog(settingsWin || undefined, {
+    const res = await modalDialog.showSaveDialog(settingsWin || undefined, {
       title: '导出 MacDesk 配置备份',
       defaultPath: `MacDesk-backup-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}.json`,
       filters: [{ name: 'JSON 配置文件', extensions: ['json'] }],
@@ -5594,7 +5743,7 @@ function setupIpc() {
     return { ok: true, path: res.filePath };
   });
   ipcMain.handle('config:import', async () => {
-    const res = await dialog.showOpenDialog(settingsWin || undefined, {
+    const res = await modalDialog.showOpenDialog(settingsWin || undefined, {
       title: '导入 MacDesk 配置备份',
       properties: ['openFile'],
       filters: [{ name: 'JSON 配置文件', extensions: ['json'] }],
@@ -5722,13 +5871,13 @@ function setupIpc() {
         },
       });
     }
-    Menu.buildFromTemplate(tpl).popup({
+    popupNativeMenu(Menu.buildFromTemplate(tpl), {
       window: launchpadWin,
       callback: () => {
         launchpadPicking = false;
         setTimeout(() => resolve(chosen), 20);
       },
-    });
+    }, 'launchpad:context');
   }));
   ipcMain.handle('cmd:run', (_e, id) => executeCommand(id));
   ipcMain.handle('downloads:list', async () => ({ ...(await sys.getRecentDownloads(16)), themeDark: isDark() }));
@@ -5911,7 +6060,7 @@ function setupIpc() {
     return r;
   });
   ipcMain.handle('wallpaper:pick', async () => {
-    const res = await dialog.showOpenDialog(settingsWin || undefined, {
+    const res = await modalDialog.showOpenDialog(settingsWin || undefined, {
       title: '选择本地图片作为桌面壁纸',
       properties: ['openFile'],
       filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }],

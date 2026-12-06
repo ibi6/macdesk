@@ -1,0 +1,186 @@
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createPerfGuard } = require('../src/perf-guard');
+
+test('perfGuard suppresses Win32 native modal loops, move/size drags, resume grace, and wall-clock jumps', () => {
+  let mono = 10000;
+  let wall = 1700000000000;
+  const stalls = [];
+  const guard = createPerfGuard({
+    nowMono: () => mono,
+    nowWall: () => wall,
+    intervalMs: 2000,
+    stallThresholdMs: 650,
+    modalGraceMs: 900,
+    resumeGraceMs: 8000,
+    onStall: (info) => stalls.push(info),
+  });
+
+  // 1) Normal 2000ms tick -> not stalled
+  mono += 2010;
+  wall += 2010;
+  assert.equal(guard.onHeartbeat({ paused: false }).stalled, false);
+  assert.equal(stalls.length, 0);
+
+  // 2) Native Menu.popup() open for 6 seconds -> suppressed as native-modal
+  const tok = guard.beginModal('dock:pinned');
+  mono += 6200;
+  wall += 6200;
+  assert.equal(guard.endModal(tok), true);
+  assert.equal(guard.endModal(tok), false, 'endModal must be idempotent');
+  const rMenu = guard.onHeartbeat({ paused: false });
+  assert.equal(rMenu.stalled, false);
+  assert.equal(rMenu.suppressed, 'native-modal');
+  assert.equal(rMenu.modal, 'dock:pinned');
+  assert.equal(stalls.length, 0);
+
+  // 3) Window drag/resize (WM_ENTERSIZEMOVE -> WM_EXITSIZEMOVE) for 4.5s -> suppressed
+  mono += 2000;
+  wall += 2000;
+  guard.onHeartbeat({ paused: false });
+  guard.setMoveSize(true);
+  mono += 4500;
+  wall += 4500;
+  guard.setMoveSize(false);
+  const rDrag = guard.onHeartbeat({ paused: false });
+  assert.equal(rDrag.stalled, false);
+  assert.equal(rDrag.suppressed, 'native-modal');
+  assert.equal(rDrag.modal, 'move-size');
+  assert.equal(stalls.length, 0);
+
+  // 4) Resume / unlock grace window -> suppressed
+  guard.markResume(8000);
+  mono += 5000;
+  wall += 5000;
+  const rResume = guard.onHeartbeat({ paused: false });
+  assert.equal(rResume.stalled, false);
+  assert.equal(rResume.suppressed, 'resume-grace');
+  assert.equal(stalls.length, 0);
+
+  // Move cleanly past resume grace with normal 2s heartbeats
+  for (let i = 0; i < 2; i++) {
+    mono += 2000;
+    wall += 2000;
+    assert.equal(guard.onHeartbeat({ paused: false }).stalled, false);
+  }
+
+  // 5) Wall-clock / NTP jump without monotonic stall -> suppressed
+  mono += 2005;
+  wall += 9005;
+  assert.equal(guard.onHeartbeat({ paused: false }).stalled, false);
+  assert.equal(stalls.length, 0);
+
+  // 6) Wall-clock vs monotonic divergence on long sleep gap -> suppressed as clock-jump
+  mono += 4000;
+  wall += 12000;
+  const rJump = guard.onHeartbeat({ paused: false });
+  assert.equal(rJump.stalled, false);
+  assert.equal(rJump.suppressed, 'clock-jump');
+  assert.equal(stalls.length, 0);
+});
+
+test('perfGuard attributes genuine non-modal stalls and slow phases with last phase and IPC channel', () => {
+  let mono = 50000;
+  let wall = 1700000050000;
+  const stalls = [];
+  const slowPhases = [];
+  const guard = createPerfGuard({
+    nowMono: () => mono,
+    nowWall: () => wall,
+    intervalMs: 2000,
+    stallThresholdMs: 650,
+    slowPhaseMs: 250,
+    onStall: (info) => stalls.push(info),
+    onSlowPhase: (info) => slowPhases.push(info),
+  });
+
+  guard.setLastIpc('dock:previewShow');
+  guard.runPhase('captureWindowThumbs.encode', () => {
+    mono += 420;
+    wall += 420;
+  });
+  assert.equal(slowPhases.length, 1);
+  assert.equal(slowPhases[0].phase, 'captureWindowThumbs.encode');
+  assert.equal(slowPhases[0].ms, 420);
+  assert.equal(slowPhases[0].lastIpc, 'dock:previewShow');
+
+  // Genuine 3.6s non-modal stall after slow phase
+  mono += 5180; // total monoGapMs = 5600 -> blockedMs = 3600
+  wall += 5180;
+  const res = guard.onHeartbeat({ paused: false, fullscreenActive: false, wins: 4 });
+  assert.equal(res.stalled, true);
+  assert.equal(stalls.length, 1);
+  assert.equal(stalls[0].blockedMs, 3600);
+  assert.equal(stalls[0].phase, 'captureWindowThumbs.encode');
+  assert.equal(stalls[0].lastIpc, 'dock:previewShow');
+  assert.equal(stalls[0].lastSlowPhase, 'captureWindowThumbs.encode');
+  assert.equal(stalls[0].lastSlowMs, 420);
+  assert.equal(stalls[0].wins, 4);
+});
+
+test('perfGuard watchdog helper ignores modal loops and main-thread overshoot while catching genuine renderer hangs', () => {
+  let mono = 100000;
+  const guard = createPerfGuard({
+    nowMono: () => mono,
+    modalGraceMs: 900,
+    resumeGraceMs: 8000,
+    watchdogOvershootMs: 900,
+  });
+
+  assert.equal(guard.canRunWatchdog({ paused: false, fullscreenActive: false }), true);
+  assert.equal(guard.canRunWatchdog({ paused: true, fullscreenActive: false }), false);
+  assert.equal(guard.canRunWatchdog({ paused: false, fullscreenActive: true }), false);
+
+  // Genuine renderer-only timeout (pingTimer fires right around 3200ms with no modal)
+  const realPing = guard.beginWatchdogPing();
+  mono += 3220;
+  assert.equal(guard.shouldIgnoreWatchdogTimeout(realPing, 3200), '');
+
+  // Modal opened during an in-flight ping -> MUST ignore timeout
+  const modalPing = guard.beginWatchdogPing();
+  const tok = guard.beginModal('tray-menu');
+  mono += 4800;
+  guard.endModal(tok);
+  assert.ok(guard.shouldIgnoreWatchdogTimeout(modalPing, 3200).startsWith('modal:'));
+
+  // Advance past modal grace
+  mono += 2000;
+
+  // Main-thread stall caused pingTimer itself to overshoot 3200ms by 2500ms -> MUST NOT blame renderer!
+  const overshootPing = guard.beginWatchdogPing();
+  mono += 5700;
+  assert.ok(guard.shouldIgnoreWatchdogTimeout(overshootPing, 3200).startsWith('main-delay:'));
+});
+
+test('static regression guard: main.js wraps all modals/dialogs, avoids sync watchdog flush, and dock/island decode asynchronously', () => {
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
+  const dockSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'shell', 'dock.js'), 'utf8');
+
+  // No unguarded raw dialog.show* calls outside modalDialog wrapper
+  const rawDialogs = mainSrc.match(/\bdialog\.show(?:OpenDialog|SaveDialog|MessageBox)\b/g) || [];
+  assert.equal(rawDialogs.length, 3, 'Only modalDialog definition should call dialog.show* directly');
+
+  // No raw Menu.buildFromTemplate(...).popup( calls outside popupNativeMenu
+  assert.equal(mainSrc.includes(').popup('), false, 'All Menu.popup calls must go through popupNativeMenu');
+  assert.ok(mainSrc.includes('WM_ENTERSIZEMOVE = 0x0231'), 'main.js must hook WM_ENTERSIZEMOVE');
+  assert.ok(mainSrc.includes('WM_ENTERMENULOOP = 0x0211'), 'main.js must hook WM_ENTERMENULOOP');
+  assert.ok(mainSrc.includes("trayContextMenu.on('menu-will-show'"), 'Tray context menu must track menu-will-show');
+
+  // Watchdog must check visibility + loading and must not call console.error (sync disk flush)
+  const wdStart = mainSrc.indexOf('function rendererWatchdog()');
+  const wdBody = mainSrc.slice(wdStart, mainSrc.indexOf('\n// Local-only UI:', wdStart));
+  assert.ok(wdBody.includes('x.isVisible()'), 'rendererWatchdog must require visible shell window');
+  assert.ok(wdBody.includes('!x.webContents.isLoading()'), 'rendererWatchdog must skip loading windows');
+  assert.ok(wdBody.includes('shouldIgnoreWatchdogTimeout'), 'rendererWatchdog must ignore modal/main-overshoot timeouts');
+  assert.equal(wdBody.includes('console.error('), false, 'rendererWatchdog must not call console.error (sync flush)');
+
+  // global.gc only on deep trim
+  assert.ok(mainSrc.includes('if (deep && typeof global.gc === \'function\') global.gc();'),
+    'trimAllMemory must only call global.gc() on deep trims');
+
+  // Dock uses async image decoding everywhere
+  assert.equal(dockSrc.includes("decoding = 'sync'"), false, 'ui/shell/dock.js must not use synchronous image decoding');
+});

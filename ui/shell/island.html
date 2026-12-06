@@ -2299,6 +2299,7 @@
         return;
       }
       const im = new Image();
+      im.decoding = 'async';
       const cleanup = () => { im.onload = null; im.onerror = null; im.src = ''; };
       im.onload = () => {
         if (ambientBg._artKey !== ambientKey) { cleanup(); return; }

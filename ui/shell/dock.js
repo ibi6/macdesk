@@ -378,7 +378,7 @@
           it.slot.innerHTML = '';
           if (e.icon) {
             const img = document.createElement('img');
-            img.decoding = 'sync';
+            img.decoding = 'async';
             img.src = e.icon;
             img.draggable = false;
             img.onerror = () => { it.slot.innerHTML = svgFallbackApp(it.baseName || it.name); };
