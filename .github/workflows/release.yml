@@ -115,24 +115,27 @@ jobs:
           $commits = $commits.Trim()
           if (-not $commits) { $commits = "- 版本 $tag 构建发布" }
 
-          $body = @"
-## MacDesk $tag
-
-### 下载说明（Windows 10 / 11 x64）
-- **安装版（推荐）**：``MacDesk-Setup-$ver-x64.exe``（$setupMB MB），双击安装，自动创建桌面与开始菜单快捷方式，支持在 MacDesk 设置 →「关于与更新」中一键检查并下载更新。
-- **便携免安装版**：``MacDesk-$ver-x64-Portable.zip``（$portableMB MB），解压即可直接运行 ``MacDesk.exe``。
-
-> 若首次运行弹出 Windows SmartScreen 提示（开源项目未购买商业代码签名证书），点击「更多信息」→「仍要运行」即可。
-
-### 本次更新内容
-$commits
-
-### SHA-256 校验值
-``````text
-$setupHash  MacDesk-Setup-$ver-x64.exe
-$portableHash  MacDesk-$ver-x64-Portable.zip
-``````
-"@
+          $bt = [string][char]96
+          $fence = $bt * 3
+          $bodyLines = @(
+            "## MacDesk $tag"
+            ""
+            "### 下载说明（Windows 10 / 11 x64）"
+            "- **安装版（推荐）**：${bt}MacDesk-Setup-$ver-x64.exe${bt}（$setupMB MB），双击安装，自动创建桌面与开始菜单快捷方式，支持在 MacDesk 设置 →「关于与更新」中一键检查并下载更新。"
+            "- **便携免安装版**：${bt}MacDesk-$ver-x64-Portable.zip${bt}（$portableMB MB），解压即可直接运行 ${bt}MacDesk.exe${bt}。"
+            ""
+            "> 若首次运行弹出 Windows SmartScreen 提示（开源项目未购买商业代码签名证书），点击「更多信息」→「仍要运行」即可。"
+            ""
+            "### 本次更新内容"
+            $commits
+            ""
+            "### SHA-256 校验值"
+            "${fence}text"
+            "$setupHash  MacDesk-Setup-$ver-x64.exe"
+            "$portableHash  MacDesk-$ver-x64-Portable.zip"
+            $fence
+          )
+          $body = ($bodyLines -join "`n") + "`n"
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist\RELEASE_NOTES.md'), $body, [System.Text.UTF8Encoding]::new($false))
           Write-Host $body
 
