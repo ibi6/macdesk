@@ -318,7 +318,7 @@ function updateCrashGuard() {
 }
 
 async function confirmEmptyTrash() {
-  const n = cachedRecycleCount || native.recycleBinCount();
+  const n = cachedRecycleCount || await native.recycleBinCountAsync();
   if (!n) return false;
   const res = await dialog.showMessageBox(settingsWin || undefined, {
     type: 'warning',
@@ -485,6 +485,32 @@ function capturePageSafe(wc, rect, timeoutMs = 450) {
       if (!settled) { settled = true; clearTimeout(t); resolve(null); }
     });
   });
+}
+
+// Bounded rate-limited window snap helper: prevents move/resize <-> SetWindowPos feedback storms on fractional DPI!
+function createBoundedSnapper(fn, delayMs = 110) {
+  let timer = null;
+  let winStart = 0;
+  let count = 0;
+  let cooldownUntil = 0;
+  return () => {
+    const now = Date.now();
+    if (timer || now < cooldownUntil) return;
+    if (!winStart || now - winStart > 2000) {
+      winStart = now;
+      count = 0;
+    }
+    if (count >= 5) {
+      cooldownUntil = now + 2500;
+      count = 0;
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      count++;
+      try { fn(); } catch (e) {}
+    }, delayMs);
+  };
 }
 
 function showLayeredWindowCleanly(win, level, kind = '') {
@@ -877,7 +903,7 @@ function layoutShellWindows() {
             const key = `${hwnd}:${rect.left},${rect.top},${rect.right},${rect.bottom}`;
             if (key !== lastTopBarKey) {
               lastTopBarKey = key;
-              appBarEchoUntil = Date.now() + 500;
+              appBarEchoUntil = Date.now() + 900;
               cachedPrimaryMonInfo = null;
               native.appBarSet(hwnd, 1, rect, () => {
                 if (menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
@@ -889,7 +915,7 @@ function layoutShellWindows() {
             }
           } else if (lastTopBarKey) {
             lastTopBarKey = '';
-            appBarEchoUntil = Date.now() + 500;
+            appBarEchoUntil = Date.now() + 900;
             cachedPrimaryMonInfo = null;
             native.appBarRemove(hwnd);
           }
@@ -901,7 +927,7 @@ function layoutShellWindows() {
           native.setExactBounds(hwnd, targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
           applyMenuBarBlur();
 
-          // Re-enforce after Windows SPI_SETWORKAREA settles so Chromium never shoves MenuBar down to y=28
+          // Re-enforce after debounced AppBar & Windows SPI_SETWORKAREA settle so Chromium never shoves MenuBar down to y=28
           clearTimeout(menuBarSnapTimer);
           menuBarSnapTimer = setTimeout(() => {
             if (menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
@@ -909,11 +935,11 @@ function layoutShellWindows() {
               native.keepOnTop(mh);
               native.setExactBounds(mh, targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
             }
-          }, 180);
+          }, 420);
         }
       } else {
         targetMenuBarPhys = null;
-        if (lastTopBarKey) { lastTopBarKey = ''; appBarEchoUntil = Date.now() + 500; cachedPrimaryMonInfo = null; native.appBarRemove(hwnd); }
+        if (lastTopBarKey) { lastTopBarKey = ''; appBarEchoUntil = Date.now() + 900; cachedPrimaryMonInfo = null; native.appBarRemove(hwnd); }
         if (menubarWin.isVisible()) menubarWin.hide();
       }
     }
@@ -952,7 +978,7 @@ function layoutShellWindows() {
             const key = `${hwnd}:${rect.left},${rect.top},${rect.right},${rect.bottom}`;
             if (key !== lastBottomBarKey) {
               lastBottomBarKey = key;
-              appBarEchoUntil = Date.now() + 500;
+              appBarEchoUntil = Date.now() + 900;
               cachedPrimaryMonInfo = null;
               native.appBarSet(hwnd, 3, rect, () => {
                 if (dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
@@ -965,7 +991,7 @@ function layoutShellWindows() {
             }
           } else if (lastBottomBarKey) {
             lastBottomBarKey = '';
-            appBarEchoUntil = Date.now() + 500;
+            appBarEchoUntil = Date.now() + 900;
             cachedPrimaryMonInfo = null;
             native.appBarRemove(hwnd);
           }
@@ -984,7 +1010,7 @@ function layoutShellWindows() {
             dockWin.setIgnoreMouseEvents(true);
           }
 
-          // Re-enforce Z-order & exact bottom pin after Windows SPI_SETWORKAREA settles
+          // Re-enforce Z-order & exact bottom pin after debounced AppBar & Windows SPI_SETWORKAREA settle
           clearTimeout(dockSnapTimer);
           dockSnapTimer = setTimeout(() => {
             if (dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
@@ -993,7 +1019,7 @@ function layoutShellWindows() {
               native.setExactBounds(dh, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
               cachedDockBounds = { x: b.x, y: dockY, width: b.width, height: dockWinH };
             }
-          }, 220);
+          }, 460);
 
           if (!cfg.dock.autoHide) {
             clearTimeout(dockHideTimer);
@@ -1025,7 +1051,7 @@ function layoutShellWindows() {
           dockIgnoringMouse = true;
           try { dockWin.setIgnoreMouseEvents(true); } catch (e) {}
         }
-        if (lastBottomBarKey) { lastBottomBarKey = ''; appBarEchoUntil = Date.now() + 500; cachedPrimaryMonInfo = null; native.appBarRemove(hwnd); }
+        if (lastBottomBarKey) { lastBottomBarKey = ''; appBarEchoUntil = Date.now() + 900; cachedPrimaryMonInfo = null; native.appBarRemove(hwnd); }
         hideDockPreview(true);
         if (downloadsWin && !downloadsWin.isDestroyed() && downloadsWin.isVisible()) downloadsWin.hide();
         if (dockWin.isVisible()) dockWin.hide();
@@ -1272,20 +1298,15 @@ function syncIslandWindow() {
     try { islandWin.setContentProtection(false); } catch (e) {}
     islandWin.loadFile(UI('island.html'));
     islandIgnoringMouse = false;
-    let islandSnapQueued = false;
-    islandWin.on('move', () => {
-      if (islandSnapQueued || !targetIslandPhys || !islandWin || islandWin.isDestroyed()) return;
-      islandSnapQueued = true;
-      setImmediate(() => {
-        islandSnapQueued = false;
-        if (!targetIslandPhys || !islandWin || islandWin.isDestroyed()) return;
-        const cur = islandWin.getBounds();
-        const wantY = Math.round(targetIslandPhys.y / (primaryDisplay().scaleFactor || 1));
-        if (Math.abs(cur.y - wantY) > 1) {
-          native.setExactBounds(native.hwndOf(islandWin), targetIslandPhys.x, targetIslandPhys.y, targetIslandPhys.w, targetIslandPhys.h);
-        }
-      });
+    const snapIsland = createBoundedSnapper(() => {
+      if (!targetIslandPhys || !islandWin || islandWin.isDestroyed()) return;
+      const cur = islandWin.getBounds();
+      const wantY = Math.round(targetIslandPhys.y / (primaryDisplay().scaleFactor || 1));
+      if (Math.abs(cur.y - wantY) > 1) {
+        native.setExactBounds(native.hwndOf(islandWin), targetIslandPhys.x, targetIslandPhys.y, targetIslandPhys.w, targetIslandPhys.h);
+      }
     });
+    islandWin.on('move', snapIsland);
     islandWin.webContents.once('did-finish-load', () => {
       if (!islandWin || islandWin.isDestroyed() || fullscreenActive || !targetIslandPhys) return;
       const curDisp = primaryDisplay();
@@ -1321,9 +1342,9 @@ function syncIslandWindow() {
       }, 48);
     }
     islandWin.setAlwaysOnTop(true, 'screen-saver');
-    const ih = native.hwndOf(islandWin);
-    native.keepOnTop(ih);
-    native.setExactBounds(ih, targetIslandPhys.x, targetIslandPhys.y, targetIslandPhys.w, targetIslandPhys.h);
+    const islandHwnd = native.hwndOf(islandWin);
+    native.keepOnTop(islandHwnd);
+    native.setExactBounds(islandHwnd, targetIslandPhys.x, targetIslandPhys.y, targetIslandPhys.w, targetIslandPhys.h);
     try { islandWin.webContents.invalidate(); } catch (e) {}
     pushIslandUpdate(true);
   }
@@ -2101,19 +2122,13 @@ function createMenuBar() {
   }));
   try { menubarWin.setContentProtection(false); } catch (e) {}
   menubarWin.loadFile(UI('menubar.html'));
-  let mbSnapQueued = false;
-  const snapMenuBar = () => {
-    if (mbSnapQueued || !targetMenuBarPhys || targetMenuBarDipY === null || !menubarWin || menubarWin.isDestroyed()) return;
-    mbSnapQueued = true;
-    setImmediate(() => {
-      mbSnapQueued = false;
-      if (!targetMenuBarPhys || targetMenuBarDipY === null || !menubarWin || menubarWin.isDestroyed()) return;
-      const cur = menubarWin.getBounds();
-      if (Math.abs(cur.y - targetMenuBarDipY) > 1 || Math.abs(cur.height - targetMenuBarDipH) > 1) {
-        native.setExactBounds(native.hwndOf(menubarWin), targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
-      }
-    });
-  };
+  const snapMenuBar = createBoundedSnapper(() => {
+    if (!targetMenuBarPhys || targetMenuBarDipY === null || !menubarWin || menubarWin.isDestroyed()) return;
+    const cur = menubarWin.getBounds();
+    if (Math.abs(cur.y - targetMenuBarDipY) > 1 || Math.abs(cur.height - targetMenuBarDipH) > 1) {
+      native.setExactBounds(native.hwndOf(menubarWin), targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
+    }
+  });
   menubarWin.on('move', snapMenuBar);
   menubarWin.on('resize', snapMenuBar);
   // Guarantee clicking MenuBar NEVER covers Dynamic Island Z-order!
@@ -2165,20 +2180,15 @@ function createDock() {
   // Defer setIgnoreMouseEvents(true) until AFTER first visible show in layoutShellWindows() so
   // Windows WS_EX_LAYERED | WS_EX_TRANSPARENT never prevents initial UpdateLayeredWindow commit!
   // Guard: if Windows SPI_SETWORKAREA ever shoves Dock upward out of the bottom edge, snap it right back!
-  let dockSnapQueued = false;
-  dockWin.on('move', () => {
-    if (dockSnapQueued || dockNudging || !targetDockPhys || targetDockDipY === null || !dockWin || dockWin.isDestroyed()) return;
-    dockSnapQueued = true;
-    setImmediate(() => {
-      dockSnapQueued = false;
-      if (dockNudging || !targetDockPhys || targetDockDipY === null || !dockWin || dockWin.isDestroyed()) return;
-      const cur = dockWin.getBounds();
-      if (Math.abs(cur.y - targetDockDipY) > 2) {
-        native.setExactBounds(native.hwndOf(dockWin), targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
-        cachedDockBounds = { x: primaryDisplay().bounds.x, y: targetDockDipY, width: primaryDisplay().bounds.width, height: targetDockDipH || currentDockWinHeight() };
-      }
-    });
+  const snapDock = createBoundedSnapper(() => {
+    if (dockNudging || !targetDockPhys || targetDockDipY === null || !dockWin || dockWin.isDestroyed()) return;
+    const cur = dockWin.getBounds();
+    if (Math.abs(cur.y - targetDockDipY) > 2) {
+      native.setExactBounds(native.hwndOf(dockWin), targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
+      cachedDockBounds = { x: primaryDisplay().bounds.x, y: targetDockDipY, width: primaryDisplay().bounds.width, height: targetDockDipH || currentDockWinHeight() };
+    }
   });
+  dockWin.on('move', snapDock);
   const markDockReady = () => {
     if (dockReady) return;
     dockReady = true;
@@ -3276,6 +3286,7 @@ function startDockCursorLoop() {
   let stillCount = 0;
 
   const step = () => {
+    if (isCleaningUp) return;
     // Auto-heal stuck systemPaused (Windows Modern Standby / missed unlock-screen events!)
     if (systemPaused) {
       try {
@@ -3294,6 +3305,7 @@ function startDockCursorLoop() {
       }
     }
     let fast = false;
+    let inActiveZone = false;
     const now = Date.now();
     try {
       const pt = screen.getCursorScreenPoint();
@@ -3307,7 +3319,6 @@ function startDockCursorLoop() {
       prevPtY = pt.y;
       if (moved) stillCount = 0;
       else stillCount = Math.min(60, stillCount + 1);
-      let inActiveZone = false;
 
       // Hot corners work even when the Dock is disabled / hidden
       if (cfg && cfg.hotCorners && cfg.hotCorners.enabled && !fullscreenActive) {
@@ -3504,11 +3515,15 @@ function startDockCursorLoop() {
         islandAimSince = 0;
         islandMouseInside = false;
       }
-    } catch (e) {}
-    // Adaptive cursor cadence: 5ms near Dock/Island, 16ms moving, 28ms brief pause, 45ms deep idle away from bars (0 wake lag on 1px move!)
-    const deepIdle = stillCount >= 40 && !inActiveZone && !hotCornerHold.id;
-    const nextMs = fast ? 5 : (deepIdle ? 45 : (stillCount >= 16 ? 28 : 16));
-    setTimeout(step, nextMs);
+    } catch (e) {
+    } finally {
+      if (!isCleaningUp) {
+        // Adaptive cursor cadence: 5ms near Dock/Island, 16ms moving, 28ms brief pause, 45ms deep idle away from bars (0 wake lag on 1px move!)
+        const deepIdle = stillCount >= 40 && !inActiveZone && !hotCornerHold.id;
+        const nextMs = fast ? 5 : (deepIdle ? 45 : (stillCount >= 16 ? 28 : 16));
+        setTimeout(step, nextMs);
+      }
+    }
   };
   step();
 }
@@ -4188,27 +4203,37 @@ function unpinDockItem(id) {
 }
 
 // ---------- System Tray ----------
-function setupTray() {
-  tray = new Tray(createTrayIcon());
-  tray.setToolTip('MacDesk - 点击打开偏好设置');
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: '打开 MacDesk 偏好设置', click: () => openSettings('overview') },
-    { type: 'separator' },
-    { label: '启动台 (Alt+F1)', click: () => toggleLaunchpad() },
-    { label: '添加桌面小组件…', click: () => openWidgetGallery() },
-    { label: '应用切换器 (Alt+`)', click: () => toggleSwitcher() },
-    { label: '显示 / 隐藏 Windows 任务栏 (Alt+T)', click: () => toggleTaskbarPeek() },
-    { type: 'separator' },
-    { label: '切换深色 / 浅色模式', click: () => executeCommand('toggle-dark') },
-    { label: '隐藏 / 显示桌面图标', click: () => executeCommand('toggle-icons') },
-    { label: '恢复 Windows 原生任务栏', click: () => { taskbarPeeked = false; config.set('taskbar.mode', 'normal'); sys.applyTaskbarMode('normal'); layoutShellWindows(); } },
-    { type: 'separator' },
-    { label: 'GitHub 开源主页 (github.com/ibi6/macdesk)', click: () => shell.openExternal(GITHUB_REPO_URL) },
-    { label: '重新启动 MacDesk', click: () => relaunchCleanly() },
-    { label: '退出 MacDesk (自动恢复任务栏)', click: () => quitCleanly() },
-  ]));
-  tray.on('click', () => openSettings('overview'));
-  tray.on('double-click', () => openSettings('overview'));
+function setupTray(allowRetry = true) {
+  if (tray && !tray.isDestroyed()) return true;
+  try {
+    tray = new Tray(createTrayIcon());
+    tray.setToolTip('MacDesk - 点击打开偏好设置');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '打开 MacDesk 偏好设置', click: () => openSettings('overview') },
+      { type: 'separator' },
+      { label: '启动台 (Alt+F1)', click: () => toggleLaunchpad() },
+      { label: '添加桌面小组件…', click: () => openWidgetGallery() },
+      { label: '应用切换器 (Alt+`)', click: () => toggleSwitcher() },
+      { label: '显示 / 隐藏 Windows 任务栏 (Alt+T)', click: () => toggleTaskbarPeek() },
+      { type: 'separator' },
+      { label: '切换深色 / 浅色模式', click: () => executeCommand('toggle-dark') },
+      { label: '隐藏 / 显示桌面图标', click: () => executeCommand('toggle-icons') },
+      { label: '恢复 Windows 原生任务栏', click: () => { taskbarPeeked = false; config.set('taskbar.mode', 'normal'); sys.applyTaskbarMode('normal'); layoutShellWindows(); } },
+      { type: 'separator' },
+      { label: 'GitHub 开源主页 (github.com/ibi6/macdesk)', click: () => shell.openExternal(GITHUB_REPO_URL) },
+      { label: '重新启动 MacDesk', click: () => relaunchCleanly() },
+      { label: '退出 MacDesk (自动恢复任务栏)', click: () => quitCleanly() },
+    ]));
+    tray.on('click', () => openSettings('overview'));
+    tray.on('double-click', () => openSettings('overview'));
+    return true;
+  } catch (e) {
+    tray = null;
+    if (allowRetry && !isCleaningUp) {
+      setTimeout(() => { if (!isCleaningUp) setupTray(false); }, 900);
+    }
+    return false;
+  }
 }
 
 let hwVolQueue = Promise.resolve();
@@ -5673,7 +5698,7 @@ function cleanupSystem(isRelaunch = false) {
   try { if (aiQuota) aiQuota.stop(); } catch (e) {}
   try { notifications.cleanupSnapshots(); } catch (e) {}
   try { globalShortcut.unregisterAll(); } catch (e) {}
-  try { native.appBarRemoveAll(); } catch (e) {}
+  try { native.appBarRemoveAll(true); } catch (e) {}
   try {
     // On relaunch, skip flashing Shell_TrayWnd back on only to re-hide it 200ms later (avoids Explorer AppBar/Z-order race).
     // On actual quit / SIGINT / before-quit, always restore pre-session Windows taskbar & desktop icons!
@@ -5777,11 +5802,16 @@ app.whenReady().then(async () => {
   createMenuBar();
   createDock();
 
-  // 2. Overlap taskbar hide + tray + external native helpers (sysctrl/keyhook on other CPU cores) with HTML/JS load!
+  // 2. Initialize Tray BEFORE hiding taskbar so Shell_NotifyIconW never races ShowWindow(SW_HIDE)/SHAppBarMessage!
   setImmediate(() => {
-    try { sys.applyTaskbarMode(cfg.taskbar.mode); } catch (e) {}
-    setupTray();
+    if (isCleaningUp) return;
+    setupTray(true);
     lastTrayHwnd = native.fn.FindWindowW('Shell_TrayWnd', null);
+    // Defer taskbar mode hide/autohide slightly so Tray & initial BrowserWindow setup finish before touching explorer.exe!
+    setTimeout(() => {
+      if (isCleaningUp || !cfg) return;
+      try { sys.applyTaskbarMode(cfg.taskbar.mode); } catch (e) {}
+    }, 180);
     sysctrl.start(
       () => { pushMenuBarUpdate(); pushIslandUpdate(); },
       () => { pushIslandUpdate(); pushWidgetsUpdate(); },

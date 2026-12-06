@@ -216,7 +216,7 @@ function createTaskbarSessionController(opts = {}) {
     }
   }
 
-  function restoreSessionTaskbar(fallbackOrig = null) {
+  function restoreSessionTaskbar(fallbackOrig = null, immediate = true) {
     const snap = sessionState || (fallbackOrig ? {
       autoHide: Boolean(fallbackOrig.taskbarAutoHide),
       visible: fallbackOrig.taskbarVisible !== false,
@@ -224,12 +224,12 @@ function createTaskbarSessionController(opts = {}) {
     if (!snap) {
       if (touched) {
         nativeApi.setTaskbarVisible(true);
-        nativeApi.setTaskbarAutoHide(false);
+        nativeApi.setTaskbarAutoHide(false, immediate);
       }
       return false;
     }
     nativeApi.setTaskbarVisible(snap.visible !== false);
-    nativeApi.setTaskbarAutoHide(Boolean(snap.autoHide));
+    nativeApi.setTaskbarAutoHide(Boolean(snap.autoHide), immediate);
     return true;
   }
 
@@ -302,14 +302,14 @@ function applyTaskbarMode(mode) {
 }
 
 async function restoreOriginalState(orig) {
-  native.appBarRemoveAll();
+  native.appBarRemoveAll(true);
   native.setTaskbarVisible(true);
   if (!orig) {
-    native.setTaskbarAutoHide(false);
+    native.setTaskbarAutoHide(false, true);
     native.setDesktopIcons(true);
     return;
   }
-  native.setTaskbarAutoHide(Boolean(orig.taskbarAutoHide));
+  native.setTaskbarAutoHide(Boolean(orig.taskbarAutoHide), true);
   native.setDesktopIcons(orig.desktopIcons !== false);
   if (orig.wallpaper && fs.existsSync(orig.wallpaper)) {
     native.setWallpaper(orig.wallpaper);

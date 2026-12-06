@@ -128,7 +128,7 @@ const u32Buf = Buffer.alloc(4);
 const rectBuf = Buffer.alloc(16);
 const pathBuf = Buffer.alloc(2048);
 const pathSzBuf = Buffer.alloc(4);
-const notifyBuf = Buffer.alloc(4);
+const qunsAsyncBuf = Buffer.alloc(4);
 
 // Persistent single EnumWindows trampoline (eliminates per-call native callback alloc/free churn!)
 let activeEnumSink = null;
@@ -186,6 +186,48 @@ function callAsyncTimeout(koffiFn, timeoutMs, ...args) {
   });
 }
 
+let stuckShellCalls = 0;
+function callShellAsync(koffiFn, timeoutMs, ...args) {
+  // Protect Node/Electron's 4-thread libuv pool: never stack more than 2 hung Shell calls!
+  if (stuckShellCalls >= 2) return Promise.resolve(0);
+  return new Promise((resolve) => {
+    let settled = false;
+    let countedStuck = false;
+    const t = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        countedStuck = true;
+        stuckShellCalls++;
+        resolve(0);
+      }
+    }, timeoutMs);
+    if (t.unref) t.unref();
+    try {
+      koffiFn.async(...args, (err, res) => {
+        if (countedStuck) {
+          countedStuck = false;
+          stuckShellCalls = Math.max(0, stuckShellCalls - 1);
+        }
+        if (!settled) {
+          settled = true;
+          clearTimeout(t);
+          resolve(err ? 0 : res);
+        }
+      });
+    } catch (e) {
+      if (countedStuck) {
+        countedStuck = false;
+        stuckShellCalls = Math.max(0, stuckShellCalls - 1);
+      }
+      if (!settled) {
+        settled = true;
+        clearTimeout(t);
+        resolve(0);
+      }
+    }
+  });
+}
+
 let uiQueue = Promise.resolve();
 let uiQueueDepth = 0;
 function enqueueUiOp(task) {
@@ -206,6 +248,7 @@ function enqueueShellOp(task) {
 }
 
 function flushNativeOps(timeoutMs = 450) {
+  try { flushPendingShellOps(); } catch (e) {}
   return Promise.race([
     Promise.all([uiQueue, shellQueue]),
     new Promise((r) => setTimeout(r, timeoutMs)),
@@ -429,56 +472,143 @@ function sendKeys(...vks) {
 }
 const winKey = (ch) => sendKeys(VK.LWIN, typeof ch === 'string' ? ch.toUpperCase().charCodeAt(0) : ch);
 
-// ---------- AppBar (reserve screen space, serialized off-thread -> zero UI freezes & zero Koffi WndProc crash!) ----------
+// ---------- AppBar (reserve screen space, debounced & serialized off-thread -> zero AppHangXProcB1 deadlock!) ----------
 const ABM_NEW = 0, ABM_REMOVE = 1, ABM_QUERYPOS = 2, ABM_SETPOS = 3, ABM_GETSTATE = 4, ABM_SETSTATE = 10;
 const appBars = new Set();
 const registeredAppBars = new Set();
+const inFlightAppBars = new Set();
+const pendingAppBarOps = new Map(); // hwnd -> { kind: 'set'|'remove', edge, rect, onDone, timer }
+
 function abd(hwnd) {
   return {
     cbSize: koffi.sizeof(APPBARDATA), hWnd: hwnd, uCallbackMessage: 0x0400 + 0x4d44, uEdge: 0,
     rc: { left: 0, top: 0, right: 0, bottom: 0 }, lParam: 0,
   };
 }
+
+function dispatchAppBarOp(hwnd, op) {
+  if (!op) return;
+  if (op.kind === 'set') {
+    inFlightAppBars.add(hwnd);
+    enqueueShellOp(async () => {
+      try {
+        if (!appBars.has(hwnd) || !fn.IsWindow(hwnd)) return;
+        const d = abd(hwnd);
+        if (!registeredAppBars.has(hwnd)) {
+          await callShellAsync(fn.SHAppBarMessage, 1600, ABM_NEW, d);
+          registeredAppBars.add(hwnd);
+        }
+        const h = op.rect.bottom - op.rect.top;
+        d.uEdge = op.edge;
+        d.rc = { ...op.rect };
+        await callShellAsync(fn.SHAppBarMessage, 1600, ABM_QUERYPOS, d);
+        if (op.edge === 1) d.rc.bottom = d.rc.top + h; else d.rc.top = d.rc.bottom - h;
+        await callShellAsync(fn.SHAppBarMessage, 1600, ABM_SETPOS, d);
+        if (typeof op.onDone === 'function') {
+          // Run onDone asynchronously after yielding so follow-up Shell ops never collide with Main UI Thread Win32 calls!
+          const cb = op.onDone;
+          setTimeout(() => { try { cb(); } catch (e) {} }, 32);
+        }
+      } finally {
+        inFlightAppBars.delete(hwnd);
+      }
+    });
+  } else if (op.kind === 'remove') {
+    enqueueShellOp(async () => {
+      if (!registeredAppBars.has(hwnd) && !inFlightAppBars.has(hwnd)) return;
+      registeredAppBars.delete(hwnd);
+      await callShellAsync(fn.SHAppBarMessage, 1600, ABM_REMOVE, abd(hwnd));
+    });
+  }
+}
+
 function appBarSet(hwnd, edge, rect, onDone) {
   if (!hwnd) return rect;
   const targetRect = { ...rect };
   appBars.add(hwnd);
-  enqueueShellOp(async () => {
-    if (!appBars.has(hwnd) || !fn.IsWindow(hwnd)) return;
-    const d = abd(hwnd);
-    if (!registeredAppBars.has(hwnd)) {
-      await callAsync(fn.SHAppBarMessage, ABM_NEW, d);
-      registeredAppBars.add(hwnd);
-    }
-    const h = targetRect.bottom - targetRect.top;
-    d.uEdge = edge;
-    d.rc = { ...targetRect };
-    await callAsync(fn.SHAppBarMessage, ABM_QUERYPOS, d);
-    if (edge === 1) d.rc.bottom = d.rc.top + h; else d.rc.top = d.rc.bottom - h;
-    await callAsync(fn.SHAppBarMessage, ABM_SETPOS, d);
-    if (typeof onDone === 'function') {
-      try { onDone(); } catch (e) {}
-    }
-  });
+  const prev = pendingAppBarOps.get(hwnd);
+  if (prev && prev.timer) clearTimeout(prev.timer);
+  // Debounce by 220ms so layoutShellWindows / BrowserWindow creation / Tray creation ALWAYS finish
+  // before SHAppBarMessage touches explorer.exe (prevents AppHangXProcB1 ImmersiveShellBroker deadlock!).
+  const entry = { kind: 'set', edge, rect: targetRect, onDone, timer: null };
+  entry.timer = setTimeout(() => {
+    if (pendingAppBarOps.get(hwnd) !== entry) return;
+    pendingAppBarOps.delete(hwnd);
+    dispatchAppBarOp(hwnd, entry);
+  }, 220);
+  pendingAppBarOps.set(hwnd, entry);
   return targetRect;
 }
-function appBarRemove(hwnd) {
-  if (!appBars.has(hwnd)) return;
-  appBars.delete(hwnd);
-  enqueueShellOp(async () => {
-    registeredAppBars.delete(hwnd);
-    await callAsync(fn.SHAppBarMessage, ABM_REMOVE, abd(hwnd));
-  });
+
+function appBarRemove(hwnd, immediate = false) {
+  const prev = pendingAppBarOps.get(hwnd);
+  if (prev && prev.timer) clearTimeout(prev.timer);
+  pendingAppBarOps.delete(hwnd);
+  const hadLogical = appBars.delete(hwnd);
+  if (!hadLogical && !registeredAppBars.has(hwnd) && !inFlightAppBars.has(hwnd)) return;
+  if (!registeredAppBars.has(hwnd) && !inFlightAppBars.has(hwnd)) return;
+  const entry = { kind: 'remove', timer: null };
+  if (immediate) {
+    dispatchAppBarOp(hwnd, entry);
+    return;
+  }
+  entry.timer = setTimeout(() => {
+    if (pendingAppBarOps.get(hwnd) !== entry) return;
+    pendingAppBarOps.delete(hwnd);
+    dispatchAppBarOp(hwnd, entry);
+  }, 140);
+  pendingAppBarOps.set(hwnd, entry);
 }
-function appBarRemoveAll() { for (const h of [...appBars]) appBarRemove(h); }
+
+function appBarRemoveAll(immediate = false) {
+  const all = new Set([...appBars, ...registeredAppBars, ...pendingAppBarOps.keys()]);
+  for (const h of all) appBarRemove(h, immediate);
+}
+
 // Explorer restarted: its AppBar registry is gone, so force ABM_NEW again on next appBarSet
 function resetAppBars() {
+  for (const op of pendingAppBarOps.values()) {
+    if (op && op.timer) clearTimeout(op.timer);
+  }
+  pendingAppBarOps.clear();
   appBars.clear();
   enqueueShellOp(async () => { registeredAppBars.clear(); });
 }
-function appBarList() { return [...appBars].map((h) => Number(h)).filter((h) => h > 0); }
+function appBarList() { return [...new Set([...appBars, ...registeredAppBars])].map((h) => Number(h)).filter((h) => h > 0); }
 
 // ---------- Taskbar ----------
+let cachedTaskbarAutoHide = null;
+let pendingTaskbarAutoHide = null; // { want: boolean, timer }
+
+function flushPendingShellOps() {
+  for (const [hwnd, op] of [...pendingAppBarOps.entries()]) {
+    if (op && op.timer) clearTimeout(op.timer);
+    pendingAppBarOps.delete(hwnd);
+    if (op && op.kind === 'remove') dispatchAppBarOp(hwnd, op);
+  }
+  if (pendingTaskbarAutoHide) {
+    const p = pendingTaskbarAutoHide;
+    pendingTaskbarAutoHide = null;
+    if (p.timer) clearTimeout(p.timer);
+    dispatchTaskbarAutoHide(p.want);
+  }
+}
+
+function dispatchTaskbarAutoHide(want) {
+  enqueueShellOp(async () => {
+    const t = fn.FindWindowW('Shell_TrayWnd', null);
+    if (!t) return;
+    // Skip Explorer ABM_SETSTATE broadcast if Windows taskbar is already in the desired state!
+    const curState = Number(await callShellAsync(fn.SHAppBarMessage, 1600, ABM_GETSTATE, abd(t)));
+    cachedTaskbarAutoHide = (curState & 1) === 1;
+    if (cachedTaskbarAutoHide === want) return;
+    const d = abd(t);
+    d.lParam = want ? 1 : 2; // ABS_AUTOHIDE : ABS_ALWAYSONTOP
+    await callShellAsync(fn.SHAppBarMessage, 1600, ABM_SETSTATE, d);
+    cachedTaskbarAutoHide = want;
+  });
+}
+
 function trayWindows() {
   const list = [];
   const main = fn.FindWindowW('Shell_TrayWnd', null);
@@ -488,30 +618,39 @@ function trayWindows() {
   return list;
 }
 function getTaskbarAutoHide() {
+  if (typeof cachedTaskbarAutoHide === 'boolean') return cachedTaskbarAutoHide;
   const t = fn.FindWindowW('Shell_TrayWnd', null);
   if (!t) return false;
   const d = abd(t);
-  return (Number(fn.SHAppBarMessage(ABM_GETSTATE, d)) & 1) === 1;
+  cachedTaskbarAutoHide = (Number(fn.SHAppBarMessage(ABM_GETSTATE, d)) & 1) === 1;
+  return cachedTaskbarAutoHide;
 }
 async function getTaskbarAutoHideAsync() {
   const t = fn.FindWindowW('Shell_TrayWnd', null);
   if (!t) return false;
   const d = abd(t);
-  const res = await callAsync(fn.SHAppBarMessage, ABM_GETSTATE, d);
-  return (Number(res) & 1) === 1;
+  const res = await callShellAsync(fn.SHAppBarMessage, 1200, ABM_GETSTATE, d);
+  cachedTaskbarAutoHide = (Number(res) & 1) === 1;
+  return cachedTaskbarAutoHide;
 }
-function setTaskbarAutoHide(on) {
+function setTaskbarAutoHide(on, immediate = false) {
   const want = Boolean(on);
-  enqueueShellOp(async () => {
-    const t = fn.FindWindowW('Shell_TrayWnd', null);
-    if (!t) return;
-    // Skip Explorer ABM_SETSTATE broadcast if Windows taskbar is already in the desired state!
-    const curState = Number(await callAsync(fn.SHAppBarMessage, ABM_GETSTATE, abd(t)));
-    if (((curState & 1) === 1) === want) return;
-    const d = abd(t);
-    d.lParam = want ? 1 : 2; // ABS_AUTOHIDE : ABS_ALWAYSONTOP
-    await callAsync(fn.SHAppBarMessage, ABM_SETSTATE, d);
-  });
+  cachedTaskbarAutoHide = want;
+  if (pendingTaskbarAutoHide && pendingTaskbarAutoHide.timer) {
+    clearTimeout(pendingTaskbarAutoHide.timer);
+  }
+  pendingTaskbarAutoHide = null;
+  if (immediate) {
+    dispatchTaskbarAutoHide(want);
+    return;
+  }
+  const entry = { want, timer: null };
+  entry.timer = setTimeout(() => {
+    if (pendingTaskbarAutoHide !== entry) return;
+    pendingTaskbarAutoHide = null;
+    dispatchTaskbarAutoHide(want);
+  }, 160);
+  pendingTaskbarAutoHide = entry;
 }
 function setTaskbarVisible(v) {
   for (const t of trayWindows()) fn.ShowWindowAsync(t, v ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -722,19 +861,29 @@ function evaluateFullscreenState(input) {
   return false;
 }
 
+// 100% non-blocking cached QUNS reader: NEVER invokes synchronous SHQueryUserNotificationState
+// (which calls Explorer's ImmersiveShellBroker via COM) on Electron's Main UI Thread!
 let cachedQunsVal = 0;
 let cachedQunsAt = 0;
+let qunsNativeBusy = false;
 function queryUserNotificationState() {
   const now = Date.now();
-  if (cachedQunsAt && now - cachedQunsAt < 500) return cachedQunsVal;
-  try {
-    if (fn.SHQueryUserNotificationState(notifyBuf) === 0) {
-      cachedQunsVal = notifyBuf.readInt32LE(0);
+  if (!qunsNativeBusy && stuckShellCalls < 2 && (!cachedQunsAt || now - cachedQunsAt >= 600)) {
+    qunsNativeBusy = true;
+    try {
+      fn.SHQueryUserNotificationState.async(qunsAsyncBuf, (err, hr) => {
+        qunsNativeBusy = false;
+        cachedQunsAt = Date.now();
+        if (!err && hr === 0) {
+          cachedQunsVal = qunsAsyncBuf.readInt32LE(0);
+        }
+      });
+    } catch (e) {
+      qunsNativeBusy = false;
       cachedQunsAt = now;
-      return cachedQunsVal;
     }
-  } catch (e) {}
-  return 0;
+  }
+  return cachedQunsVal;
 }
 
 /**
@@ -807,6 +956,14 @@ function recycleBinCount() {
   const info = { cbSize: koffi.sizeof(SHQUERYRBINFO), i64Size: 0, i64NumItems: 0 };
   try {
     if (fn.SHQueryRecycleBinW(null, info) !== 0) return 0;
+    return Number(info.i64NumItems);
+  } catch (e) { return 0; }
+}
+async function recycleBinCountAsync() {
+  const info = { cbSize: koffi.sizeof(SHQUERYRBINFO), i64Size: 0, i64NumItems: 0 };
+  try {
+    const hr = await callAsyncTimeout(fn.SHQueryRecycleBinW, 600, null, info);
+    if (hr !== 0) return 0;
     return Number(info.i64NumItems);
   } catch (e) { return 0; }
 }
@@ -1188,7 +1345,7 @@ module.exports = {
   desktopIconsVisible, setDesktopIcons, broadcastSetting, setWallpaper, getWallpaper, setBlur, setDarkTitleBar,
   getBatteryStatus, getPrimaryMonitorInfo, evaluateFullscreenState, isWindowFullscreen, getNativePopupMenuRect, getNativePopupMenus, pollMouseButtons,
   handoffForegroundToTrayOwner, dismissNativeMenus, listVisiblePidWindows, flushNativeOps,
-  recycleBinCount, emptyRecycleBin, sleep, hwndOf, setExactBounds, keepOnTop, isIconic, isTopMost, isWindowBuried, sendToBottom,
+  recycleBinCount, recycleBinCountAsync, emptyRecycleBin, sleep, hwndOf, setExactBounds, keepOnTop, isIconic, isTopMost, isWindowBuried, sendToBottom,
   snapWindow, toggleWindowPinTop, sampleScreenColor, applyNightShift, setSoftBrightness, getSoftBrightness,
-  restoreGammaRamp, getClipboardSeq, trimProcessMemory, pruneNativeCaches, SW_RESTORE, SW_SHOW,
+  restoreGammaRamp, getClipboardSeq, trimProcessMemory, pruneNativeCaches, queryUserNotificationState, SW_RESTORE, SW_SHOW,
 };
