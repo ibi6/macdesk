@@ -135,7 +135,7 @@ function resolveLocalImagePath(rawSrc) {
   return decoded;
 }
 
-function parseToastXml(xml, fsApi = fs) {
+function parseToastXml(xml, fsApi = fs, opts = null) {
   const raw = String(xml || '');
   const texts = [];
   const textRe = /<text(?:\s[^>]*)?>([\s\S]*?)<\/text>/gi;
@@ -145,6 +145,7 @@ function parseToastXml(xml, fsApi = fs) {
     if (val) texts.push(val);
   }
   let image = '';
+  const skipImageCheck = Boolean(opts && opts.skipImageCheck);
   // Prefer appLogoOverride (chat avatar / app icon), fallback to hero image
   const imgLogo = /<image[^>]*placement=["']appLogoOverride["'][^>]*src=["']([^"']+)["']/i.exec(raw)
     || /<image[^>]*src=["']([^"']+)["'][^>]*placement=["']appLogoOverride["']/i.exec(raw);
@@ -152,7 +153,11 @@ function parseToastXml(xml, fsApi = fs) {
   if (imgAny && imgAny[1]) {
     const localPath = resolveLocalImagePath(imgAny[1]);
     if (localPath) {
-      try { if (fsApi.existsSync(localPath)) image = localPath; } catch (e) {}
+      if (skipImageCheck) {
+        image = localPath;
+      } else {
+        try { if (fsApi.existsSync(localPath)) image = localPath; } catch (e) {}
+      }
     }
   }
 
@@ -300,6 +305,96 @@ function createNotificationReader(opts = {}) {
     }
   }
 
+  function callSqliteAsync(fnObj, ...args) {
+    return new Promise((resolve, reject) => {
+      try {
+        fnObj.async(...args, (err, res) => (err ? reject(err) : resolve(res)));
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
+  async function querySnapshotFileAsync(snapBase, limit = 32) {
+    const api = loadSqlite();
+    if (!api) return { ok: false, items: [] };
+    if (typeof api.open.async !== 'function'
+      || typeof api.prepare.async !== 'function'
+      || typeof api.step.async !== 'function'
+      || typeof api.finalize.async !== 'function'
+      || typeof api.close.async !== 'function') {
+      return runPhaseFn
+        ? runPhaseFn('notifQuery', () => querySnapshotFile(snapBase, limit))
+        : querySnapshotFile(snapBase, limit);
+    }
+    const pDb = [null];
+    const items = [];
+    const pStmt = [null];
+    const imgCache = new Map();
+    try {
+      // Off-thread open + prepare + step + close via Koffi .async():
+      // SQLite WAL replay and B-tree scans execute on libuv worker threads -> 0ms main-thread freeze!
+      if ((await callSqliteAsync(api.open, snapBase, pDb, 2 /* SQLITE_OPEN_READWRITE */, null)) !== 0 || !pDb[0]) {
+        return { ok: false, items: [] };
+      }
+      const sqlQuery = `SELECT n.Id, n.ArrivalTime, h.PrimaryId, CAST(n.Payload AS TEXT)
+        FROM Notification n
+        LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId
+        WHERE n.Type = 'toast'
+        ORDER BY n.ArrivalTime DESC
+        LIMIT ${Math.max(1, Math.min(60, Number(limit) || 32))}`;
+      if ((await callSqliteAsync(api.prepare, pDb[0], sqlQuery, -1, pStmt, null)) !== 0 || !pStmt[0]) {
+        return { ok: false, items: [] };
+      }
+      while ((await callSqliteAsync(api.step, pStmt[0])) === 100) {
+        try {
+          const id = Number(api.int64(pStmt[0], 0));
+          const arrMs = filetimeToMs(api.int64(pStmt[0], 1));
+          const primaryId = String(api.text(pStmt[0], 2) || '');
+          const xml = String(api.text(pStmt[0], 3) || '');
+          const parsed = parseToastXml(xml, fsApi, { skipImageCheck: true });
+          if (!parsed.title && !parsed.body) continue;
+          let image = '';
+          if (parsed.image) {
+            if (imgCache.has(parsed.image)) {
+              image = imgCache.get(parsed.image);
+            } else {
+              let exists = false;
+              try {
+                if (fsApi.promises && typeof fsApi.promises.access === 'function') {
+                  await fsApi.promises.access(parsed.image);
+                  exists = true;
+                } else {
+                  exists = Boolean(fsApi.existsSync(parsed.image));
+                }
+              } catch (e) {}
+              image = exists ? parsed.image : '';
+              imgCache.set(parsed.image, image);
+            }
+          }
+          const appName = friendlyNotifApp(primaryId);
+          items.push({
+            id,
+            time: arrMs,
+            primaryId,
+            app: appName,
+            title: parsed.title || appName,
+            body: parsed.body,
+            image,
+            launch: parsed.launch,
+            activationType: parsed.activationType,
+          });
+        } catch (rowErr) { /* skip single malformed row */ }
+      }
+      return { ok: true, items };
+    } catch (e) {
+      return { ok: false, items: [] };
+    } finally {
+      if (pStmt[0]) try { await callSqliteAsync(api.finalize, pStmt[0]); } catch (e) {}
+      if (pDb[0]) try { await callSqliteAsync(api.close, pDb[0]); } catch (e) {}
+    }
+  }
+
   function readSnapshot(limit = 32, reqGen = generation) {
     const api = loadSqlite();
     if (!api) return { ok: false, items: cachedItems };
@@ -359,9 +454,7 @@ function createNotificationReader(opts = {}) {
       if (!enabled || reqGen !== generation) {
         return { aborted: true, ok: false, items: [] };
       }
-      const res = runPhaseFn
-        ? runPhaseFn('notifQuery', () => querySnapshotFile(snapBase, limit))
-        : querySnapshotFile(snapBase, limit);
+      const res = await querySnapshotFileAsync(snapBase, limit);
       if (!enabled || reqGen !== generation) {
         return { aborted: true, ok: false, items: [] };
       }

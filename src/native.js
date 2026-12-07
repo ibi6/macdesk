@@ -288,9 +288,70 @@ function getPid(hwnd) {
   return u32Buf.readUInt32LE(0);
 }
 
+const hwndCloakCache = new Map();
+let stuckDwmCalls = 0;
+function getStuckDwmCount() {
+  return stuckDwmCalls;
+}
+
 function isCloaked(hwnd) {
   if (fn.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, u32Buf, 4) !== 0) return false;
-  return u32Buf.readUInt32LE(0) !== 0;
+  const cloaked = u32Buf.readUInt32LE(0) !== 0;
+  if (hwndCloakCache.size > 500) hwndCloakCache.clear();
+  hwndCloakCache.set(hwnd, cloaked);
+  return cloaked;
+}
+
+// Non-blocking DWMWA_CLOAKED query via Koffi .async() with per-call buffer + circuit breaker:
+// when dwm.exe stalls on GPU wake/mode switch/UAC, main event loop spends 0ms blocked and libuv keeps 3 free threads.
+function isCloakedAsync(hwnd, timeoutMs = 350) {
+  if (!hwnd) return Promise.resolve(false);
+  if (stuckDwmCalls >= 1) {
+    return Promise.resolve(Boolean(hwndCloakCache.get(hwnd)));
+  }
+  const buf = Buffer.allocUnsafe(4);
+  return new Promise((resolve) => {
+    let settled = false;
+    let countedStuck = false;
+    const t = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        countedStuck = true;
+        stuckDwmCalls++;
+        if (diagnosticHandler) try { diagnosticHandler('dwm-timeout', { timeoutMs, stuckDwmCalls }); } catch (e) {}
+        resolve(Boolean(hwndCloakCache.get(hwnd)));
+      }
+    }, timeoutMs);
+    if (t.unref) t.unref();
+    try {
+      fn.DwmGetWindowAttribute.async(hwnd, DWMWA_CLOAKED, buf, 4, (err, hr) => {
+        if (countedStuck) {
+          countedStuck = false;
+          stuckDwmCalls = Math.max(0, stuckDwmCalls - 1);
+        }
+        const cloaked = !err && hr === 0 ? (buf.readUInt32LE(0) !== 0) : false;
+        if (!err && hr === 0) {
+          if (hwndCloakCache.size > 500) hwndCloakCache.clear();
+          hwndCloakCache.set(hwnd, cloaked);
+        }
+        if (!settled) {
+          settled = true;
+          clearTimeout(t);
+          resolve(cloaked);
+        }
+      });
+    } catch (e) {
+      if (countedStuck) {
+        countedStuck = false;
+        stuckDwmCalls = Math.max(0, stuckDwmCalls - 1);
+      }
+      if (!settled) {
+        settled = true;
+        clearTimeout(t);
+        resolve(Boolean(hwndCloakCache.get(hwnd)));
+      }
+    }
+  });
 }
 
 function extendedBounds(hwnd) {
@@ -356,6 +417,9 @@ function pruneNativeCaches(now = Date.now()) {
   for (const hwnd of lastTopMostAt.keys()) {
     try { if (!fn.IsWindow(hwnd)) lastTopMostAt.delete(hwnd); } catch (e) { lastTopMostAt.delete(hwnd); }
   }
+  for (const hwnd of hwndCloakCache.keys()) {
+    try { if (!fn.IsWindow(hwnd)) hwndCloakCache.delete(hwnd); } catch (e) { hwndCloakCache.delete(hwnd); }
+  }
   return { pathRemoved, uwpRemoved };
 }
 
@@ -392,8 +456,8 @@ const IGNORED_EXES = new Set([
   'widgets.exe', 'nvidia share.exe', 'nvidia overlay.exe', 'applicationframehost.exe',
 ]);
 
-/** Enumerate real user-facing top-level app windows in Z-order (topmost first). */
-function listAppWindows(excludePids = new Set()) {
+/** Pure in-kernel top-level candidate scan (zero cross-process DWM ALPC). */
+function collectAppWindowCandidates(excludePids = new Set()) {
   const hwnds = collectTopLevelHwnds();
   const out = [];
   for (const hwnd of hwnds) {
@@ -406,20 +470,46 @@ function listAppWindows(excludePids = new Set()) {
       const ex = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
       if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) continue;
       if ((ex & WS_EX_NOACTIVATE) && !(ex & WS_EX_APPWINDOW)) continue;
-      if (fn.GetWindowTextLengthW(hwnd) === 0) continue;
       const cls = getClass(hwnd);
       if (IGNORED_CLASSES.has(cls)) continue;
-      if (isCloaked(hwnd)) continue;
       const minimized = Boolean(fn.IsIconic(hwnd));
       if (!minimized) {
-        const rc = extendedBounds(hwnd);
+        // Fast in-kernel GetWindowRect size check (zero cross-process DWM ALPC!)
+        const rc = windowRect(hwnd);
         if (!rc || (rc.right - rc.left) < 40 || (rc.bottom - rc.top) < 30) continue;
       }
+      if (fn.GetWindowTextLengthW(hwnd) === 0) continue;
       const resolved = resolveWindowPath(hwnd, cls, rawPid);
       if (excludePids.has(resolved.pid)) continue;
       const base = resolved.path ? resolved.path.split('\\').pop().toLowerCase() : '';
       if (base && IGNORED_EXES.has(base)) continue;
       out.push({ hwnd, pid: resolved.pid, title: getText(hwnd), cls, path: resolved.path, minimized });
+    } catch (e) { /* ignore single window errors */ }
+  }
+  return out;
+}
+
+/** Enumerate real user-facing top-level app windows in Z-order (topmost first). */
+function listAppWindows(excludePids = new Set()) {
+  const candidates = collectAppWindowCandidates(excludePids);
+  const out = [];
+  for (const w of candidates) {
+    try {
+      if (isCloaked(w.hwnd)) continue;
+      out.push(w);
+    } catch (e) { /* ignore single window errors */ }
+  }
+  return out;
+}
+
+/** Non-blocking app window enumeration: pure in-kernel candidate filter + off-thread DWMWA_CLOAKED checks. */
+async function listAppWindowsAsync(excludePids = new Set(), dwmTimeoutMs = 350) {
+  const candidates = collectAppWindowCandidates(excludePids);
+  const out = [];
+  for (const w of candidates) {
+    try {
+      if (await isCloakedAsync(w.hwnd, dwmTimeoutMs)) continue;
+      out.push(w);
     } catch (e) { /* ignore single window errors */ }
   }
   return out;
@@ -448,9 +538,10 @@ function foreground() {
     };
   }
   const resolved = resolveWindowPath(hwnd, cls, rawPid);
+  // Pure in-kernel windowRect avoids synchronous DWM ALPC stalls on every foreground switch!
   return {
     hwnd, pid: rawPid, realPid: resolved.pid, cls, path: resolved.path, title: getText(hwnd),
-    rect: extendedBounds(hwnd), visible: Boolean(fn.IsWindowVisible(hwnd)),
+    rect: windowRect(hwnd), visible: Boolean(fn.IsWindowVisible(hwnd)),
   };
 }
 
@@ -1038,8 +1129,10 @@ function inspectSingleFullscreenHwnd(hwnd, monRect, workRect, monInfo, opts = {}
   }
   const rawRect = windowRect(hwnd);
   if (!rawRect) return null;
-  if (rawRect.left > monRect.left + 32 || rawRect.top > monRect.top + 32
-    || rawRect.right < monRect.right - 32 || rawRect.bottom < monRect.bottom - 32) {
+  // Tight +12px pre-filter (extendedBounds is always inside rawRect and fullscreen requires <= +4px):
+  // immediately rejects normal maximized windows below the 28px+ MenuBar with 0 DWM ALPC calls!
+  if (rawRect.left > monRect.left + 12 || rawRect.top > monRect.top + 12
+    || rawRect.right < monRect.right - 12 || rawRect.bottom < monRect.bottom - 12) {
     return null;
   }
   const onPrimaryMonitor = isWindowOnPrimaryMonitor(hwnd, monInfo);
@@ -1551,7 +1644,7 @@ function listVisiblePidWindows(targetPid) {
 }
 
 module.exports = {
-  fn, VK, getPid, listAppWindows, foregroundHwnd, foreground, forceForeground, minimize, closeWindow, toggleMaximize, windowRect,
+  fn, VK, getPid, listAppWindows, listAppWindowsAsync, isCloakedAsync, foregroundHwnd, foreground, forceForeground, minimize, closeWindow, toggleMaximize, windowRect,
   extendedBounds, getProcessPath, getClass, sendKeys, winKey, appBarSet, appBarRemove, appBarRemoveAll, resetAppBars, appBarList,
   getTaskbarAutoHide, getTaskbarAutoHideAsync, setTaskbarAutoHide, setTaskbarVisible, isTaskbarVisible, hasTaskbarWindow, taskbarRect,
   desktopIconsVisible, setDesktopIcons, broadcastSetting, setWallpaper, getWallpaper, setBlur, setDarkTitleBar,
@@ -1563,5 +1656,5 @@ module.exports = {
   recycleBinCount, recycleBinCountAsync, emptyRecycleBin, sleep, hwndOf, setExactBounds, keepOnTop, isIconic, isTopMost, isWindowBuried, sendToBottom,
   snapWindow, toggleWindowPinTop, sampleScreenColor, applyNightShift, setSoftBrightness, getSoftBrightness,
   restoreGammaRamp, getClipboardSeq, trimProcessMemory, pruneNativeCaches, queryUserNotificationState,
-  setDiagnosticHandler, getStuckShellCount, SW_RESTORE, SW_SHOW,
+  setDiagnosticHandler, getStuckShellCount, getStuckDwmCount, SW_RESTORE, SW_SHOW,
 };

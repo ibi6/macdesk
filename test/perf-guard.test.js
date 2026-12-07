@@ -305,3 +305,62 @@ test('perfGuard tracks cpuMs delta on stalls and main/native instrument all peri
   assert.ok(buriedBody.indexOf('windowRect(prev)') < buriedBody.indexOf('isCloaked(prev)'),
     'isWindowBuried must check fast in-kernel windowRect before cross-process DWM isCloaked ALPC');
 });
+
+test('non-blocking DWM/Dock/Notification/Drag guards prevent main-thread stalls', async () => {
+  const native = require('../src/native');
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
+  const nativeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'native.js'), 'utf8');
+  const notifSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'notifications.js'), 'utf8');
+
+  // 1) Live non-blocking DWM & app window enumeration API works cleanly
+  assert.equal(typeof native.listAppWindowsAsync, 'function');
+  assert.equal(typeof native.isCloakedAsync, 'function');
+  assert.equal(typeof native.getStuckDwmCount, 'function');
+  assert.equal(await native.isCloakedAsync(0), false);
+  const wins = await native.listAppWindowsAsync(new Set([process.pid]));
+  assert.ok(Array.isArray(wins), 'listAppWindowsAsync must resolve to an array');
+  assert.equal(native.getStuckDwmCount(), 0);
+
+  // 2) foreground() & collectAppWindowCandidates() avoid synchronous extendedBounds DWM ALPC
+  const fgStart = nativeSrc.indexOf('function foreground()');
+  const fgBody = nativeSrc.slice(fgStart, nativeSrc.indexOf('\nfunction forceForeground(', fgStart));
+  assert.ok(fgBody.includes('windowRect(hwnd)'), 'foreground() must use pure in-kernel windowRect');
+  assert.equal(fgBody.includes('extendedBounds('), false, 'foreground() must not call synchronous DWM extendedBounds');
+
+  const candStart = nativeSrc.indexOf('function collectAppWindowCandidates(');
+  const candBody = nativeSrc.slice(candStart, nativeSrc.indexOf('\n/** Enumerate real user-facing', candStart));
+  assert.ok(candBody.includes('windowRect(hwnd)'), 'collectAppWindowCandidates must use in-kernel windowRect');
+  assert.equal(candBody.includes('extendedBounds('), false, 'collectAppWindowCandidates must not call DWM extendedBounds');
+  assert.equal(candBody.includes('isCloaked('), false, 'collectAppWindowCandidates must stay pure in-kernel');
+
+  // 3) Fullscreen rawRect pre-filter rejects normal maximized windows below MenuBar before DWM ALPC
+  const fsStart = nativeSrc.indexOf('function inspectSingleFullscreenHwnd(');
+  const fsBody = nativeSrc.slice(fsStart, nativeSrc.indexOf('\n/**\n * Inspect foreground HWND', fsStart));
+  assert.ok(fsBody.includes('monRect.top + 12'), 'inspectSingleFullscreenHwnd must use tight +12px rawRect pre-filter');
+
+  // 4) pushDockUpdate uses off-thread listAppWindowsAsync with single-flight coalescing; selfPids avoids app.getAppMetrics()
+  const dockStart = mainSrc.indexOf('function pushDockUpdate(');
+  assert.ok(dockStart >= 0, 'pushDockUpdate must exist in main.js');
+  const dockBody = mainSrc.slice(dockStart, mainSrc.indexOf('function pushMenuBarUpdate(', dockStart));
+  assert.ok(dockBody.includes('native.listAppWindowsAsync('), 'pushDockUpdate must enumerate windows off-thread');
+  assert.ok(dockBody.includes('dockUpdateInFlight'), 'pushDockUpdate must coalesce overlapping async refreshes');
+
+  const selfStart = mainSrc.indexOf('function selfPids()');
+  assert.ok(selfStart >= 0, 'selfPids must exist in main.js');
+  const selfBody = mainSrc.slice(selfStart, mainSrc.indexOf("app.on('browser-window-created'", selfStart)).replace(/\/\/[^\n]*/g, '');
+  assert.equal(selfBody.includes('getAppMetrics'), false, 'selfPids() must not call synchronous app.getAppMetrics()');
+
+  // 5) island:shelfDrag wraps Win32 OLE startDrag modal loop; deep trim keeps Browser main-process pages warm
+  const dragStart = mainSrc.indexOf("ipcMain.on('island:shelfDrag'");
+  const dragBody = mainSrc.slice(dragStart, mainSrc.indexOf("ipcMain.handle('island:shelfRemove'", dragStart));
+  assert.ok(dragBody.includes("perfGuard.beginModal('drag')"), 'island:shelfDrag must bracket startDrag with beginModal');
+  assert.ok(dragBody.includes('perfGuard.endModal('), 'island:shelfDrag must release modal token in finally');
+
+  const trimStart = mainSrc.indexOf('function trimAllMemory(');
+  const trimBody = mainSrc.slice(trimStart, mainSrc.indexOf('\nfunction scheduleMemoryTrim(', trimStart));
+  assert.equal(trimBody.includes('trimProcessMemory(0)'), false, 'trimAllMemory must not empty Browser main-process working set');
+
+  // 6) notifications.js runs SQLite snapshot queries off-thread in readSnapshotAsync
+  assert.ok(notifSrc.includes('async function querySnapshotFileAsync('), 'notifications.js must define querySnapshotFileAsync');
+  assert.ok(notifSrc.includes('await querySnapshotFileAsync(snapBase, limit)'), 'readSnapshotAsync must await off-thread SQLite query');
+});

@@ -422,7 +422,8 @@ function trimAllMemory(deep = false) {
         try { sysctrl.trimMemory(true); } catch (e) {}
         try { winThumbCache.clear(); } catch (e) {}
         try { native.pruneNativeCaches(); } catch (e) {}
-        try { native.trimProcessMemory(0); } catch (e) {}
+        // Only trim renderer/child processes (never K32EmptyWorkingSet on the Browser main process,
+        // which evicts hot Electron UI code pages and causes 2,500-5,900 page faults on next popover open!)
         try {
           for (const m of app.getAppMetrics()) {
             if (m && m.pid && m.pid !== process.pid) native.trimProcessMemory(m.pid);
@@ -816,15 +817,23 @@ const BUILTIN_MATCH_EXES = {
 };
 
 let cachedSelfPids = new Set([process.pid]);
+let knownExtraSelfPids = new Set();
 let cachedSelfPidsAt = 0;
 function invalidateSelfPids() { cachedSelfPidsAt = 0; }
 function selfPids() {
   const now = Date.now();
-  // Event-invalidated via browser-window-created / child-process-gone / render-process-gone;
-  // 60s safety TTL avoids calling Chromium's synchronous app.getAppMetrics() every 5 seconds!
+  // Pure in-process Browser + Renderer PID lookup (zero synchronous Chromium app.getAppMetrics() cross-process IPC!).
+  // Extra utility/GPU PIDs are opportunistically merged by the 5-minute maintLoop health snapshot.
   if (cachedSelfPidsAt && now - cachedSelfPidsAt < 60000) return cachedSelfPids;
-  const s = new Set([process.pid]);
-  try { for (const m of app.getAppMetrics()) s.add(m.pid); } catch (e) {}
+  const s = new Set([process.pid, ...knownExtraSelfPids]);
+  try {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (w && !w.isDestroyed() && w.webContents && typeof w.webContents.getOSProcessId === 'function') {
+        const p = w.webContents.getOSProcessId();
+        if (p > 0) s.add(p);
+      }
+    }
+  } catch (e) {}
   cachedSelfPids = s;
   cachedSelfPidsAt = now;
   return s;
@@ -3779,9 +3788,8 @@ function pinMatchSet(p) {
   return new Set();
 }
 
-function buildDockPayload() {
-  const exclude = selfPids();
-  const wins = native.listAppWindows(exclude);
+function buildDockPayload(prefetchedWins = null) {
+  const wins = Array.isArray(prefetchedWins) ? prefetchedWins : native.listAppWindows(selfPids());
   lastAppWindows = wins;
   lastAppWindowsAt = Date.now();
   const pins = cfg.pins || [];
@@ -3872,24 +3880,46 @@ function buildDockPayload() {
   };
 }
 
+let dockUpdateInFlight = false;
+let dockUpdateQueued = false;
+let dockUpdateQueuedForce = false;
 function pushDockUpdate(force = false) {
   if (!dockWin || dockWin.isDestroyed()) return;
   if (!force && (!cfg || !cfg.dock.enabled || !dockWin.isVisible() || (cfg.dock.autoHide && !dockAutoShown))) return;
-  perfGuard.runPhase('pushDockUpdate', () => {
-    const payload = buildDockPayload();
-    const winSig = (arr) => (arr || []).map((w) => [w.hwnd, w.minimized ? 1 : 0, (w.title || '').slice(0, 40)]);
-    const hash = JSON.stringify({
-      p: payload.pinned.map((x) => [x.id, x.name, x.icon, winSig(x.windows), x.windows.some((w) => w.hwnd === payload.activeHwnd)]),
-      r: payload.running.map((x) => [x.key, x.name, x.icon, winSig(x.windows)]),
-      f: [payload.finderRunning, payload.finderActive, winSig(payload.finderWindows), payload.settingsOpen],
-      rb: payload.recycleCount,
-      a: payload.activeHwnd,
-      c: payload.cfg,
-      d: payload.themeDark,
+  if (dockUpdateInFlight) {
+    dockUpdateQueued = true;
+    if (force) dockUpdateQueuedForce = true;
+    return;
+  }
+  dockUpdateInFlight = true;
+  const exclude = selfPids();
+  native.listAppWindowsAsync(exclude).then((wins) => {
+    if (!dockWin || dockWin.isDestroyed()) return;
+    if (!force && (!cfg || !cfg.dock.enabled || !dockWin.isVisible() || (cfg.dock.autoHide && !dockAutoShown))) return;
+    perfGuard.runPhase('pushDockUpdate', () => {
+      const payload = buildDockPayload(wins);
+      const winSig = (arr) => (arr || []).map((w) => [w.hwnd, w.minimized ? 1 : 0, (w.title || '').slice(0, 40)]);
+      const hash = JSON.stringify({
+        p: payload.pinned.map((x) => [x.id, x.name, x.icon, winSig(x.windows), x.windows.some((w) => w.hwnd === payload.activeHwnd)]),
+        r: payload.running.map((x) => [x.key, x.name, x.icon, winSig(x.windows)]),
+        f: [payload.finderRunning, payload.finderActive, winSig(payload.finderWindows), payload.settingsOpen],
+        rb: payload.recycleCount,
+        a: payload.activeHwnd,
+        c: payload.cfg,
+        d: payload.themeDark,
+      });
+      if (force || hash !== lastDockPayloadHash) {
+        lastDockPayloadHash = hash;
+        dockWin.webContents.send('dock:update', payload);
+      }
     });
-    if (force || hash !== lastDockPayloadHash) {
-      lastDockPayloadHash = hash;
-      dockWin.webContents.send('dock:update', payload);
+  }).catch(() => {}).finally(() => {
+    dockUpdateInFlight = false;
+    if (dockUpdateQueued) {
+      const nextForce = dockUpdateQueuedForce;
+      dockUpdateQueued = false;
+      dockUpdateQueuedForce = false;
+      pushDockUpdate(nextForce);
     }
   });
 }
@@ -3922,7 +3952,9 @@ function pushMenuBarUpdate(force = false) {
 
 let shellRecoverTimer = null;
 function triggerShellRecovery() {
+  const wasPaused = systemPaused;
   systemPaused = false;
+  if (wasPaused) logger.info('power', 'shell resumed');
   perfGuard.markResume(8000);
   clearTimeout(shellRecoverTimer);
   shellRecoverTimer = setTimeout(() => {
@@ -5498,9 +5530,10 @@ function setupIpc() {
   });
 
   // Dock IPC
-  ipcMain.handle('dock:state', () => {
+  ipcMain.handle('dock:state', async () => {
     lastDockStateServedAt = Date.now();
-    return buildDockPayload();
+    const wins = await native.listAppWindowsAsync(selfPids());
+    return buildDockPayload(wins);
   });
   ipcMain.handle('dock:click', (_e, item, newWindow) => {
     if (!item) return;
@@ -5652,9 +5685,9 @@ function setupIpc() {
   ipcMain.handle('dock:toggleDownloads', (_e, anchorX) => toggleDownloadsStack(anchorX));
   ipcMain.handle('dock:emptyTrash', () => confirmEmptyTrash());
   ipcMain.handle('dock:openTrash', () => spawn('explorer.exe', ['shell:RecycleBinFolder'], { detached: true }).unref());
-  ipcMain.handle('dock:openFinder', (_e, newWindow) => {
+  ipcMain.handle('dock:openFinder', async (_e, newWindow) => {
     if (newWindow) { spawn('explorer.exe', [], { detached: true }).unref(); return; }
-    const wins = native.listAppWindows(selfPids()).filter((w) => w.cls === 'CabinetWClass');
+    const wins = (await native.listAppWindowsAsync(selfPids())).filter((w) => w.cls === 'CabinetWClass');
     if (wins.length === 0) { spawn('explorer.exe', [], { detached: true }).unref(); return; }
     const activeIdx = wins.findIndex((w) => w.hwnd === lastNonSelfHwnd);
     if (activeIdx >= 0 && !native.isIconic(wins[activeIdx].hwnd)) {
@@ -5759,7 +5792,7 @@ function setupIpc() {
     pushIslandUpdate();
     return { items: [] };
   });
-  ipcMain.handle('notif:open', (_e, item) => {
+  ipcMain.handle('notif:open', async (_e, item) => {
     if (notifPopWin && !notifPopWin.isDestroyed()) notifPopWin.hide();
     if (!item) return false;
     notifications.dismiss(item.id);
@@ -5775,7 +5808,7 @@ function setupIpc() {
       return true;
     }
     // Fallback: bring matching running app window to front (e.g. QQ / WeChat)
-    const wins = native.listAppWindows(selfPids());
+    const wins = await native.listAppWindowsAsync(selfPids());
     const appLow = String(item.app || '').toLowerCase();
     const match = wins.find((w) => {
       const fn = friendlyAppName(w.path, w.title, w.cls).toLowerCase();
@@ -6003,14 +6036,14 @@ function setupIpc() {
   ipcMain.handle('island:mediaSelect', (_e, appId) => {
     return typeof sysctrl.selectMediaSession === 'function' ? sysctrl.selectMediaSession(appId) : false;
   });
-  ipcMain.handle('island:focusMedia', () => {
+  ipcMain.handle('island:focusMedia', async () => {
     const m = resolveEffectiveMedia();
     if (!m || !m.active) return false;
     if (m.pid) {
       const pidWins = native.listVisiblePidWindows(m.pid);
       if (pidWins.length) { native.forceForeground(pidWins[0].hwnd); return true; }
     }
-    const wins = native.listAppWindows(selfPids());
+    const wins = await native.listAppWindowsAsync(selfPids());
     const needle = String(m.exe || m.app || '').toLowerCase();
     const baseNeedle = needle ? path.basename(needle, path.extname(needle)) : '';
     const hit = wins.find((w) => {
@@ -6066,8 +6099,11 @@ function setupIpc() {
       islandLocked = false;
     }
   });
+  let cachedDefaultDragIcon = null;
   ipcMain.on('island:shelfDrag', (e, filePath) => {
     if (!filePath || !fs.existsSync(filePath)) return;
+    // Win32 OLE DoDragDrop runs a synchronous modal message loop inside startDrag() — bracket with perfGuard!
+    const dragTok = perfGuard.beginModal('drag');
     try {
       let dragIcon = null;
       if (/\.(png|jpg|jpeg|bmp|webp)$/i.test(filePath)) {
@@ -6084,9 +6120,15 @@ function setupIpc() {
           }
         }
       }
-      if (!dragIcon) dragIcon = createTrayIcon().resize({ width: 32, height: 32 });
+      if (!dragIcon) {
+        if (!cachedDefaultDragIcon) cachedDefaultDragIcon = createTrayIcon().resize({ width: 32, height: 32 });
+        dragIcon = cachedDefaultDragIcon;
+      }
       e.sender.startDrag({ file: filePath, icon: dragIcon });
-    } catch (err) {}
+    } catch (err) {
+    } finally {
+      perfGuard.endModal(dragTok);
+    }
   });
   ipcMain.handle('island:shelfRemove', (_e, idx) => {
     if (typeof idx === 'number' && idx >= 0 && idx < islandShelf.length) islandShelf.splice(idx, 1);
@@ -7282,18 +7324,22 @@ app.whenReady().then(async () => {
     try { dockMetrics.pruneTtlMap(weatherCache, 60 * 60 * 1000, 24); } catch (e) {}
     try {
       let bKB = 0, rKB = 0, tKB = 0;
+      const metricPids = new Set();
       for (const m of app.getAppMetrics()) {
+        if (m && m.pid) metricPids.add(m.pid);
         const ws = Number(m && m.memory && m.memory.workingSetSize) || 0;
         tKB += ws;
         if (m.type === 'Browser') bKB += ws;
         else if (m.type === 'Tab') rKB += ws;
       }
+      knownExtraSelfPids = metricPids;
       logger.info('health', 'periodic snapshot', {
         totalMB: Math.round((tKB / 1024) * 10) / 10,
         browserMB: Math.round((bKB / 1024) * 10) / 10,
         rendererMB: Math.round((rKB / 1024) * 10) / 10,
         wins: BrowserWindow.getAllWindows().length,
         stuckShell: typeof native.getStuckShellCount === 'function' ? native.getStuckShellCount() : 0,
+        stuckDwm: typeof native.getStuckDwmCount === 'function' ? native.getStuckDwmCount() : 0,
       });
     } catch (e) {}
     if (maintTick % 2 === 0) {
