@@ -331,8 +331,12 @@ function createSysCtrl(deps = {}) {
       } catch (e) {}
     } else if (line.startsWith('KEY ')) {
       const ev = line.slice(4).trim();
-      if (ev === 'READY') keyHookReady = true;
-      else if (keyHookCb) keyHookCb(ev);
+      if (ev === 'READY') {
+        keyHookReady = true;
+        if (onAuxCb) onAuxCb({ type: 'osdLog', detail: 'keyhook ready' });
+      } else if (keyHookCb) keyHookCb(ev);
+    } else if (line.startsWith('OSDLOG ')) {
+      if (onAuxCb) onAuxCb({ type: 'osdLog', detail: line.slice(7).trim() });
     } else if (line.startsWith('RECYCLE ')) {
       const n = parseInt(line.slice(8), 10);
       if (Number.isFinite(n) && n >= 0) {

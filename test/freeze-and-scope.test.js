@@ -525,9 +525,16 @@ test('live Electron cold boot completes cleanly with zero uncaught exceptions or
 
   let bootLogContent = '';
   try {
-    await new Promise((r) => setTimeout(r, 4200));
-    assert.equal(exitedEarly, false, `Electron exited prematurely!\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`);
     const logPath = path.join(tmpDir, 'logs', 'macdesk.log');
+    const deadline = Date.now() + 9000;
+    while (Date.now() < deadline && !exitedEarly) {
+      await new Promise((r) => setTimeout(r, 350));
+      if (fs.existsSync(logPath)) {
+        bootLogContent = fs.readFileSync(logPath, 'utf8');
+        if (bootLogContent.includes('[INFO ] [main] boot shell ready')) break;
+      }
+    }
+    assert.equal(exitedEarly, false, `Electron exited prematurely!\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`);
     if (fs.existsSync(logPath)) bootLogContent = fs.readFileSync(logPath, 'utf8');
   } finally {
     if (!exitedEarly && child.pid) {

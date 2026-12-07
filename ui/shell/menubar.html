@@ -301,7 +301,27 @@
     .mb-ai-quota .ai-seg.placeholder svg { color: #0a84ff; }
     @media (max-width: 1480px) {
       html.split-bar .mb-ai-quota { max-width: 240px; gap: 5px; font-size: 11px; }
+      html.split-bar .mb-proxy { display: none !important; }
     }
+
+    .mb-proxy {
+      display: inline-flex;
+      align-items: center;
+      gap: 4.5px;
+      padding: 0 7px;
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .mb-proxy-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #30d158;
+      flex-shrink: 0;
+    }
+    .mb-proxy-dot.global { background: #ff9f0a; }
+    .mb-proxy-dot.off { background: #8e8e93; }
 
     .mb-collapsible {
       display: inline-flex;
@@ -371,6 +391,15 @@
       </button>
 
       <button class="mb-btn mb-ai-quota" id="btn-ai-quota" style="display:none" title="AI 额度监控（点击查看 Claude / Codex / 中转站详情）"></button>
+
+      <button class="mb-btn mb-proxy" id="btn-proxy" style="display:none" title="代理状态（左键切换 规则/全局/直连 · 右键测速）">
+        <span class="mb-proxy-dot" id="proxy-dot"></span>
+        <span id="proxy-txt">规则</span>
+      </button>
+
+      <button class="mb-btn icon-only" id="btn-stage" title="空间指挥台 · 多窗实时交互工作台 (Alt+Space)">
+        <svg viewBox="0 0 24 24" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;"><rect x="3" y="4" width="7.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="7.5" height="6.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="6.5" rx="1.6"/></svg>
+      </button>
 
       <button class="mb-btn icon-only" id="btn-tray" title="运行中的应用（原 Windows 托盘隐藏图标）">
         <svg viewBox="0 0 24 24" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;"><rect x="3" y="4" width="18" height="16" rx="4.5"/><polyline points="8.5 10.5 12 14 15.5 10.5"/></svg>

@@ -25,6 +25,8 @@ const logger = require('./logger');
 const { createPerfGuard } = require('./perf-guard');
 const updaterMod = require('./updater');
 const liveWallpaperMod = require('./live-wallpaper');
+const stageModel = require('./stage-model');
+const { createProxyMonitor } = require('./proxy-monitor');
 
 // Ultra-lean & 180Hz-silky profile (2 Electron processes total via --in-process-gpu + shared renderer + V8 96MB cap)
 if (!process.argv.includes('--hw-accel')) {
@@ -186,6 +188,18 @@ let soundPopWin = null;
 let calendarWin = null;
 let downloadsWin = null;
 let launchpadWin = null;
+let stageWallWin = null;
+let stageWallOpen = false;
+let stageWallFirstSyncLogged = false;
+let lastStageWallToggle = 0;
+let registeredStageWallHotkey = '';
+const stageSavedPlacements = new Map(); // hwnd -> original pre-Stage desktop placement
+let stageDockedHwnds = [];              // real HWNDs currently floating live in front of Stage
+let stageDockGen = 0;
+const stageActivityTracker = stageModel.createWindowActivityTracker();
+const proxyMonitor = createProxyMonitor();
+let latestStageDownload = null;
+let latestStageDownloadAt = 0;
 let powerMenuWin = null;
 let settingsWin = null;
 let widgetGalleryWin = null;
@@ -282,13 +296,15 @@ function attachAppBarCallbackHook(win) {
           const wParam = wParamBuf.length >= 8 ? Number(wParamBuf.readBigUInt64LE(0)) : wParamBuf.readUInt32LE(0);
           const lParam = lParamBuf.length >= 8 ? Number(lParamBuf.readBigUInt64LE(0)) : lParamBuf.readUInt32LE(0);
           if (wParam === native.ABN_FULLSCREENAPP) {
+            // Stage Wall covers the primary monitor; ignore Windows Explorer's shell fullscreen flip while Stage is open!
+            if (stageWallOpen) return;
             const nextHint = lParam !== 0;
             if (nextHint !== appBarFullscreenHint) {
               appBarFullscreenHint = nextHint;
               logger.info('fullscreen', 'ABN_FULLSCREENAPP', { open: nextHint });
             }
             scheduleImmediateFullscreenCheck();
-          } else if (wParam === native.ABN_POSCHANGED && !fullscreenActive) {
+          } else if (wParam === native.ABN_POSCHANGED && !fullscreenActive && !stageWallOpen) {
             setTimeout(() => { if (!fullscreenActive) layoutShellWindows(); }, 80);
           }
         } catch (e) {}
@@ -378,6 +394,7 @@ function reapHiddenPopovers() {
     ['calendarWin', () => calendarWin, () => { calendarWin = null; }],
     ['downloadsWin', () => downloadsWin, () => { downloadsWin = null; }],
     ['launchpadWin', () => launchpadWin, () => { launchpadWin = null; }],
+    ['stageWallWin', () => stageWallWin, () => { stageWallWin = null; }],
     ['powerMenuWin', () => powerMenuWin, () => { powerMenuWin = null; }],
     ['trayPopWin', () => trayPopWin, () => { trayPopWin = null; }],
     ['notifPopWin', () => notifPopWin, () => { notifPopWin = null; }],
@@ -712,6 +729,7 @@ function createBoundedSnapper(fn, delayMs = 110) {
 function showLayeredWindowCleanly(win, level, kind = '') {
   if (!win || win.isDestroyed()) return false;
   if (fullscreenActive && (win === dockWin || win === menubarWin || win === islandWin)) return false;
+  if (stageWallOpen && (win === dockWin || win === menubarWin || win === islandWin)) return false;
   try { win.setContentProtection(false); } catch (e) {}
   const wasVisible = win.isVisible();
   if (!wasVisible) {
@@ -800,6 +818,7 @@ const UI_ROUTES = {
   'dock-preview.html': 'popovers/dock-preview.html',
   'power-menu.html': 'popovers/power-menu.html',
   'launchpad.html': 'overlays/launchpad.html',
+  'stage-wall.html': 'overlays/stage-wall.html',
   'switcher.html': 'overlays/switcher.html',
   'colorpicker.html': 'overlays/colorpicker.html',
   'osd.html': 'overlays/osd.html',
@@ -863,7 +882,7 @@ function broadcast(channel, payload) {
     if (settingsWin && !settingsWin.isDestroyed()) { try { settingsWin.setBackgroundColor(bg); } catch (e) {} }
     if (widgetGalleryWin && !widgetGalleryWin.isDestroyed()) { try { widgetGalleryWin.setBackgroundColor(bg); } catch (e) {} }
   }
-  for (const w of [dockWin, menubarWin, islandWin, widgetsWin, osdWin, switcherWin, timerWin, controlCenterWin, soundPopWin, calendarWin, downloadsWin, launchpadWin, powerMenuWin, settingsWin, widgetGalleryWin, trayPopWin, notifPopWin, aiQuotaPopWin, dockPreviewWin]) {
+  for (const w of [dockWin, menubarWin, islandWin, widgetsWin, osdWin, switcherWin, timerWin, controlCenterWin, soundPopWin, calendarWin, downloadsWin, launchpadWin, stageWallWin, powerMenuWin, settingsWin, widgetGalleryWin, trayPopWin, notifPopWin, aiQuotaPopWin, dockPreviewWin]) {
     if (w && !w.isDestroyed()) {
       try { w.webContents.send(channel, payload); } catch (e) {}
     }
@@ -958,6 +977,24 @@ function syncAiQuotaTracker() {
   const aq = (cfg && cfg.aiQuota) || {};
   const aiOn = Boolean(aq.enabled !== false);
   aiQuota.configure(aiOn, aq);
+}
+
+function buildMenuBarStageWall() {
+  const sw = (cfg && cfg.stageWall) || {};
+  return {
+    enabled: sw.enabled !== false,
+    showInMenuBar: sw.showInMenuBar !== false,
+    showProxyInMenuBar: sw.showProxyInMenuBar !== false,
+    hotkey: sw.hotkey || 'Alt+Space',
+  };
+}
+
+function syncProxyMonitorConfig() {
+  const sw = (cfg && cfg.stageWall) || {};
+  proxyMonitor.configure({
+    controllerUrl: sw.proxyControllerUrl || '',
+    secret: sw.proxySecret || '',
+  });
 }
 
 function buildMenuBarAiQuota() {
@@ -1127,9 +1164,10 @@ function layoutShellWindows() {
     const sf = disp.scaleFactor || 1;
 
     // 1. Top Menu Bar (28px classic bar, or 36px Split-Wing floating capsules zero-conflict with Dynamic Island!)
+    const shellHidden = Boolean(fullscreenActive || stageWallOpen);
     if (menubarWin && !menubarWin.isDestroyed()) {
       const hwnd = native.hwndOf(menubarWin);
-      if (cfg.menubar.enabled && !fullscreenActive) {
+      if (cfg.menubar.enabled && !shellHidden) {
         const mbH = isSplitMenuBar() ? 36 : 28;
         targetMenuBarDipY = b.y;
         targetMenuBarDipH = mbH;
@@ -1156,7 +1194,7 @@ function layoutShellWindows() {
               cachedPrimaryMonInfo = null;
               const abGen = fullscreenGeneration;
               native.appBarSet(hwnd, 1, rect, () => {
-                if (abGen === fullscreenGeneration && menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
+                if (abGen === fullscreenGeneration && menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive && !stageWallOpen) {
                   const mh = native.hwndOf(menubarWin);
                   native.keepOnTop(mh);
                   native.setExactBounds(mh, targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
@@ -1182,7 +1220,7 @@ function layoutShellWindows() {
           clearTimeout(menuBarSnapTimer);
           const mbSnapGen = fullscreenGeneration;
           menuBarSnapTimer = setTimeout(() => {
-            if (mbSnapGen === fullscreenGeneration && menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive) {
+            if (mbSnapGen === fullscreenGeneration && menubarWin && !menubarWin.isDestroyed() && targetMenuBarPhys && cfg.menubar.enabled && !fullscreenActive && !stageWallOpen) {
               const mh = native.hwndOf(menubarWin);
               native.keepOnTop(mh);
               native.setExactBounds(mh, targetMenuBarPhys.x, targetMenuBarPhys.y, targetMenuBarPhys.w, targetMenuBarPhys.h);
@@ -1193,14 +1231,16 @@ function layoutShellWindows() {
         targetMenuBarPhys = null;
         clearTimeout(menuBarSnapTimer);
         menuBarSnapTimer = null;
-        // Keep AppBar registered during fullscreen (matches native Windows taskbar -> prevents workArea feedback loop
+        // Keep AppBar registered during fullscreen or Stage Wall (prevents workArea jump/reflow
         // AND keeps receiving ABN_FULLSCREENAPP exit notifications!). Only unregister when disabled/reserve turned off.
-        if (!fullscreenActive && lastTopBarKey) {
-          lastTopBarKey = '';
-          appBarEchoUntil = Date.now() + 900;
-          cachedPrimaryMonInfo = null;
-          fullscreenBaselineWorkRect = null;
-          native.appBarRemove(hwnd);
+        if (!stageWallOpen) {
+          if (!fullscreenActive && lastTopBarKey) {
+            lastTopBarKey = '';
+            appBarEchoUntil = Date.now() + 900;
+            cachedPrimaryMonInfo = null;
+            fullscreenBaselineWorkRect = null;
+            native.appBarRemove(hwnd);
+          }
         }
         if (menubarWin.isVisible()) menubarWin.hide();
       }
@@ -1210,7 +1250,7 @@ function layoutShellWindows() {
     if (dockWin && !dockWin.isDestroyed()) {
       const hwnd = native.hwndOf(dockWin);
       const dockWinH = currentDockWinHeight();
-      if (cfg.dock.enabled && !fullscreenActive) {
+      if (cfg.dock.enabled && !shellHidden) {
         const tbVisible = effectiveTaskbarVisible();
         const bottomY = tbVisible ? Math.min(b.y + b.height, wa.y + wa.height) : (b.y + b.height);
         const dockY = Math.max(b.y, Math.min(b.y + b.height - dockWinH, bottomY - dockWinH));
@@ -1244,7 +1284,7 @@ function layoutShellWindows() {
               cachedPrimaryMonInfo = null;
               const abDockGen = fullscreenGeneration;
               native.appBarSet(hwnd, 3, rect, () => {
-                if (abDockGen === fullscreenGeneration && dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
+                if (abDockGen === fullscreenGeneration && dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !stageWallOpen && !dockNudging) {
                   const dh = native.hwndOf(dockWin);
                   showLayeredWindowCleanly(dockWin, 'pop-up-menu', 'dock');
                   native.setExactBounds(dh, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
@@ -1284,7 +1324,7 @@ function layoutShellWindows() {
           clearTimeout(dockSnapTimer);
           const dockSnapGen = fullscreenGeneration;
           dockSnapTimer = setTimeout(() => {
-            if (dockSnapGen === fullscreenGeneration && dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !dockNudging) {
+            if (dockSnapGen === fullscreenGeneration && dockWin && !dockWin.isDestroyed() && targetDockPhys && cfg.dock.enabled && !fullscreenActive && !stageWallOpen && !dockNudging) {
               const dh = native.hwndOf(dockWin);
               showLayeredWindowCleanly(dockWin, 'pop-up-menu', 'dock');
               native.setExactBounds(dh, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
@@ -1322,13 +1362,15 @@ function layoutShellWindows() {
           dockIgnoringMouse = true;
           try { dockWin.setIgnoreMouseEvents(true); } catch (e) {}
         }
-        // Keep Dock AppBar registered during fullscreen so workArea stays stable and ABN_FULLSCREENAPP keeps firing!
-        if (!fullscreenActive && lastBottomBarKey) {
-          lastBottomBarKey = '';
-          appBarEchoUntil = Date.now() + 900;
-          cachedPrimaryMonInfo = null;
-          fullscreenBaselineWorkRect = null;
-          native.appBarRemove(hwnd);
+        // Keep Dock AppBar registered during fullscreen or Stage Wall so workArea stays stable!
+        if (!stageWallOpen) {
+          if (!fullscreenActive && lastBottomBarKey) {
+            lastBottomBarKey = '';
+            appBarEchoUntil = Date.now() + 900;
+            cachedPrimaryMonInfo = null;
+            fullscreenBaselineWorkRect = null;
+            native.appBarRemove(hwnd);
+          }
         }
         hideDockPreview(true);
         if (downloadsWin && !downloadsWin.isDestroyed() && downloadsWin.isVisible()) downloadsWin.hide();
@@ -1389,25 +1431,13 @@ function resolveEffectiveMedia() {
       winTitle = audioTitleCache.title;
     } else {
       try {
-        // Fast path: reuse Dock's recent app-window snapshot (eliminates duplicate EnumWindows + OpenProcess sweeps!)
-        if (lastAppWindows.length && (now - lastAppWindowsAt) < 4000) {
+        // Fast path ONLY: reuse Dock's async app-window snapshot (ZERO blocking cross-process GetWindowTextW on main thread!)
+        if (lastAppWindows.length && (now - lastAppWindowsAt) < 12000) {
           const np = aa.exe ? normalizePath(aa.exe) : '';
           const byPid = lastAppWindows.find((w) => w.pid === aa.pid && w.title);
           const byExe = (!byPid && np) ? lastAppWindows.find((w) => w.path && normalizePath(w.path) === np && w.title) : null;
           if (byPid) winTitle = byPid.title;
           else if (byExe) winTitle = byExe.title;
-        }
-        // Fallback only for mini-players/tool-windows excluded from the Dock app-window list
-        if (!winTitle) {
-          const pidWins = native.listVisiblePidWindows(aa.pid);
-          let bestArea = 0;
-          for (const w of pidWins) {
-            const area = (w.rect.right - w.rect.left) * (w.rect.bottom - w.rect.top);
-            if (area > bestArea) {
-              const txt = native.getText(w.hwnd);
-              if (txt && txt.trim()) { bestArea = area; winTitle = txt.trim(); }
-            }
-          }
         }
       } catch (e) {}
       audioTitleCache = { pid: aa.pid, exe: aa.exe || '', title: winTitle, at: now };
@@ -1524,7 +1554,7 @@ function pushIslandUpdate(force = false) {
 
 function syncIslandWindow() {
   const islandEnabled = isIslandEffectivelyEnabled();
-  const shouldShow = Boolean(islandEnabled && !fullscreenActive);
+  const shouldShow = Boolean(islandEnabled && !fullscreenActive && !stageWallOpen);
   if (!shouldShow) {
     targetIslandPhys = null;
     if (!islandEnabled) {
@@ -1896,6 +1926,9 @@ function playVolumeFeedbackPip(vol) {
   }
 }
 
+let lastVolOsdKey = '';
+let lastVolOsdAt = 0;
+
 function showOsd(kind, value, muted = false, extra = {}) {
   const ccOpen = controlCenterWin && !controlCenterWin.isDestroyed() && controlCenterWin.isVisible();
   const spOpen = soundPopWin && !soundPopWin.isDestroyed() && soundPopWin.isVisible();
@@ -1905,6 +1938,13 @@ function showOsd(kind, value, muted = false, extra = {}) {
   if (!islandTakesOver && (!cfg || !cfg.osd || !cfg.osd.enabled) && !extra.forceShow) return;
   const curAudio = sysctrl.peek() || {};
   const deviceName = extra.deviceName || curAudio.deviceName || '';
+  if (kind === 'volume') {
+    const now = Date.now();
+    const vKey = `${Math.round(Number(value) || 0)}|${muted ? 1 : 0}|${deviceName}`;
+    if (!extra.allowDup && vKey === lastVolOsdKey && (now - lastVolOsdAt) < 320) return;
+    lastVolOsdKey = vKey;
+    lastVolOsdAt = now;
+  }
   const media = kind === 'volume' || kind === 'media' ? resolveEffectiveMedia() : null;
   if (kind === 'volume' && extra.playPip && !muted && value > 0) playVolumeFeedbackPip(value);
   showOsdPayload({
@@ -2703,6 +2743,7 @@ function restoreSavedLiveWallpaper() {
 function runHotCornerAction(action) {
   switch (action) {
     case 'launchpad': toggleLaunchpad(); break;
+    case 'stagewall': toggleStageWall(); break;
     case 'desktop': native.winKey('D'); break;
     case 'taskview': native.winKey(native.VK.TAB); break;
     case 'controlcenter': toggleControlCenter(); break;
@@ -3370,9 +3411,15 @@ function showDockPreview(info) {
     });
     return win;
   }, (win) => {
-    win.setBounds({ x, y, width: w, height: h });
-    win.setAlwaysOnTop(true, 'screen-saver');
-    if (!win.isVisible()) win.showInactive();
+    const wasVis = win.isVisible();
+    const curB = win.getBounds();
+    if (!curB || curB.x !== x || curB.y !== y || curB.width !== w || curB.height !== h) {
+      win.setBounds({ x, y, width: w, height: h });
+    }
+    if (!wasVis) {
+      win.setAlwaysOnTop(true, 'screen-saver');
+      win.showInactive();
+    }
     win.webContents.send('dockPreview:show', payload);
     captureWindowThumbs(info.windows).then((thumbs) => {
       if (seq !== dockPreviewReqSeq) return;
@@ -3461,16 +3508,37 @@ function toggleDownloadsStack(anchorCenterX) {
   }, 45000);
 }
 
-// Pre-cropped 420px Launchpad wallpaper slice cache (~0.35MB decoded RAM vs ~66MB for dual 4K imgs!)
+// Pre-cropped 420px Launchpad wallpaper slice cache with async disk persistence (~0.5ms repeat boot vs 2300ms 4K decode!)
 let lpWallCache = { key: '', dataUrl: '' };
-function getLaunchpadWallSlice(wpPath, screenW, screenH, panelX, panelY, panelW, panelH) {
-  if (!wpPath || !fs.existsSync(wpPath)) return '';
-  return perfGuard.runPhase('getLaunchpadWallSlice', () => {
-    try {
-      const st = fs.statSync(wpPath);
-      const key = `${wpPath}|${st.mtimeMs}|${screenW}x${screenH}|${panelX},${panelY},${panelW}x${panelH}`;
-      if (lpWallCache.key === key && lpWallCache.dataUrl) return lpWallCache.dataUrl;
-      const img = nativeImage.createFromPath(wpPath);
+let lpWallBusy = false;
+
+function lpWallDiskCachePath() {
+  try { return path.join(app.getPath('userData'), 'lp-wall-slice.json'); } catch (e) { return ''; }
+}
+
+async function computeLaunchpadWallSliceAsync(wpPath, screenW, screenH, panelX, panelY, panelW, panelH) {
+  if (!wpPath || lpWallBusy) return lpWallCache.dataUrl || '';
+  lpWallBusy = true;
+  try {
+    const st = await fs.promises.stat(wpPath).catch(() => null);
+    if (!st || !st.isFile() || st.size > 14 * 1024 * 1024) return '';
+    const key = `${wpPath}|${st.mtimeMs}|${screenW}x${screenH}|${panelX},${panelY},${panelW}x${panelH}`;
+    if (lpWallCache.key === key && lpWallCache.dataUrl) return lpWallCache.dataUrl;
+    // Fast async disk cache check (<1ms, avoids decoding 4K PNG/JPG on repeat boots!)
+    const diskPath = lpWallDiskCachePath();
+    if (diskPath) {
+      try {
+        const raw = await fs.promises.readFile(diskPath, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.key === key && typeof parsed.dataUrl === 'string' && parsed.dataUrl.startsWith('data:image/')) {
+          lpWallCache = { key, dataUrl: parsed.dataUrl };
+          return parsed.dataUrl;
+        }
+      } catch (e) {}
+    }
+    const buf = await fs.promises.readFile(wpPath);
+    const dataUrl = perfGuard.runPhase('getLaunchpadWallSlice', () => {
+      const img = nativeImage.createFromBuffer(buf);
       if (img.isEmpty()) return '';
       const sz = img.getSize();
       if (!sz.width || !sz.height) return '';
@@ -3484,13 +3552,29 @@ function getLaunchpadWallSlice(wpPath, screenW, screenH, panelX, panelY, panelW,
       const sw = Math.max(2, Math.min(sz.width - sx, Math.round(panelW / scale)));
       const sh = Math.max(2, Math.min(sz.height - sy, Math.round(panelH / scale)));
       const cropped = img.crop({ x: sx, y: sy, width: sw, height: sh }).resize({ width: 420 });
-      const dataUrl = 'data:image/jpeg;base64,' + cropped.toJPEG(82).toString('base64');
+      return 'data:image/jpeg;base64,' + cropped.toJPEG(82).toString('base64');
+    });
+    if (dataUrl) {
       lpWallCache = { key, dataUrl };
-      return dataUrl;
-    } catch (e) {
-      return '';
+      if (diskPath) {
+        fs.promises.writeFile(diskPath, JSON.stringify({ key, dataUrl }), 'utf8').catch(() => {});
+      }
     }
-  });
+    return dataUrl;
+  } catch (e) {
+    return '';
+  } finally {
+    lpWallBusy = false;
+  }
+}
+
+function getLaunchpadWallSlice(wpPath, screenW, screenH, panelX, panelY, panelW, panelH) {
+  if (!wpPath) return '';
+  if (lpWallCache.dataUrl && lpWallCache.key.startsWith(`${wpPath}|`)) {
+    return lpWallCache.dataUrl;
+  }
+  computeLaunchpadWallSliceAsync(wpPath, screenW, screenH, panelX, panelY, panelW, panelH).catch(() => {});
+  return '';
 }
 
 function prewarmLaunchpadWallSlice() {
@@ -3510,7 +3594,7 @@ function prewarmLaunchpadWallSlice() {
     const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
     const dockReserve = (cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide) ? ((cfg.dock.iconSize || 50) + 28 + bottomOff) : 18;
     const y = Math.max(b.y + 40, Math.round(bottomBase - dockReserve - panelH - pad - 10));
-    getLaunchpadWallSlice(wpPath, b.width, b.height, (x + pad) - b.x, (y + pad) - b.y, panelW, panelH);
+    computeLaunchpadWallSliceAsync(wpPath, b.width, b.height, (x + pad) - b.x, (y + pad) - b.y, panelW, panelH).catch(() => {});
   } catch (e) {}
 }
 
@@ -3574,6 +3658,218 @@ function toggleLaunchpad() {
     win.focus();
     win.webContents.send('launchpad:open', payload);
   }, 35000);
+}
+
+// ---------- Spatial Mission Control / Stage Wall (Interactive In-Stage Live Cockpit) ----------
+function hideAllPopoversForStageWall() {
+  for (const w of [controlCenterWin, soundPopWin, calendarWin, downloadsWin, launchpadWin, powerMenuWin, trayPopWin, notifPopWin, aiQuotaPopWin, dockPreviewWin, switcherWin]) {
+    if (w && !w.isDestroyed() && w.isVisible()) {
+      try { w.hide(); } catch (e) {}
+    }
+  }
+}
+
+function restoreAllStageDockedWindows(skipMinimizeHwnd = 0) {
+  stageDockGen++;
+  try { native.invalidateStageDock(); } catch (e) {}
+  stageDockedHwnds = [];
+  if (!stageSavedPlacements.size) return 0;
+  const placements = [...stageSavedPlacements.values()];
+  stageSavedPlacements.clear();
+  try {
+    return native.restoreWindowPlacements(placements, skipMinimizeHwnd);
+  } catch (e) {
+    return 0;
+  }
+}
+
+function closeStageWall(opts = {}) {
+  const wasOpen = stageWallOpen;
+  stageWallOpen = false;
+  restoreAllStageDockedWindows(opts && opts.skipMinimizeHwnd ? opts.skipMinimizeHwnd : 0);
+  if (!fullscreenActive) appBarFullscreenHint = false;
+  if (stageWallWin && !stageWallWin.isDestroyed()) {
+    try { native.clearDwmThumbnails(native.hwndOf(stageWallWin)); } catch (e) {}
+    try { stageWallWin.webContents.send('stage:close'); } catch (e) {}
+    if (stageWallWin.isVisible()) {
+      try { stageWallWin.hide(); } catch (e) {}
+    }
+  }
+  notifyMenuBarPopover('stage', false);
+  if (wasOpen && !isCleaningUp) {
+    layoutShellWindows();
+    pushMenuBarUpdate(true);
+    pushDockUpdate(true);
+  }
+}
+
+async function buildStageWallPayload(overrideMode = '') {
+  const sw = (cfg && cfg.stageWall) || {};
+  const rawWins = await native.listAppWindowsAsync(selfPids());
+  const missingIconKeys = new Set();
+  const enriched = stageActivityTracker.observe(rawWins, lastNonSelfHwnd).map((w) => {
+    const cachedIc = w.path ? icons.peek(w.path) : null;
+    if (w.path && !cachedIc) missingIconKeys.add(w.path);
+    const rc = !w.minimized ? native.windowRect(w.hwnd) : null;
+    const winW = rc ? Math.max(100, rc.right - rc.left) : 1280;
+    const winH = rc ? Math.max(80, rc.bottom - rc.top) : 800;
+    return {
+      ...w,
+      name: friendlyAppName(w.path, w.title, w.cls),
+      icon: cachedIc ? cachedIc.icon : null,
+      isTopMost: native.isTopMost(w.hwnd),
+      winW,
+      winH,
+    };
+  });
+  if (missingIconKeys.size > 0) {
+    icons.getMany([...missingIconKeys]).catch(() => {});
+  }
+  const thumbs = {};
+  for (const w of enriched) {
+    const hit = winThumbCache.get(String(w.hwnd));
+    if (hit && hit.url) thumbs[String(w.hwnd)] = hit.url;
+  }
+  const now = Date.now();
+  if (!latestStageDownloadAt || (now - latestStageDownloadAt) > 12000) {
+    latestStageDownloadAt = now;
+    try {
+      const dl = await sys.getRecentDownloads(1);
+      latestStageDownload = (dl && Array.isArray(dl.items) && dl.items[0]) ? dl.items[0] : null;
+    } catch (e) {}
+  }
+  const proxy = await proxyMonitor.poll(false).catch(() => proxyMonitor.peek());
+  const wpPath = effectiveWallpaperImagePath();
+  return {
+    mode: overrideMode || sw.defaultMode || 'spatial',
+    columns: Math.max(2, Math.min(4, Number(sw.columns) || 4)),
+    themeDark: isDark(),
+    wallpaperUrl: wpPath && fs.existsSync(wpPath) ? pathToFileURL(wpPath).href : '',
+    windows: enriched,
+    thumbs,
+    stats: sys.getSystemStats(),
+    aiQuota: buildMenuBarAiQuota(),
+    proxy,
+    latestDownload: latestStageDownload,
+  };
+}
+
+function presentStageWallWindow(win, b, payload) {
+  if (!win || win.isDestroyed() || isCleaningUp) return;
+  stageWallOpen = true;
+  stageWallFirstSyncLogged = false;
+  stageDockedHwnds = [];
+  stageDockGen++;
+  hideAllPopoversForStageWall();
+  layoutShellWindows();
+  const disp = primaryDisplay();
+  const sf = disp.scaleFactor || 1;
+  const h = native.hwndOf(win);
+  // Apply WS_EX_LAYERED + LWA_ALPHA=254 so Chromium/Electron windows behind Stage Wall NEVER get
+  // occluded by NativeWindowOcclusionTrackerWin and keep streaming live 60fps frames into DWM!
+  native.enableNonOccludingLayered(h, 254);
+  // Keep Stage Wall in NORMAL Z-order (never HWND_TOPMOST!) so live docked real apps, their popups,
+  // WeChat image viewers, AND MacDesk's volume OSD float cleanly in front of Stage Wall!
+  win.setAlwaysOnTop(false);
+  win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height });
+  win.show();
+  native.setExactBounds(h, Math.round(b.x * sf), Math.round(b.y * sf), Math.round(b.width * sf), Math.round(b.height * sf));
+  native.forceForeground(h);
+  win.focus();
+  win.webContents.send('stage:open', payload);
+  notifyMenuBarPopover('stage', true);
+}
+
+async function toggleStageWall(overrideMode = '') {
+  if (cfg && cfg.stageWall && cfg.stageWall.enabled === false) return;
+  const now = Date.now();
+  if (now - lastStageWallToggle < 240) return;
+  lastStageWallToggle = now;
+  if (stageWallOpen || (stageWallWin && !stageWallWin.isDestroyed() && stageWallWin.isVisible())) {
+    closeStageWall();
+    return;
+  }
+  const disp = primaryDisplay();
+  const b = disp.bounds;
+  const payload = await buildStageWallPayload(overrideMode);
+  if (isCleaningUp) return;
+
+  // Manage stageWallWin directly (NEVER via bindTransparentAlpha/ensureWindow!) so transparent:false
+  // stays pristine for hardware DwmRegisterThumbnail compositing with WS_EX_LAYERED LWA_ALPHA=254!
+  if (stageWallWin && !stageWallWin.isDestroyed()) {
+    if (stageWallWin._reapTimer) { clearTimeout(stageWallWin._reapTimer); stageWallWin._reapTimer = null; }
+    if (stageWallWin._loaded) {
+      presentStageWallWindow(stageWallWin, b, payload);
+    } else {
+      stageWallWin._pendingOpen = () => presentStageWallWindow(stageWallWin, b, payload);
+    }
+    return;
+  }
+  const win = new BrowserWindow({
+    x: b.x, y: b.y, width: b.width, height: b.height,
+    frame: false, transparent: false, backgroundColor: '#090b12',
+    thickFrame: false, resizable: false, movable: false, fullscreenable: false,
+    skipTaskbar: true, alwaysOnTop: false, hasShadow: false, show: false,
+    webPreferences: LEAN_WEB_PREFS,
+  });
+  stageWallWin = win;
+  win._loaded = false;
+  win._pendingOpen = () => presentStageWallWindow(win, b, payload);
+  win.loadFile(UI('stage-wall.html'));
+  win.webContents.once('did-finish-load', () => {
+    if (win.isDestroyed()) return;
+    win._loaded = true;
+    const cb = win._pendingOpen;
+    win._pendingOpen = null;
+    if (cb) cb();
+  });
+  const keepStageBehindDocked = () => {
+    if (stageWallOpen && stageDockedHwnds.length > 0 && !win.isDestroyed()) {
+      native.placeWindowBehind(native.hwndOf(win), stageDockedHwnds);
+    }
+  };
+  win.on('focus', keepStageBehindDocked);
+  if (typeof win.hookWindowMessage === 'function') {
+    try {
+      // WM_MOUSEACTIVATE (0x0021): fires on EVERY click on Stage Top HUD / Rail even if Stage already had focus!
+      win.hookWindowMessage(0x0021, () => {
+        if (stageWallOpen && stageDockedHwnds.length > 0) {
+          setImmediate(keepStageBehindDocked);
+        }
+      });
+    } catch (e) {}
+  }
+  win.on('hide', () => {
+    restoreAllStageDockedWindows();
+    try { native.clearDwmThumbnails(native.hwndOf(win)); } catch (e) {}
+    try { if (!win.isDestroyed()) win.webContents.send('stage:close'); } catch (e) {}
+    if (stageWallOpen) {
+      stageWallOpen = false;
+      notifyMenuBarPopover('stage', false);
+      if (!isCleaningUp) {
+        layoutShellWindows();
+        pushMenuBarUpdate(true);
+        pushDockUpdate(true);
+      }
+    }
+    if (win._reapTimer) clearTimeout(win._reapTimer);
+    win._reapTimer = setTimeout(() => {
+      if (!win.isDestroyed() && !win.isVisible()) {
+        win.destroy();
+        if (stageWallWin === win) stageWallWin = null;
+      }
+    }, 60000);
+  });
+  win.on('closed', () => {
+    restoreAllStageDockedWindows();
+    try { native.clearDwmThumbnails(native.hwndOf(win)); } catch (e) {}
+    if (stageWallWin === win) stageWallWin = null;
+    if (stageWallOpen) {
+      stageWallOpen = false;
+      notifyMenuBarPopover('stage', false);
+      if (!isCleaningUp) layoutShellWindows();
+    }
+  });
 }
 
 function togglePowerMenu() {
@@ -3942,6 +4238,8 @@ function pushMenuBarUpdate(force = false) {
     keepAwake: isKeepAwakeOn(),
     timer: { running: pomo.running, remaining: pomo.remaining, mode: pomo.mode },
     aiQuota: buildMenuBarAiQuota(),
+    proxy: proxyMonitor.peek(),
+    stageWall: buildMenuBarStageWall(),
   };
   const hash = JSON.stringify(payload);
   if (!force && hash === lastMenuBarHash) return;
@@ -4024,12 +4322,12 @@ function startDockCursorLoop() {
       if (moved) stillCount = 0;
       else stillCount = Math.min(60, stillCount + 1);
 
-      // Hot corners work even when the Dock is disabled / hidden
-      if (cfg && cfg.hotCorners && cfg.hotCorners.enabled && !fullscreenActive) {
+      // Hot corners work even when the Dock is disabled / hidden (paused while Stage Wall is open)
+      if (cfg && cfg.hotCorners && cfg.hotCorners.enabled && !fullscreenActive && !stageWallOpen) {
         checkHotCorners(pt, disp);
       }
 
-      if (cfg && cfg.dock.enabled && !fullscreenActive && dockWin && !dockWin.isDestroyed() && dockWin.isVisible()) {
+      if (cfg && cfg.dock.enabled && !fullscreenActive && !stageWallOpen && dockWin && !dockWin.isDestroyed() && dockWin.isVisible()) {
         const wb = cachedDockBounds || dockWin.getBounds();
         const nearBottom = pt.x >= wb.x && pt.x <= wb.x + wb.width && pt.y >= wb.y - 120 && pt.y <= wb.y + wb.height + 24;
         if (nearBottom) inActiveZone = true;
@@ -4375,13 +4673,13 @@ function startLoops() {
     return false;
   });
   fullscreenCheckTrigger = () => {
-    if (systemPaused) return;
+    if (systemPaused || stageWallOpen) return;
     const rawHwnd = native.foregroundHwnd();
     const monInfo = currentPrimaryMonitorRects();
     resolveFullscreenState(rawHwnd, monInfo, '');
   };
   setInterval(() => {
-    if (systemPaused) return;
+    if (systemPaused || stageWallOpen) return;
     perfGuard.runPhase('fgLoop', () => {
     fgTick++;
     const rawHwnd = native.foregroundHwnd();
@@ -4496,7 +4794,7 @@ function startLoops() {
   // & self-heal visibility/Z-order (6000ms, skipped during active hover to eliminate DWM Z-order walks!)
   let dockHealTick = 0;
   setInterval(() => {
-    if (systemPaused || fullscreenActive) return;
+    if (systemPaused || fullscreenActive || stageWallOpen) return;
     dockHealTick++;
     pushDockUpdate(false);
     if (dockHealTick % 2 === 0 && !dockMouseInside && !islandMouseInside) {
@@ -4537,6 +4835,9 @@ function startLoops() {
           prevAudioSnapshot = st ? { ...st } : prevAudioSnapshot;
         });
       }).catch(() => {});
+    }
+    if (tickCount % 8 === 0 && cfg && cfg.stageWall && cfg.stageWall.showProxyInMenuBar !== false) {
+      proxyMonitor.poll(false).then(() => pushMenuBarUpdate()).catch(() => {});
     }
     if (!fullscreenActive) {
       pushMenuBarUpdate();
@@ -4621,7 +4922,7 @@ function startLoops() {
     const curTray = native.fn.FindWindowW('Shell_TrayWnd', null);
     if (curTray && lastTrayHwnd && curTray !== lastTrayHwnd) {
       logger.warn('shell', 'explorer taskbar restarted', { prevHwnd: lastTrayHwnd, curHwnd: curTray });
-      // Windows Explorer restarted: re-apply taskbar mode & re-register AppBars cleanly
+      // Windows Explorer restarted: re-apply taskbar mode, re-register AppBars & re-attach native OSD/Toast hooks!
       appBarFullscreenHint = false;
       fullscreenBaselineWorkRect = null;
       lastTopBarKey = '';
@@ -4629,6 +4930,9 @@ function startLoops() {
       if (typeof native.resetAppBars === 'function') native.resetAppBars();
       sys.applyTaskbarMode(cfg.taskbar.mode);
       layoutShellWindows();
+      syncAudioOsdSuppression();
+      syncNativeToastSuppression();
+      syncKeyHook();
     }
     if (curTray) lastTrayHwnd = curTray;
     updateCrashGuard();
@@ -4703,6 +5007,7 @@ async function executeCommand(cmdId) {
   switch (cmdId) {
     case 'settings': openSettings('overview'); break;
     case 'launchpad': toggleLaunchpad(); break;
+    case 'stagewall': toggleStageWall(); break;
     case 'switcher': toggleSwitcher(); break;
     case 'timer': toggleTimer(); break;
     case 'colorpicker': startColorPicker(); break;
@@ -4852,6 +5157,7 @@ function showMenuBarPopup(menuId, x, y) {
         ],
       },
       { type: 'separator' },
+      { label: '空间指挥台 (多窗实时墙)', click: () => toggleStageWall() },
       { label: '应用切换器 (Alt+`)', click: () => toggleSwitcher() },
       { label: '任务视图 (Win+Tab)', click: () => native.winKey(native.VK.TAB) },
       { label: '显示桌面 (Win+D)', click: () => native.winKey('D') },
@@ -5049,6 +5355,7 @@ function setupTray(allowRetry = true) {
       { label: '打开 MacDesk 偏好设置', click: () => openSettings('overview') },
       { type: 'separator' },
       { label: '启动台 (Alt+F1)', click: () => toggleLaunchpad() },
+      { label: '空间指挥台 · 多窗实时墙', click: () => toggleStageWall() },
       { label: '添加桌面小组件…', click: () => openWidgetGallery() },
       { label: '应用切换器 (Alt+`)', click: () => toggleSwitcher() },
       {
@@ -5225,6 +5532,22 @@ function applyLaunchpadHotkey() {
   } catch (e) {}
 }
 
+function applyStageWallHotkey() {
+  if (registeredStageWallHotkey) {
+    try { globalShortcut.unregister(registeredStageWallHotkey); } catch (e) {}
+    registeredStageWallHotkey = '';
+  }
+  const sw = (cfg && cfg.stageWall) || {};
+  if (sw.enabled === false) return;
+  const hk = sw.hotkey || 'Alt+Space';
+  if (!hk || hk === 'none') return;
+  // Never steal Launchpad's explicitly assigned shortcut
+  if (registeredLaunchpadHotkey && hk.toLowerCase() === registeredLaunchpadHotkey.toLowerCase()) return;
+  try {
+    if (globalShortcut.register(hk, () => toggleStageWall())) registeredStageWallHotkey = hk;
+  } catch (e) {}
+}
+
 function buildHealthSnapshot() {
   let browserKB = 0, rendererKB = 0, gpuKB = 0, totalKB = 0;
   try {
@@ -5343,7 +5666,19 @@ function setupIpc() {
       syncAudioOsdSuppression();
       syncKeyHook();
     }
-    if (key === 'launchpad.hotkey') applyLaunchpadHotkey();
+    if (key === 'launchpad.hotkey') {
+      applyLaunchpadHotkey();
+      applyStageWallHotkey();
+    }
+    if (key === 'stageWall' || key.startsWith('stageWall.')) {
+      syncProxyMonitorConfig();
+      applyStageWallHotkey();
+      if (key === 'stageWall.proxyControllerUrl' || key === 'stageWall.proxySecret' || key === 'stageWall.showProxyInMenuBar') {
+        proxyMonitor.poll(true).then(() => pushMenuBarUpdate(true)).catch(() => {});
+      } else {
+        pushMenuBarUpdate(true);
+      }
+    }
     if (key.startsWith('dynamicWallpaper.')) checkDynamicWallpaper(true);
     if (key === 'liveWallpaper' || key.startsWith('liveWallpaper.')) {
       if (key === 'liveWallpaper.dayNightEnabled' && value) config.set('liveWallpaper.slideshowEnabled', false);
@@ -5500,6 +5835,7 @@ function setupIpc() {
   ipcMain.on('dock:hitRect', (_e, rect) => { dockHitRect = rect || null; });
   ipcMain.on('win:hideMe', (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
+    if (win === stageWallWin) { closeStageWall(); return; }
     if (win && !win.isDestroyed()) win.hide();
   });
   ipcMain.on('osd:hide', (_e, seq) => {
@@ -5755,6 +6091,8 @@ function setupIpc() {
     keepAwake: isKeepAwakeOn(),
     timer: { running: pomo.running, remaining: pomo.remaining, mode: pomo.mode },
     aiQuota: buildMenuBarAiQuota(),
+    proxy: proxyMonitor.peek(),
+    stageWall: buildMenuBarStageWall(),
   }));
   ipcMain.handle('menubar:popup', (_e, id, x, y) => showMenuBarPopup(id, x, y));
   ipcMain.handle('win:toggleControlCenter', (_e, anchorRightX) => toggleControlCenter(anchorRightX));
@@ -5896,6 +6234,163 @@ function setupIpc() {
     return false;
   });
   ipcMain.handle('win:toggleSwitcher', () => toggleSwitcher());
+  ipcMain.handle('win:toggleStageWall', (_e, mode) => toggleStageWall(mode || ''));
+  ipcMain.handle('stage:getState', async () => buildStageWallPayload());
+  ipcMain.handle('stage:syncThumbs', async (_e, slots, clipRect) => {
+    if (!stageWallWin || stageWallWin.isDestroyed() || !stageWallWin.isVisible()) {
+      return { activeHwnds: [], failedHwnds: [], sourceSizes: {} };
+    }
+    const dockedSet = new Set(stageDockedHwnds);
+    const filteredSlots = (slots || []).filter((s) => s && !dockedSet.has(Number(s.hwnd) || 0));
+    const res = await native.syncDwmThumbnailsAsync(native.hwndOf(stageWallWin), filteredSlots, clipRect || null);
+    if (!stageWallFirstSyncLogged && !res.queued) {
+      stageWallFirstSyncLogged = true;
+      logger.info('stage', 'dwm thumbs synced', {
+        requested: filteredSlots.length,
+        active: (res.activeHwnds || []).length,
+        failed: (res.failedHwnds || []).length,
+      });
+    }
+    // Live capture fallback for any non-minimized window whose DWM thumbnail failed
+    if (res && Array.isArray(res.failedHwnds) && res.failedHwnds.length && typeof sysctrl.captureThumbs === 'function') {
+      const fb = await sysctrl.captureThumbs(res.failedHwnds.slice(0, 4), { width: 480, height: 300, timeoutMs: 850 }).catch(() => ({}));
+      if (fb && Object.keys(fb).length) res.fallbackThumbs = fb;
+    }
+    return res;
+  });
+  ipcMain.handle('stage:clearThumbs', async () => {
+    if (!stageWallWin || stageWallWin.isDestroyed()) return 0;
+    return native.clearDwmThumbnails(native.hwndOf(stageWallWin));
+  });
+  ipcMain.handle('stage:dockWindows', async (_e, specs, focusHwnd = 0, prefillText = '') => {
+    if (!stageWallOpen || !stageWallWin || stageWallWin.isDestroyed() || !stageWallWin.isVisible()) {
+      return { dockedHwnds: [], failedHwnds: [] };
+    }
+    const disp = primaryDisplay();
+    const sf = disp.scaleFactor || 1;
+    const wb = stageWallWin.getBounds();
+    const physSpecs = [];
+    for (const sp of specs || []) {
+      const h = Number(sp && sp.hwnd) || 0;
+      const r = sp && sp.rect;
+      if (!h || !r || !native.fn.IsWindow(h)) continue;
+      if (!stageSavedPlacements.has(h)) {
+        const snap = native.captureWindowPlacement(h);
+        if (snap) stageSavedPlacements.set(h, snap);
+      }
+      const dipRect = {
+        x: Math.round(wb.x + Number(r.left || 0)),
+        y: Math.round(wb.y + Number(r.top || 0)),
+        width: Math.max(220, Math.round(Number(r.width || 0))),
+        height: Math.max(160, Math.round(Number(r.height || 0))),
+      };
+      let phys = null;
+      try {
+        if (typeof screen.dipToScreenRect === 'function') phys = screen.dipToScreenRect(stageWallWin, dipRect);
+      } catch (e) {}
+      if (!phys || phys.width < 120 || phys.height < 100) {
+        phys = {
+          x: Math.round(dipRect.x * sf),
+          y: Math.round(dipRect.y * sf),
+          width: Math.round(dipRect.width * sf),
+          height: Math.round(dipRect.height * sf),
+        };
+      }
+      physSpecs.push({ hwnd: h, rect: phys });
+    }
+    if (!physSpecs.length) return { dockedHwnds: [], failedHwnds: [] };
+
+    const gen = ++stageDockGen;
+    const dockEpoch = native.invalidateStageDock();
+    stageDockedHwnds = physSpecs.map((x) => x.hwnd);
+    const txt = String(prefillText || '').trim();
+    if (txt) {
+      try { clipboard.writeText(txt); } catch (e) {}
+    }
+    const stageH = native.hwndOf(stageWallWin);
+    const res = await native.dockWindowsInStage(stageH, physSpecs, Number(focusHwnd) || 0, dockEpoch);
+    if (gen !== stageDockGen || !stageWallOpen || (res && res.cancelled)) {
+      return { dockedHwnds: [], failedHwnds: [], cancelled: true };
+    }
+    stageDockedHwnds = Array.isArray(res.dockedHwnds) ? res.dockedHwnds.slice() : [];
+    if (txt && stageDockedHwnds.length) {
+      showOsdToast('已复制内容，在窗口内 Ctrl+V 即可发送', 'check', 1800);
+    }
+    return res;
+  });
+  ipcMain.handle('stage:undockWindows', async () => {
+    stageDockGen++;
+    try { native.invalidateStageDock(); } catch (e) {}
+    stageDockedHwnds = [];
+    if (stageWallOpen && stageWallWin && !stageWallWin.isDestroyed() && stageWallWin.isVisible()) {
+      const stageH = native.hwndOf(stageWallWin);
+      native.forceForeground(stageH);
+      stageWallWin.focus();
+    }
+    return true;
+  });
+  ipcMain.handle('stage:focusWindow', (_e, hwnd, prefillText = '') => {
+    const h = Number(hwnd) || 0;
+    const txt = String(prefillText || '').trim();
+    closeStageWall({ skipMinimizeHwnd: h });
+    if (txt) {
+      try { clipboard.writeText(txt); } catch (e) {}
+    }
+    if (h && native.fn.IsWindow(h)) {
+      setTimeout(() => {
+        if (native.fn.IsWindow(h)) native.forceForeground(h);
+        if (txt) showOsdToast('已复制指令并切换至独立真窗（Ctrl+V 粘贴）', 'check', 1800);
+        pushDockUpdate(true);
+      }, 65);
+      return true;
+    }
+    return false;
+  });
+  ipcMain.handle('stage:windowAction', (_e, act, hwnd) => {
+    const h = Number(hwnd) || 0;
+    if (!h || !native.fn.IsWindow(h)) return false;
+    if (act === 'minimize') {
+      stageDockedHwnds = stageDockedHwnds.filter((x) => x !== h);
+      native.minimize(h);
+      setTimeout(() => pushDockUpdate(true), 160);
+      return true;
+    }
+    if (act === 'close') {
+      stageDockedHwnds = stageDockedHwnds.filter((x) => x !== h);
+      stageSavedPlacements.delete(h);
+      native.closeWindow(h);
+      winThumbCache.delete(String(h));
+      setTimeout(() => pushDockUpdate(true), 240);
+      return true;
+    }
+    if (act === 'pinTop') {
+      const pinned = native.toggleWindowPinTop(h);
+      if (pinned !== null) showOsdToast(pinned ? '窗口已置顶' : '已取消置顶', 'pin', 1200);
+      return Boolean(pinned);
+    }
+    return false;
+  });
+  ipcMain.handle('proxy:getState', async (_e, force) => {
+    syncProxyMonitorConfig();
+    const st = await proxyMonitor.poll(Boolean(force));
+    pushMenuBarUpdate();
+    return st;
+  });
+  ipcMain.handle('proxy:setMode', async (_e, mode) => {
+    syncProxyMonitorConfig();
+    const res = await proxyMonitor.setMode(mode);
+    pushMenuBarUpdate(true);
+    if (res && res.ok) {
+      showOsdToast(`代理模式已切换为「${res.state.modeLabel || mode}」`, 'check', 1400);
+    }
+    return res;
+  });
+  ipcMain.handle('proxy:testDelay', async () => {
+    syncProxyMonitorConfig();
+    const res = await proxyMonitor.testDelay();
+    pushMenuBarUpdate(true);
+    return res;
+  });
   ipcMain.handle('win:startColorPicker', () => startColorPicker());
   ipcMain.handle('system:toggleKeepAwake', () => toggleKeepAwake());
   ipcMain.handle('system:setNightShift', (_e, enabled, warmth) => applyNightShiftState(enabled, warmth, false));
@@ -7004,6 +7499,8 @@ function cleanupSystem(isRelaunch = false) {
   try { if (liveWallSlideshowTimer) { clearInterval(liveWallSlideshowTimer); liveWallSlideshowTimer = null; } } catch (e) {}
   try { if (liveWall) liveWall.destroy(); } catch (e) {}
   try { notifications.cleanupSnapshots(); } catch (e) {}
+  try { restoreAllStageDockedWindows(); } catch (e) {}
+  try { native.clearAllDwmThumbnails(); } catch (e) {}
   try { globalShortcut.unregisterAll(); } catch (e) {}
   try { native.appBarRemoveAll(true); } catch (e) {}
   try {
@@ -7201,6 +7698,10 @@ app.whenReady().then(async () => {
         showOsdToast(`输出设备 · ${deviceName}`, 'audio', 1800);
       }),
       (aux) => perfGuard.runPhase('sysctrl:aux', () => {
+        if (aux && aux.type === 'osdLog') {
+          logger.throttled('osd:helper', 2000, 'info', 'osd', String(aux.detail || ''));
+          return;
+        }
         pushIslandUpdate();
         if (aux && aux.type === 'privacy' && aux.data) {
           const cams = aux.data.cam || [];
@@ -7256,6 +7757,9 @@ app.whenReady().then(async () => {
 
   // Global hotkeys
   applyLaunchpadHotkey();
+  applyStageWallHotkey();
+  syncProxyMonitorConfig();
+  setTimeout(() => { proxyMonitor.poll(true).then(() => pushMenuBarUpdate()).catch(() => {}); }, 2200);
   try { globalShortcut.register('Alt+`', toggleSwitcher); } catch (e) {}
   try { globalShortcut.register('Alt+Shift+C', startColorPicker); } catch (e) {}
   try { globalShortcut.register('Alt+T', toggleTaskbarPeek); } catch (e) {}

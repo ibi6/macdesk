@@ -460,6 +460,10 @@ namespace MacDeskSysCtrl
                     int isSelf = d.guidEventContext == MACDESK_VOL_CTX ? 1 : 0;
                     string devName = currentDeviceShortName ?? "扬声器";
                     WriteLineSafe("VOLEVENT " + vol + " " + muted + " " + isSelf + " " + devName);
+                    if (hideNativeOsd && isSelf == 0)
+                    {
+                        ScheduleCoalescedOsdRescan();
+                    }
                 }
                 catch { }
                 return 0;
@@ -2099,25 +2103,53 @@ namespace MacDeskSysCtrl
         private static extern uint GetCurrentThreadId();
 
         // ---------- Windows 10 Native Volume/Media Black Box Suppressor (NativeHWNDHost -> DirectUIHWND) ----------
+        private const uint EVENT_OBJECT_CREATE = 0x8000;
         private const uint EVENT_OBJECT_SHOW = 0x8002;
         private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
         private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
         private const int GWL_STYLE = -16;
         private const int WS_CAPTION = 0x00C00000;
+        private const uint GA_ROOT = 2;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_ASYNCWINDOWPOS = 0x4000;
 
         private static volatile bool hideNativeOsd = false;
         private static readonly object osdHwndLock = new object();
         private static readonly object osdThreadLock = new object();
         private static readonly HashSet<IntPtr> hiddenOsdHwnds = new HashSet<IntPtr>();
+        private static readonly HashSet<IntPtr> regionClippedOsdHwnds = new HashSet<IntPtr>();
+        private static readonly Dictionary<IntPtr, long> origOsdPos = new Dictionary<IntPtr, long>();
         private static readonly Dictionary<IntPtr, int> osdSuppressTick = new Dictionary<IntPtr, int>();
         private static WinEventDelegate osdWinEventDelegate = null;
         private static volatile uint osdHookThreadId = 0;
         private static volatile uint osdHookExplorerPid = 0;
         private static Thread osdHookThread = null;
-        private static readonly StringBuilder osdClassBuf = new StringBuilder(32);
+        private static int osdRescanScheduled = 0;
+
+        private delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr hWndParent, EnumChildProc lpEnumFunc, IntPtr lParam);
 
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
 
         private static uint FindExplorerShellPid()
         {
@@ -2130,6 +2162,27 @@ namespace MacDeskSysCtrl
                 return pid;
             }
             catch { return 0; }
+        }
+
+        private static bool HasDirectUiDescendant(IntPtr root)
+        {
+            if (FindWindowEx(root, IntPtr.Zero, "DirectUIHWND", null) != IntPtr.Zero) return true;
+            bool found = false;
+            try
+            {
+                EnumChildWindows(root, (child, lp) =>
+                {
+                    var sb = new StringBuilder(32);
+                    if (GetClassName(child, sb, sb.Capacity) == 12 && sb.ToString() == "DirectUIHWND")
+                    {
+                        found = true;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
         }
 
         private static bool IsNativeOsdHost(IntPtr h, uint knownExplorerPid = 0)
@@ -2152,7 +2205,9 @@ namespace MacDeskSysCtrl
                     string img = GetProcessImagePath(pid);
                     if (string.IsNullOrEmpty(img) || !img.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)) return false;
                 }
-                if (FindWindowEx(h, IntPtr.Zero, "DirectUIHWND", null) == IntPtr.Zero) return false;
+                // Match both direct-child and nested DirectUIHWND (handles Win10 19045 hidden/moved/rebuilt OSD hosts!)
+                if (!HasDirectUiDescendant(h)) return false;
+                // Keep safe upper-bound size check (allows hidden 0x0 or parked -32000 OSD hosts, rejects full Explorer UI)
                 if (!IsIconic(h))
                 {
                     RECT rc;
@@ -2168,19 +2223,45 @@ namespace MacDeskSysCtrl
             catch { return false; }
         }
 
+        private static void ScheduleCoalescedOsdRescan()
+        {
+            if (Interlocked.CompareExchange(ref osdRescanScheduled, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    if (hideNativeOsd)
+                    {
+                        EnsureOsdHookAttachedToExplorer();
+                        ScanAndSuppressNativeOsd();
+                        Thread.Sleep(110);
+                        if (hideNativeOsd) ScanAndSuppressNativeOsd();
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref osdRescanScheduled, 0);
+                }
+            });
+        }
+
         [DllImport("user32.dll")]
         private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
-        private static void SuppressNativeOsdWindow(IntPtr h)
+        private static void SuppressNativeOsdWindow(IntPtr h, bool allowHidden = false)
         {
-            if (h == IntPtr.Zero || !IsWindowVisible(h)) return;
+            if (h == IntPtr.Zero || !IsWindow(h)) return;
+            bool vis = IsWindowVisible(h);
+            if (!vis && !allowHidden) return;
             try
             {
                 int now = Environment.TickCount;
+                bool firstClip = false;
                 lock (osdHwndLock)
                 {
                     int prevTick;
-                    if (osdSuppressTick.TryGetValue(h, out prevTick) && unchecked((uint)(now - prevTick)) < 450U)
+                    if (vis && osdSuppressTick.TryGetValue(h, out prevTick) && unchecked((uint)(now - prevTick)) < 40U)
                     {
                         return;
                     }
@@ -2188,9 +2269,47 @@ namespace MacDeskSysCtrl
                     osdSuppressTick[h] = now;
                     if (hiddenOsdHwnds.Count > 32) hiddenOsdHwnds.Clear();
                     hiddenOsdHwnds.Add(h);
+                    if (regionClippedOsdHwnds.Count > 32) regionClippedOsdHwnds.Clear();
+                    firstClip = regionClippedOsdHwnds.Add(h);
                 }
-                // Single async SW_HIDE ONLY (never SW_MINIMIZE + SW_HIDE pair -> eliminates Explorer ImmersiveShell spin loop!)
-                ShowWindowAsync(h, SW_HIDE);
+                // Snapshot original on-screen position once so RestoreNativeOsd puts it back cleanly on exit
+                RECT rc;
+                bool movedBackOnScreen = false;
+                if (GetWindowRect(h, out rc))
+                {
+                    if (rc.left > -16000 && rc.top > -16000)
+                    {
+                        movedBackOnScreen = true;
+                        lock (osdHwndLock)
+                        {
+                            if (!origOsdPos.ContainsKey(h))
+                            {
+                                if (origOsdPos.Count > 32) origOsdPos.Clear();
+                                origOsdPos[h] = (((long)rc.left) << 32) | (uint)rc.top;
+                            }
+                        }
+                    }
+                }
+                // Clip 100% of NativeHWNDHost + DirectUIHWND pixels to 0x0 empty region AND park off-screen
+                // synchronously (no SWP_ASYNCWINDOWPOS 1-frame flash, and NEVER SW_MINIMIZE -> zero Explorer CPU spin!)
+                if (firstClip || movedBackOnScreen)
+                {
+                    IntPtr emptyRgn = CreateRectRgn(0, 0, 0, 0);
+                    if (emptyRgn != IntPtr.Zero)
+                    {
+                        if (SetWindowRgn(h, emptyRgn, true) == 0) DeleteObject(emptyRgn);
+                    }
+                    SetWindowPos(h, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                if (vis)
+                {
+                    // Single async SW_HIDE ONLY (never SW_MINIMIZE -> eliminates Explorer ImmersiveShell spin loop!)
+                    ShowWindowAsync(h, SW_HIDE);
+                }
+                if (firstClip)
+                {
+                    WriteLineSafe("OSDLOG suppressed hwnd=" + h.ToInt64() + " vis=" + (vis ? 1 : 0));
+                }
             }
             catch { }
         }
@@ -2203,21 +2322,32 @@ namespace MacDeskSysCtrl
             int guardCnt = 0;
             while ((h = FindWindowEx(IntPtr.Zero, h, "NativeHWNDHost", null)) != IntPtr.Zero && guardCnt++ < 64)
             {
-                if (IsWindowVisible(h) && IsNativeOsdHost(h, expPid)) SuppressNativeOsdWindow(h);
+                // Clip even currently-hidden NativeHWNDHost windows proactively so Frame 1 NEVER flashes!
+                if (IsNativeOsdHost(h, expPid)) SuppressNativeOsdWindow(h, true);
             }
         }
 
         private static void RestoreNativeOsd()
         {
             var targets = new HashSet<IntPtr>();
+            var clippedTargets = new HashSet<IntPtr>();
+            var savedPos = new Dictionary<IntPtr, long>();
             lock (osdHwndLock)
             {
                 foreach (var h in hiddenOsdHwnds) targets.Add(h);
+                foreach (var h in regionClippedOsdHwnds)
+                {
+                    targets.Add(h);
+                    clippedTargets.Add(h);
+                }
+                foreach (var kv in origOsdPos) savedPos[kv.Key] = kv.Value;
                 hiddenOsdHwnds.Clear();
+                regionClippedOsdHwnds.Clear();
+                origOsdPos.Clear();
                 osdSuppressTick.Clear();
             }
             uint expPid = FindExplorerShellPid();
-            // Also catch any minimized explorer NativeHWNDHost -> DirectUIHWND in case Explorer recreated it
+            // Also catch any iconic Explorer NativeHWNDHost -> DirectUIHWND from legacy sessions
             IntPtr scan = IntPtr.Zero;
             int guardCnt = 0;
             while ((scan = FindWindowEx(IntPtr.Zero, scan, "NativeHWNDHost", null)) != IntPtr.Zero && guardCnt++ < 64)
@@ -2229,14 +2359,29 @@ namespace MacDeskSysCtrl
                 try
                 {
                     if (!IsWindow(h)) continue;
-                    // Silently clear minimized state with SW_HIDE so the black box never flashes during exit
-                    var wp = new WINDOWPLACEMENT();
-                    wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
-                    if (GetWindowPlacement(h, ref wp))
+                    // Restore window region ONLY for HWNDs that we actually clipped!
+                    if (clippedTargets.Contains(h))
                     {
-                        wp.flags = 0;
-                        wp.showCmd = SW_HIDE;
-                        SetWindowPlacement(h, ref wp);
+                        SetWindowRgn(h, IntPtr.Zero, true);
+                    }
+                    long packed;
+                    if (savedPos.TryGetValue(h, out packed))
+                    {
+                        int origX = (int)(packed >> 32);
+                        int origY = (int)(packed & 0xFFFFFFFFL);
+                        SetWindowPos(h, IntPtr.Zero, origX, origY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                    }
+                    // Silently clear minimized state ONLY if iconic so non-minimized native OSD stays untouched
+                    if (IsIconic(h))
+                    {
+                        var wp = new WINDOWPLACEMENT();
+                        wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+                        if (GetWindowPlacement(h, ref wp))
+                        {
+                            wp.flags = 0;
+                            wp.showCmd = SW_HIDE;
+                            SetWindowPlacement(h, ref wp);
+                        }
                     }
                 }
                 catch { }
@@ -2246,23 +2391,30 @@ namespace MacDeskSysCtrl
         private static void OnWinEventShow(IntPtr hHook, uint evType, IntPtr hwnd, int idObject, int idChild, uint dwThread, uint dwTime)
         {
             if (!hideNativeOsd || idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero) return;
+            if (evType != EVENT_OBJECT_SHOW && evType != EVENT_OBJECT_CREATE) return;
             try
             {
-                if (!IsWindowVisible(hwnd)) return;
-                int now = Environment.TickCount;
-                lock (osdHwndLock)
+                var clsBuf = new StringBuilder(32);
+                int len = GetClassName(hwnd, clsBuf, clsBuf.Capacity);
+                if (len <= 0) return;
+                string cls = clsBuf.ToString();
+                uint expPid = osdHookExplorerPid;
+                if (len == 14 && cls == "NativeHWNDHost")
                 {
-                    int prevTick;
-                    if (osdSuppressTick.TryGetValue(hwnd, out prevTick) && unchecked((uint)(now - prevTick)) < 450U)
-                    {
-                        return;
-                    }
+                    if (IsNativeOsdHost(hwnd, expPid)) SuppressNativeOsdWindow(hwnd, evType == EVENT_OBJECT_CREATE);
                 }
-                osdClassBuf.Clear();
-                if (GetClassName(hwnd, osdClassBuf, osdClassBuf.Capacity) == 14 && osdClassBuf.ToString() == "NativeHWNDHost")
+                else if (len == 12 && cls == "DirectUIHWND")
                 {
-                    uint expPid = osdHookExplorerPid;
-                    if (IsNativeOsdHost(hwnd, expPid)) SuppressNativeOsdWindow(hwnd);
+                    // Catch DirectUIHWND child show/create even if parent NativeHWNDHost stayed WS_VISIBLE!
+                    IntPtr root = GetAncestor(hwnd, GA_ROOT);
+                    if (root != IntPtr.Zero && root != hwnd)
+                    {
+                        clsBuf.Clear();
+                        if (GetClassName(root, clsBuf, clsBuf.Capacity) == 14 && clsBuf.ToString() == "NativeHWNDHost")
+                        {
+                            if (IsNativeOsdHost(root, expPid)) SuppressNativeOsdWindow(root, true);
+                        }
+                    }
                 }
             }
             catch { }
@@ -2283,10 +2435,13 @@ namespace MacDeskSysCtrl
             uint expPid = FindExplorerShellPid();
             // NEVER install a system-wide pid=0 EVENT_OBJECT_SHOW hook across every process on Windows!
             if (expPid == 0) return;
+            ManualResetEventSlim readyEvt = null;
             lock (osdThreadLock)
             {
                 if (osdHookThread != null && osdHookThread.IsAlive && osdHookExplorerPid == expPid) return;
                 osdHookExplorerPid = expPid;
+                readyEvt = new ManualResetEventSlim(false);
+                var localReady = readyEvt;
                 var t = new Thread(() =>
                 {
                     MSG pm;
@@ -2294,8 +2449,10 @@ namespace MacDeskSysCtrl
                     uint myTid = GetCurrentThreadId();
                     osdHookThreadId = myTid;
                     osdWinEventDelegate = OnWinEventShow;
-                    // Scoped strictly to explorer.exe PID -> eliminates 99%+ of cross-process WinEvent overhead!
-                    IntPtr hHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, osdWinEventDelegate, expPid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                    // Scoped strictly to explorer.exe PID (CREATE..SHOW) -> zero cross-process overhead & zero Frame-1 flash!
+                    IntPtr hHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, IntPtr.Zero, osdWinEventDelegate, expPid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                    try { localReady.Set(); } catch { }
+                    if (hideNativeOsd) ScanAndSuppressNativeOsd();
                     MSG msg;
                     while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
                     {
@@ -2309,6 +2466,11 @@ namespace MacDeskSysCtrl
                 t.IsBackground = true;
                 osdHookThread = t;
                 t.Start();
+            }
+            if (readyEvt != null)
+            {
+                try { readyEvt.Wait(400); } catch { }
+                try { readyEvt.Dispose(); } catch { }
             }
         }
 
@@ -3071,7 +3233,7 @@ namespace MacDeskSysCtrl
                     hideNativeOsd = on;
                     if (on)
                     {
-                        StartOsdHookThread();
+                        EnsureOsdHookAttachedToExplorer();
                         ScanAndSuppressNativeOsd();
                     }
                     else
@@ -3517,7 +3679,6 @@ namespace MacDeskSysCtrl
                     // Direct unmanaged reads (0 managed heap allocation -> immune to GC pauses!)
                     int vk = Marshal.ReadInt32(lParam, 0);
                     uint flags = (uint)Marshal.ReadInt32(lParam, 8);
-                    if ((flags & LLKHF_INJECTED) != 0) return CallNextHookEx(hookId, nCode, wParam, lParam);
                     if (unchecked((uint)(Environment.TickCount - Thread.VolatileRead(ref lastPingTick))) > 5000U)
                     {
                         winDown = false; otherKey = false; swallowedKey = 0;
@@ -3528,6 +3689,8 @@ namespace MacDeskSysCtrl
                     bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
                     bool isUp = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
 
+                    // Intercept hardware AND driver-injected (Fn-key / headset / mouse macro) volume keys BEFORE LLKHF_INJECTED filter!
+                    // MacDesk adjusts audio via CoreAudio COM only (never SendInput VK_VOLUME_*), so zero self-reentrancy!
                     if (interceptVolKeys && (vk == VK_VOLUME_UP || vk == VK_VOLUME_DOWN || vk == VK_VOLUME_MUTE))
                     {
                         bool noCtrlAltWin = !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU) && !IsKeyDown(VK_LWIN) && !IsKeyDown(VK_RWIN);
@@ -3550,6 +3713,9 @@ namespace MacDeskSysCtrl
                         else if (vk == VK_MEDIA_NEXT) EnqueueAction(ACT_MEDIA_NEXT);
                         else if (vk == VK_MEDIA_PREV) EnqueueAction(ACT_MEDIA_PREV);
                     }
+
+                    // Ignore injected keys for Win-tap synthesis (our own SendInput VK_MASK / Win-up)
+                    if ((flags & LLKHF_INJECTED) != 0) return CallNextHookEx(hookId, nCode, wParam, lParam);
 
                     if (vk == VK_LWIN || vk == VK_RWIN)
                     {

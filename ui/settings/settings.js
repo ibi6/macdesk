@@ -1492,6 +1492,62 @@
     toast('桌面小组件已复位到右上角');
   };
   document.getElementById('btn-open-switcher').onclick = () => window.macdesk.toggleSwitcher();
+  {
+    const openStage = () => window.macdesk.toggleStageWall();
+    const b1 = document.getElementById('btn-open-stage');
+    const b2 = document.getElementById('btn-open-stage-2');
+    if (b1) b1.onclick = openStage;
+    if (b2) b2.onclick = openStage;
+    const chkSwEn = document.getElementById('chk-sw-enabled');
+    if (chkSwEn) chkSwEn.onchange = () => window.macdesk.setConfig('stageWall.enabled', chkSwEn.checked);
+    const chkSwBar = document.getElementById('chk-sw-menubar');
+    if (chkSwBar) chkSwBar.onchange = () => window.macdesk.setConfig('stageWall.showInMenuBar', chkSwBar.checked);
+    const chkSwPx = document.getElementById('chk-sw-proxy-bar');
+    if (chkSwPx) chkSwPx.onchange = () => window.macdesk.setConfig('stageWall.showProxyInMenuBar', chkSwPx.checked);
+    const selSwHk = document.getElementById('sel-sw-hotkey');
+    if (selSwHk) {
+      selSwHk.onchange = async () => {
+        await window.macdesk.setConfig('stageWall.hotkey', selSwHk.value);
+        toast(selSwHk.value === 'none' ? '已关闭空间指挥台快捷键' : `空间指挥台快捷键已设为 ${selSwHk.value.replace('Control', 'Ctrl')}`);
+      };
+    }
+    const selSwCols = document.getElementById('sel-sw-cols');
+    if (selSwCols) {
+      selSwCols.onchange = () => window.macdesk.setConfig('stageWall.columns', Number(selSwCols.value) || 3);
+    }
+    const segSwMode = document.getElementById('seg-sw-mode');
+    if (segSwMode) {
+      segSwMode.querySelectorAll('button').forEach((btn) => {
+        btn.onclick = async () => {
+          segSwMode.querySelectorAll('button').forEach((x) => x.classList.toggle('active', x.dataset.val === btn.dataset.val));
+          await window.macdesk.setConfig('stageWall.defaultMode', btn.dataset.val);
+        };
+      });
+    }
+    const inpPxUrl = document.getElementById('inp-sw-proxy-url');
+    const inpPxSec = document.getElementById('inp-sw-proxy-secret');
+    const btnPxTest = document.getElementById('btn-sw-proxy-test');
+    if (inpPxUrl) {
+      inpPxUrl.onchange = () => window.macdesk.setConfig('stageWall.proxyControllerUrl', inpPxUrl.value.trim());
+    }
+    if (inpPxSec) {
+      inpPxSec.onchange = () => window.macdesk.setConfig('stageWall.proxySecret', inpPxSec.value.trim());
+    }
+    if (btnPxTest) {
+      btnPxTest.onclick = async () => {
+        if (inpPxUrl) await window.macdesk.setConfig('stageWall.proxyControllerUrl', inpPxUrl.value.trim());
+        if (inpPxSec) await window.macdesk.setConfig('stageWall.proxySecret', inpPxSec.value.trim());
+        const st = await window.macdesk.proxyGetState(true);
+        if (st && st.running) {
+          const d = st.delayMs != null ? ` · ${st.delayMs}ms` : '';
+          const n = st.node ? ` (${st.node})` : '';
+          toast(`已连接代理：${st.modeLabel || st.mode}${d}${n}`);
+        } else {
+          toast('未检测到运行中的 Clash / FlClash / Mihomo 或系统代理');
+        }
+      };
+    }
+  }
   document.getElementById('btn-open-color').onclick = () => window.macdesk.startColorPicker();
   document.getElementById('btn-open-timer').onclick = () => window.macdesk.toggleTimer();
   document.getElementById('btn-toggle-awake').onclick = async () => {
@@ -1542,6 +1598,7 @@
   const HC_OPTIONS = [
     ['none', '关闭（无动作）'],
     ['launchpad', '启动台 (Launchpad)'],
+    ['stagewall', '空间指挥台 (多窗实时墙)'],
     ['desktop', '显示桌面 (Win+D)'],
     ['taskview', '任务视图 (Win+Tab)'],
     ['controlcenter', '控制中心'],
@@ -2896,6 +2953,24 @@
     document.getElementById('chk-osd-pip').checked = Boolean(cfg.osd && cfg.osd.soundFeedback);
     setSelect('sel-osd-step', String((cfg.osd && cfg.osd.volumeStep) || 2));
     setSelect('sel-lp-hotkey', (cfg.launchpad && cfg.launchpad.hotkey) || 'Alt+F1');
+    const sw = cfg.stageWall || {};
+    const chkSwEn = document.getElementById('chk-sw-enabled');
+    if (chkSwEn) chkSwEn.checked = sw.enabled !== false;
+    const chkSwBar = document.getElementById('chk-sw-menubar');
+    if (chkSwBar) chkSwBar.checked = sw.showInMenuBar !== false;
+    const chkSwPx = document.getElementById('chk-sw-proxy-bar');
+    if (chkSwPx) chkSwPx.checked = sw.showProxyInMenuBar !== false;
+    setSelect('sel-sw-hotkey', sw.hotkey || 'Alt+Space');
+    setSelect('sel-sw-cols', String(sw.columns || 4));
+    const segSwModeSync = document.getElementById('seg-sw-mode');
+    if (segSwModeSync) {
+      const m = sw.defaultMode || 'spatial';
+      segSwModeSync.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === m));
+    }
+    const inpPxUrl = document.getElementById('inp-sw-proxy-url');
+    if (inpPxUrl && document.activeElement !== inpPxUrl) inpPxUrl.value = sw.proxyControllerUrl || '';
+    const inpPxSec = document.getElementById('inp-sw-proxy-secret');
+    if (inpPxSec && document.activeElement !== inpPxSec) inpPxSec.value = sw.proxySecret || '';
     const chkLpHideNames = document.getElementById('chk-lp-hide-names');
     if (chkLpHideNames) chkLpHideNames.checked = Boolean(cfg.launchpad && cfg.launchpad.hideAppNames);
     const ns = cfg.nightShift || { enabled: false, warmth: 45, autoSchedule: false };

@@ -41,6 +41,8 @@ const fn = {
   GetClassNameW: user32.func('int32 __stdcall GetClassNameW(intptr hwnd, void *buf, int32 max)'),
   GetWindowThreadProcessId: user32.func('uint32 __stdcall GetWindowThreadProcessId(intptr hwnd, void *pid)'),
   GetWindowLongPtrW: user32.func('intptr __stdcall GetWindowLongPtrW(intptr hwnd, int32 idx)'),
+  SetWindowLongPtrW: user32.func('intptr __stdcall SetWindowLongPtrW(intptr hwnd, int32 idx, intptr val)'),
+  SetLayeredWindowAttributes: user32.func('int32 __stdcall SetLayeredWindowAttributes(intptr hwnd, uint32 crKey, uint8 bAlpha, uint32 dwFlags)'),
   GetDC: user32.func('intptr __stdcall GetDC(intptr hwnd)'),
   ReleaseDC: user32.func('int32 __stdcall ReleaseDC(intptr hwnd, intptr hdc)'),
   GetClipboardSequenceNumber: user32.func('uint32 __stdcall GetClipboardSequenceNumber()'),
@@ -59,6 +61,7 @@ const fn = {
   ShowWindowAsync: user32.func('int32 __stdcall ShowWindowAsync(intptr hwnd, int32 cmd)'),
   SetWindowPos: user32.func('int32 __stdcall SetWindowPos(intptr hwnd, intptr after, int32 x, int32 y, int32 cx, int32 cy, uint32 flags)'),
   GetWindowRect: user32.func('int32 __stdcall GetWindowRect(intptr hwnd, _Out_ MD_RECT *rc)'),
+  GetWindowPlacement: user32.func('int32 __stdcall GetWindowPlacement(intptr hwnd, void *lpwndpl)'),
   MonitorFromPoint: user32.func('intptr __stdcall MonitorFromPoint(MD_POINT pt, uint32 flags)'),
   MonitorFromWindow: user32.func('intptr __stdcall MonitorFromWindow(intptr hwnd, uint32 flags)'),
   GetMonitorInfoW: user32.func('int32 __stdcall GetMonitorInfoW(intptr hMon, _Inout_ MD_MONITORINFO *lpmi)'),
@@ -84,6 +87,10 @@ const fn = {
   GetSystemPowerStatus_buf: kernel32.func('__stdcall', 'GetSystemPowerStatus', 'int32', ['void *']),
   DwmGetWindowAttribute: dwmapi.func('int32 __stdcall DwmGetWindowAttribute(intptr hwnd, uint32 attr, void *buf, uint32 size)'),
   DwmSetWindowAttribute: dwmapi.func('int32 __stdcall DwmSetWindowAttribute(intptr hwnd, uint32 attr, void *buf, uint32 size)'),
+  DwmRegisterThumbnail: dwmapi.func('int32 __stdcall DwmRegisterThumbnail(intptr hwndDest, intptr hwndSrc, _Out_ intptr *phThumbnailId)'),
+  DwmUnregisterThumbnail: dwmapi.func('int32 __stdcall DwmUnregisterThumbnail(intptr hThumbnailId)'),
+  DwmQueryThumbnailSourceSize: dwmapi.func('int32 __stdcall DwmQueryThumbnailSourceSize(intptr hThumbnail, void *pSize)'),
+  DwmUpdateThumbnailProperties: dwmapi.func('int32 __stdcall DwmUpdateThumbnailProperties(intptr hThumbnailId, void *pProperties)'),
   SHAppBarMessage: shell32.func('uintptr __stdcall SHAppBarMessage(uint32 msg, _Inout_ MD_APPBARDATA *data)'),
   SHQueryRecycleBinW: shell32.func('int32 __stdcall SHQueryRecycleBinW(str16 root, _Inout_ MD_SHQUERYRBINFO *info)'),
   SHEmptyRecycleBinW: shell32.func('int32 __stdcall SHEmptyRecycleBinW(intptr hwnd, str16 root, uint32 flags)'),
@@ -1643,6 +1650,551 @@ function listVisiblePidWindows(targetPid) {
   return out;
 }
 
+// ---------- Real-Window Batch Tiling & Live 60fps DWM GPU Thumbnails (Stage Wall) ----------
+const DWM_TNP_RECTDESTINATION = 0x00000001;
+const DWM_TNP_RECTSOURCE = 0x00000002;
+const DWM_TNP_OPACITY = 0x00000004;
+const DWM_TNP_VISIBLE = 0x00000008;
+const DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
+
+/**
+ * Pack Win32 DWM_THUMBNAIL_PROPERTIES with exact #pragma pack(1) 45-byte ABI layout:
+ * dwFlags(0..3), rcDestination(4..19), rcSource(20..35), opacity(36), fVisible(37..40), fSourceClientAreaOnly(41..44).
+ */
+function buildDwmThumbPropsBuffer(opts = {}) {
+  const buf = Buffer.alloc(45);
+  let flags = DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
+  if (opts.dest) {
+    flags |= DWM_TNP_RECTDESTINATION;
+    buf.writeInt32LE(Math.round(opts.dest.left || 0), 4);
+    buf.writeInt32LE(Math.round(opts.dest.top || 0), 8);
+    buf.writeInt32LE(Math.round(opts.dest.right || 0), 12);
+    buf.writeInt32LE(Math.round(opts.dest.bottom || 0), 16);
+  }
+  if (opts.src) {
+    flags |= DWM_TNP_RECTSOURCE;
+    buf.writeInt32LE(Math.round(opts.src.left || 0), 20);
+    buf.writeInt32LE(Math.round(opts.src.top || 0), 24);
+    buf.writeInt32LE(Math.round(opts.src.right || 0), 28);
+    buf.writeInt32LE(Math.round(opts.src.bottom || 0), 32);
+  }
+  const op = Math.max(0, Math.min(255, opts.opacity == null ? 255 : Math.round(opts.opacity)));
+  buf.writeUInt32LE(flags, 0);
+  buf.writeUInt8(op, 36);
+  buf.writeInt32LE(opts.visible === false ? 0 : 1, 37);
+  buf.writeInt32LE(opts.clientOnly ? 1 : 0, 41);
+  return buf;
+}
+
+/**
+ * Fit source window (srcW x srcH) inside destRect preserving aspect ratio, with optional scroll clipRect
+ * that proportionally crops rcSource so DWM thumbnails never bleed past a scroll viewport!
+ */
+function fitThumbRect(destRect, srcW, srcH, clipRect = null) {
+  if (!destRect || !(srcW > 0) || !(srcH > 0)) return null;
+  const dw = Math.round(destRect.right - destRect.left);
+  const dh = Math.round(destRect.bottom - destRect.top);
+  if (dw < 4 || dh < 4) return null;
+  const scale = Math.min(dw / srcW, dh / srcH);
+  const fw = Math.max(1, Math.round(srcW * scale));
+  const fh = Math.max(1, Math.round(srcH * scale));
+  const fl = Math.round(destRect.left) + Math.floor((dw - fw) / 2);
+  const ft = Math.round(destRect.top) + Math.floor((dh - fh) / 2);
+  const fr = fl + fw;
+  const fb = ft + fh;
+  if (!clipRect) {
+    return {
+      dest: { left: fl, top: ft, right: fr, bottom: fb },
+      src: { left: 0, top: 0, right: Math.round(srcW), bottom: Math.round(srcH) },
+      clipped: false,
+    };
+  }
+  const cl = Math.max(fl, Math.round(clipRect.left));
+  const ct = Math.max(ft, Math.round(clipRect.top));
+  const cr = Math.min(fr, Math.round(clipRect.right));
+  const cb = Math.min(fb, Math.round(clipRect.bottom));
+  if (cr - cl < 4 || cb - ct < 4) return null;
+  const sl = Math.max(0, Math.min(srcW, Math.round(((cl - fl) / fw) * srcW)));
+  const st = Math.max(0, Math.min(srcH, Math.round(((ct - ft) / fh) * srcH)));
+  const sr = Math.max(sl + 1, Math.min(srcW, Math.round(((cr - fl) / fw) * srcW)));
+  const sb = Math.max(st + 1, Math.min(srcH, Math.round(((cb - ft) / fh) * srcH)));
+  return {
+    dest: { left: cl, top: ct, right: cr, bottom: cb },
+    src: { left: sl, top: st, right: sr, bottom: sb },
+    clipped: cl !== fl || ct !== ft || cr !== fr || cb !== fb,
+  };
+}
+
+/**
+ * Mark a non-transparent Win32 window with WS_EX_LAYERED + LWA_ALPHA (e.g. 254/255 = 99.6% opaque):
+ * Chromium's NativeWindowOcclusionTrackerWin explicitly ignores WS_EX_LAYERED windows, so Chrome /
+ * Edge / Antigravity / Claude / VS Code / FlClash behind Stage Wall NEVER get occluded & keep
+ * streaming live 60fps frames into DwmRegisterThumbnail!
+ */
+function enableNonOccludingLayered(hwnd, alpha = 254) {
+  const h = Number(hwnd) || 0;
+  if (!h || !fn.IsWindow(h)) return false;
+  try {
+    const cur = Number(fn.GetWindowLongPtrW(h, GWL_EXSTYLE));
+    if ((cur & WS_EX_LAYERED) === 0) {
+      fn.SetWindowLongPtrW(h, GWL_EXSTYLE, cur | WS_EX_LAYERED);
+    }
+    const a = Math.max(200, Math.min(254, Math.round(Number(alpha) || 254)));
+    return Boolean(fn.SetLayeredWindowAttributes(h, 0, a, 0x02 /* LWA_ALPHA */));
+  } catch (e) {
+    return false;
+  }
+}
+
+// Per-destination-HWND live DWM thumbnail registry with coalescing async updates & generation cancellation
+const dwmThumbSessions = new Map(); // destHwnd -> Map(srcHwnd -> hThumb)
+const dwmThumbSyncState = new Map(); // destHwnd -> { running, pending }
+const dwmThumbGen = new Map(); // destHwnd -> monotonic generation (incremented on clear/supersede)
+
+function nextDwmThumbGen(dest) {
+  const n = (dwmThumbGen.get(dest) || 0) + 1;
+  dwmThumbGen.set(dest, n);
+  return n;
+}
+
+async function runDwmThumbSyncNow(destHwnd, slots, clipRect, myGen) {
+  const dest = Number(destHwnd) || 0;
+  if (!dest || !fn.IsWindow(dest)) {
+    await clearDwmThumbnails(dest);
+    return { activeHwnds: [], failedHwnds: [], stale: true };
+  }
+  if (myGen !== (dwmThumbGen.get(dest) || 0)) {
+    return { activeHwnds: [], failedHwnds: [], stale: true };
+  }
+  if (stuckDwmCalls >= 1) {
+    return { activeHwnds: [], failedHwnds: (slots || []).map((s) => Number(s && s.hwnd) || 0).filter(Boolean) };
+  }
+  let map = dwmThumbSessions.get(dest);
+  if (!map) {
+    map = new Map();
+    dwmThumbSessions.set(dest, map);
+  }
+  const desired = new Map();
+  for (const s of slots || []) {
+    const candHwnd = Number(s && s.hwnd) || 0;
+    if (!candHwnd || candHwnd === dest) continue;
+    if (!fn.IsWindow(candHwnd) || !fn.IsWindowVisible(candHwnd) || fn.IsIconic(candHwnd)) continue;
+    if (getPid(candHwnd) === process.pid) continue;
+    desired.set(candHwnd, s);
+  }
+  // Unregister any thumbnail no longer needed
+  for (const [staleHwnd, hThumb] of [...map.entries()]) {
+    if (myGen !== (dwmThumbGen.get(dest) || 0)) {
+      return { activeHwnds: [], failedHwnds: [], stale: true };
+    }
+    if (!desired.has(staleHwnd)) {
+      map.delete(staleHwnd);
+      try { await callAsyncTimeout(fn.DwmUnregisterThumbnail, 350, hThumb); } catch (e) {}
+    }
+  }
+  const activeHwnds = [];
+  const failedHwnds = [];
+  const sourceSizes = {};
+  for (const [targetHwnd, slot] of desired.entries()) {
+    if (myGen !== (dwmThumbGen.get(dest) || 0)) {
+      return { activeHwnds: [], failedHwnds: [], stale: true };
+    }
+    try {
+      let hThumb = map.get(targetHwnd) || 0;
+      if (!hThumb) {
+        const outHandle = [0];
+        const hrReg = await callAsyncTimeout(fn.DwmRegisterThumbnail, 400, dest, targetHwnd, outHandle);
+        if (hrReg !== 0 || !outHandle[0]) {
+          failedHwnds.push(targetHwnd);
+          continue;
+        }
+        hThumb = outHandle[0];
+        // If clearDwmThumbnails ran while DwmRegisterThumbnail was in flight, immediately unregister to prevent leaks!
+        if (myGen !== (dwmThumbGen.get(dest) || 0)) {
+          try { await callAsyncTimeout(fn.DwmUnregisterThumbnail, 350, hThumb); } catch (e) {}
+          return { activeHwnds: [], failedHwnds: [], stale: true };
+        }
+        map.set(targetHwnd, hThumb);
+      }
+      const szBuf = Buffer.allocUnsafe(8);
+      const hrSz = await callAsyncTimeout(fn.DwmQueryThumbnailSourceSize, 350, hThumb, szBuf);
+      if (myGen !== (dwmThumbGen.get(dest) || 0)) {
+        return { activeHwnds: [], failedHwnds: [], stale: true };
+      }
+      const srcW = hrSz === 0 ? szBuf.readInt32LE(0) : 0;
+      const srcH = hrSz === 0 ? szBuf.readInt32LE(4) : 0;
+      if (srcW < 4 || srcH < 4) {
+        failedHwnds.push(targetHwnd);
+        const hideBuf = buildDwmThumbPropsBuffer({ visible: false, opacity: 0 });
+        await callAsyncTimeout(fn.DwmUpdateThumbnailProperties, 350, hThumb, hideBuf);
+        continue;
+      }
+      sourceSizes[String(targetHwnd)] = { w: srcW, h: srcH };
+      const fitted = fitThumbRect(slot, srcW, srcH, clipRect || null);
+      if (!fitted) {
+        const hideBuf = buildDwmThumbPropsBuffer({ visible: false, opacity: 0 });
+        await callAsyncTimeout(fn.DwmUpdateThumbnailProperties, 350, hThumb, hideBuf);
+        continue;
+      }
+      const propsBuf = buildDwmThumbPropsBuffer({
+        dest: fitted.dest,
+        src: fitted.src,
+        opacity: slot.opacity == null ? 255 : slot.opacity,
+        visible: true,
+        clientOnly: false,
+      });
+      const hrUpd = await callAsyncTimeout(fn.DwmUpdateThumbnailProperties, 350, hThumb, propsBuf);
+      if (hrUpd === 0) activeHwnds.push(targetHwnd);
+      else failedHwnds.push(targetHwnd);
+    } catch (e) {
+      failedHwnds.push(targetHwnd);
+    }
+  }
+  return { activeHwnds, failedHwnds, sourceSizes, stale: myGen !== (dwmThumbGen.get(dest) || 0) };
+}
+
+function syncDwmThumbnailsAsync(destHwnd, slots = [], clipRect = null) {
+  const dest = Number(destHwnd) || 0;
+  if (!dest) return Promise.resolve({ activeHwnds: [], failedHwnds: [] });
+  const myGen = nextDwmThumbGen(dest);
+  let st = dwmThumbSyncState.get(dest);
+  if (!st) {
+    st = { running: false, pending: null };
+    dwmThumbSyncState.set(dest, st);
+  }
+  if (st.running) {
+    st.pending = { slots, clipRect, gen: myGen };
+    return Promise.resolve({ queued: true, activeHwnds: [], failedHwnds: [] });
+  }
+  st.running = true;
+  return (async () => {
+    let lastRes = { activeHwnds: [], failedHwnds: [] };
+    try {
+      lastRes = await runDwmThumbSyncNow(dest, slots, clipRect, myGen);
+      while (st.pending) {
+        const next = st.pending;
+        st.pending = null;
+        lastRes = await runDwmThumbSyncNow(dest, next.slots, next.clipRect, next.gen);
+      }
+    } finally {
+      st.running = false;
+    }
+    return lastRes;
+  })();
+}
+
+async function clearDwmThumbnails(destHwnd) {
+  const dest = Number(destHwnd) || 0;
+  if (!dest) return 0;
+  // Bump generation FIRST so any in-flight runDwmThumbSyncNow aborts immediately & unregisters new handles!
+  nextDwmThumbGen(dest);
+  const st = dwmThumbSyncState.get(dest);
+  if (st) st.pending = null;
+  const map = dwmThumbSessions.get(dest);
+  if (!map) return 0;
+  dwmThumbSessions.delete(dest);
+  let count = 0;
+  for (const hThumb of map.values()) {
+    try { await callAsyncTimeout(fn.DwmUnregisterThumbnail, 350, hThumb); count++; } catch (e) {}
+  }
+  return count;
+}
+
+function clearAllDwmThumbnails() {
+  const tasks = [];
+  for (const dest of [...dwmThumbSessions.keys()]) {
+    tasks.push(clearDwmThumbnails(dest));
+  }
+  return Promise.all(tasks);
+}
+
+// ---------- In-Stage Interactive Window Docking, Z-Order Layering & Restore ----------
+let stageDockEpoch = 0;
+function invalidateStageDock() {
+  stageDockEpoch++;
+  return stageDockEpoch;
+}
+function getStageDockEpoch() {
+  return stageDockEpoch;
+}
+
+/**
+ * Snapshot a window's full desktop placement (including true rcNormalPosition via GetWindowPlacement)
+ * before docking it into a Stage Workspace slot so multi-monitor / maximized / topmost state restores cleanly.
+ */
+function captureWindowPlacement(hwnd) {
+  const h = Number(hwnd) || 0;
+  if (!h || !fn.IsWindow(h)) return null;
+  const rect = windowRect(h);
+  let normalRect = null;
+  try {
+    const wpBuf = Buffer.alloc(44);
+    wpBuf.writeUInt32LE(44, 0);
+    if (fn.GetWindowPlacement(h, wpBuf)) {
+      const nl = wpBuf.readInt32LE(28);
+      const nt = wpBuf.readInt32LE(32);
+      const nr = wpBuf.readInt32LE(36);
+      const nb = wpBuf.readInt32LE(40);
+      if ((nr - nl) >= 120 && (nb - nt) >= 80 && nl > -16000 && nt > -16000) {
+        normalRect = { x: nl, y: nt, width: nr - nl, height: nb - nt };
+      }
+    }
+  } catch (e) {}
+  if (!rect && !normalRect) return null;
+  const fallbackRect = rect || { left: normalRect.x, top: normalRect.y, right: normalRect.x + normalRect.width, bottom: normalRect.y + normalRect.height };
+  return {
+    hwnd: h,
+    x: fallbackRect.left,
+    y: fallbackRect.top,
+    width: Math.max(160, fallbackRect.right - fallbackRect.left),
+    height: Math.max(120, fallbackRect.bottom - fallbackRect.top),
+    normalRect,
+    wasMaximized: Boolean(fn.IsZoomed(h)),
+    wasMinimized: Boolean(fn.IsIconic(h)),
+    wasTopMost: isTopMost(h),
+  };
+}
+
+/**
+ * Find the deepest (lowest in Z-order) window among frontHwnds so placing backHwnd
+ * right behind it guarantees ALL docked real windows stay visible above backHwnd!
+ */
+function findLowestZWindow(frontHwnds = []) {
+  const validList = (Array.isArray(frontHwnds) ? frontHwnds : [frontHwnds])
+    .map((x) => Number(x) || 0)
+    .filter((h) => h && fn.IsWindow(h) && fn.IsWindowVisible(h));
+  if (!validList.length) return 0;
+  if (validList.length === 1) return validList[0];
+  const frontSet = new Set(validList);
+  let lowest = validList[validList.length - 1];
+  try {
+    let cur = Number(fn.GetWindow(validList[0], 0)) || 0; // GW_HWNDFIRST
+    let steps = 0;
+    while (cur && steps++ < 400) {
+      if (frontSet.has(cur)) lowest = cur;
+      cur = Number(fn.GetWindow(cur, 2)) || 0; // GW_HWNDNEXT
+    }
+  } catch (e) {}
+  return lowest;
+}
+
+/**
+ * Place backHwnd (e.g. stageWallWin) directly behind ALL frontHwnds in normal Z-order
+ * so the docked real windows AND all their child popups/menus/image viewers float
+ * naturally IN FRONT OF stageWallWin while stageWallWin covers inactive desktop apps!
+ */
+function placeWindowBehind(backHwnd, frontHwnds = []) {
+  const back = Number(backHwnd) || 0;
+  if (!back || !fn.IsWindow(back)) return false;
+  const fronts = (Array.isArray(frontHwnds) ? frontHwnds : [frontHwnds])
+    .map((x) => Number(x) || 0)
+    .filter((h) => h && h !== back && fn.IsWindow(h) && fn.IsWindowVisible(h));
+  if (!fronts.length) return false;
+  const SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_ASYNCWINDOWPOS = 0x4000;
+  enqueueUiOp(async () => {
+    if (!fn.IsWindow(back)) return;
+    const anchor = findLowestZWindow(fronts);
+    if (!anchor || anchor === back || !fn.IsWindow(anchor)) return;
+    await callAsyncTimeout(fn.SetWindowPos, 500, back, anchor, 0, 0, 0, 0,
+      SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+  });
+  return true;
+}
+
+/**
+ * Dock one or more REAL native windows into exact physical Stage slot rectangles right above stageHwnd
+ * so the user operates them directly inside the Stage Workspace! Returns { dockedHwnds, failedHwnds }.
+ */
+async function dockWindowsInStage(stageHwnd, specs = [], focusHwnd = 0, expectedEpoch = null) {
+  const stage = Number(stageHwnd) || 0;
+  const myEpoch = expectedEpoch == null ? stageDockEpoch : Number(expectedEpoch);
+  const valid = [];
+  for (const sp of specs || []) {
+    const hwnd = Number(sp && sp.hwnd) || 0;
+    const rect = sp && sp.rect;
+    if (!hwnd || !rect || !fn.IsWindow(hwnd)) continue;
+    if (getPid(hwnd) === process.pid) continue;
+    valid.push({ hwnd, rect });
+  }
+  if (!valid.length) return { dockedHwnds: [], failedHwnds: [] };
+
+  let needsRestoreBeat = false;
+  for (const restoreCand of valid) {
+    if (fn.IsIconic(restoreCand.hwnd) || fn.IsZoomed(restoreCand.hwnd)) {
+      fn.ShowWindowAsync(restoreCand.hwnd, SW_RESTORE);
+      needsRestoreBeat = true;
+    }
+  }
+
+  const dockedHwnds = [];
+  const failedHwnds = [];
+  const SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_ASYNCWINDOWPOS = 0x4000;
+  const HWND_NOTOPMOST = -2;
+
+  await enqueueUiOp(async () => {
+    if (myEpoch !== stageDockEpoch) return;
+    if (needsRestoreBeat) await new Promise((r) => setTimeout(r, 70));
+    if (myEpoch !== stageDockEpoch) return;
+    // Ensure stageWallWin is normal Z-order (HWND_NOTOPMOST) so real windows & popups float above it!
+    if (stage && fn.IsWindow(stage)) {
+      await callAsyncTimeout(fn.SetWindowPos, 500, stage, HWND_NOTOPMOST, 0, 0, 0, 0,
+        SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+
+    for (const dockItem of valid) {
+      if (myEpoch !== stageDockEpoch) return;
+      if (!fn.IsWindow(dockItem.hwnd)) {
+        failedHwnds.push(dockItem.hwnd);
+        continue;
+      }
+      const wr = windowRect(dockItem.hwnd);
+      let padL = 0, padT = 0, padR = 0, padB = 0;
+      if (wr && stuckDwmCalls < 1) {
+        const er = extendedBounds(dockItem.hwnd);
+        if (er && Math.abs(er.left - wr.left) <= 24 && Math.abs(wr.right - er.right) <= 24) {
+          padL = Math.max(0, er.left - wr.left);
+          padT = Math.max(0, er.top - wr.top);
+          padR = Math.max(0, wr.right - er.right);
+          padB = Math.max(0, wr.bottom - er.bottom);
+        }
+      }
+      const x = Math.round(dockItem.rect.x - padL);
+      const y = Math.round(dockItem.rect.y - padT);
+      const w = Math.max(220, Math.round(dockItem.rect.width + padL + padR));
+      const h = Math.max(160, Math.round(dockItem.rect.height + padT + padB));
+      const ok = await callAsyncTimeout(fn.SetWindowPos, 650, dockItem.hwnd, 0, x, y, w, h,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+      if (ok) dockedHwnds.push(dockItem.hwnd);
+      else failedHwnds.push(dockItem.hwnd);
+    }
+
+    if (myEpoch !== stageDockEpoch) return;
+    // Bring docked real windows in front, then tuck stageWallWin right behind the lowest docked window
+    for (let i = dockedHwnds.length - 1; i >= 0; i--) {
+      const raiseH = dockedHwnds[i];
+      if (!fn.IsWindow(raiseH) || fn.IsHungAppWindow(raiseH)) continue;
+      await callAsyncTimeout(fn.BringWindowToTop, 450, raiseH);
+    }
+    const primary = (focusHwnd && dockedHwnds.includes(Number(focusHwnd))) ? Number(focusHwnd) : dockedHwnds[0];
+    if (primary && fn.IsWindow(primary) && !fn.IsHungAppWindow(primary)) {
+      await callAsyncTimeout(fn.AllowSetForegroundWindow, 450, 0xffffffff);
+      await callAsyncTimeout(fn.SetForegroundWindow, 600, primary);
+    }
+    if (stage && fn.IsWindow(stage) && dockedHwnds.length) {
+      const anchor = findLowestZWindow(dockedHwnds);
+      if (anchor && anchor !== stage && fn.IsWindow(anchor)) {
+        await callAsyncTimeout(fn.SetWindowPos, 500, stage, anchor, 0, 0, 0, 0,
+          SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+      }
+    }
+  });
+
+  return { dockedHwnds, failedHwnds, cancelled: myEpoch !== stageDockEpoch };
+}
+
+/**
+ * Restore windows previously docked inside Stage back to their exact original desktop positions,
+ * monitor/normal bounds, maximized/minimized state, and topmost Z-order flag.
+ */
+function restoreWindowPlacements(placements = [], skipMinimizeHwnd = 0) {
+  const skipH = Number(skipMinimizeHwnd) || 0;
+  const list = (Array.isArray(placements) ? placements : []).filter((p) => p && p.hwnd && fn.IsWindow(p.hwnd));
+  if (!list.length) return 0;
+  const SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_ASYNCWINDOWPOS = 0x4000;
+  const HWND_TOPMOST = -1, HWND_NOTOPMOST = -2;
+  const SW_MAXIMIZE = 3;
+  enqueueUiOp(async () => {
+    for (const p of list) {
+      if (!fn.IsWindow(p.hwnd)) continue;
+      // Restore normal bounds first (preserves original monitor & un-maximized size even for maximized windows!)
+      const nr = p.normalRect || (p.x > -16000 && p.y > -16000 ? { x: p.x, y: p.y, width: p.width, height: p.height } : null);
+      if (p.wasMinimized && Number(p.hwnd) !== skipH) {
+        if (nr) {
+          await callAsyncTimeout(fn.SetWindowPos, 500, p.hwnd, 0,
+            Math.round(nr.x), Math.round(nr.y), Math.max(160, Math.round(nr.width)), Math.max(120, Math.round(nr.height)),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+        fn.PostMessageW(p.hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        continue;
+      }
+      if (nr) {
+        await callAsyncTimeout(fn.SetWindowPos, 600, p.hwnd, 0,
+          Math.round(nr.x), Math.round(nr.y), Math.max(160, Math.round(nr.width)), Math.max(120, Math.round(nr.height)),
+          SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+      }
+      if (p.wasMaximized) {
+        fn.ShowWindowAsync(p.hwnd, SW_MAXIMIZE);
+      }
+      // Restore original topmost state cleanly
+      if (typeof p.wasTopMost === 'boolean') {
+        const curTop = isTopMost(p.hwnd);
+        if (curTop !== p.wasTopMost) {
+          await callAsyncTimeout(fn.SetWindowPos, 450, p.hwnd, p.wasTopMost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+      }
+    }
+  });
+  return list.length;
+}
+
+/**
+ * Tile multiple real native Windows apps cleanly across physical workArea rects
+ * (with Win10/11 DWM invisible-border compensation, restore from minimized/maximized, and zero overlay occlusion!).
+ */
+function tileWindows(specs = []) {
+  const valid = [];
+  for (const sp of specs || []) {
+    const hwnd = Number(sp && sp.hwnd) || 0;
+    const rect = sp && sp.rect;
+    if (!hwnd || !rect || !fn.IsWindow(hwnd)) continue;
+    if (getPid(hwnd) === process.pid) continue;
+    valid.push({ hwnd, rect });
+  }
+  if (!valid.length) return 0;
+  for (const item of valid) {
+    if (fn.IsIconic(item.hwnd) || fn.IsZoomed(item.hwnd)) {
+      fn.ShowWindowAsync(item.hwnd, SW_RESTORE);
+    }
+  }
+  const SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_ASYNCWINDOWPOS = 0x4000;
+  enqueueUiOp(async () => {
+    // Allow restored windows a short beat so DWM reports accurate restored frame bounds
+    await new Promise((r) => setTimeout(r, 45));
+    for (const item of valid) {
+      if (!fn.IsWindow(item.hwnd)) continue;
+      const wr = windowRect(item.hwnd);
+      let padL = 0, padT = 0, padR = 0, padB = 0;
+      if (wr && stuckDwmCalls < 1) {
+        const er = extendedBounds(item.hwnd);
+        if (er && Math.abs(er.left - wr.left) <= 24 && Math.abs(wr.right - er.right) <= 24) {
+          padL = Math.max(0, er.left - wr.left);
+          padT = Math.max(0, er.top - wr.top);
+          padR = Math.max(0, wr.right - er.right);
+          padB = Math.max(0, wr.bottom - er.bottom);
+        }
+      }
+      const x = Math.round(item.rect.x - padL);
+      const y = Math.round(item.rect.y - padT);
+      const w = Math.max(160, Math.round(item.rect.width + padL + padR));
+      const h = Math.max(120, Math.round(item.rect.height + padT + padB));
+      await callAsyncTimeout(fn.SetWindowPos, 700, item.hwnd, 0, x, y, w, h,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+    // Raise tiled windows in reverse order so item[0] (primary) sits focused at the very top
+    for (let i = valid.length - 1; i >= 0; i--) {
+      const h = valid[i].hwnd;
+      if (!fn.IsWindow(h) || fn.IsHungAppWindow(h)) continue;
+      await callAsyncTimeout(fn.BringWindowToTop, 450, h);
+    }
+    if (valid[0] && fn.IsWindow(valid[0].hwnd) && !fn.IsHungAppWindow(valid[0].hwnd)) {
+      await callAsyncTimeout(fn.AllowSetForegroundWindow, 450, 0xffffffff);
+      await callAsyncTimeout(fn.SetForegroundWindow, 600, valid[0].hwnd);
+    }
+  });
+  return valid.length;
+}
+
 module.exports = {
   fn, VK, getPid, listAppWindows, listAppWindowsAsync, isCloakedAsync, foregroundHwnd, foreground, forceForeground, minimize, closeWindow, toggleMaximize, windowRect,
   extendedBounds, getProcessPath, getClass, sendKeys, winKey, appBarSet, appBarRemove, appBarRemoveAll, resetAppBars, appBarList,
@@ -1654,7 +2206,8 @@ module.exports = {
   getNativePopupMenuRect, getNativePopupMenus, pollMouseButtons,
   handoffForegroundToTrayOwner, dismissNativeMenus, listVisiblePidWindows, flushNativeOps,
   recycleBinCount, recycleBinCountAsync, emptyRecycleBin, sleep, hwndOf, setExactBounds, keepOnTop, isIconic, isTopMost, isWindowBuried, sendToBottom,
-  snapWindow, toggleWindowPinTop, sampleScreenColor, applyNightShift, setSoftBrightness, getSoftBrightness,
+  snapWindow, tileWindows, captureWindowPlacement, placeWindowBehind, dockWindowsInStage, restoreWindowPlacements, invalidateStageDock, getStageDockEpoch, toggleWindowPinTop, sampleScreenColor, applyNightShift, setSoftBrightness, getSoftBrightness,
   restoreGammaRamp, getClipboardSeq, trimProcessMemory, pruneNativeCaches, queryUserNotificationState,
+  buildDwmThumbPropsBuffer, fitThumbRect, enableNonOccludingLayered, syncDwmThumbnailsAsync, clearDwmThumbnails, clearAllDwmThumbnails,
   setDiagnosticHandler, getStuckShellCount, getStuckDwmCount, SW_RESTORE, SW_SHOW,
 };

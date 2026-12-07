@@ -1261,6 +1261,58 @@
 
         <!-- TAB 3.5: ISLAND, WIDGETS, HOT CORNERS & OSD -->
         <section class="tab-pane" id="tab-extras">
+          <div class="section-title">空间指挥台 (Stage Wall · 60fps DWM 实时多窗墙、AI 并行监控 & 真窗一键排布)</div>
+          <div class="card">
+            <div class="row">
+              <div class="row-info"><strong>启用空间指挥台</strong><span>基于 Windows 原生 DWM GPU 零 CPU 实时缩略图，同屏监控多 AI Agent / 终端 / 微信 / 浏览器，支持空间网格、聚焦、连排与真窗落地</span></div>
+              <div style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
+                <button class="btn primary" id="btn-open-stage">立即打开</button>
+                <label class="mac-switch"><input type="checkbox" id="chk-sw-enabled" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>呼出快捷键</strong><span>随时一键切换全屏实时多窗指挥台（如与启动台冲突会自动避让）</span></div>
+              <select class="mac-select" id="sel-sw-hotkey" style="width:168px;">
+                <option value="Alt+Space">Alt + Space（默认）</option>
+                <option value="Alt+W">Alt + W</option>
+                <option value="F3">F3（仿 Mac 调度中心）</option>
+                <option value="Control+Alt+Space">Ctrl + Alt + Space</option>
+                <option value="none">关闭快捷键</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>默认视图模式与列数</strong><span>空间：全览多窗网格 · 聚焦：左主右辅监控 · 连排：并列多列对照</span></div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <div class="segmented" id="seg-sw-mode">
+                  <button data-val="spatial">空间</button>
+                  <button data-val="focus">聚焦</button>
+                  <button data-val="strip">连排</button>
+                </div>
+                <select class="mac-select" id="sel-sw-cols" style="width:86px;">
+                  <option value="2">2 列</option>
+                  <option value="3">3 列</option>
+                  <option value="4">4 列</option>
+                </select>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>顶部菜单栏显示「空间指挥台」入口按钮</strong><span>点击顶栏四格图标直接呼出实时多窗墙</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-sw-menubar" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>显示代理实时延迟与模式胶囊（Clash / FlClash / Mihomo）</strong><span>自动探测本地控制器并显示延迟与模式（如 179ms 规则），顶栏与指挥台均支持左键切模式、右键测速</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-sw-proxy-bar" /><span class="slider"></span></label>
+            </div>
+            <div class="row" style="flex-direction:column;align-items:stretch;gap:8px;">
+              <div class="row-info"><strong>自定义代理控制器地址与密钥（可选，留空自动探测）</strong><span>支持 FlClash / Clash Verge / Mihomo 外部控制接口，如 http://127.0.0.1:9090</span></div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <input id="inp-sw-proxy-url" type="text" placeholder="留空自动探测 (如 http://127.0.0.1:9090)" style="flex:1;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border);background:var(--input-bg,rgba(128,128,128,0.08));color:var(--text);" />
+                <input id="inp-sw-proxy-secret" type="password" placeholder="Secret（可选）" style="width:160px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border);background:var(--input-bg,rgba(128,128,128,0.08));color:var(--text);" />
+                <button class="btn" id="btn-sw-proxy-test">检测代理</button>
+              </div>
+            </div>
+          </div>
+
           <div class="section-title">灵动岛 (Dynamic Island · 实时音乐封面、隔空文件暂存架 & 灵动提醒)</div>
           <div class="card">
             <div class="row">
@@ -1409,8 +1461,9 @@
               <label class="mac-switch"><input type="checkbox" id="chk-lp-hide-names" /><span class="slider"></span></label>
             </div>
             <div class="row" style="flex-direction:column;align-items:stretch;gap:10px;">
-              <div class="row-info"><strong>内置桌面效率工具快捷入口</strong><span>屏幕取色 (Alt+Shift+C) · 应用切换 (Alt+`) · 番茄时钟 · 屏幕常亮</span></div>
-              <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;">
+              <div class="row-info"><strong>内置桌面效率工具快捷入口</strong><span>空间指挥台 (Alt+Space) · 屏幕取色 (Alt+Shift+C) · 应用切换 (Alt+`) · 番茄时钟 · 屏幕常亮</span></div>
+              <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px;">
+                <button class="btn" id="btn-open-stage-2">空间指挥台</button>
                 <button class="btn" id="btn-open-color">屏幕取色</button>
                 <button class="btn" id="btn-open-switcher">应用切换</button>
                 <button class="btn" id="btn-open-timer">番茄时钟</button>

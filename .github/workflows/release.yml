@@ -160,7 +160,7 @@ jobs:
 
           if ($exists) {
             gh release upload $tag @assets --clobber
-            gh release edit $tag --title "MacDesk $tag" --notes-file dist/RELEASE_NOTES.md --latest
+            gh release edit $tag --title "MacDesk $tag" --notes-file dist/RELEASE_NOTES.md --draft=false --latest
           } else {
             gh release create $tag @assets --title "MacDesk $tag" --notes-file dist/RELEASE_NOTES.md --latest
           }

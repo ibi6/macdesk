@@ -50,6 +50,16 @@ const DEFAULTS = {
   taskbar: { mode: 'normal' }, // normal | hidden | autohide
   tray: { viewMode: 'list' }, // list | grid
   launchpad: { hotkey: 'Alt+F1', hideAppNames: false },
+  stageWall: {
+    enabled: true,
+    hotkey: 'Alt+Space', // Alt+Space | Alt+W | F3 | Control+Alt+Space | none
+    defaultMode: 'spatial', // spatial | focus | strip
+    columns: 4, // 2 | 3 | 4
+    showInMenuBar: true,
+    showProxyInMenuBar: true,
+    proxyControllerUrl: '', // auto-detect FlClash / Clash Verge / Mihomo when empty
+    proxySecret: '',
+  },
   calendar: { showLunar: false },
   osd: {
     enabled: true,

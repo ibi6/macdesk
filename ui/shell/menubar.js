@@ -18,6 +18,10 @@
   const btnTray = document.getElementById('btn-tray');
   const trayCnt = document.getElementById('tray-cnt');
   const btnAiQuota = document.getElementById('btn-ai-quota');
+  const btnProxy = document.getElementById('btn-proxy');
+  const proxyDot = document.getElementById('proxy-dot');
+  const proxyTxt = document.getElementById('proxy-txt');
+  const btnStage = document.getElementById('btn-stage');
   const btnCC = document.getElementById('btn-cc');
   const btnNotif = document.getElementById('btn-notif');
   const notifBadge = document.getElementById('notif-badge');
@@ -103,6 +107,30 @@
       const r = btnAiQuota.getBoundingClientRect();
       window.macdesk.toggleAiQuotaPop(Math.round(r.right));
     });
+  }
+  let curProxyState = null;
+  if (btnProxy) {
+    btnProxy.addEventListener('click', async () => {
+      if (!curProxyState || !curProxyState.controllable) {
+        const fresh = await window.macdesk.proxyGetState(true);
+        renderProxyPill(fresh, true);
+        return;
+      }
+      const modes = ['rule', 'global', 'direct'];
+      const idx = modes.indexOf(curProxyState.mode);
+      const next = modes[(idx + 1) % modes.length];
+      const res = await window.macdesk.proxySetMode(next);
+      if (res && res.state) renderProxyPill(res.state, true);
+    });
+    btnProxy.addEventListener('contextmenu', async (e) => {
+      e.preventDefault();
+      if (proxyTxt) proxyTxt.textContent = '测速…';
+      const res = await window.macdesk.proxyTestDelay();
+      if (res && res.state) renderProxyPill(res.state, true);
+    });
+  }
+  if (btnStage) {
+    btnStage.addEventListener('click', () => window.macdesk.toggleStageWall());
   }
   document.getElementById('btn-tray').addEventListener('click', (e) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -205,8 +233,32 @@
   const svgWifiPath = document.querySelector('#svg-wifi path');
   const batBoltEl = document.getElementById('bat-bolt');
   let lastRxTxt = '', lastTxTxt = '', lastCpuTxt = '', lastMemTxt = '', lastAppTxt = '';
-  let lastOnline = null, lastBatKey = '', lastTrayKey = '', lastNotifKey = '', lastTimerKey = '', lastAiQuotaKey = '';
+  let lastOnline = null, lastBatKey = '', lastTrayKey = '', lastNotifKey = '', lastTimerKey = '', lastAiQuotaKey = '', lastProxyKey = '', lastStageVisKey = '';
   let lastSplitBar = null, lastKeepAwake = null;
+
+  function renderProxyPill(px, show) {
+    curProxyState = px || null;
+    if (!btnProxy) return;
+    const visible = Boolean(show && px && px.running);
+    const key = visible ? `1|${px.mode}|${px.delayMs}|${px.node || ''}` : '0';
+    if (key === lastProxyKey) return;
+    lastProxyKey = key;
+    if (!visible) {
+      btnProxy.style.display = 'none';
+      return;
+    }
+    btnProxy.style.display = '';
+    if (proxyDot) {
+      proxyDot.className = `mb-proxy-dot${px.mode === 'global' ? ' global' : (px.mode === 'direct' ? ' off' : '')}`;
+    }
+    if (proxyTxt) {
+      proxyTxt.textContent = px.delayMs != null ? `${px.delayMs}ms ${px.modeLabel || ''}`.trim() : (px.modeLabel || '代理');
+    }
+    const nodeDesc = px.node ? ` · ${px.node}` : '';
+    btnProxy.title = px.controllable
+      ? `代理：${px.modeLabel || px.mode}${nodeDesc}（左键切换模式 · 右键测速）`
+      : `系统代理${nodeDesc}`;
+  }
 
   const AI_ICONS = {
     claude: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="3" x2="12" y2="21"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/><line x1="18.4" y1="5.6" x2="5.6" y2="18.4"/></svg>',
@@ -344,6 +396,19 @@
     if (s.aiQuota !== undefined) {
       renderAiQuotaBar(s.aiQuota);
     }
+    if (s.proxy !== undefined) {
+      renderProxyPill(s.proxy, Boolean(s.stageWall && s.stageWall.showProxyInMenuBar));
+    }
+    if (btnStage && s.stageWall !== undefined) {
+      const sv = Boolean(s.stageWall.enabled !== false && s.stageWall.showInMenuBar !== false);
+      const hk = s.stageWall.hotkey && s.stageWall.hotkey !== 'none' ? ` (${s.stageWall.hotkey.replace('Control', 'Ctrl')})` : '';
+      const sk = `${sv ? 1 : 0}|${hk}`;
+      if (sk !== lastStageVisKey) {
+        lastStageVisKey = sk;
+        btnStage.style.display = sv ? '' : 'none';
+        btnStage.title = `空间指挥台 · 多窗实时交互工作台${hk}`;
+      }
+    }
     if (s.keepAwake !== undefined) {
       const nextAwake = Boolean(s.keepAwake);
       if (nextAwake !== lastKeepAwake) {
@@ -402,7 +467,7 @@
   window.macdesk.onMenuBarUpdate(applyState);
   window.macdesk.onMenuBarPopover((ev) => {
     if (!ev) return;
-    const map = { cc: btnCC, sound: btnVol, tray: btnTray, notif: btnNotif, timer: btnTimer, calendar: clockEl, aiquota: btnAiQuota };
+    const map = { cc: btnCC, sound: btnVol, tray: btnTray, notif: btnNotif, timer: btnTimer, calendar: clockEl, aiquota: btnAiQuota, stage: btnStage };
     const el = map[ev.id];
     if (el) el.classList.toggle('active', Boolean(ev.open));
   });
@@ -444,10 +509,17 @@
       const ctx = chimeCtx;
       if (ctx.state === 'suspended') {
         if (!chimeResuming) {
-          chimeResuming = ctx.resume().catch(() => {}).finally(() => { chimeResuming = null; });
+          chimeResuming = ctx.resume().catch(() => {
+            if (chimeCtx === ctx) {
+              chimeCtx = null;
+              try { ctx.close(); } catch (e) {}
+            }
+          }).finally(() => { chimeResuming = null; });
         }
-        chimeResuming.then(() => { if (chimeCtx === ctx && ctx.state !== 'closed') fn(ctx); });
-      } else {
+        chimeResuming.then(() => {
+          if (chimeCtx === ctx && ctx.state === 'running') fn(ctx);
+        });
+      } else if (ctx.state === 'running') {
         fn(ctx);
       }
     } catch (e) {}

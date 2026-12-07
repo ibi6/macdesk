@@ -412,6 +412,16 @@
       hoverPaused = false;
       if (!isDragging) scheduleHide(900);
     });
+    const resetStuckHover = () => {
+      if (!hoverPaused && !isDragging) return;
+      hoverPaused = false;
+      isDragging = false;
+      segsSqEl.classList.remove('dragging');
+      segsRichEl.classList.remove('dragging');
+      scheduleHide(220);
+    };
+    window.addEventListener('blur', resetStuckHover);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) resetStuckHover(); });
     hud.addEventListener('wheel', (e) => {
       if (!isInteractive || currentKind === 'brightness' || currentKind === 'toast') return;
       e.preventDefault();
