@@ -1,6 +1,6 @@
 {
   "name": "macdesk",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Lightweight liquid-glass desktop shell & productivity suite for Windows 10/11 (Dock, Dynamic Island, Menu Bar, Launchpad & Desktop Widgets)",
   "main": "src/main.js",
   "os": [
