@@ -26,6 +26,12 @@ pub enum ActivePopover {
     Tray { anchor_x: f32 },
     AiQuota { anchor_x: f32 },
     Downloads { anchor_x: f32 },
+    FolderBox {
+        title: String,
+        path: String,
+        anchor_x: f32,
+        items: Vec<String>,
+    },
     PowerMenu { centered: bool },
     DockContextMenu {
         anchor_x: f32,
@@ -143,7 +149,13 @@ impl PopoverHost {
     }
 
     pub fn toggle(&mut self, next: ActivePopover) {
-        let same_kind = std::mem::discriminant(&self.active) == std::mem::discriminant(&next);
+        let same_kind = match (&self.active, &next) {
+            (
+                ActivePopover::FolderBox { path: p1, .. },
+                ActivePopover::FolderBox { path: p2, .. },
+            ) => p1.eq_ignore_ascii_case(p2),
+            _ => std::mem::discriminant(&self.active) == std::mem::discriminant(&next),
+        };
         if same_kind
             && !matches!(
                 next,
@@ -698,6 +710,12 @@ impl PopoverHost {
                     });
                     rows.push(CtxRow::Divider);
                     rows.push(CtxRow::Item {
+                        label: "隐藏「访达」图标".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::ToggleDockSystemIcon("finder"),
+                    });
+                    rows.push(CtxRow::Item {
                         label: "程序坞偏好设置...".into(),
                         danger: false,
                         active_dot: false,
@@ -720,10 +738,49 @@ impl PopoverHost {
                     });
                     rows.push(CtxRow::Divider);
                     rows.push(CtxRow::Item {
+                        label: "隐藏「启动台」图标".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::ToggleDockSystemIcon("launchpad"),
+                    });
+                    rows.push(CtxRow::Item {
                         label: "程序坞偏好设置...".into(),
                         danger: false,
                         active_dot: false,
                         action: AppAction::OpenSettings(2),
+                    });
+                }
+                DockEntryKind::FolderBox => {
+                    let box_id = e.uid.strip_prefix("box:").unwrap_or(&e.uid).to_string();
+                    rows.push(CtxRow::Header(format!("收纳盒 · {}", e.name)));
+                    rows.push(CtxRow::Item {
+                        label: "展开收纳盒".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::ToggleFolderBox {
+                            title: e.name.clone(),
+                            path: e.exe_path.clone(),
+                            anchor_x: 0.0,
+                        },
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "在资源管理器打开目录".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::LaunchPath(e.exe_path.clone()),
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "+ 添加新收纳盒...".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::PickFolderBoxForDock,
+                    });
+                    rows.push(CtxRow::Divider);
+                    rows.push(CtxRow::Item {
+                        label: "移除此收纳盒".into(),
+                        danger: true,
+                        active_dot: false,
+                        action: AppAction::RemoveDockBox(box_id),
                     });
                 }
                 DockEntryKind::Downloads => {
@@ -740,6 +797,19 @@ impl PopoverHost {
                         active_dot: false,
                         action: AppAction::OpenDownloadsFolder,
                     });
+                    rows.push(CtxRow::Divider);
+                    rows.push(CtxRow::Item {
+                        label: "+ 添加右侧收纳盒...".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::PickFolderBoxForDock,
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "隐藏「下载」图标".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::ToggleDockSystemIcon("downloads"),
+                    });
                 }
                 DockEntryKind::Trash => {
                     rows.push(CtxRow::Header("废纸篓".into()));
@@ -748,6 +818,12 @@ impl PopoverHost {
                         danger: false,
                         active_dot: false,
                         action: AppAction::OpenRecycleBin,
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "隐藏「废纸篓」图标".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::ToggleDockSystemIcon("trash"),
                     });
                     rows.push(CtxRow::Divider);
                     rows.push(CtxRow::Item {
@@ -815,6 +891,12 @@ impl PopoverHost {
                     danger: false,
                     active_dot: false,
                     action: AppAction::PickCustomAppForDock,
+                });
+                rows.push(CtxRow::Item {
+                    label: "+ 添加右侧收纳盒 (文件夹)...".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::PickFolderBoxForDock,
                 });
                 rows.push(CtxRow::Item {
                     label: "自动补全推荐常用应用".into(),
@@ -947,6 +1029,17 @@ impl PopoverHost {
                 let h = 344;
                 let ax = if *anchor_x <= 1.0 {
                     log_screen_w * 0.72
+                } else {
+                    *anchor_x
+                };
+                (w, h, anchor_px(ax, w), bottom_py(h, 90.0))
+            }
+            ActivePopover::FolderBox { anchor_x, items, .. } => {
+                let w = 340;
+                let rows = items.len().clamp(2, 8) as i32;
+                let h = (rows * 36 + 74).clamp(186, 376);
+                let ax = if *anchor_x <= 1.0 {
+                    log_screen_w * 0.74
                 } else {
                     *anchor_x
                 };
@@ -1904,6 +1997,91 @@ impl PopoverHost {
                             rect: row,
                             action: AppAction::LaunchPath(p.clone()),
                         });
+                    }
+                }
+                ActivePopover::FolderBox { title, path, items, .. } => {
+                    let inner = panel.inset(14.0, 14.0);
+                    c.draw_text_ex(
+                        title,
+                        RectF::new(inner.x, inner.y, inner.w - 92.0, 22.0),
+                        14.5,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    let open_dir = RectF::new(inner.right() - 82.0, inner.y - 1.0, 82.0, 24.0);
+                    draw_pill_button(
+                        c,
+                        open_dir,
+                        "打开目录",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| open_dir.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: open_dir,
+                        action: AppAction::LaunchPath(path.clone()),
+                    });
+
+                    if items.is_empty() {
+                        c.draw_text(
+                            "该收纳盒目录当前为空",
+                            RectF::new(inner.x, inner.y + 44.0, inner.w, 60.0),
+                            12.0,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Center,
+                        );
+                    } else {
+                        for (idx, p) in items.iter().take(8).enumerate() {
+                            let row = RectF::new(inner.x, inner.y + 34.0 + idx as f32 * 36.0, inner.w, 32.0);
+                            let hov = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
+                            c.fill_rounded_rect(
+                                row,
+                                9.0,
+                                if hov { theme.surface_card_hover } else { theme.surface_card },
+                            );
+                            let is_dir = Path::new(p).is_dir();
+                            let badge = RectF::new(row.x + 8.0, row.cy() - 9.0, 28.0, 18.0);
+                            c.fill_rounded_rect(
+                                badge,
+                                5.0,
+                                if is_dir {
+                                    theme.accent.with_alpha(0.18)
+                                } else {
+                                    theme.purple.with_alpha(0.16)
+                                },
+                            );
+                            c.draw_text(
+                                if is_dir { "夹" } else { "件" },
+                                badge,
+                                9.8,
+                                TextWeight::Bold,
+                                if is_dir { theme.accent } else { theme.purple },
+                                TextAlign::Center,
+                            );
+                            let name = Path::new(p).file_name().and_then(|s| s.to_str()).unwrap_or(p);
+                            c.draw_text_ex(
+                                name,
+                                RectF::new(badge.right() + 8.0, row.y, row.w - 48.0, row.h),
+                                11.8,
+                                TextWeight::Medium,
+                                theme.text,
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+                            hits.push(Hit {
+                                rect: row,
+                                action: AppAction::LaunchPath(p.clone()),
+                            });
+                            right_hits.push(Hit {
+                                rect: row,
+                                action: AppAction::ShowInFolder(p.clone()),
+                            });
+                        }
                     }
                 }
                 ActivePopover::PowerMenu { .. } => {

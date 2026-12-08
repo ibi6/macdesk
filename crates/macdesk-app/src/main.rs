@@ -690,6 +690,10 @@ fn run() -> anyhow::Result<()> {
                     logger.info("dock", format!("用户选择固定应用到程序坞: {path}"));
                     actions.push(AppAction::PinFileToDock(path));
                 }
+                WorkerEvent::PickedFolderBox(folder) => {
+                    logger.info("dock", format!("用户添加程序坞右侧收纳盒: {folder}"));
+                    actions.push(AppAction::AddDockBox(folder));
+                }
                 WorkerEvent::UpdateChecked(st) => {
                     snap.update = *st;
                     if settings.open && !settings.minimized {
@@ -977,6 +981,15 @@ fn run() -> anyhow::Result<()> {
                         bg.send(WorkerCommand::LoadDownloads);
                     }
                 }
+                AppAction::ToggleFolderBox { title, path, anchor_x } => {
+                    let items = macdesk_win32::apps::list_folder_entries(&path, 24);
+                    popovers.toggle(ActivePopover::FolderBox {
+                        title,
+                        path,
+                        anchor_x,
+                        items,
+                    });
+                }
                 AppAction::TogglePowerMenu { centered } => {
                     popovers.toggle(ActivePopover::PowerMenu { centered });
                 }
@@ -1025,6 +1038,59 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::PickCustomAppForDock => {
                     bg.send(WorkerCommand::PickCustomAppForDock);
+                }
+                AppAction::PickFolderBoxForDock => {
+                    bg.send(WorkerCommand::PickFolderBoxForDock);
+                }
+                AppAction::AddDockBox(folder) => {
+                    let trimmed = folder.trim().trim_end_matches('\\').to_string();
+                    let exists = cfg_store
+                        .data
+                        .dock
+                        .custom_boxes
+                        .iter()
+                        .any(|b| b.path.eq_ignore_ascii_case(&trimmed));
+                    if !trimmed.is_empty() && !exists {
+                        let name = std::path::Path::new(&trimmed)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("收纳盒")
+                            .to_string();
+                        cfg_store.data.dock.custom_boxes.push(
+                            macdesk_core::config::DockBoxConfig {
+                                id: format!("b{}", chrono::Utc::now().timestamp_millis()),
+                                name,
+                                path: trimmed,
+                            },
+                        );
+                        let _ = cfg_store.save();
+                        dock.dirty = true;
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::RemoveDockBox(box_id) => {
+                    cfg_store
+                        .data
+                        .dock
+                        .custom_boxes
+                        .retain(|b| b.id != box_id);
+                    let _ = cfg_store.save();
+                    dock.dirty = true;
+                    settings.dirty = true;
+                }
+                AppAction::ToggleDockSystemIcon(which) => {
+                    match which {
+                        "finder" => cfg_store.data.dock.show_finder = !cfg_store.data.dock.show_finder,
+                        "launchpad" => cfg_store.data.dock.show_launchpad = !cfg_store.data.dock.show_launchpad,
+                        "downloads" => cfg_store.data.dock.show_downloads = !cfg_store.data.dock.show_downloads,
+                        "trash" => cfg_store.data.dock.show_trash = !cfg_store.data.dock.show_trash,
+                        "settings" => cfg_store.data.dock.show_settings = !cfg_store.data.dock.show_settings,
+                        _ => {}
+                    }
+                    let _ = cfg_store.save();
+                    dock.dirty = true;
+                    settings.dirty = true;
                 }
                 AppAction::RequestCatalogIcons(paths) => {
                     bg.send(WorkerCommand::ExtractIconsBatch(paths));

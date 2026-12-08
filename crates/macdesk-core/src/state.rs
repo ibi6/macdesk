@@ -33,6 +33,7 @@ pub enum DockEntryKind {
     Finder,
     Launchpad,
     App,
+    FolderBox,
     Downloads,
     Trash,
     Settings,

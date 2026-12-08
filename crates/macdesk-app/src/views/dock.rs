@@ -50,6 +50,7 @@ pub struct DockView {
     rest_shelf_span: (f32, f32),
     bounce_times: HashMap<String, Instant>,
     drag_pin: Option<DragPinState>,
+    running_order: Vec<String>,
     layout: Vec<LayoutEntry>,
     shelf_rect: RectF,
     pub settings_running: bool,
@@ -103,6 +104,7 @@ impl DockView {
             rest_shelf_span: (0.0, 0.0),
             bounce_times: HashMap::new(),
             drag_pin: None,
+            running_order: Vec::new(),
             layout: Vec::new(),
             shelf_rect: RectF::default(),
             settings_running: false,
@@ -159,16 +161,21 @@ impl DockView {
         }
     }
 
-    fn effective_should_dodge(cfg: &MacDeskConfig) -> DockHideMode {
-        let m = effective_dock_hide_mode(&cfg.dock);
-        // Never allow Dock to sit permanently on top of maximized app controls when bottom work area
-        // is NOT reserved (e.g. Douyin video timeline / VS Code status bar): smoothly smart-dodge instead!
-        if m == DockHideMode::Never
-            && !should_reserve_dock_work_area(&cfg.dock, false, &cfg.taskbar.mode)
-        {
-            DockHideMode::Dodge
-        } else {
-            m
+    /// Determines whether the Dock should slide hidden given the user's chosen hide mode
+    /// and current desktop window state:
+    /// - `Never` ("常驻显示"): stays visible over desktop & normal floating windows; ONLY auto-dodges
+    ///   when a window is maximized (`primary_has_maximized`) AND bottom work area is NOT reserved
+    ///   (so maximized apps like Douyin / browsers / IDEs never get their bottom controls blocked!).
+    /// - `Dodge` ("智能避让"): hides whenever ANY window (floating or maximized) overlaps the Dock band.
+    /// - `Always` ("自动隐藏"): always hides until summoned from the bottom edge.
+    fn wants_dock_hidden(cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+        match effective_dock_hide_mode(&cfg.dock) {
+            DockHideMode::Never => {
+                snap.primary_has_maximized
+                    && !should_reserve_dock_work_area(&cfg.dock, false, &cfg.taskbar.mode)
+            }
+            DockHideMode::Dodge => snap.dock_overlapped,
+            DockHideMode::Always => true,
         }
     }
 
@@ -185,12 +192,7 @@ impl DockView {
             self.dirty = true;
             return;
         }
-        let hide_mode = Self::effective_should_dodge(cfg);
-        let should_hide = match hide_mode {
-            DockHideMode::Never => false,
-            DockHideMode::Dodge => snap.dock_overlapped && !self.pointer_inside,
-            DockHideMode::Always => !self.pointer_inside,
-        };
+        let should_hide = Self::wants_dock_hidden(cfg, snap) && !self.pointer_inside;
         let target_hide = if should_hide { 1.0 } else { 0.0 };
         if (self.hide_spring.target - target_hide).abs() > 0.01 {
             self.hide_spring.set_target(target_hide);
@@ -255,17 +257,23 @@ impl DockView {
         // When a maximized / big-screen window overlaps the bottom (e.g. Douyin / Browser / IDE),
         // ONLY summon the Dock if the user intentionally rests against the bottom-center 1.5px edge
         // (within the Dock's horizontal span, no mouse button pressed) for 260ms!
-        let hide_mode = Self::effective_should_dodge(cfg);
-        let wants_hidden = match hide_mode {
-            DockHideMode::Never => false,
-            DockHideMode::Dodge => snap.dock_overlapped,
-            DockHideMode::Always => true,
-        };
+        let wants_hidden = Self::wants_dock_hidden(cfg, snap);
+        let strict_dodge = snap.dock_overlapped || snap.primary_has_maximized;
 
         let mut edge_triggered = false;
         if wants_hidden && !in_aura {
-            let edge_margin = if snap.dock_overlapped { 1.5 } else { 2.5 };
-            let pad_x = if snap.dock_overlapped { 0.0 } else { 40.0 };
+            let (edge_margin, req_ms, pad_x) = match cfg.dock.reveal_sensitivity.as_str() {
+                "sensitive" => (10.0, 50u64, 180.0),
+                "strict" => (2.0, 240u64, 0.0),
+                _ => {
+                    // "balanced" (default): responsive summon while avoiding accidental triggers over big-screen bars
+                    if strict_dodge {
+                        (3.5, 160u64, 48.0)
+                    } else {
+                        (6.0, 80u64, 120.0)
+                    }
+                }
+            };
             let in_horiz_span = (span_r - span_l) > 10.0
                 && local_x >= (span_l - pad_x)
                 && local_x <= (span_r + pad_x);
@@ -273,7 +281,6 @@ impl DockView {
                 && in_horiz_span
                 && !is_any_mouse_button_down();
             if at_bottom_edge {
-                let req_ms = if snap.dock_overlapped { 260 } else { 120 };
                 self.edge_dwell_ms = req_ms;
                 self.last_local_x = Some(local_x);
                 let started = *self.edge_dwell_since.get_or_insert_with(Instant::now);
@@ -378,6 +385,13 @@ impl DockView {
                 }
             }
             DockEntryKind::Launchpad => actions.push(AppAction::ToggleLaunchpad),
+            DockEntryKind::FolderBox => {
+                actions.push(AppAction::ToggleFolderBox {
+                    title: entry.name.clone(),
+                    path: entry.exe_path.clone(),
+                    anchor_x: anchor_x + self.win_log_x,
+                });
+            }
             DockEntryKind::Downloads => {
                 actions.push(AppAction::ToggleDownloadsPopover(anchor_x + self.win_log_x));
             }
@@ -556,7 +570,11 @@ impl DockView {
                 }
                 WindowEvent::DroppedFiles(paths) => {
                     for p in paths {
-                        actions.push(AppAction::PinFileToDock(p));
+                        if std::path::Path::new(&p).is_dir() {
+                            actions.push(AppAction::AddDockBox(p));
+                        } else {
+                            actions.push(AppAction::PinFileToDock(p));
+                        }
                     }
                 }
                 _ => {}
@@ -781,7 +799,7 @@ impl DockView {
         (pct(0.50), pct(0.95), pct(0.99))
     }
 
-    fn build_entries(cfg: &MacDeskConfig, snap: &AppSnapshot, settings_running: bool) -> Vec<DockAppEntry> {
+    fn build_entries(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> Vec<DockAppEntry> {
         let mut entries = Vec::with_capacity(24);
         let explorer_wins: Vec<_> = snap
             .windows
@@ -790,28 +808,32 @@ impl DockView {
             .cloned()
             .collect();
 
-        entries.push(DockAppEntry {
-            uid: "sys:finder".into(),
-            name: "访达".into(),
-            exe_path: String::new(),
-            icon_key: String::new(),
-            pinned: true,
-            running: !explorer_wins.is_empty(),
-            active: explorer_wins.iter().any(|w| w.is_active),
-            windows: explorer_wins,
-            kind: DockEntryKind::Finder,
-        });
-        entries.push(DockAppEntry {
-            uid: "sys:launchpad".into(),
-            name: "启动台".into(),
-            exe_path: String::new(),
-            icon_key: String::new(),
-            pinned: true,
-            running: false,
-            active: false,
-            windows: Vec::new(),
-            kind: DockEntryKind::Launchpad,
-        });
+        if cfg.dock.show_finder {
+            entries.push(DockAppEntry {
+                uid: "sys:finder".into(),
+                name: "访达".into(),
+                exe_path: String::new(),
+                icon_key: String::new(),
+                pinned: true,
+                running: !explorer_wins.is_empty(),
+                active: explorer_wins.iter().any(|w| w.is_active),
+                windows: explorer_wins,
+                kind: DockEntryKind::Finder,
+            });
+        }
+        if cfg.dock.show_launchpad {
+            entries.push(DockAppEntry {
+                uid: "sys:launchpad".into(),
+                name: "启动台".into(),
+                exe_path: String::new(),
+                icon_key: String::new(),
+                pinned: true,
+                running: false,
+                active: false,
+                windows: Vec::new(),
+                kind: DockEntryKind::Launchpad,
+            });
+        }
 
         let mut matched_exes = std::collections::HashSet::new();
         for pin in &cfg.pins {
@@ -837,34 +859,66 @@ impl DockView {
         }
 
         if cfg.dock.show_running {
-            let mut by_exe: HashMap<String, Vec<_>> = HashMap::new();
-            let mut order = Vec::new();
+            let mut by_exe: HashMap<String, (String, String, Vec<_>)> = HashMap::new();
             for w in &snap.windows {
                 let low = w.exe_path.to_ascii_lowercase();
                 if low.is_empty() || low.ends_with("explorer.exe") || matched_exes.contains(&low) {
                     continue;
                 }
-                if !by_exe.contains_key(&low) {
-                    order.push((low.clone(), w.app_name.clone(), w.exe_path.clone()));
+                by_exe
+                    .entry(low)
+                    .or_insert_with(|| (w.app_name.clone(), w.exe_path.clone(), Vec::new()))
+                    .2
+                    .push(w.clone());
+            }
+            // Keep running unpinned apps in a STABLE first-seen order so clicking one NEVER
+            // shuffles or jumps icons across the Dock as Z-order changes!
+            self.running_order.retain(|k| by_exe.contains_key(k));
+            let mut newly_seen: Vec<String> = by_exe
+                .keys()
+                .filter(|k| !self.running_order.contains(k))
+                .cloned()
+                .collect();
+            newly_seen.sort_by(|a, b| {
+                let na = by_exe.get(a).map(|v| v.0.as_str()).unwrap_or("");
+                let nb = by_exe.get(b).map(|v| v.0.as_str()).unwrap_or("");
+                na.cmp(nb).then_with(|| a.cmp(b))
+            });
+            self.running_order.extend(newly_seen);
+
+            for low in &self.running_order {
+                if let Some((name, exe_path, wins)) = by_exe.remove(low) {
+                    entries.push(DockAppEntry {
+                        uid: format!("run:{low}"),
+                        name,
+                        icon_key: exe_path.clone(),
+                        exe_path,
+                        pinned: false,
+                        running: true,
+                        active: wins.iter().any(|w| w.is_active),
+                        windows: wins,
+                        kind: DockEntryKind::App,
+                    });
                 }
-                by_exe.entry(low).or_default().push(w.clone());
             }
-            for (low, name, exe_path) in order {
-                let wins = by_exe.remove(&low).unwrap_or_default();
-                entries.push(DockAppEntry {
-                    uid: format!("run:{low}"),
-                    name,
-                    icon_key: exe_path.clone(),
-                    exe_path,
-                    pinned: false,
-                    running: true,
-                    active: wins.iter().any(|w| w.is_active),
-                    windows: wins,
-                    kind: DockEntryKind::App,
-                });
-            }
+        } else {
+            self.running_order.clear();
         }
 
+        // Zone 3: Customizable right-side Folder Boxes (收纳盒) & System Utilities
+        for b in &cfg.dock.custom_boxes {
+            entries.push(DockAppEntry {
+                uid: format!("box:{}", b.id),
+                name: b.name.clone(),
+                exe_path: b.path.clone(),
+                icon_key: String::new(),
+                pinned: true,
+                running: false,
+                active: false,
+                windows: Vec::new(),
+                kind: DockEntryKind::FolderBox,
+            });
+        }
         if cfg.dock.show_downloads {
             entries.push(DockAppEntry {
                 uid: "sys:downloads".into(),
@@ -878,21 +932,23 @@ impl DockView {
                 kind: DockEntryKind::Downloads,
             });
         }
-        entries.push(DockAppEntry {
-            uid: "sys:trash".into(),
-            name: if snap.stats.recycle_count > 0 {
-                format!("废纸篓 ({})", snap.stats.recycle_count)
-            } else {
-                "废纸篓".into()
-            },
-            exe_path: String::new(),
-            icon_key: String::new(),
-            pinned: true,
-            running: false,
-            active: false,
-            windows: Vec::new(),
-            kind: DockEntryKind::Trash,
-        });
+        if cfg.dock.show_trash {
+            entries.push(DockAppEntry {
+                uid: "sys:trash".into(),
+                name: if snap.stats.recycle_count > 0 {
+                    format!("废纸篓 ({})", snap.stats.recycle_count)
+                } else {
+                    "废纸篓".into()
+                },
+                exe_path: String::new(),
+                icon_key: String::new(),
+                pinned: true,
+                running: false,
+                active: false,
+                windows: Vec::new(),
+                kind: DockEntryKind::Trash,
+            });
+        }
         if cfg.dock.show_settings {
             entries.push(DockAppEntry {
                 uid: "sys:settings".into(),
@@ -900,7 +956,7 @@ impl DockView {
                 exe_path: String::new(),
                 icon_key: String::new(),
                 pinned: true,
-                running: settings_running,
+                running: self.settings_running,
                 active: false,
                 windows: Vec::new(),
                 kind: DockEntryKind::Settings,
@@ -920,7 +976,7 @@ impl DockView {
             self.win.hide_and_release();
             return;
         }
-        let entries = Self::build_entries(cfg, snap, self.settings_running);
+        let entries = self.build_entries(cfg, snap);
         let raw_base = cfg.dock.icon_size.clamp(28.0, 72.0);
         let raw_gap = cfg.dock.icon_gap.clamp(2.0, 16.0);
         let bottom_off = cfg.dock.bottom_offset.clamp(0.0, 20.0);
@@ -931,9 +987,15 @@ impl DockView {
         let run_divider_idx = entries
             .iter()
             .position(|e| e.kind == DockEntryKind::App && !e.pinned);
-        let sys_divider_idx = entries
-            .iter()
-            .position(|e| matches!(e.kind, DockEntryKind::Downloads | DockEntryKind::Trash | DockEntryKind::Settings));
+        let sys_divider_idx = entries.iter().position(|e| {
+            matches!(
+                e.kind,
+                DockEntryKind::FolderBox
+                    | DockEntryKind::Downloads
+                    | DockEntryKind::Trash
+                    | DockEntryKind::Settings
+            )
+        });
         let div_gap = 14.0;
         let div_total = (if run_divider_idx.is_some() { div_gap } else { 0.0 })
             + (if sys_divider_idx.is_some() { div_gap } else { 0.0 });
@@ -1133,6 +1195,41 @@ impl DockView {
                 match it.entry.kind {
                     DockEntryKind::Finder => c.draw_finder_icon(r),
                     DockEntryKind::Launchpad => c.draw_launchpad_icon(r),
+                    DockEntryKind::FolderBox => {
+                        // Crisp macOS-style DeskBox / Folder Stack icon (layered sheets + translucent organizer drawer)
+                        let rad = r.w * 0.22;
+                        let back = RectF::new(r.x + r.w * 0.12, r.y + r.h * 0.05, r.w * 0.76, r.h * 0.34);
+                        c.fill_rounded_rect(back, rad * 0.6, Color::rgb_u8(196, 181, 253, 0.85));
+                        let mid = RectF::new(r.x + r.w * 0.07, r.y + r.h * 0.13, r.w * 0.86, r.h * 0.36);
+                        c.fill_rounded_rect(mid, rad * 0.7, Color::rgb_u8(255, 255, 255, 0.90));
+                        let front = RectF::new(r.x + r.w * 0.02, r.y + r.h * 0.22, r.w * 0.96, r.h * 0.74);
+                        c.fill_gradient_rounded_rect(
+                            front,
+                            rad,
+                            Color::rgb_u8(99, 102, 241, 0.98),
+                            Color::rgb_u8(59, 130, 246, 0.98),
+                        );
+                        c.stroke_rounded_rect(front.inset(0.5, 0.5), rad, Color::rgba(1.0, 1.0, 1.0, 0.42), 1.0);
+                        // Crisp organizer box handle + initial glyph
+                        let handle = RectF::new(front.cx() - front.w * 0.18, front.y + front.h * 0.18, front.w * 0.36, 3.0);
+                        c.fill_rounded_rect(handle, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.68));
+                        let ch = it
+                            .entry
+                            .name
+                            .chars()
+                            .next()
+                            .unwrap_or('盒')
+                            .to_uppercase()
+                            .to_string();
+                        c.draw_text(
+                            &ch,
+                            RectF::new(front.x, front.y + front.h * 0.28, front.w, front.h * 0.62),
+                            r.w * 0.36,
+                            TextWeight::Bold,
+                            Color::rgba(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Center,
+                        );
+                    }
                     DockEntryKind::Downloads => c.draw_downloads_icon(r),
                     DockEntryKind::Trash => c.draw_trash_icon(r, recycle_has_items),
                     DockEntryKind::Settings => c.draw_settings_icon(r),
@@ -1261,5 +1358,30 @@ mod tests {
         let phys_h = ((target_h as f32) * dpi).round() as i32;
         let phys_y = (screen_h - phys_h).max(0);
         assert_eq!(phys_y + phys_h, screen_h);
+    }
+
+    #[test]
+    fn dock_never_hide_stays_visible_for_floating_windows_and_dodges_unreserved_maximized() {
+        let mut cfg = MacDeskConfig::default();
+        cfg.dock.hide_mode = "never".into();
+        cfg.dock.auto_hide = false;
+        cfg.dock.reserve = false;
+        cfg.taskbar.mode = "hidden".into();
+
+        // Normal floating window overlapping bottom band -> stays VISIBLE!
+        let mut floating_snap = AppSnapshot::default();
+        floating_snap.dock_overlapped = true;
+        floating_snap.primary_has_maximized = false;
+        assert!(!DockView::wants_dock_hidden(&cfg, &floating_snap));
+
+        // Maximized window when bottom work area is NOT reserved -> auto-dodges so controls aren't blocked!
+        let mut max_snap = AppSnapshot::default();
+        max_snap.dock_overlapped = true;
+        max_snap.primary_has_maximized = true;
+        assert!(DockView::wants_dock_hidden(&cfg, &max_snap));
+
+        // Maximized window when bottom work area IS reserved -> stays VISIBLE below work area!
+        cfg.dock.reserve = true;
+        assert!(!DockView::wants_dock_hidden(&cfg, &max_snap));
     }
 }

@@ -269,14 +269,14 @@ fn walk_shortcuts(
     }
 }
 
-pub fn list_recent_downloads(limit: usize) -> Vec<String> {
-    let Some(dl) = dirs::download_dir() else {
+pub fn list_folder_entries(dir_path: &str, limit: usize) -> Vec<String> {
+    if dir_path.is_empty() {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(dir_path) else {
         return Vec::new();
     };
-    let Ok(rd) = fs::read_dir(dl) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<(std::time::SystemTime, String)> = rd
+    let mut entries: Vec<(bool, std::time::SystemTime, String)> = rd
         .flatten()
         .filter_map(|e| {
             let p = e.path();
@@ -284,12 +284,22 @@ pub fn list_recent_downloads(limit: usize) -> Vec<String> {
             if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
                 return None;
             }
-            let mt = e.metadata().ok()?.modified().ok()?;
-            Some((mt, p.to_string_lossy().to_string()))
+            let meta = e.metadata().ok()?;
+            let is_dir = meta.is_dir();
+            let mt = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((is_dir, mt, p.to_string_lossy().to_string()))
         })
         .collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
-    entries.into_iter().take(limit).map(|(_, p)| p).collect()
+    // Folders first, then newest modified files/shortcuts first
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    entries.into_iter().take(limit).map(|(_, _, p)| p).collect()
+}
+
+pub fn list_recent_downloads(limit: usize) -> Vec<String> {
+    let Some(dl) = dirs::download_dir() else {
+        return Vec::new();
+    };
+    list_folder_entries(&dl.to_string_lossy(), limit)
 }
 
 /// Discovers recommended installed apps across standard paths AND Start Menu shortcuts (works on C:/D:/E: drives!).

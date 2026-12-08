@@ -21,8 +21,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, IShellItemImageFactory, SHCreateItemFromParsingName,
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH, SIIGBF, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_THUMBNAILONLY,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH, SIIGBF,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
@@ -391,6 +391,30 @@ pub fn pick_file_dialog(title: &str, filter_label: &str, filter_pattern: &str) -
         let _ = dialog.SetFileTypes(&filters);
         dialog.Show(None).ok()?;
 
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = crate::util::pwstr_to_string(pwstr);
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        if path.is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
+}
+
+/// Opens a native Windows Folder Picker dialog (`FOS_PICKFOLDERS`) for pinning a custom
+/// Folder Box (收纳盒 / Stack) onto the right side of the Dock!
+pub fn pick_folder_dialog(title: &str) -> Option<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let t_wide = to_wide(title);
+        let _ = dialog.SetTitle(PCWSTR(t_wide.as_ptr()));
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        dialog.Show(None).ok()?;
         let item = dialog.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let path = crate::util::pwstr_to_string(pwstr);

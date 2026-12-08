@@ -114,6 +114,14 @@ impl Default for OriginalSystemSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DockBoxConfig {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DockConfig {
     pub enabled: bool,
@@ -129,14 +137,19 @@ pub struct DockConfig {
     pub show_preview: bool,
     pub show_tooltip: bool,
     pub opacity: u8,
-    pub hide_mode: String, // never | dodge | always
+    pub hide_mode: String,          // never | dodge | always
+    pub reveal_sensitivity: String, // sensitive | balanced | strict
     pub auto_hide: bool,
     pub reserve: bool,
     pub adaptive_backdrop: bool,
     pub show_running: bool,
     pub plate: bool,
+    pub show_finder: bool,
+    pub show_launchpad: bool,
     pub show_downloads: bool,
+    pub show_trash: bool,
     pub show_settings: bool,
+    pub custom_boxes: Vec<DockBoxConfig>,
 }
 
 impl Default for DockConfig {
@@ -156,13 +169,18 @@ impl Default for DockConfig {
             show_tooltip: true,
             opacity: 76,
             hide_mode: "never".into(),
+            reveal_sensitivity: "balanced".into(),
             auto_hide: false,
             reserve: true,
             adaptive_backdrop: true,
             show_running: true,
             plate: false,
+            show_finder: true,
+            show_launchpad: true,
             show_downloads: true,
+            show_trash: true,
             show_settings: true,
+            custom_boxes: Vec::new(),
         }
     }
 }

@@ -27,7 +27,7 @@ use macdesk_win32::updater::{check_github_update, download_release_asset};
 use macdesk_win32::util::{is_os_dark_mode, shell_open};
 use macdesk_win32::wallpapers::{
     apply_wallpaper, build_frosted_wallpaper_bgra, current_wallpaper, discover_wallpapers,
-    extract_wallpaper_thumb_bgra, pick_file_dialog,
+    extract_wallpaper_thumb_bgra, pick_file_dialog, pick_folder_dialog,
 };
 use macdesk_win32::windows::{
     get_desktop_icons_visible, get_primary_monitor_rects, scan_desktop_windows,
@@ -97,6 +97,7 @@ pub enum WorkerCommand {
     ApplyWallpaper(String),
     PickLocalWallpaper,
     PickCustomAppForDock,
+    PickFolderBoxForDock,
     SetVolume(u8),
     StepVolume(i32),
     ToggleMute,
@@ -142,6 +143,7 @@ pub enum WorkerEvent {
     BrightnessOsd { brightness: u8 },
     WallpaperApplied(String),
     PickedAppToPin(String),
+    PickedFolderBox(String),
     UpdateChecked(Box<UpdateStatus>),
     UpdateDownloaded(Result<String, String>),
 }
@@ -595,6 +597,19 @@ impl BackgroundRuntime {
                                         ) {
                                             let _ =
                                                 ev_tx2.send(WorkerEvent::PickedAppToPin(picked));
+                                            notify2();
+                                        }
+                                    });
+                                }
+                                WorkerCommand::PickFolderBoxForDock => {
+                                    let ev_tx2 = ev_tx.clone();
+                                    let notify2 = notify;
+                                    std::thread::spawn(move || {
+                                        if let Some(folder) = pick_folder_dialog(
+                                            "选择要添加到程序坞右侧的收纳盒文件夹",
+                                        ) {
+                                            let _ =
+                                                ev_tx2.send(WorkerEvent::PickedFolderBox(folder));
                                             notify2();
                                         }
                                     });

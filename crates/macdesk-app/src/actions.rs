@@ -13,6 +13,7 @@ pub enum AppAction {
     ToggleTrayPopover(f32),
     ToggleAiQuotaPopover(f32),
     ToggleDownloadsPopover(f32),
+    ToggleFolderBox { title: String, path: String, anchor_x: f32 },
     TogglePowerMenu { centered: bool },
     ToggleLaunchpad,
     ToggleSwitcher,
@@ -37,6 +38,10 @@ pub enum AppAction {
     RestoreOriginalWallpaper,
     OpenWallpapersFolder,
     PickCustomAppForDock,
+    PickFolderBoxForDock,
+    AddDockBox(String),
+    RemoveDockBox(String),
+    ToggleDockSystemIcon(&'static str),
     RequestCatalogIcons(Vec<String>),
 
     // Customizable Desktop Widgets

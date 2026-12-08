@@ -184,9 +184,9 @@ pub fn evaluate_window_coverage(
         };
     }
 
-    let pseudo_max = (vis_w as f32) >= (mon_w as f32) * 0.78
-        && (vis_h as f32) >= (mon_h as f32) * 0.65
-        && vis_t <= mon_rect.top + top_bar_h + 6;
+    let pseudo_max = (vis_w as f32) >= (mon_w as f32) * 0.94
+        && (vis_h as f32) >= (mon_h as f32) * 0.88
+        && vis_t <= mon_rect.top + top_bar_h + 8;
     let touches_top_maximized = is_zoomed || pseudo_max;
 
     let mut overlaps_dock = is_zoomed;

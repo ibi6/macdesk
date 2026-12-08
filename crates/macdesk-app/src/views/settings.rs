@@ -364,6 +364,11 @@ impl SettingsView {
             "dock.showPreview" => cfg.dock.show_preview = !cfg.dock.show_preview,
             "dock.showTooltip" => cfg.dock.show_tooltip = !cfg.dock.show_tooltip,
             "dock.adaptiveBackdrop" => cfg.dock.adaptive_backdrop = !cfg.dock.adaptive_backdrop,
+            "dock.showFinder" => cfg.dock.show_finder = !cfg.dock.show_finder,
+            "dock.showLaunchpad" => cfg.dock.show_launchpad = !cfg.dock.show_launchpad,
+            "dock.showDownloads" => cfg.dock.show_downloads = !cfg.dock.show_downloads,
+            "dock.showTrash" => cfg.dock.show_trash = !cfg.dock.show_trash,
+            "dock.showSettings" => cfg.dock.show_settings = !cfg.dock.show_settings,
             "menubar.enabled" => cfg.menubar.enabled = !cfg.menubar.enabled,
             "menubar.reserve" => cfg.menubar.reserve = !cfg.menubar.reserve,
             "menubar.showDate" => cfg.menubar.show_date = !cfg.menubar.show_date,
@@ -408,6 +413,7 @@ impl SettingsView {
             "glassStyle" => cfg.glass_style = val,
             "taskbar.mode" => actions.push(AppAction::SetTaskbarMode(val)),
             "dock.hoverStyle" => cfg.dock.hover_style = val,
+            "dock.revealSensitivity" => cfg.dock.reveal_sensitivity = val,
             "dock.hideMode" => {
                 cfg.dock.auto_hide = val == "always";
                 cfg.dock.hide_mode = val;
@@ -810,43 +816,157 @@ impl SettingsView {
                     }
                 }
                 2 => {
-                    fb.add_toggle("启用程序坞 (Dock)", "底部 180Hz 原生波浪程序坞（三区隔离 + 支持直接拖拽排序）", cfg.dock.enabled, "dock.enabled");
-                    fb.add_toggle("预留底部工作区", "窗口最大化时自动停在程序坞上方，不遮挡底部状态栏", cfg.dock.reserve, "dock.reserve");
-                    fb.add_choices("悬停放大效果", &cfg.dock.hover_style, "dock.hoverStyle", &[("高斯波浪", "wave"), ("轻弹", "pop"), ("微抬", "lift"), ("关闭", "none")]);
-                    fb.add_choices("自动隐藏模式", &cfg.dock.hide_mode, "dock.hideMode", &[("常驻显示", "never"), ("智能避让", "dodge"), ("始终隐藏", "always")]);
-                    fb.add_slider("基础图标大小", cfg.dock.icon_size, 32.0, 68.0, "px", "dock.iconSize");
-                    fb.add_slider("放大峰值尺寸", cfg.dock.magnify_size, 56.0, 112.0, "px", "dock.magnifySize");
-                    fb.add_toggle("悬停 DWM 实时缩略图", "悬停运行中应用图标时硬件合成实时预览窗口", cfg.dock.show_preview, "dock.showPreview");
+                    // 1. Compact Core Switches Row (Enable Dock / Reserve Work Area / Hover Preview)
+                    let top_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    c.fill_rounded_rect(top_card, 13.0, theme.card_bg.with_alpha(0.76));
+                    let core_toggles: [(&str, bool, &'static str); 3] = [
+                        ("启用程序坞", cfg.dock.enabled, "dock.enabled"),
+                        ("预留底部工作区", cfg.dock.reserve, "dock.reserve"),
+                        ("悬停实时预览", cfg.dock.show_preview, "dock.showPreview"),
+                    ];
+                    let seg_w = (top_card.w - 24.0) / 3.0;
+                    for (i, (lbl, on, key)) in core_toggles.iter().enumerate() {
+                        let sx = top_card.x + 12.0 + i as f32 * seg_w;
+                        c.draw_text(
+                            lbl,
+                            RectF::new(sx, top_card.y, seg_w - 50.0, top_card.h),
+                            12.5,
+                            TextWeight::SemiBold,
+                            theme.text,
+                            TextAlign::Left,
+                        );
+                        let sw = RectF::new(sx + seg_w - 46.0, top_card.cy() - 10.5, 38.0, 21.0);
+                        draw_mac_switch(c, sw, *on, theme);
+                        fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle(key)));
+                    }
+                    fb.row_y += 53.0;
 
-                    // Pinned Dock Apps Manager
-                    let py = fb.row_y + 2.0;
-                    let b_add = RectF::new(content.x, py, 146.0, 30.0);
-                    let b_rec = RectF::new(content.x + 156.0, py, 168.0, 30.0);
-                    draw_pill_button(c, b_add, "+ 固定本地应用...", true, hover_pos.is_some_and(|(x, y)| b_add.contains(x, y)), theme);
-                    draw_pill_button(c, b_rec, "自动补全推荐常用应用", false, hover_pos.is_some_and(|(x, y)| b_rec.contains(x, y)), theme);
-                    fb.hits.push((b_add, SettingHit::Action(AppAction::PickCustomAppForDock)));
-                    fb.hits.push((b_rec, SettingHit::Action(AppAction::RestoreRecommendedPins)));
+                    // 2. Compact Choice Cards: Hover Effect / Hide Mode / Reveal Sensitivity
+                    let mut draw_compact_choices = |title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]| {
+                        let card = RectF::new(content.x, fb.row_y, content.w, 44.0);
+                        c.fill_rounded_rect(card, 12.0, theme.card_bg.with_alpha(0.76));
+                        c.draw_text(title, RectF::new(card.x + 14.0, card.y, 160.0, card.h), 12.8, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        let n = opts.len() as f32;
+                        let area_w = (card.w - 190.0).min(340.0);
+                        let bw = (area_w - (n - 1.0) * 6.0) / n;
+                        let start_x = card.right() - area_w - 12.0;
+                        for (i, (lbl, val)) in opts.iter().enumerate() {
+                            let r = RectF::new(start_x + i as f32 * (bw + 6.0), card.cy() - 13.0, bw, 26.0);
+                            draw_pill_button(c, r, lbl, cur == *val, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
+                            fb.hits.push((r, SettingHit::Choice(key, (*val).into())));
+                        }
+                        fb.row_y += 50.0;
+                    };
+                    draw_compact_choices("悬停放大效果", &cfg.dock.hover_style, "dock.hoverStyle", &[("高斯波浪", "wave"), ("轻弹", "pop"), ("微抬", "lift"), ("关闭", "none")]);
+                    draw_compact_choices("自动隐藏模式", &cfg.dock.hide_mode, "dock.hideMode", &[("常驻显示", "never"), ("智能避让", "dodge"), ("始终隐藏", "always")]);
+                    draw_compact_choices("隐藏呼出灵敏度", &cfg.dock.reveal_sensitivity, "dock.revealSensitivity", &[("灵敏", "sensitive"), ("均衡", "balanced"), ("防误触", "strict")]);
+
+                    // 3. Side-by-side Icon Size & Magnify Size Sliders
+                    let sl_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
+                    c.fill_rounded_rect(sl_card, 12.0, theme.card_bg.with_alpha(0.76));
+                    let half = (sl_card.w - 36.0) * 0.5;
+                    let draw_half_slider = |x: f32, lbl: &str, val: f32, min: f32, max: f32, key: &'static str, sliders: &mut Vec<SliderHit>| {
+                        c.draw_text(lbl, RectF::new(x, sl_card.y + 6.0, half - 54.0, 18.0), 11.8, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        c.draw_text(&format!("{}px", val.round() as i32), RectF::new(x + half - 54.0, sl_card.y + 6.0, 54.0, 18.0), 11.8, TextWeight::Bold, theme.accent, TextAlign::Right);
+                        let tr = RectF::new(x, sl_card.y + 32.0, half, 12.0);
+                        let pct = (((val - min) / (max - min).max(0.001)).clamp(0.0, 1.0) * 100.0).round();
+                        draw_mac_slider(c, tr, pct, theme.accent, theme);
+                        sliders.push(SliderHit { rect: tr, key, min, max });
+                    };
+                    draw_half_slider(sl_card.x + 14.0, "基础图标大小", cfg.dock.icon_size, 32.0, 68.0, "dock.iconSize", fb.sliders);
+                    draw_half_slider(sl_card.x + 22.0 + half, "放大峰值尺寸", cfg.dock.magnify_size, 56.0, 112.0, "dock.magnifySize", fb.sliders);
+                    fb.row_y += 60.0;
+
+                    // 4. Customizable Left & Right System Icons Bar
+                    let sys_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    c.fill_rounded_rect(sys_card, 12.0, theme.card_bg.with_alpha(0.76));
+                    c.draw_text("首尾系统图标", RectF::new(sys_card.x + 14.0, sys_card.y, 112.0, sys_card.h), 12.5, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                    let sys_chips: [(&str, bool, &'static str); 5] = [
+                        ("访达", cfg.dock.show_finder, "dock.showFinder"),
+                        ("启动台", cfg.dock.show_launchpad, "dock.showLaunchpad"),
+                        ("下载", cfg.dock.show_downloads, "dock.showDownloads"),
+                        ("废纸篓", cfg.dock.show_trash, "dock.showTrash"),
+                        ("偏好设置", cfg.dock.show_settings, "dock.showSettings"),
+                    ];
+                    let chip_area = sys_card.w - 138.0;
+                    let cw_sys = (chip_area - 4.0 * 6.0) / 5.0;
+                    for (i, (lbl, on, key)) in sys_chips.iter().enumerate() {
+                        let r = RectF::new(sys_card.x + 126.0 + i as f32 * (cw_sys + 6.0), sys_card.cy() - 13.0, cw_sys, 26.0);
+                        draw_pill_button(c, r, lbl, *on, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
+                        fb.hits.push((r, SettingHit::Toggle(key)));
+                    }
+                    fb.row_y += 53.0;
+
+                    // 5. Right-Side Folder Boxes (收纳盒 / DeskBox Stacks)
+                    let bx_y = fb.row_y;
+                    let b_box = RectF::new(content.x, bx_y, 142.0, 28.0);
+                    draw_pill_button(c, b_box, "+ 添加右侧收纳盒...", true, hover_pos.is_some_and(|(x, y)| b_box.contains(x, y)), theme);
+                    fb.hits.push((b_box, SettingHit::Action(AppAction::PickFolderBoxForDock)));
                     c.draw_text(
-                        &format!("已固定 {} 个常用应用（点击标签移除，程序坞上可直接左右拖拽排序）", cfg.pins.len()),
-                        RectF::new(content.x + 336.0, py + 6.0, content.w - 336.0, 18.0),
+                        &format!("收纳盒 {} 个（点右侧图标展开文件夹抽屉，也可直接拖文件夹到程序坞）", cfg.dock.custom_boxes.len()),
+                        RectF::new(b_box.right() + 10.0, bx_y + 5.0, content.w - 152.0, 18.0),
                         10.5,
                         TextWeight::Normal,
                         theme.text_muted,
                         TextAlign::Left,
                     );
+                    let mut b_cx = content.x;
+                    let mut b_cy = bx_y + 34.0;
+                    if cfg.dock.custom_boxes.is_empty() {
+                        c.draw_text(
+                            "暂无自定义收纳盒，点击「+ 添加右侧收纳盒」选择常用文件夹即可",
+                            RectF::new(content.x + 2.0, b_cy + 2.0, content.w, 18.0),
+                            10.8,
+                            TextWeight::Normal,
+                            theme.text_tertiary,
+                            TextAlign::Left,
+                        );
+                        b_cy += 26.0;
+                    } else {
+                        for bx in cfg.dock.custom_boxes.iter().take(6) {
+                            let lbl = format!("{}  ×", bx.name);
+                            let cw = (lbl.chars().count() as f32 * 9.5 + 22.0).clamp(64.0, 148.0);
+                            if b_cx + cw > content.right() {
+                                b_cx = content.x;
+                                b_cy += 28.0;
+                            }
+                            let r = RectF::new(b_cx, b_cy, cw, 23.0);
+                            draw_pill_button(c, r, &lbl, false, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
+                            fb.hits.push((r, SettingHit::Action(AppAction::RemoveDockBox(bx.id.clone()))));
+                            b_cx += cw + 6.0;
+                        }
+                        b_cy += 30.0;
+                    }
+
+                    // 6. Pinned Dock Apps Manager
+                    let py = b_cy + 4.0;
+                    let b_add = RectF::new(content.x, py, 136.0, 28.0);
+                    let b_rec = RectF::new(content.x + 144.0, py, 152.0, 28.0);
+                    draw_pill_button(c, b_add, "+ 固定本地应用...", false, hover_pos.is_some_and(|(x, y)| b_add.contains(x, y)), theme);
+                    draw_pill_button(c, b_rec, "补全推荐常用应用", false, hover_pos.is_some_and(|(x, y)| b_rec.contains(x, y)), theme);
+                    fb.hits.push((b_add, SettingHit::Action(AppAction::PickCustomAppForDock)));
+                    fb.hits.push((b_rec, SettingHit::Action(AppAction::RestoreRecommendedPins)));
+                    c.draw_text(
+                        &format!("已固定 {} 个应用（点标签移除，程序坞上直接拖拽排序）", cfg.pins.len()),
+                        RectF::new(b_rec.right() + 10.0, py + 5.0, content.w - 306.0, 18.0),
+                        10.3,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
                     let mut cx = content.x;
-                    let mut cy = py + 38.0;
+                    let mut cy = py + 34.0;
                     for pin in cfg.pins.iter().take(12) {
                         let lbl = format!("{}  ×", pin.name);
                         let cw = (lbl.chars().count() as f32 * 9.5 + 22.0).clamp(64.0, 152.0);
                         if cx + cw > content.right() {
                             cx = content.x;
-                            cy += 29.0;
+                            cy += 27.0;
                         }
-                        if cy + 24.0 > content.bottom() {
+                        if cy + 23.0 > content.bottom() {
                             break;
                         }
-                        let r = RectF::new(cx, cy, cw, 24.0);
+                        let r = RectF::new(cx, cy, cw, 23.0);
                         draw_pill_button(c, r, &lbl, false, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
                         fb.hits.push((r, SettingHit::Action(AppAction::UnpinDockItem(pin.id.clone()))));
                         cx += cw + 6.0;
