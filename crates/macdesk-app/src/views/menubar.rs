@@ -138,6 +138,7 @@ impl MenuBarView {
     ) {
         if !cfg.menubar.enabled || snap.fullscreen_active {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
         self.win.show();

@@ -1,6 +1,6 @@
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use macdesk_core::ai_quota::{AiQuotaCollector, AiQuotaSnapshot};
-use macdesk_core::config::MacDeskConfig;
+use macdesk_core::config::{ConfigStore, MacDeskConfig};
 use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
 use macdesk_core::state::{
@@ -116,6 +116,7 @@ pub enum WorkerCommand {
     CheckUpdate { current_version: String, mirror: String },
     DownloadUpdate { url: String, name: String, mirror: String },
     SendWindowReply { hwnd: isize, text: String, restore_hwnd: Option<isize> },
+    SaveConfigDisk { dir: PathBuf, cfg: Box<MacDeskConfig> },
     UpdateConfig(Box<MacDeskConfig>),
     Shutdown,
 }
@@ -178,6 +179,7 @@ impl BackgroundRuntime {
         let dismissed_notifs = Arc::new(Mutex::new(DismissedNotifs::load()));
         let seen_icons: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::with_capacity(64)));
         let cfg_shared = Arc::new(Mutex::new(initial_cfg.clone()));
+        let backdrop_sig: Arc<Mutex<Option<(String, u64, u64, i32, i32)>>> = Arc::new(Mutex::new(None));
 
         // Create kernel event handles for zero-polling OS-event waits
         let stop_event = unsafe {
@@ -243,6 +245,7 @@ impl BackgroundRuntime {
             let dismissed_c = dismissed_notifs.clone();
             let seen_c = seen_icons.clone();
             let cfg_c = cfg_shared.clone();
+            let bsig_c = backdrop_sig.clone();
             let log_c = logger.clone();
             let notify = notify_ui;
 
@@ -259,11 +262,13 @@ impl BackgroundRuntime {
 
                     // Pure blocking recv() — literally 0.000% idle CPU and 0 wakeups/sec!
                     while let Ok(first_cmd) = cmd_rx.recv() {
-                        // Coalesce burst slider drags so rapid 180Hz drags never build a backlog
+                        // Coalesce burst slider drags & rapid theme toggles so backlogs never form
                         let mut batch = Vec::with_capacity(8);
                         let mut latest_vol: Option<u8> = None;
                         let mut latest_bri: Option<u8> = None;
                         let mut latest_app_vols: HashMap<String, u8> = HashMap::new();
+                        let mut latest_save_disk: Option<(PathBuf, Box<MacDeskConfig>)> = None;
+                        let mut has_refresh_os_env = false;
                         let mut should_exit = false;
                         let mut classify = |c: WorkerCommand| match c {
                             WorkerCommand::Shutdown => should_exit = true,
@@ -272,6 +277,10 @@ impl BackgroundRuntime {
                             WorkerCommand::SetAppVolume(k, v) => {
                                 latest_app_vols.insert(k, v);
                             }
+                            WorkerCommand::SaveConfigDisk { dir, cfg } => {
+                                latest_save_disk = Some((dir, cfg));
+                            }
+                            WorkerCommand::RefreshOsEnv => has_refresh_os_env = true,
                             other => batch.push(other),
                         };
                         classify(first_cmd);
@@ -280,6 +289,12 @@ impl BackgroundRuntime {
                         }
                         if should_exit {
                             break;
+                        }
+                        if let Some((dir, cfg)) = latest_save_disk {
+                            batch.push(WorkerCommand::SaveConfigDisk { dir, cfg });
+                        }
+                        if has_refresh_os_env {
+                            batch.push(WorkerCommand::RefreshOsEnv);
                         }
                         if let Some(v) = latest_vol {
                             batch.push(WorkerCommand::SetVolume(v));
@@ -451,13 +466,19 @@ impl BackgroundRuntime {
                                         desktop_icons_visible: get_desktop_icons_visible(),
                                         current_wallpaper: wall.clone(),
                                     });
+                                    // ONLY re-decode & Gaussian-blur the 4K wallpaper when the wallpaper
+                                    // file or monitor resolution actually changed (skips wasted WIC + GPU
+                                    // texture churn on Dark/Light mode WM_SETTINGCHANGE broadcasts!).
                                     let (mon, _) = get_primary_monitor_rects();
-                                    if let Some(bmp) = build_frosted_wallpaper_bgra(
-                                        &wall,
-                                        mon.width().max(1280),
-                                        mon.height().max(720),
-                                    ) {
-                                        let _ = ev_tx.send(WorkerEvent::BackdropReady(Arc::new(bmp)));
+                                    let mw = mon.width().max(1280);
+                                    let mh = mon.height().max(720);
+                                    let sig = wallpaper_backdrop_sig(&wall, mw, mh);
+                                    let changed = bsig_c.lock().as_ref() != Some(&sig);
+                                    if changed {
+                                        if let Some(bmp) = build_frosted_wallpaper_bgra(&wall, mw, mh) {
+                                            *bsig_c.lock() = Some(sig);
+                                            let _ = ev_tx.send(WorkerEvent::BackdropReady(Arc::new(bmp)));
+                                        }
                                     }
                                     notify();
                                 }
@@ -489,11 +510,11 @@ impl BackgroundRuntime {
                                         current_wallpaper: wall.clone(),
                                     });
                                     let (mon, _) = get_primary_monitor_rects();
-                                    if let Some(bmp) = build_frosted_wallpaper_bgra(
-                                        &wall,
-                                        mon.width().max(1280),
-                                        mon.height().max(720),
-                                    ) {
+                                    let mw = mon.width().max(1280);
+                                    let mh = mon.height().max(720);
+                                    let sig = wallpaper_backdrop_sig(&wall, mw, mh);
+                                    if let Some(bmp) = build_frosted_wallpaper_bgra(&wall, mw, mh) {
+                                        *bsig_c.lock() = Some(sig);
                                         let _ = ev_tx.send(WorkerEvent::BackdropReady(Arc::new(bmp)));
                                     }
                                     unsafe {
@@ -535,11 +556,11 @@ impl BackgroundRuntime {
                                                 .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
                                         }
                                         let (mon, _) = get_primary_monitor_rects();
-                                        if let Some(bg) = build_frosted_wallpaper_bgra(
-                                            &path,
-                                            mon.width().max(1280),
-                                            mon.height().max(720),
-                                        ) {
+                                        let mw = mon.width().max(1280);
+                                        let mh = mon.height().max(720);
+                                        let sig = wallpaper_backdrop_sig(&path, mw, mh);
+                                        if let Some(bg) = build_frosted_wallpaper_bgra(&path, mw, mh) {
+                                            *bsig_c.lock() = Some(sig);
                                             let _ = ev_tx
                                                 .send(WorkerEvent::BackdropReady(Arc::new(bg)));
                                         }
@@ -549,6 +570,7 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::PickLocalWallpaper => {
                                     let ev_tx2 = ev_tx.clone();
+                                    let bsig2 = bsig_c.clone();
                                     let notify2 = notify;
                                     std::thread::spawn(move || {
                                         if let Some(picked) = pick_file_dialog(
@@ -570,11 +592,13 @@ impl BackgroundRuntime {
                                                     ));
                                                 }
                                                 let (mon, _) = get_primary_monitor_rects();
-                                                if let Some(bg) = build_frosted_wallpaper_bgra(
-                                                    &picked,
-                                                    mon.width().max(1280),
-                                                    mon.height().max(720),
-                                                ) {
+                                                let mw = mon.width().max(1280);
+                                                let mh = mon.height().max(720);
+                                                let sig = wallpaper_backdrop_sig(&picked, mw, mh);
+                                                if let Some(bg) =
+                                                    build_frosted_wallpaper_bgra(&picked, mw, mh)
+                                                {
+                                                    *bsig2.lock() = Some(sig);
                                                     let _ = ev_tx2.send(WorkerEvent::BackdropReady(
                                                         Arc::new(bg),
                                                     ));
@@ -761,6 +785,9 @@ impl BackgroundRuntime {
                                 } => {
                                     send_reply_to_window(hwnd, &text, restore_hwnd);
                                 }
+                                WorkerCommand::SaveConfigDisk { dir, cfg } => {
+                                    let _ = ConfigStore::save_config_to_dir(&dir, &cfg);
+                                }
                                 WorkerCommand::UpdateConfig(c) => {
                                     let tb_hidden = c.taskbar.mode == "hidden";
                                     let tv = temp_tb_c.load(Ordering::Relaxed);
@@ -789,6 +816,7 @@ impl BackgroundRuntime {
             let dismissed_h = dismissed_notifs.clone();
             let seen_h = seen_icons.clone();
             let cfg_h = cfg_shared.clone();
+            let bsig_h = backdrop_sig.clone();
             let notify_h = notify_ui;
 
             std::thread::Builder::new()
@@ -827,11 +855,11 @@ impl BackgroundRuntime {
 
                     // Build Gaussian-blurred vibrant wallpaper backdrop on background thread (~2ms!)
                     let (mon_rect_h, _) = get_primary_monitor_rects();
-                    if let Some(bg_bmp) = build_frosted_wallpaper_bgra(
-                        &init_wall,
-                        mon_rect_h.width().max(1280),
-                        mon_rect_h.height().max(720),
-                    ) {
+                    let mw = mon_rect_h.width().max(1280);
+                    let mh = mon_rect_h.height().max(720);
+                    let init_sig = wallpaper_backdrop_sig(&init_wall, mw, mh);
+                    if let Some(bg_bmp) = build_frosted_wallpaper_bgra(&init_wall, mw, mh) {
+                        *bsig_h.lock() = Some(init_sig);
                         let _ = ev_tx_h.send(WorkerEvent::BackdropReady(Arc::new(bg_bmp)));
                         notify_h();
                     }
@@ -1252,4 +1280,27 @@ fn compute_window_scan_sig(scan: &WindowScanResult) -> u64 {
         w.is_active.hash(&mut h);
     }
     h.finish()
+}
+
+fn wallpaper_backdrop_sig(path: &str, w: i32, h: i32) -> (String, u64, u64, i32, i32) {
+    let target = if !path.is_empty() && std::path::Path::new(path).exists() {
+        PathBuf::from(path)
+    } else {
+        std::env::var_os("APPDATA")
+            .map(|d| PathBuf::from(d).join("Microsoft").join("Windows").join("Themes").join("TranscodedWallpaper"))
+            .unwrap_or_else(|| PathBuf::from(path))
+    };
+    let (mtime_ns, len) = std::fs::metadata(&target)
+        .ok()
+        .map(|m| {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            (ns, m.len())
+        })
+        .unwrap_or((0, 0));
+    (path.to_ascii_lowercase(), mtime_ns, len, w, h)
 }

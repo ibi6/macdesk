@@ -340,6 +340,7 @@ impl OverlayHost {
     ) {
         if self.active == ActiveOverlay::None {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
 

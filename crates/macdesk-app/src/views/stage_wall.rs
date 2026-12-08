@@ -871,6 +871,7 @@ impl StageWallView {
     ) {
         if !self.open {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
         if !self.theme_user_locked {

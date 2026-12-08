@@ -9,8 +9,8 @@ use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
 use macdesk_gfx::widgets_ui::{
-    draw_mac_slider, draw_pill_button, draw_power_glyph, draw_tile_toggle, slider_value_from_x,
-    PowerGlyph, TileGlyph,
+    capsule_slider_value_from_x, draw_mac_capsule_slider, draw_pill_button, draw_power_glyph,
+    draw_tile_toggle, PowerGlyph, SliderGlyph, TileGlyph,
 };
 use macdesk_win32::dwm_thumb::DwmThumbManager;
 use macdesk_win32::windows::{focus_window, get_current_username};
@@ -418,7 +418,7 @@ impl PopoverHost {
                         match drag {
                             DragSlider::MasterVol => {
                                 if let Some(r) = self.vol_slider {
-                                    let v = slider_value_from_x(r, x);
+                                    let v = capsule_slider_value_from_x(r, x);
                                     if self.last_drag_val != Some(v) {
                                         self.last_drag_val = Some(v);
                                         actions.push(AppAction::SetMasterVolume(v));
@@ -427,7 +427,7 @@ impl PopoverHost {
                             }
                             DragSlider::Brightness => {
                                 if let Some(r) = self.bri_slider {
-                                    let v = slider_value_from_x(r, x);
+                                    let v = capsule_slider_value_from_x(r, x);
                                     if self.last_drag_val != Some(v) {
                                         self.last_drag_val = Some(v);
                                         actions.push(AppAction::SetBrightness(v));
@@ -436,7 +436,7 @@ impl PopoverHost {
                             }
                             DragSlider::AppVol(key) => {
                                 if let Some((r, _)) = self.app_sliders.iter().find(|(_, k)| k == key) {
-                                    let v = slider_value_from_x(*r, x);
+                                    let v = capsule_slider_value_from_x(*r, x);
                                     if self.last_drag_val != Some(v) {
                                         self.last_drag_val = Some(v);
                                         actions.push(AppAction::SetAppVolume {
@@ -485,7 +485,7 @@ impl PopoverHost {
                 } => {
                     if let Some(r) = self.vol_slider {
                         if r.inset(-8.0, -7.0).contains(x, y) {
-                            let v = slider_value_from_x(r, x);
+                            let v = capsule_slider_value_from_x(r, x);
                             self.dragging = Some(DragSlider::MasterVol);
                             self.last_drag_val = Some(v);
                             self.win.set_capture();
@@ -496,7 +496,7 @@ impl PopoverHost {
                     }
                     if let Some(r) = self.bri_slider {
                         if r.inset(-8.0, -7.0).contains(x, y) {
-                            let v = slider_value_from_x(r, x);
+                            let v = capsule_slider_value_from_x(r, x);
                             self.dragging = Some(DragSlider::Brightness);
                             self.last_drag_val = Some(v);
                             self.win.set_capture();
@@ -511,7 +511,7 @@ impl PopoverHost {
                         .find(|(r, _)| r.inset(-8.0, -7.0).contains(x, y))
                         .cloned()
                     {
-                        let v = slider_value_from_x(r, x);
+                        let v = capsule_slider_value_from_x(r, x);
                         self.dragging = Some(DragSlider::AppVol(key.clone()));
                         self.last_drag_val = Some(v);
                         self.win.set_capture();
@@ -965,6 +965,7 @@ impl PopoverHost {
     ) {
         if self.active.is_none() {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
 
@@ -997,8 +998,8 @@ impl PopoverHost {
                 let dev_rows = if snap.audio.devices.len() > 2 { 2 } else { 1 };
                 let dev_extra = (dev_rows - 1) * 33;
                 let sess_count = snap.audio.sessions.len().min(4) as i32;
-                let mixer_extra = if sess_count > 0 { 28 + sess_count * 32 } else { 0 };
-                let h = 382 + dev_extra + mixer_extra;
+                let mixer_extra = if sess_count > 0 { 47 + sess_count * 28 } else { 0 };
+                let h = 436 + dev_extra + mixer_extra;
                 let w = 356;
                 (w, h, anchor_px(*anchor_x, w), top_y)
             }
@@ -1140,8 +1141,8 @@ impl PopoverHost {
                     let tiles: &[(&str, &str, bool, Color, TileGlyph, AppAction)] = &[
                         (
                             "深色外观",
-                            if snap.dark_mode_os { "已开启" } else { "浅色模式" },
-                            snap.dark_mode_os,
+                            if theme.dark { "已开启" } else { "浅色模式" },
+                            theme.dark,
                             theme.accent,
                             TileGlyph::Moon,
                             AppAction::ToggleDarkMode,
@@ -1186,19 +1187,50 @@ impl PopoverHost {
                         });
                     }
 
-                    // Master Volume Slider
-                    let vy = gy + 118.0;
+                    let draw_cc_module = |c: &GlassCanvas<'_>, rect: RectF| {
+                        if theme.dark {
+                            c.fill_rounded_rect(rect, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.068));
+                            c.stroke_rounded_rect(
+                                rect.inset(0.4, 0.4),
+                                14.0,
+                                Color::rgba(1.0, 1.0, 1.0, 0.115),
+                                0.85,
+                            );
+                        } else {
+                            c.fill_rounded_rect(rect, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.56));
+                            c.stroke_rounded_rect(
+                                rect.inset(0.4, 0.4),
+                                14.0,
+                                Color::rgba(0.0, 0.0, 0.0, 0.075),
+                                0.85,
+                            );
+                        }
+                    };
+
+                    // Module 2: Sound Card (Apple thick capsule slider + speaker glyph)
+                    let snd_y = gy + 116.0;
+                    let snd_card = RectF::new(inner.x, snd_y, inner.w, 64.0);
+                    draw_cc_module(c, snd_card);
+                    let cw = snd_card.w - 24.0;
                     c.draw_text_ex(
-                        &format!("主音量 · {} ({}%)", snap.audio.device_name, snap.audio.volume),
-                        RectF::new(inner.x, vy, inner.w - 54.0, 18.0),
+                        &format!("声音 - {}", snap.audio.device_name),
+                        RectF::new(snd_card.x + 12.0, snd_y + 8.0, cw - 92.0, 18.0),
                         11.5,
                         TextWeight::SemiBold,
-                        theme.text_muted,
+                        theme.text,
                         TextAlign::Left,
                         false,
                         true,
                     );
-                    let mute_r = RectF::new(inner.right() - 48.0, vy - 2.0, 48.0, 21.0);
+                    c.draw_text(
+                        &format!("{}%", snap.audio.volume),
+                        RectF::new(snd_card.right() - 96.0, snd_y + 8.0, 34.0, 18.0),
+                        11.0,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Right,
+                    );
+                    let mute_r = RectF::new(snd_card.right() - 56.0, snd_y + 7.5, 44.0, 19.0);
                     draw_pill_button(
                         c,
                         mute_r,
@@ -1212,56 +1244,69 @@ impl PopoverHost {
                         action: AppAction::ToggleMasterMute,
                     });
 
-                    let vs = RectF::new(inner.x, vy + 22.0, inner.w, 22.0);
-                    draw_mac_slider(
+                    let vs = RectF::new(snd_card.x + 12.0, snd_y + 32.0, cw, 22.0);
+                    draw_mac_capsule_slider(
                         c,
                         vs,
                         snap.audio.volume as f32,
-                        if snap.audio.muted { theme.danger } else { theme.accent },
+                        if snap.audio.muted { Some(theme.danger) } else { None },
+                        if snap.audio.muted { SliderGlyph::SpeakerMuted } else { SliderGlyph::Speaker },
                         theme,
                     );
                     vol_slider = Some(vs);
 
-                    // Hardware Brightness Slider
-                    let by = vy + 52.0;
+                    // Module 3: Display Brightness Card (Apple thick capsule slider + sun glyph)
+                    let disp_y = snd_y + 73.0;
+                    let disp_card = RectF::new(inner.x, disp_y, inner.w, 62.0);
+                    draw_cc_module(c, disp_card);
                     let bri_val = if snap.stats.brightness >= 0 {
                         snap.stats.brightness as u8
                     } else {
                         75
                     };
-                    c.draw_text_ex(
-                        &format!("显示器亮度 ({}%)", bri_val),
-                        RectF::new(inner.x, by, inner.w, 18.0),
+                    c.draw_text(
+                        "显示器亮度",
+                        RectF::new(disp_card.x + 12.0, disp_y + 8.0, cw - 50.0, 18.0),
                         11.5,
                         TextWeight::SemiBold,
-                        theme.text_muted,
+                        theme.text,
                         TextAlign::Left,
-                        false,
-                        true,
                     );
-                    let bs = RectF::new(inner.x, by + 22.0, inner.w, 22.0);
-                    draw_mac_slider(c, bs, bri_val as f32, theme.warn, theme);
-                    bri_slider = Some(bs);
-
-                    // Output Device Quick Switcher & Taskbar Mode
-                    let dy = by + 54.0;
                     c.draw_text(
-                        "输出设备 & 任务栏",
-                        RectF::new(inner.x, dy, inner.w, 16.0),
+                        &format!("{bri_val}%"),
+                        RectF::new(disp_card.right() - 52.0, disp_y + 8.0, 40.0, 18.0),
                         11.0,
                         TextWeight::SemiBold,
                         theme.text_muted,
-                        TextAlign::Left,
+                        TextAlign::Right,
                     );
-                    let dev_col_w = (inner.w - 8.0) * 0.5;
+                    let bs = RectF::new(disp_card.x + 12.0, disp_y + 31.0, cw, 22.0);
+                    draw_mac_capsule_slider(c, bs, bri_val as f32, None, SliderGlyph::Sun, theme);
+                    bri_slider = Some(bs);
+
+                    // Module 4: Output Devices & Segmented Taskbar Control Card
+                    let out_y = disp_y + 71.0;
                     let dev_count = snap.audio.devices.len().min(4);
                     let dev_rows = if dev_count > 2 { 2 } else { 1 };
+                    let dev_block_h = if dev_rows == 2 { 60.0 } else { 27.0 };
+                    let out_h = 31.0 + dev_block_h + 46.0;
+                    let out_card = RectF::new(inner.x, out_y, inner.w, out_h);
+                    draw_cc_module(c, out_card);
+                    c.draw_text(
+                        "输出设备与任务栏",
+                        RectF::new(out_card.x + 12.0, out_y + 9.0, cw, 16.0),
+                        11.2,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let dev_col_w = (cw - 8.0) * 0.5;
                     for (idx, dev) in snap.audio.devices.iter().take(4).enumerate() {
                         let col = idx % 2;
                         let row = idx / 2;
                         let r = RectF::new(
-                            inner.x + col as f32 * (dev_col_w + 8.0),
-                            dy + 20.0 + row as f32 * 33.0,
+                            out_card.x + 12.0 + col as f32 * (dev_col_w + 8.0),
+                            out_y + 31.0 + row as f32 * 33.0,
                             dev_col_w,
                             27.0,
                         );
@@ -1278,22 +1323,55 @@ impl PopoverHost {
                             action: AppAction::SetAudioDevice(dev.id.clone()),
                         });
                     }
-                    let tby = dy + 20.0 + dev_rows as f32 * 33.0 + 4.0;
+
+                    // Recessed macOS Segmented Control for Taskbar Mode
+                    let seg_y = out_y + 31.0 + dev_block_h + 8.0;
+                    let seg_track = RectF::new(out_card.x + 12.0, seg_y, cw, 28.0);
+                    c.fill_rounded_rect(
+                        seg_track,
+                        9.5,
+                        if theme.dark {
+                            Color::rgba(0.0, 0.0, 0.0, 0.28)
+                        } else {
+                            Color::rgba(0.0, 0.0, 0.0, 0.065)
+                        },
+                    );
                     let modes = [
                         ("原生显示", "normal"),
                         ("自动隐藏", "autohide"),
                         ("隐藏任务栏", "hidden"),
                     ];
-                    let mw = (inner.w - 12.0) / 3.0;
+                    let seg_w = (seg_track.w - 4.0) / 3.0;
                     for (i, (lbl, m)) in modes.iter().enumerate() {
-                        let r = RectF::new(inner.x + i as f32 * (mw + 6.0), tby, mw, 27.0);
-                        draw_pill_button(
-                            c,
-                            r,
+                        let r = RectF::new(seg_track.x + 2.0 + i as f32 * seg_w, seg_track.y + 2.0, seg_w, 24.0);
+                        let active = cfg.taskbar.mode == *m;
+                        let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
+                        if active {
+                            if theme.dark {
+                                c.fill_rounded_rect(r, 7.5, Color::rgba(1.0, 1.0, 1.0, 0.18));
+                                c.stroke_gradient_rounded_rect(
+                                    r.inset(0.4, 0.4),
+                                    7.5,
+                                    Color::rgba(1.0, 1.0, 1.0, 0.26),
+                                    Color::rgba(1.0, 1.0, 1.0, 0.06),
+                                    0.8,
+                                );
+                            } else {
+                                c.fill_rounded_rect(r, 7.5, Color::rgba(1.0, 1.0, 1.0, 0.96));
+                                c.stroke_rounded_rect(r, 7.5, Color::rgba(0.0, 0.0, 0.0, 0.08), 0.75);
+                            }
+                        } else if hov {
+                            c.fill_rounded_rect(r, 7.5, theme.glass_hover);
+                        }
+                        c.draw_text_ex(
                             lbl,
-                            cfg.taskbar.mode == *m,
-                            hover_pos.is_some_and(|(x, y)| r.contains(x, y)),
-                            theme,
+                            r.inset(4.0, 0.0),
+                            11.3,
+                            if active { TextWeight::SemiBold } else { TextWeight::Medium },
+                            if active { theme.text } else { theme.text_muted },
+                            TextAlign::Center,
+                            false,
+                            true,
                         );
                         hits.push(Hit {
                             rect: r,
@@ -1301,30 +1379,34 @@ impl PopoverHost {
                         });
                     }
 
-                    // Per-App Audio Mixer (click app name to mute, drag or scroll slider for live volume)
+                    // Module 5: Per-App Audio Mixer Card (sleek 14px pill capsule sliders)
                     if !snap.audio.sessions.is_empty() {
-                        let my = tby + 36.0;
+                        let mix_y = out_y + out_h + 9.0;
+                        let sess_n = snap.audio.sessions.len().min(4);
+                        let mix_h = 38.0 + sess_n as f32 * 28.0;
+                        let mix_card = RectF::new(inner.x, mix_y, inner.w, mix_h);
+                        draw_cc_module(c, mix_card);
                         c.draw_text(
                             "独立应用混音器",
-                            RectF::new(inner.x, my, inner.w, 16.0),
-                            11.0,
+                            RectF::new(mix_card.x + 12.0, mix_y + 9.0, cw, 16.0),
+                            11.2,
                             TextWeight::SemiBold,
                             theme.text_muted,
                             TextAlign::Left,
                         );
                         for (idx, sess) in snap.audio.sessions.iter().take(4).enumerate() {
-                            let sy = my + 20.0 + idx as f32 * 32.0;
-                            let m_btn = RectF::new(inner.x, sy, 84.0, 22.0);
+                            let sy = mix_y + 30.0 + idx as f32 * 28.0;
+                            let m_btn = RectF::new(mix_card.x + 10.0, sy, 82.0, 22.0);
                             let m_hov = hover_pos.is_some_and(|(x, y)| m_btn.contains(x, y));
                             if sess.muted {
-                                c.fill_rounded_rect(m_btn, 7.0, theme.danger.with_alpha(0.14));
+                                c.fill_rounded_rect(m_btn, 7.0, theme.danger.with_alpha(0.16));
                             } else if m_hov {
                                 c.fill_rounded_rect(m_btn, 7.0, theme.surface_card_hover);
                             }
                             c.draw_text_ex(
                                 &sess.name,
                                 m_btn.inset(4.0, 0.0),
-                                11.3,
+                                11.2,
                                 TextWeight::Medium,
                                 if sess.muted { theme.danger } else { theme.text },
                                 TextAlign::Left,
@@ -1340,16 +1422,17 @@ impl PopoverHost {
                             });
                             let pct_w = 34.0;
                             let sr = RectF::new(
-                                inner.x + 90.0,
-                                sy,
-                                inner.w - 90.0 - pct_w - 6.0,
-                                22.0,
+                                mix_card.x + 96.0,
+                                sy + 4.0,
+                                cw - 84.0 - pct_w - 6.0,
+                                14.0,
                             );
-                            draw_mac_slider(
+                            draw_mac_capsule_slider(
                                 c,
                                 sr,
                                 if sess.muted { 0.0 } else { sess.volume as f32 },
-                                if sess.muted { theme.danger } else { theme.success },
+                                if sess.muted { Some(theme.danger) } else { Some(theme.success) },
+                                SliderGlyph::None,
                                 theme,
                             );
                             app_sliders.push((sr, sess.key.clone()));
@@ -1360,8 +1443,8 @@ impl PopoverHost {
                             };
                             c.draw_text_ex(
                                 &pct_lbl,
-                                RectF::new(inner.right() - pct_w, sy, pct_w, 22.0),
-                                10.8,
+                                RectF::new(mix_card.right() - 12.0 - pct_w, sy, pct_w, 22.0),
+                                10.6,
                                 TextWeight::SemiBold,
                                 if sess.muted { theme.danger } else { theme.text_muted },
                                 TextAlign::Right,

@@ -974,6 +974,7 @@ impl DockView {
     ) {
         if !cfg.dock.enabled || snap.fullscreen_active {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
         let entries = self.build_entries(cfg, snap);
@@ -1179,13 +1180,23 @@ impl DockView {
 
             // Authentic macOS 3-Zone vertical glass dividers (Pinned Apps | Running Apps | System Utilities)
             for dx in &divider_xs {
+                if theme.dark {
+                    c.draw_line(
+                        *dx + 1.0,
+                        shelf_rect.y + 11.0,
+                        *dx + 1.0,
+                        shelf_rect.bottom() - 11.0,
+                        Color::rgba(0.0, 0.0, 0.0, 0.38),
+                        1.0,
+                    );
+                }
                 c.draw_line(
                     *dx,
                     shelf_rect.y + 11.0,
                     *dx,
                     shelf_rect.bottom() - 11.0,
-                    theme.glass_divider.with_alpha(if theme.dark { 0.36 } else { 0.24 }),
-                    1.2,
+                    theme.glass_divider.with_alpha(if theme.dark { 0.30 } else { 0.24 }),
+                    1.0,
                 );
             }
 

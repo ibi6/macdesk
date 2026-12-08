@@ -18,6 +18,14 @@ pub enum PowerGlyph {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderGlyph {
+    None,
+    Speaker,
+    SpeakerMuted,
+    Sun,
+}
+
 pub fn draw_mac_switch(canvas: &GlassCanvas<'_>, rect: RectF, on: bool, theme: &Theme) {
     let r = rect.h * 0.5;
     let track = if on {
@@ -67,6 +75,120 @@ pub fn slider_value_from_x(rect: RectF, click_x: f32) -> u8 {
     (t * 100.0).round() as u8
 }
 
+/// Authentic macOS Sonoma/Sequoia Control Center thick pill-capsule slider!
+/// - `accent_fill`: `None` draws Apple's signature luminous white capsule (Sound & Display);
+///   `Some(c)` tints the capsule (e.g., muted red or per-app mixer accent).
+pub fn draw_mac_capsule_slider(
+    canvas: &GlassCanvas<'_>,
+    rect: RectF,
+    pct_0_100: f32,
+    accent_fill: Option<Color>,
+    glyph: SliderGlyph,
+    theme: &Theme,
+) {
+    let p = (pct_0_100 / 100.0).clamp(0.0, 1.0);
+    let r = rect.h * 0.5;
+
+    // 1. Recessed translucent pill track + subtle glass hairline rim
+    let track_bg = if theme.dark {
+        Color::rgba(0.0, 0.0, 0.0, 0.34)
+    } else {
+        Color::rgba(0.0, 0.0, 0.0, 0.10)
+    };
+    let track_rim = if theme.dark {
+        Color::rgba(1.0, 1.0, 1.0, 0.13)
+    } else {
+        Color::rgba(0.0, 0.0, 0.0, 0.09)
+    };
+    canvas.fill_rounded_rect(rect, r, track_bg);
+    canvas.stroke_rounded_rect(rect.inset(0.4, 0.4), r, track_rim, 0.85);
+
+    // 2. Filled capsule bar + integrated circular thumb at right tip
+    let knob_x = rect.x + r + (rect.w - rect.h).max(0.0) * p;
+    let fill_w = (knob_x + r - rect.x).clamp(rect.h, rect.w);
+    let fill_rect = RectF::new(rect.x, rect.y, fill_w, rect.h);
+
+    let use_white_capsule = accent_fill.is_none();
+    let cap_col = match accent_fill {
+        Some(col) => col.with_alpha(if theme.dark { 0.84 } else { 0.86 }),
+        None => Color::rgba(1.0, 1.0, 1.0, if theme.dark { 0.88 } else { 0.96 }),
+    };
+    canvas.fill_rounded_rect(fill_rect, r, cap_col);
+
+    // Subtle elevation ring on the right circular thumb so it reads tactile like macOS
+    let thumb_r = (r - 0.7).max(4.0);
+    canvas.fill_circle(
+        knob_x - 0.6,
+        rect.cy(),
+        thumb_r,
+        Color::rgba(0.0, 0.0, 0.0, if theme.dark { 0.14 } else { 0.10 }),
+    );
+    canvas.fill_circle(knob_x, rect.cy(), thumb_r, Color::rgba(1.0, 1.0, 1.0, 0.99));
+    canvas.stroke_circle(
+        knob_x,
+        rect.cy(),
+        thumb_r,
+        Color::rgba(0.0, 0.0, 0.0, if theme.dark { 0.14 } else { 0.12 }),
+        0.75,
+    );
+
+    // 3. Crisp left-embedded vector icon (Speaker / Sun) inside the capsule
+    if !matches!(glyph, SliderGlyph::None) && rect.h >= 18.0 {
+        let gx = rect.x + r + 1.0;
+        let gy = rect.cy();
+        let icon_fg = if use_white_capsule {
+            Color::rgba(0.14, 0.16, 0.20, 0.74)
+        } else {
+            Color::rgba(1.0, 1.0, 1.0, 0.94)
+        };
+        draw_slider_glyph(canvas, gx, gy, glyph, icon_fg);
+    }
+}
+
+pub fn capsule_slider_value_from_x(rect: RectF, click_x: f32) -> u8 {
+    let r = rect.h * 0.5;
+    let usable = (rect.w - rect.h).max(1.0);
+    let t = ((click_x - (rect.x + r)) / usable).clamp(0.0, 1.0);
+    (t * 100.0).round() as u8
+}
+
+fn draw_slider_glyph(c: &GlassCanvas<'_>, cx: f32, cy: f32, glyph: SliderGlyph, fg: Color) {
+    match glyph {
+        SliderGlyph::None => {}
+        SliderGlyph::Speaker | SliderGlyph::SpeakerMuted => {
+            // Crisp minimal speaker cone body
+            c.fill_rounded_rect(RectF::new(cx - 4.8, cy - 2.2, 3.0, 4.4), 0.9, fg);
+            c.draw_line(cx - 2.2, cy - 2.2, cx + 0.6, cy - 4.4, fg, 1.45);
+            c.draw_line(cx - 2.2, cy + 2.2, cx + 0.6, cy + 4.4, fg, 1.45);
+            c.draw_line(cx + 0.6, cy - 4.4, cx + 0.6, cy + 4.4, fg, 1.5);
+            if matches!(glyph, SliderGlyph::Speaker) {
+                // Two subtle vertical sound wave ticks
+                c.draw_line(cx + 2.8, cy - 2.0, cx + 2.8, cy + 2.0, fg, 1.25);
+                c.draw_line(cx + 4.8, cy - 3.3, cx + 4.8, cy + 3.3, fg, 1.2);
+            } else {
+                // Tiny mute slash
+                c.draw_line(cx + 2.2, cy - 2.4, cx + 5.6, cy + 2.4, fg, 1.35);
+                c.draw_line(cx + 5.6, cy - 2.4, cx + 2.2, cy + 2.4, fg, 1.35);
+            }
+        }
+        SliderGlyph::Sun => {
+            c.fill_circle(cx, cy, 2.5, fg);
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (s, cs) = a.sin_cos();
+                c.draw_line(
+                    cx + cs * 3.8,
+                    cy + s * 3.8,
+                    cx + cs * 5.4,
+                    cy + s * 5.4,
+                    fg,
+                    1.2,
+                );
+            }
+        }
+    }
+}
+
 pub fn draw_pill_button(
     canvas: &GlassCanvas<'_>,
     rect: RectF,
@@ -75,27 +197,52 @@ pub fn draw_pill_button(
     hovered: bool,
     theme: &Theme,
 ) {
-    let bg = if active {
-        theme.accent
-    } else if hovered {
-        theme.surface_card_hover
+    let rad = rect.h * 0.5;
+    if active {
+        if theme.dark {
+            // Illuminated Apple sapphire glass pill (refined & cohesive on dark obsidian, never harsh!)
+            let top_c = Color::rgba(
+                (theme.accent.r + 0.08).min(1.0),
+                (theme.accent.g + 0.06).min(1.0),
+                (theme.accent.b + 0.04).min(1.0),
+                0.86,
+            );
+            let bot_c = Color::rgba(
+                theme.accent.r * 0.88,
+                theme.accent.g * 0.88,
+                theme.accent.b * 0.94,
+                0.78,
+            );
+            canvas.fill_gradient_rounded_rect(rect, rad, top_c, bot_c);
+            canvas.stroke_gradient_rounded_rect(
+                rect.inset(0.4, 0.4),
+                rad,
+                Color::rgba(1.0, 1.0, 1.0, 0.28),
+                Color::rgba(1.0, 1.0, 1.0, 0.06),
+                0.85,
+            );
+        } else {
+            canvas.fill_rounded_rect(rect, rad, theme.accent);
+        }
     } else {
-        theme.surface_card
-    };
+        let bg = if hovered {
+            theme.surface_card_hover
+        } else {
+            theme.surface_card
+        };
+        canvas.fill_rounded_rect(rect, rad, bg);
+        canvas.stroke_rounded_rect(
+            rect.inset(0.4, 0.4),
+            rad,
+            theme.glass_divider.with_alpha(if theme.dark { 0.16 } else { 0.10 }),
+            0.8,
+        );
+    }
     let fg = if active {
         Color::rgba(1.0, 1.0, 1.0, 0.98)
     } else {
         theme.text
     };
-    canvas.fill_rounded_rect(rect, rect.h * 0.5, bg);
-    if !active {
-        canvas.stroke_rounded_rect(
-            rect,
-            rect.h * 0.5,
-            theme.glass_divider.with_alpha(if theme.dark { 0.18 } else { 0.10 }),
-            0.8,
-        );
-    }
     canvas.draw_text_ex(label, rect.inset(8.0, 0.0), 11.8, TextWeight::Medium, fg, TextAlign::Center, false, true);
 }
 
@@ -111,19 +258,23 @@ pub fn draw_tile_toggle(
     theme: &Theme,
 ) {
     let bg = if active {
-        accent.with_alpha(if theme.dark { 0.24 } else { 0.14 })
+        accent.with_alpha(if theme.dark { 0.20 } else { 0.14 })
     } else if hovered {
         theme.surface_card_hover
+    } else if theme.dark {
+        Color::rgba(1.0, 1.0, 1.0, 0.068)
     } else {
-        theme.surface_card
+        Color::rgba(1.0, 1.0, 1.0, 0.56)
     };
     let border = if active {
-        accent.with_alpha(if theme.dark { 0.60 } else { 0.45 })
+        accent.with_alpha(if theme.dark { 0.48 } else { 0.42 })
+    } else if theme.dark {
+        Color::rgba(1.0, 1.0, 1.0, 0.115)
     } else {
-        theme.glass_divider.with_alpha(if theme.dark { 0.22 } else { 0.11 })
+        Color::rgba(0.0, 0.0, 0.0, 0.075)
     };
-    canvas.fill_rounded_rect(rect, 13.0, bg);
-    canvas.stroke_rounded_rect(rect, 13.0, border, 1.0);
+    canvas.fill_rounded_rect(rect, 14.0, bg);
+    canvas.stroke_rounded_rect(rect.inset(0.4, 0.4), 14.0, border, 0.9);
 
     let cx = rect.x + 22.0;
     let cy = rect.cy();

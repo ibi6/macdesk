@@ -33,8 +33,7 @@ use macdesk_win32::net_stats::{query_self_telemetry, ProcessTelemetry};
 use macdesk_win32::osd_suppress::{suppress_win10_native_osd, CrashGuardHandle};
 use macdesk_win32::traybridge::OwnTrayIcon;
 use macdesk_win32::util::{
-    friendly_app_name, open_explorer, open_recycle_bin, set_os_dark_mode, shell_open,
-    show_in_folder, to_wide,
+    friendly_app_name, open_explorer, open_recycle_bin, shell_open, show_in_folder, to_wide,
 };
 use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
 use macdesk_win32::windows::{
@@ -320,6 +319,19 @@ fn run() -> anyhow::Result<()> {
     let boot_at = Instant::now();
     let mut vol_override_until: Option<Instant> = None;
     let mut bri_override_until: Option<Instant> = None;
+    let mut last_os_env_refresh: Option<Instant> = None;
+    let mut last_appbar_sig = (
+        cfg_store.data.menubar.enabled,
+        cfg_store.data.menubar.reserve,
+        cfg_store.data.dock.enabled,
+        cfg_store.data.dock.reserve,
+        cfg_store.data.dock.hide_mode.clone(),
+        cfg_store.data.dock.icon_size.round() as i32,
+        cfg_store.data.dock.bottom_offset.round() as i32,
+        cfg_store.data.taskbar.mode.clone(),
+    );
+    let mut last_osd_replace = cfg_store.data.osd.replace_native;
+    let mut last_keys_cfg = cfg_store.data.keys.clone();
     let mut app_vol_overrides: HashMap<String, (u8, bool, Instant)> = HashMap::new();
     let mut audio_dev_override: Option<(String, String, Instant)> = None;
     let mut local_cleared_notif_id: i64 = 0;
@@ -588,7 +600,8 @@ fn run() -> anyhow::Result<()> {
                     desktop_icons_visible,
                     current_wallpaper,
                 } => {
-                    let dark_changed = snap.dark_mode_os != dark_mode;
+                    let dark_changed =
+                        cfg_store.data.theme == "auto" && snap.dark_mode_os != dark_mode;
                     snap.dark_mode_os = dark_mode;
                     snap.desktop_icons_visible = desktop_icons_visible;
                     if !current_wallpaper.is_empty() {
@@ -603,6 +616,15 @@ fn run() -> anyhow::Result<()> {
                         }
                         if !popovers.active.is_none() {
                             popovers.dirty = true;
+                        }
+                        if overlays.active != ActiveOverlay::None {
+                            overlays.dirty = true;
+                        }
+                        if widget_gallery.open {
+                            widget_gallery.dirty = true;
+                        }
+                        if stage_wall.open {
+                            stage_wall.dirty = true;
                         }
                         if settings.open && !settings.minimized {
                             settings.dirty = true;
@@ -1408,38 +1430,27 @@ fn run() -> anyhow::Result<()> {
                     bg.send(WorkerCommand::SetBrightness(b));
                 }
                 AppAction::ToggleDarkMode => {
-                    let next = !snap.dark_mode_os;
-                    set_os_dark_mode(next);
-                    snap.dark_mode_os = next;
-                    menubar.dirty = true;
-                    dock.dirty = true;
-                    island.mark_state_dirty();
-                    widgets.dirty = true;
-                    popovers.dirty = true;
-                    settings.dirty = true;
-                }
-                AppAction::SetThemeMode(m) => {
-                    cfg_store.data.theme = m;
-                    let _ = cfg_store.save();
-                    menubar.dirty = true;
-                    dock.dirty = true;
-                    island.mark_state_dirty();
-                    widgets.dirty = true;
-                    popovers.dirty = true;
-                    settings.dirty = true;
-                }
-                AppAction::ToggleGlassStyle => {
-                    cfg_store.data.glass_style = if cfg_store.data.glass_style == "liquid" {
-                        "frosted".into()
-                    } else {
-                        "liquid".into()
+                    // Default startup (`theme == "auto"`) still automatically follows the user's
+                    // Windows Dark/Light mode. Clicking the quick toggle in Control Center / Island
+                    // flips MacDesk's own theme directly in <1ms with ZERO Windows Registry/Explorer hitch!
+                    let cur_dark = match cfg_store.data.theme.as_str() {
+                        "dark" => true,
+                        "light" => false,
+                        _ => snap.dark_mode_os,
                     };
-                    let _ = cfg_store.save();
+                    let next = !cur_dark;
+                    cfg_store.data.theme = if next { "dark" } else { "light" }.into();
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     menubar.dirty = true;
                     dock.dirty = true;
                     island.mark_state_dirty();
-                    widgets.dirty = true;
+                    if cfg_store.data.widgets.enabled {
+                        widgets.dirty = true;
+                    }
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
                     }
@@ -1448,6 +1459,71 @@ fn run() -> anyhow::Result<()> {
                     }
                     if widget_gallery.open {
                         widget_gallery.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::SetThemeMode(m) => {
+                    cfg_store.data.theme = m;
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    menubar.dirty = true;
+                    dock.dirty = true;
+                    island.mark_state_dirty();
+                    if cfg_store.data.widgets.enabled {
+                        widgets.dirty = true;
+                    }
+                    if !popovers.active.is_none() {
+                        popovers.dirty = true;
+                    }
+                    if overlays.active != ActiveOverlay::None {
+                        overlays.dirty = true;
+                    }
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::ToggleGlassStyle => {
+                    cfg_store.data.glass_style = if cfg_store.data.glass_style == "liquid" {
+                        "frosted".into()
+                    } else {
+                        "liquid".into()
+                    };
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    menubar.dirty = true;
+                    dock.dirty = true;
+                    island.mark_state_dirty();
+                    if cfg_store.data.widgets.enabled {
+                        widgets.dirty = true;
+                    }
+                    if !popovers.active.is_none() {
+                        popovers.dirty = true;
+                    }
+                    if overlays.active != ActiveOverlay::None {
+                        overlays.dirty = true;
+                    }
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
                     }
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
@@ -1676,12 +1752,31 @@ fn run() -> anyhow::Result<()> {
                     settings.dirty = true;
                 }
                 AppAction::OsSettingChanged => {
-                    bg.send(WorkerCommand::RefreshOsEnv);
+                    let should_refresh = last_os_env_refresh
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+                    if should_refresh {
+                        last_os_env_refresh = Some(Instant::now());
+                        bg.send(WorkerCommand::RefreshOsEnv);
+                    }
                 }
                 AppAction::SaveConfig => {
                     logger.debug("config", "保存配置并同步后台工作线程");
-                    let _ = cfg_store.save();
-                    if !is_test_run {
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
+                    let cur_appbar_sig = (
+                        cfg_store.data.menubar.enabled,
+                        cfg_store.data.menubar.reserve,
+                        cfg_store.data.dock.enabled,
+                        cfg_store.data.dock.reserve,
+                        cfg_store.data.dock.hide_mode.clone(),
+                        cfg_store.data.dock.icon_size.round() as i32,
+                        cfg_store.data.dock.bottom_offset.round() as i32,
+                        cfg_store.data.taskbar.mode.clone(),
+                    );
+                    if !is_test_run && cur_appbar_sig != last_appbar_sig {
+                        last_appbar_sig = cur_appbar_sig;
                         let (_, wa_before) = get_primary_monitor_rects();
                         sync_appbars(
                             &cfg_store.data,
@@ -1694,16 +1789,26 @@ fn run() -> anyhow::Result<()> {
                             refit_maximized_windows_to_work_area(&own_hwnd_set);
                         }
                     }
-                    if cfg_store.data.osd.replace_native && !is_test_run {
-                        suppress_win10_native_osd(true);
+                    let osd_changed = cfg_store.data.osd.replace_native != last_osd_replace;
+                    let keys_changed = cfg_store.data.keys != last_keys_cfg;
+                    if osd_changed {
+                        last_osd_replace = cfg_store.data.osd.replace_native;
+                        if cfg_store.data.osd.replace_native && !is_test_run {
+                            suppress_win10_native_osd(true);
+                        }
+                        bg.send(WorkerCommand::SuppressOsd(cfg_store.data.osd.replace_native));
                     }
-                    configure_hotkeys(cfg_store.data.osd.replace_native, &cfg_store.data.keys);
-                    bg.send(WorkerCommand::SuppressOsd(cfg_store.data.osd.replace_native));
+                    if osd_changed || keys_changed {
+                        last_keys_cfg = cfg_store.data.keys.clone();
+                        configure_hotkeys(cfg_store.data.osd.replace_native, &cfg_store.data.keys);
+                    }
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     menubar.dirty = true;
                     dock.dirty = true;
                     island.mark_state_dirty();
-                    widgets.dirty = true;
+                    if cfg_store.data.widgets.enabled || widgets.win.visible {
+                        widgets.dirty = true;
+                    }
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
                     }
@@ -1712,6 +1817,9 @@ fn run() -> anyhow::Result<()> {
                     }
                     if widget_gallery.open {
                         widget_gallery.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
                     }
                     if settings.open && !settings.minimized {
                         settings.dirty = true;

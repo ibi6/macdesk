@@ -1104,15 +1104,24 @@ impl ConfigStore {
     }
 
     pub fn save(&self) -> Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        let json = serde_json::to_string_pretty(&self.data)?;
-        let tmp = self.file.with_extension("json.tmp");
+        Self::save_config_to_file(&self.dir, &self.file, &self.data)
+    }
+
+    pub fn save_config_to_dir(dir: &Path, data: &MacDeskConfig) -> Result<()> {
+        let file = dir.join("config.json");
+        Self::save_config_to_file(dir, &file, data)
+    }
+
+    fn save_config_to_file(dir: &Path, file: &Path, data: &MacDeskConfig) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let json = serde_json::to_string_pretty(data)?;
+        let tmp = file.with_extension("json.tmp");
         fs::write(&tmp, &json)?;
-        if self.file.exists() {
-            let _ = fs::copy(&self.file, self.file.with_extension("json.bak"));
+        if file.exists() {
+            let _ = fs::copy(file, file.with_extension("json.bak"));
         }
-        if fs::rename(&tmp, &self.file).is_err() {
-            fs::write(&self.file, &json)?;
+        if fs::rename(&tmp, file).is_err() {
+            fs::write(file, &json)?;
             let _ = fs::remove_file(&tmp);
         }
         Ok(())

@@ -168,6 +168,73 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
+    /// Strokes a rounded rectangle with a vertical gradient (Apple's signature top-lit glass
+    /// inner bevel: bright top catch-edge fading softly down the sides!). Reuses `grad_cache`.
+    pub fn stroke_gradient_rounded_rect(
+        &self,
+        rect: RectF,
+        radius: f32,
+        top_color: Color,
+        bottom_color: Color,
+        stroke_w: f32,
+    ) {
+        let key = (color_key(top_color), color_key(bottom_color));
+        let start_pt = Vector2 { X: rect.x, Y: rect.y };
+        let end_pt = Vector2 {
+            X: rect.x,
+            Y: rect.bottom(),
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+
+        let mut cache = self.grad_cache.borrow_mut();
+        if let Some(brush) = cache.get(&key) {
+            unsafe {
+                brush.SetStartPoint(start_pt);
+                brush.SetEndPoint(end_pt);
+                self.ctx.DrawRoundedRectangle(&rr, brush, stroke_w, None);
+            }
+            return;
+        }
+
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: top_color.to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: bottom_color.to_d2d(),
+                },
+            ];
+            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+                self.ctx,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                drop(cache);
+                self.stroke_rounded_rect(rect, radius, top_color, stroke_w);
+                return;
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: start_pt,
+                endPoint: end_pt,
+            };
+            if let Ok(brush) = self.ctx.CreateLinearGradientBrush(&props, None, &coll) {
+                self.ctx.DrawRoundedRectangle(&rr, &brush, stroke_w, None);
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+                cache.insert(key, brush);
+            }
+        }
+    }
+
     pub fn fill_gradient_rounded_rect(
         &self,
         rect: RectF,
@@ -362,28 +429,73 @@ impl<'a> GlassCanvas<'a> {
     }
 
     /// Draws a full-bleed edge strip (e.g. non-split MenuBar or docked full-width Dock strip)
-    /// respecting the active `GlassStyle` with clean white frosted acrylic or clear liquid glass!
+    /// respecting the active `GlassStyle` with clean white frosted acrylic or deep obsidian smoked glass!
     pub fn draw_glass_strip(&self, rect: RectF, theme: &Theme) {
         if let Some(geo) = self.make_rounded_geo(rect, 0.0) {
             match theme.glass_style {
                 GlassStyle::Frosted => {
-                    let has_wall = self.fill_frosted_wallpaper(&geo, 0.24);
+                    let wall_op = if theme.dark { 0.72 } else { 0.24 };
+                    let has_wall = self.fill_frosted_wallpaper(&geo, wall_op);
                     let veil_a = if has_wall {
-                        if theme.dark { 0.86 } else { 0.84 }
+                        if theme.dark { 0.78 } else { 0.84 }
                     } else {
                         theme.glass_bg_strong.a
                     };
                     self.fill_rect(rect, theme.glass_bg_strong.with_alpha(veil_a));
-                    self.fill_frosted_noise(&geo, if theme.dark { 0.12 } else { 0.14 });
+                    self.fill_frosted_noise(&geo, if theme.dark { 0.08 } else { 0.14 });
+                    if theme.dark {
+                        self.draw_line(
+                            rect.x,
+                            rect.y + 0.5,
+                            rect.right(),
+                            rect.y + 0.5,
+                            Color::rgba(1.0, 1.0, 1.0, 0.15),
+                            1.0,
+                        );
+                        self.draw_line(
+                            rect.x,
+                            rect.bottom() - 0.5,
+                            rect.right(),
+                            rect.bottom() - 0.5,
+                            Color::rgba(0.0, 0.0, 0.0, 0.55),
+                            1.0,
+                        );
+                    }
                 }
                 GlassStyle::Liquid => {
-                    let has_wall = self.fill_frosted_wallpaper(&geo, 0.22);
+                    let wall_op = if theme.dark { 0.60 } else { 0.22 };
+                    let has_wall = self.fill_frosted_wallpaper(&geo, wall_op);
                     let veil_a = if has_wall {
-                        if theme.dark { 0.72 } else { 0.66 }
+                        if theme.dark { 0.66 } else { 0.66 }
                     } else {
                         theme.glass_bg_strong.a
                     };
                     self.fill_rect(rect, theme.glass_bg_strong.with_alpha(veil_a));
+                    if theme.dark {
+                        let sheen = RectF::new(rect.x, rect.y, rect.w, (rect.h * 0.34).min(14.0));
+                        self.fill_gradient_rounded_rect(
+                            sheen,
+                            0.0,
+                            Color::rgba(0.92, 0.97, 1.0, 0.12),
+                            Color::rgba(1.0, 1.0, 1.0, 0.0),
+                        );
+                        self.draw_line(
+                            rect.x,
+                            rect.y + 0.5,
+                            rect.right(),
+                            rect.y + 0.5,
+                            Color::rgba(0.95, 0.98, 1.0, 0.26),
+                            1.0,
+                        );
+                        self.draw_line(
+                            rect.x,
+                            rect.bottom() - 0.5,
+                            rect.right(),
+                            rect.bottom() - 0.5,
+                            Color::rgba(0.0, 0.0, 0.0, 0.62),
+                            1.0,
+                        );
+                    }
                 }
             }
         } else {
@@ -392,11 +504,11 @@ impl<'a> GlassCanvas<'a> {
     }
 
     /// Draws a macOS translucent glass surface respecting `theme.glass_style`:
-    /// - `GlassStyle::Frosted`: Clean, crisp Apple milky-white / smoky-dark classic frosted glass —
-    ///   subtle pastel wallpaper glow + bright uniform frosted matte veil + whisper-fine satin grain
-    ///   & soft diffused shadow (clean, calm, zero rough grit and zero wet glare).
-    /// - `GlassStyle::Liquid`: Clear refractive Liquid Glass — crisp translucent crystal body,
-    ///   pronounced curved top specular reflection sheen, bright inner rim & deeper elevation shadow.
+    /// - `GlassStyle::Frosted`: Clean, crisp Apple milky-white / luminous smoked-quartz dark glass —
+    ///   vibrant Gaussian-blurred wallpaper jewel-tint + silky matte veil + whisper-fine satin grain
+    ///   & directional top-lit inner bevel (zero muddy flat grey, zero heavy matte black slab).
+    /// - `GlassStyle::Liquid`: Clear refractive Liquid Glass — deep black-sapphire / clear crystal body,
+    ///   crisp specular top highlight, subtle caustic bottom reflection & luminous top-lit inner rim.
     pub fn draw_liquid_glass(&self, rect: RectF, radius: f32, theme: &Theme, strong: bool) {
         let bg = if strong {
             theme.glass_bg_strong
@@ -406,7 +518,7 @@ impl<'a> GlassCanvas<'a> {
 
         match theme.glass_style {
             GlassStyle::Frosted => {
-                // 1. Soft, calm diffused shadow (classic macOS white-frosted acrylic)
+                // 1. Soft, calm diffused shadow (classic macOS frosted acrylic)
                 let shadow_base = theme.glass_shadow.a;
                 for (dy, spread, mul) in [(3.5, 4.0, 0.14), (1.5, 1.5, 0.22)] {
                     let sr = RectF::new(
@@ -422,21 +534,29 @@ impl<'a> GlassCanvas<'a> {
                     );
                 }
 
-                // 2. Subtle pastel wallpaper glow behind the frosted acrylic (never darkens or muddies white frost!)
+                // 2. Vibrant Gaussian-blurred wallpaper glow behind the frosted acrylic
+                //    (Dark Mode uses high blurred-wallpaper coverage so sharp background edges
+                //    never bleed through harshly while smoked obsidian picks up rich ambient wallpaper glow!)
                 let geo_opt = self.make_rounded_geo(rect, radius);
                 let has_wall = if let Some(ref geo) = geo_opt {
-                    let wall_opacity = if strong { 0.20 } else { 0.28 };
+                    let wall_opacity = if theme.dark {
+                        if strong { 0.68 } else { 0.78 }
+                    } else if strong {
+                        0.20
+                    } else {
+                        0.28
+                    };
                     self.fill_frosted_wallpaper(geo, wall_opacity)
                 } else {
                     false
                 };
 
-                // 3. Clean milky-white (or smoky-dark) frosted matte body
+                // 3. Clean milky-white (or luminous smoked-quartz obsidian) frosted matte body
                 let veil_alpha = if has_wall {
-                    if strong {
-                        if theme.dark { 0.88 } else { 0.88 }
-                    } else if theme.dark {
-                        0.78
+                    if theme.dark {
+                        if strong { 0.82 } else { 0.74 }
+                    } else if strong {
+                        0.88
                     } else {
                         0.78
                     }
@@ -446,10 +566,10 @@ impl<'a> GlassCanvas<'a> {
                 let bot_c = bg.with_alpha(veil_alpha);
                 let top_c = if theme.dark {
                     Color::rgba(
-                        (bg.r + 0.018).min(1.0),
-                        (bg.g + 0.018).min(1.0),
-                        (bg.b + 0.022).min(1.0),
-                        (veil_alpha + 0.02).min(0.96),
+                        (bg.r + 0.032).min(1.0),
+                        (bg.g + 0.035).min(1.0),
+                        (bg.b + 0.046).min(1.0),
+                        (veil_alpha + 0.015).min(0.95),
                     )
                 } else {
                     Color::rgba(
@@ -461,10 +581,22 @@ impl<'a> GlassCanvas<'a> {
                 };
                 self.fill_gradient_rounded_rect(rect, radius, top_c, bot_c);
 
+                // 3b. Dark Frosted subtle top satin catch-light (gives genuine smoked-glass depth, zero glare)
+                if theme.dark {
+                    let catch_h = (rect.h * 0.24).min(16.0);
+                    let catch_r = RectF::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, catch_h);
+                    self.fill_gradient_rounded_rect(
+                        catch_r,
+                        (radius - 1.0).max(1.0),
+                        Color::rgba(0.92, 0.96, 1.0, if strong { 0.045 } else { 0.068 }),
+                        Color::rgba(1.0, 1.0, 1.0, 0.0),
+                    );
+                }
+
                 // 4. Whisper-fine velvety satin frost micro-texture (silky matte finish, zero coarse grit!)
                 if let Some(ref geo) = geo_opt {
                     let noise_op = if theme.dark {
-                        if strong { 0.10 } else { 0.14 }
+                        if strong { 0.075 } else { 0.095 }
                     } else if strong {
                         0.12
                     } else {
@@ -473,9 +605,20 @@ impl<'a> GlassCanvas<'a> {
                     self.fill_frosted_noise(geo, noise_op);
                 }
 
-                // 5. Crisp clean satin white-frosted rim + delicate outer hairline (NO wet glossy streak!)
-                self.stroke_rounded_rect(rect.inset(0.5, 0.5), radius, theme.glass_border, 1.0);
-                self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.8);
+                // 5. Top-lit satin inner glass bevel + crisp dark precision outer hairline
+                if theme.dark {
+                    self.stroke_gradient_rounded_rect(
+                        rect.inset(0.5, 0.5),
+                        radius,
+                        Color::rgba(0.96, 0.98, 1.0, if strong { 0.30 } else { 0.35 }),
+                        Color::rgba(0.88, 0.93, 1.0, if strong { 0.075 } else { 0.095 }),
+                        1.0,
+                    );
+                    self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.9);
+                } else {
+                    self.stroke_rounded_rect(rect.inset(0.5, 0.5), radius, theme.glass_border, 1.0);
+                    self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.8);
+                }
             }
             GlassStyle::Liquid => {
                 // 1. Deep multi-layer floating crystal elevation shadow
@@ -494,20 +637,26 @@ impl<'a> GlassCanvas<'a> {
                     );
                 }
 
-                // 2. Subtle clear crystal refraction bleed (NO matte sandblasted grain!)
+                // 2. Clear crystal refraction bleed (NO matte sandblasted grain!)
                 let has_wall = if let Some(ref geo) = self.make_rounded_geo(rect, radius) {
-                    let wall_opacity = if strong { 0.30 } else { 0.22 };
+                    let wall_opacity = if theme.dark {
+                        if strong { 0.56 } else { 0.64 }
+                    } else if strong {
+                        0.30
+                    } else {
+                        0.22
+                    };
                     self.fill_frosted_wallpaper(geo, wall_opacity)
                 } else {
                     false
                 };
 
-                // 3. Clear translucent liquid-refraction crystal body with bright luminance falloff
+                // 3. Clear translucent liquid-refraction crystal body (luminous black-sapphire in Dark Mode!)
                 let body_a = if has_wall {
                     if strong {
-                        if theme.dark { 0.70 } else { 0.66 }
+                        if theme.dark { 0.74 } else { 0.66 }
                     } else if theme.dark {
-                        0.48
+                        0.63
                     } else {
                         0.44
                     }
@@ -516,11 +665,12 @@ impl<'a> GlassCanvas<'a> {
                 };
                 let bot_c = bg.with_alpha(body_a);
                 let top_c = if theme.dark {
+                    // Subtle cool sapphire lift at top — NEVER chalky grey fog!
                     Color::rgba(
-                        (bg.r + 0.10).min(1.0),
-                        (bg.g + 0.10).min(1.0),
-                        (bg.b + 0.14).min(1.0),
-                        (body_a + 0.08).min(0.95),
+                        (bg.r + 0.036).min(1.0),
+                        (bg.g + 0.042).min(1.0),
+                        (bg.b + 0.062).min(1.0),
+                        (body_a + 0.025).min(0.92),
                     )
                 } else {
                     Color::rgba(1.0, 1.0, 1.0, (body_a + 0.16).min(0.94))
@@ -528,34 +678,51 @@ impl<'a> GlassCanvas<'a> {
                 self.fill_gradient_rounded_rect(rect, radius, top_c, bot_c);
 
                 // 4. Signature Liquid Glass curved top specular sheen + subtle bottom caustic highlight
-                let sheen = RectF::new(
-                    rect.x + 1.0,
-                    rect.y + 1.0,
-                    rect.w - 2.0,
-                    (rect.h * 0.46).min(30.0),
-                );
+                let sheen_h = if theme.dark {
+                    (rect.h * 0.28).min(19.0)
+                } else {
+                    (rect.h * 0.46).min(30.0)
+                };
+                let sheen = RectF::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, sheen_h);
                 self.fill_gradient_rounded_rect(
                     sheen,
                     (radius - 1.0).max(1.0),
-                    theme.glass_top_sheen.with_alpha(theme.glass_top_sheen.a * 0.85),
+                    theme.glass_top_sheen.with_alpha(
+                        theme.glass_top_sheen.a * if theme.dark { 0.96 } else { 0.85 },
+                    ),
                     Color::rgba(1.0, 1.0, 1.0, 0.0),
                 );
                 let bottom_glow = RectF::new(
                     rect.x + 1.5,
-                    rect.bottom() - (rect.h * 0.18).min(12.0),
+                    rect.bottom() - (rect.h * 0.16).min(10.0),
                     rect.w - 3.0,
-                    (rect.h * 0.18).min(12.0),
+                    (rect.h * 0.16).min(10.0),
                 );
                 self.fill_gradient_rounded_rect(
                     bottom_glow,
                     (radius - 1.5).max(1.0),
                     Color::rgba(1.0, 1.0, 1.0, 0.0),
-                    Color::rgba(1.0, 1.0, 1.0, if theme.dark { 0.07 } else { 0.22 }),
+                    if theme.dark {
+                        Color::rgba(0.76, 0.88, 1.0, 0.13)
+                    } else {
+                        Color::rgba(1.0, 1.0, 1.0, 0.22)
+                    },
                 );
 
-                // 5. Crisp luminous inner glass rim + outer contrast ring
-                self.stroke_rounded_rect(rect.inset(0.5, 0.5), radius, theme.glass_border, 1.3);
-                self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.95);
+                // 5. Crisp luminous top-lit inner glass rim + outer dark contrast ring
+                if theme.dark {
+                    self.stroke_gradient_rounded_rect(
+                        rect.inset(0.5, 0.5),
+                        radius,
+                        Color::rgba(0.96, 0.98, 1.0, 0.48),
+                        Color::rgba(0.78, 0.88, 1.0, 0.16),
+                        1.2,
+                    );
+                    self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 1.0);
+                } else {
+                    self.stroke_rounded_rect(rect.inset(0.5, 0.5), radius, theme.glass_border, 1.3);
+                    self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.95);
+                }
             }
         }
     }

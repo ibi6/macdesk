@@ -133,26 +133,26 @@ impl Theme {
         success: Color::rgb_u8(48, 209, 88, 1.0),
         warn: Color::rgb_u8(255, 159, 10, 1.0),
         purple: Color::rgb_u8(191, 90, 242, 1.0),
-        glass_bg: Color::rgb_u8(30, 32, 40, 0.85),
-        glass_bg_strong: Color::rgb_u8(28, 30, 38, 0.93),
-        glass_top_sheen: Color::rgba(1.0, 1.0, 1.0, 0.20),
-        glass_border: Color::rgba(1.0, 1.0, 1.0, 0.18),
-        glass_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.44),
-        glass_shadow: Color::rgba(0.0, 0.0, 0.0, 0.38),
+        glass_bg: Color::rgb_u8(12, 13, 18, 0.84),
+        glass_bg_strong: Color::rgb_u8(14, 15, 21, 0.90),
+        glass_top_sheen: Color::rgba(0.90, 0.95, 1.0, 0.14),
+        glass_border: Color::rgba(1.0, 1.0, 1.0, 0.25),
+        glass_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.72),
+        glass_shadow: Color::rgba(0.0, 0.0, 0.0, 0.56),
         glass_hover: Color::rgba(1.0, 1.0, 1.0, 0.11),
-        glass_divider: Color::rgba(1.0, 1.0, 1.0, 0.17),
-        text: Color::rgb_u8(245, 245, 247, 1.0),
-        text_muted: Color::rgb_u8(235, 235, 245, 0.68),
-        text_tertiary: Color::rgb_u8(152, 152, 160, 0.85),
-        dot_color: Color::rgba(1.0, 1.0, 1.0, 0.88),
-        page_bg: Color::rgb_u8(26, 26, 30, 0.96),
-        card_bg: Color::rgb_u8(42, 42, 48, 0.92),
-        input_bg: Color::rgb_u8(118, 118, 128, 0.28),
-        surface_card: Color::rgba(1.0, 1.0, 1.0, 0.085),
-        surface_card_hover: Color::rgba(1.0, 1.0, 1.0, 0.145),
+        glass_divider: Color::rgba(1.0, 1.0, 1.0, 0.14),
+        text: Color::rgb_u8(245, 246, 250, 1.0),
+        text_muted: Color::rgb_u8(220, 224, 238, 0.72),
+        text_tertiary: Color::rgb_u8(148, 154, 170, 0.84),
+        dot_color: Color::rgba(1.0, 1.0, 1.0, 0.92),
+        page_bg: Color::rgb_u8(15, 17, 23, 0.94),
+        card_bg: Color::rgb_u8(30, 33, 44, 0.62),
+        input_bg: Color::rgba(1.0, 1.0, 1.0, 0.10),
+        surface_card: Color::rgba(1.0, 1.0, 1.0, 0.072),
+        surface_card_hover: Color::rgba(1.0, 1.0, 1.0, 0.135),
         slider_track: Color::rgba(1.0, 1.0, 1.0, 0.18),
-        island_bg: Color::rgb_u8(12, 12, 16, 0.95),
-        island_border: Color::rgba(1.0, 1.0, 1.0, 0.20),
+        island_bg: Color::rgb_u8(10, 11, 15, 0.95),
+        island_border: Color::rgba(1.0, 1.0, 1.0, 0.22),
     };
 
     pub const fn for_mode(dark: bool) -> Self {
@@ -164,12 +164,12 @@ impl Theme {
         t.glass_style = style;
         if matches!(style, GlassStyle::Liquid) {
             if dark {
-                t.glass_bg = Color::rgb_u8(22, 26, 36, 0.62);
-                t.glass_bg_strong = Color::rgb_u8(24, 28, 38, 0.82);
-                t.glass_top_sheen = Color::rgba(1.0, 1.0, 1.0, 0.26);
-                t.glass_border = Color::rgba(1.0, 1.0, 1.0, 0.34);
-                t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.58);
-                t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.52);
+                t.glass_bg = Color::rgb_u8(10, 12, 18, 0.74);
+                t.glass_bg_strong = Color::rgb_u8(12, 14, 21, 0.84);
+                t.glass_top_sheen = Color::rgba(0.90, 0.96, 1.0, 0.15);
+                t.glass_border = Color::rgba(0.94, 0.97, 1.0, 0.40);
+                t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.78);
+                t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.62);
             } else {
                 t.glass_bg = Color::rgb_u8(244, 248, 255, 0.60);
                 t.glass_bg_strong = Color::rgb_u8(248, 250, 255, 0.80);

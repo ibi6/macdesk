@@ -230,7 +230,11 @@ impl DynamicIslandView {
             keep_awake: snap.keep_awake,
             night_shift: cfg.night_shift.enabled,
             desktop_icons_visible: snap.desktop_icons_visible,
-            dark_mode: snap.dark_mode_os,
+            dark_mode: match cfg.theme.as_str() {
+                "dark" => true,
+                "light" => false,
+                _ => snap.dark_mode_os,
+            },
             cam_in_use: snap.cam_in_use,
             mic_in_use: snap.mic_in_use,
             net_rx_bps: snap.stats.net_rx_bps,
@@ -301,6 +305,7 @@ impl DynamicIslandView {
     ) {
         if !is_island_visible(&cfg.island) || snap.fullscreen_active {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
         let dpi = self.win.dpi_scale.max(0.5);

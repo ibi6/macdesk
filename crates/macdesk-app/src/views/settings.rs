@@ -289,7 +289,9 @@ impl SettingsView {
                             SettingHit::Choice(k, v) => {
                                 self.stop_recording();
                                 Self::apply_choice(cfg, k, v, actions);
-                                actions.push(AppAction::SaveConfig);
+                                if k != "theme" {
+                                    actions.push(AppAction::SaveConfig);
+                                }
                                 self.dirty = true;
                             }
                             SettingHit::RecordHotkey(slot) => {
@@ -472,6 +474,7 @@ impl SettingsView {
     ) {
         if !self.open || self.minimized {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
         if self.needs_front {
@@ -582,11 +585,14 @@ impl SettingsView {
             // Sidebar Bottom Clickable GitHub Repository Card
             let gh_foot = RectF::new(sb.x + 12.0, sb.bottom() - 56.0, sb.w - 24.0, 44.0);
             let hov_gh = hover_pos.is_some_and(|(x, y)| gh_foot.contains(x, y));
-            c.fill_rounded_rect(
-                gh_foot,
-                11.0,
-                if hov_gh { theme.accent.with_alpha(0.18) } else { theme.card_bg.with_alpha(0.62) },
-            );
+            let gh_foot_bg = if hov_gh {
+                theme.accent.with_alpha(0.18)
+            } else if theme.dark {
+                Color::rgba(1.0, 1.0, 1.0, 0.062)
+            } else {
+                theme.card_bg.with_alpha(0.62)
+            };
+            c.fill_rounded_rect(gh_foot, 11.0, gh_foot_bg);
             c.stroke_rounded_rect(
                 gh_foot,
                 11.0,
@@ -650,6 +656,20 @@ impl SettingsView {
             );
             hits.push((win_cls_btn, SettingHit::Close));
 
+            fn draw_settings_card(c: &GlassCanvas<'_>, rect: RectF, radius: f32, theme: &Theme, alpha_mul: f32) {
+                if theme.dark {
+                    c.fill_rounded_rect(rect, radius, Color::rgba(1.0, 1.0, 1.0, 0.068 * alpha_mul));
+                    c.stroke_rounded_rect(
+                        rect.inset(0.5, 0.5),
+                        radius,
+                        Color::rgba(1.0, 1.0, 1.0, 0.115 * alpha_mul),
+                        0.85,
+                    );
+                } else {
+                    c.fill_rounded_rect(rect, radius, theme.card_bg.with_alpha(0.76 * alpha_mul));
+                }
+            }
+
             struct FormBuilder<'a, 'b> {
                 c: &'a GlassCanvas<'b>,
                 content: RectF,
@@ -662,7 +682,7 @@ impl SettingsView {
             impl<'a, 'b> FormBuilder<'a, 'b> {
                 fn add_toggle(&mut self, title: &str, desc: &str, on: bool, key: &'static str) {
                     let card = RectF::new(self.content.x, self.row_y, self.content.w, 54.0);
-                    self.c.fill_rounded_rect(card, 14.0, self.theme.card_bg.with_alpha(0.76));
+                    draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
                     self.c.draw_text(title, RectF::new(card.x + 16.0, card.y + 8.0, card.w - 86.0, 20.0), 13.5, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
                     self.c.draw_text(desc, RectF::new(card.x + 16.0, card.y + 29.0, card.w - 86.0, 16.0), 11.0, TextWeight::Normal, self.theme.text_muted, TextAlign::Left);
                     let sw = RectF::new(card.right() - 56.0, card.cy() - 12.0, 42.0, 24.0);
@@ -673,7 +693,7 @@ impl SettingsView {
 
                 fn add_choices(&mut self, title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]) {
                     let card = RectF::new(self.content.x, self.row_y, self.content.w, 58.0);
-                    self.c.fill_rounded_rect(card, 14.0, self.theme.card_bg.with_alpha(0.76));
+                    draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
                     self.c.draw_text(title, RectF::new(card.x + 16.0, card.y, 170.0, card.h), 13.5, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
                     let n = opts.len() as f32;
                     let area_w = (card.w - 200.0).min(340.0);
@@ -689,7 +709,7 @@ impl SettingsView {
 
                 fn add_slider(&mut self, title: &str, cur_val: f32, min: f32, max: f32, unit: &str, key: &'static str) {
                     let card = RectF::new(self.content.x, self.row_y, self.content.w, 60.0);
-                    self.c.fill_rounded_rect(card, 14.0, self.theme.card_bg.with_alpha(0.76));
+                    draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
                     self.c.draw_text(
                         &format!("{title}: {cur_val:.0}{unit}"),
                         RectF::new(card.x + 16.0, card.y + 8.0, card.w - 32.0, 18.0),
@@ -818,7 +838,7 @@ impl SettingsView {
                 2 => {
                     // 1. Compact Core Switches Row (Enable Dock / Reserve Work Area / Hover Preview)
                     let top_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
-                    c.fill_rounded_rect(top_card, 13.0, theme.card_bg.with_alpha(0.76));
+                    draw_settings_card(c, top_card, 13.0, theme, 1.0);
                     let core_toggles: [(&str, bool, &'static str); 3] = [
                         ("启用程序坞", cfg.dock.enabled, "dock.enabled"),
                         ("预留底部工作区", cfg.dock.reserve, "dock.reserve"),
@@ -844,7 +864,7 @@ impl SettingsView {
                     // 2. Compact Choice Cards: Hover Effect / Hide Mode / Reveal Sensitivity
                     let mut draw_compact_choices = |title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]| {
                         let card = RectF::new(content.x, fb.row_y, content.w, 44.0);
-                        c.fill_rounded_rect(card, 12.0, theme.card_bg.with_alpha(0.76));
+                        draw_settings_card(c, card, 12.0, theme, 1.0);
                         c.draw_text(title, RectF::new(card.x + 14.0, card.y, 160.0, card.h), 12.8, TextWeight::SemiBold, theme.text, TextAlign::Left);
                         let n = opts.len() as f32;
                         let area_w = (card.w - 190.0).min(340.0);
@@ -863,7 +883,7 @@ impl SettingsView {
 
                     // 3. Side-by-side Icon Size & Magnify Size Sliders
                     let sl_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
-                    c.fill_rounded_rect(sl_card, 12.0, theme.card_bg.with_alpha(0.76));
+                    draw_settings_card(c, sl_card, 12.0, theme, 1.0);
                     let half = (sl_card.w - 36.0) * 0.5;
                     let draw_half_slider = |x: f32, lbl: &str, val: f32, min: f32, max: f32, key: &'static str, sliders: &mut Vec<SliderHit>| {
                         c.draw_text(lbl, RectF::new(x, sl_card.y + 6.0, half - 54.0, 18.0), 11.8, TextWeight::SemiBold, theme.text, TextAlign::Left);
@@ -879,7 +899,7 @@ impl SettingsView {
 
                     // 4. Customizable Left & Right System Icons Bar
                     let sys_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
-                    c.fill_rounded_rect(sys_card, 12.0, theme.card_bg.with_alpha(0.76));
+                    draw_settings_card(c, sys_card, 12.0, theme, 1.0);
                     c.draw_text("首尾系统图标", RectF::new(sys_card.x + 14.0, sys_card.y, 112.0, sys_card.h), 12.5, TextWeight::SemiBold, theme.text, TextAlign::Left);
                     let sys_chips: [(&str, bool, &'static str); 5] = [
                         ("访达", cfg.dock.show_finder, "dock.showFinder"),
@@ -1007,7 +1027,7 @@ impl SettingsView {
                     ly += 24.0;
                     for item in cfg.widgets.items.iter().take(7) {
                         let r = RectF::new(content.x, ly, content.w, 38.0);
-                        c.fill_rounded_rect(r, 11.0, theme.card_bg.with_alpha(0.75));
+                        draw_settings_card(c, r, 11.0, theme, 1.0);
                         let sz_lbl = if item.size == "wide" { "2×1 宽幅" } else { "1×1 小号" };
                         let title = if item.title.is_empty() { &item.kind } else { &item.title };
                         c.draw_text_ex(
@@ -1085,7 +1105,7 @@ impl SettingsView {
                         let r = RectF::new(content.x, sy, content.w, 33.0);
                         let is_rec = recording_hotkey == Some(slot);
                         let active = cfg.keys.global_enabled && enabled;
-                        c.fill_rounded_rect(r, 10.0, theme.card_bg.with_alpha(if active { 0.76 } else { 0.45 }));
+                        draw_settings_card(c, r, 10.0, theme, if active { 1.0 } else { 0.58 });
 
                         // Clickable Keycap Pill -> Live Hotkey Recorder!
                         let key_r = RectF::new(r.x + 8.0, r.y + 4.0, 152.0, 25.0);
@@ -1143,7 +1163,7 @@ impl SettingsView {
                     // Window Snapping Combo Toggle Row
                     let snap_r = RectF::new(content.x, sy, content.w, 33.0);
                     let snap_active = cfg.keys.global_enabled && cfg.keys.window_snap_enabled;
-                    c.fill_rounded_rect(snap_r, 10.0, theme.card_bg.with_alpha(if snap_active { 0.76 } else { 0.45 }));
+                    draw_settings_card(c, snap_r, 10.0, theme, if snap_active { 1.0 } else { 0.58 });
                     let snap_badge = RectF::new(snap_r.x + 8.0, snap_r.y + 4.0, 152.0, 25.0);
                     c.fill_rounded_rect(snap_badge, 8.0, theme.surface_card);
                     c.draw_text(
@@ -1169,7 +1189,7 @@ impl SettingsView {
                 8 => {
                     // ---- Tab 8: GitHub 开源地址 + 自动更新中心 + 实时引擎遥测 ----
                     let gh_card = RectF::new(content.x, fb.row_y, content.w, 104.0);
-                    c.fill_rounded_rect(gh_card, 16.0, theme.card_bg.with_alpha(0.78));
+                    draw_settings_card(c, gh_card, 16.0, theme, 1.02);
                     c.draw_text(
                         &format!("MacDesk Native  v{}", env!("CARGO_PKG_VERSION")),
                         RectF::new(gh_card.x + 16.0, gh_card.y + 12.0, 260.0, 22.0),
@@ -1228,7 +1248,7 @@ impl SettingsView {
 
                     // Live Update Status Card
                     let up_card = RectF::new(content.x, fb.row_y, content.w, 122.0);
-                    c.fill_rounded_rect(up_card, 16.0, theme.card_bg.with_alpha(0.78));
+                    draw_settings_card(c, up_card, 16.0, theme, 1.02);
                     let up_title = if snap.update.checking {
                         "正在检查更新..."
                     } else if snap.update.downloading {
