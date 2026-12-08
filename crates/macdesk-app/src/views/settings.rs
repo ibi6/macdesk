@@ -1,0 +1,1066 @@
+use crate::actions::AppAction;
+use macdesk_core::config::MacDeskConfig;
+use macdesk_core::state::AppSnapshot;
+use macdesk_gfx::canvas::{GlassCanvas, RectF};
+use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
+use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
+use macdesk_gfx::theme::{Color, Theme};
+use macdesk_gfx::widgets_ui::{draw_mac_slider, draw_mac_switch, draw_pill_button, slider_value_from_x};
+use macdesk_win32::updater::{GITHUB_ISSUES_URL, GITHUB_RELEASES_URL, GITHUB_REPO, GITHUB_URL};
+
+#[derive(Clone)]
+enum SettingHit {
+    Tab(usize),
+    Close,
+    Minimize,
+    Recenter,
+    Toggle(&'static str),
+    Choice(&'static str, String),
+    Action(AppAction),
+}
+
+struct SliderHit {
+    rect: RectF,
+    key: &'static str,
+    min: f32,
+    max: f32,
+}
+
+/// Full Native Direct2D + DirectWrite Liquid Glass Preferences Window (zero WebView / zero Electron!):
+/// 9 Sidebar Tabs covering Appearance, Wallpaper & Desktop Studio, Dock, MenuBar, Dynamic Island,
+/// Widgets, Stage Wall & AI Quota, Shortcuts & Hot Corners, and Live Diagnostics.
+pub struct SettingsView {
+    pub win: ComposedWindow,
+    pub open: bool,
+    pub minimized: bool,
+    pub active_tab: usize,
+    needs_front: bool,
+    screen_w: i32,
+    screen_h: i32,
+    wall_scroll: f32,
+    wall_max_scroll: f32,
+    log_scroll: f32,
+    log_max_scroll: f32,
+    hits: Vec<(RectF, SettingHit)>,
+    sliders: Vec<SliderHit>,
+    dragging_window: bool,
+    drag_offset: (f32, f32),
+    dragging_slider: Option<&'static str>,
+    hover_pos: Option<(f32, f32)>,
+    pub dirty: bool,
+}
+
+impl SettingsView {
+    const W: i32 = 856;
+    const H: i32 = 608;
+    const TAB_COUNT: usize = 10;
+
+    pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
+        let win = ComposedWindow::new(
+            "MacDesk 偏好设置",
+            WindowSpec {
+                x: (screen_w - Self::W) / 2,
+                y: (screen_h - Self::H) / 2,
+                width: Self::W,
+                height: Self::H,
+                topmost: false,
+                no_activate: false,
+                accept_drops: false,
+                desktop_layer: false,
+            },
+        )?;
+        Ok(Self {
+            win,
+            open: false,
+            minimized: false,
+            active_tab: 0,
+            needs_front: false,
+            screen_w,
+            screen_h,
+            wall_scroll: 0.0,
+            wall_max_scroll: 0.0,
+            log_scroll: 0.0,
+            log_max_scroll: 0.0,
+            hits: Vec::new(),
+            sliders: Vec::new(),
+            dragging_window: false,
+            drag_offset: (0.0, 0.0),
+            dragging_slider: None,
+            hover_pos: None,
+            dirty: false,
+        })
+    }
+
+    /// Opens or restores Settings and ALWAYS raises it cleanly to the foreground Z-order!
+    pub fn open_tab(&mut self, tab: usize) {
+        self.active_tab = tab.min(Self::TAB_COUNT - 1);
+        self.open = true;
+        self.minimized = false;
+        self.needs_front = true;
+        self.dirty = true;
+    }
+
+    pub fn minimize(&mut self) {
+        self.minimized = true;
+        self.dragging_window = false;
+        self.dragging_slider = None;
+        self.win.hide_and_release();
+        self.dirty = false;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.minimized = false;
+        self.needs_front = false;
+        self.dragging_window = false;
+        self.dragging_slider = None;
+        self.win.hide_and_release();
+        self.dirty = false;
+    }
+
+    pub fn handle_events(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
+        for ev in self.win.drain_events() {
+            match ev {
+                WindowEvent::CloseRequested | WindowEvent::KeyDown { vk: 0x1B } => {
+                    self.close();
+                }
+                WindowEvent::Wheel { delta, .. } => {
+                    let step = -(delta as f32 / 120.0) * 56.0;
+                    if self.active_tab == 1 && self.wall_max_scroll > 0.0 {
+                        self.wall_scroll = (self.wall_scroll + step).clamp(0.0, self.wall_max_scroll);
+                        self.dirty = true;
+                    } else if self.active_tab == 9 && self.log_max_scroll > 0.0 {
+                        self.log_scroll = (self.log_scroll + step).clamp(0.0, self.log_max_scroll);
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::PointerMove { x, y } => {
+                    self.hover_pos = Some((x, y));
+                    if self.dragging_window {
+                        let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
+                        let nx = gx - (self.drag_offset.0 * self.win.dpi_scale).round() as i32;
+                        let ny = gy - (self.drag_offset.1 * self.win.dpi_scale).round() as i32;
+                        self.win.set_bounds(nx, ny, Self::W, Self::H);
+                    } else if let Some(skey) = self.dragging_slider {
+                        if let Some(sh) = self.sliders.iter().find(|s| s.key == skey) {
+                            let pct = slider_value_from_x(sh.rect, x) as f32 / 100.0;
+                            let val = sh.min + (sh.max - sh.min) * pct;
+                            Self::apply_slider(cfg, skey, val, actions);
+                            self.dirty = true;
+                        }
+                    } else {
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::PointerLeave => {
+                    self.hover_pos = None;
+                    self.dirty = true;
+                }
+                WindowEvent::PointerUp {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    if self.dragging_slider.is_some() {
+                        actions.push(AppAction::SaveConfig);
+                    }
+                    self.dragging_window = false;
+                    self.dragging_slider = None;
+                }
+                WindowEvent::PointerDown {
+                    x,
+                    y,
+                    button: MouseButton::Left,
+                } => {
+                    // Clicking anywhere on Settings ensures it rises cleanly to the foreground
+                    self.win.bring_to_front();
+
+                    // Sliders
+                    if let Some(sh) = self
+                        .sliders
+                        .iter()
+                        .find(|s| s.rect.inset(-4.0, -6.0).contains(x, y))
+                    {
+                        let key = sh.key;
+                        let pct = slider_value_from_x(sh.rect, x) as f32 / 100.0;
+                        let val = sh.min + (sh.max - sh.min) * pct;
+                        self.dragging_slider = Some(key);
+                        Self::apply_slider(cfg, key, val, actions);
+                        self.dirty = true;
+                        continue;
+                    }
+                    // Interactive hits
+                    if let Some((_, hit)) = self.hits.iter().find(|(r, _)| r.contains(x, y)).cloned()
+                    {
+                        match hit {
+                            SettingHit::Tab(idx) => {
+                                self.active_tab = idx;
+                                self.wall_scroll = 0.0;
+                                self.log_scroll = 0.0;
+                                self.dirty = true;
+                            }
+                            SettingHit::Close => self.close(),
+                            SettingHit::Minimize => self.minimize(),
+                            SettingHit::Recenter => {
+                                self.win.set_bounds(
+                                    (self.screen_w - Self::W) / 2,
+                                    (self.screen_h - Self::H) / 2,
+                                    Self::W,
+                                    Self::H,
+                                );
+                                self.dirty = true;
+                            }
+                            SettingHit::Toggle(k) => {
+                                Self::apply_toggle(cfg, k, actions);
+                                actions.push(AppAction::SaveConfig);
+                                self.dirty = true;
+                            }
+                            SettingHit::Choice(k, v) => {
+                                Self::apply_choice(cfg, k, v, actions);
+                                actions.push(AppAction::SaveConfig);
+                                self.dirty = true;
+                            }
+                            SettingHit::Action(act) => {
+                                actions.push(act);
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                    // Titlebar drag
+                    if y <= 54.0 {
+                        self.dragging_window = true;
+                        self.drag_offset = (x, y);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_slider(cfg: &mut MacDeskConfig, key: &str, val: f32, actions: &mut Vec<AppAction>) {
+        match key {
+            "dock.iconSize" => cfg.dock.icon_size = val.round().clamp(32.0, 68.0),
+            "dock.magnifySize" => cfg.dock.magnify_size = val.round().clamp(56.0, 112.0),
+            "dock.magnifyRange" => cfg.dock.magnify_range = (val * 10.0).round() / 10.0,
+            "dock.iconGap" => cfg.dock.icon_gap = val.round().clamp(2.0, 16.0),
+            "nightShift.warmth" => {
+                let w = val.round().clamp(10.0, 90.0) as u8;
+                cfg.night_shift.warmth = w;
+                actions.push(AppAction::SetNightShiftWarmth(w));
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_toggle(cfg: &mut MacDeskConfig, key: &str, actions: &mut Vec<AppAction>) {
+        match key {
+            "launchAtLogin" => {
+                cfg.launch_at_login = !cfg.launch_at_login;
+                macdesk_win32::util::set_launch_at_login(cfg.launch_at_login);
+            }
+            "desktopIcons" => actions.push(AppAction::ToggleDesktopIcons),
+            "dock.enabled" => cfg.dock.enabled = !cfg.dock.enabled,
+            "dock.magnify" => cfg.dock.magnify = !cfg.dock.magnify,
+            "dock.bounce" => cfg.dock.bounce = !cfg.dock.bounce,
+            "dock.showPreview" => cfg.dock.show_preview = !cfg.dock.show_preview,
+            "dock.showTooltip" => cfg.dock.show_tooltip = !cfg.dock.show_tooltip,
+            "dock.adaptiveBackdrop" => cfg.dock.adaptive_backdrop = !cfg.dock.adaptive_backdrop,
+            "menubar.enabled" => cfg.menubar.enabled = !cfg.menubar.enabled,
+            "menubar.showDate" => cfg.menubar.show_date = !cfg.menubar.show_date,
+            "menubar.showSeconds" => cfg.menubar.show_seconds = !cfg.menubar.show_seconds,
+            "menubar.showStats" => cfg.menubar.show_stats = !cfg.menubar.show_stats,
+            "menubar.showNetSpeed" => cfg.menubar.show_net_speed = !cfg.menubar.show_net_speed,
+            "island.enabled" => cfg.island.enabled = !cfg.island.enabled,
+            "island.takeoverOsd" => cfg.island.takeover_osd = !cfg.island.takeover_osd,
+            "widgets.enabled" => cfg.widgets.enabled = !cfg.widgets.enabled,
+            "widgets.clock" => cfg.widgets.clock = !cfg.widgets.clock,
+            "widgets.stats" => cfg.widgets.stats = !cfg.widgets.stats,
+            "widgets.media" => cfg.widgets.media = !cfg.widgets.media,
+            "aiQuota.enabled" => cfg.ai_quota.enabled = !cfg.ai_quota.enabled,
+            "aiQuota.showInMenuBar" => cfg.ai_quota.show_in_menu_bar = !cfg.ai_quota.show_in_menu_bar,
+            "stageWall.showInMenuBar" => cfg.stage_wall.show_in_menu_bar = !cfg.stage_wall.show_in_menu_bar,
+            "nightShift.enabled" => actions.push(AppAction::ToggleNightShift),
+            "hotCorners.enabled" => cfg.hot_corners.enabled = !cfg.hot_corners.enabled,
+            "keys.interceptWinA" => cfg.keys.intercept_win_a = !cfg.keys.intercept_win_a,
+            "osd.replaceNative" => cfg.osd.replace_native = !cfg.osd.replace_native,
+            "updates.autoCheck" => cfg.updates.auto_check = !cfg.updates.auto_check,
+            "logging.debug" => actions.push(AppAction::ToggleDebugLogging),
+            _ => {}
+        }
+    }
+
+    fn apply_choice(cfg: &mut MacDeskConfig, key: &str, val: String, actions: &mut Vec<AppAction>) {
+        match key {
+            "theme" => actions.push(AppAction::SetThemeMode(val)),
+            "taskbar.mode" => actions.push(AppAction::SetTaskbarMode(val)),
+            "dock.hoverStyle" => cfg.dock.hover_style = val,
+            "dock.hideMode" => {
+                cfg.dock.auto_hide = val == "always";
+                cfg.dock.hide_mode = val;
+            }
+            "island.placement" => cfg.island.placement = val,
+            "keys.winKeyAction" => cfg.keys.win_key_action = val,
+            "updates.mirror" => cfg.updates.mirror = val,
+            _ => {}
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        gpu: &GpuDevice,
+        cfg: &MacDeskConfig,
+        snap: &AppSnapshot,
+        theme: &Theme,
+        fps: f32,
+    ) {
+        if !self.open || self.minimized {
+            self.win.hide_and_release();
+            return;
+        }
+        if self.needs_front {
+            self.needs_front = false;
+            self.win.bring_to_front();
+        } else {
+            self.win.show();
+        }
+
+        let tabs = [
+            "外观与通用",
+            "壁纸与桌面",
+            "程序坞 Dock",
+            "顶部菜单栏",
+            "灵动岛",
+            "桌面小组件",
+            "台前与 AI",
+            "快捷键与触发角",
+            "更新与关于",
+            "运行日志",
+        ];
+
+        let active_tab = self.active_tab;
+        let hover_pos = self.hover_pos;
+        let wall_scroll = self.wall_scroll;
+        let log_scroll = self.log_scroll;
+        let mut wall_max_scroll = 0.0f32;
+        let mut log_max_scroll = 0.0f32;
+        let mut hits = Vec::new();
+        let mut sliders = Vec::new();
+
+        let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
+            let root = RectF::new(8.0, 8.0, Self::W as f32 - 16.0, Self::H as f32 - 16.0);
+            c.draw_liquid_glass(root, 22.0, theme, true);
+
+            // Sidebar
+            let sb = RectF::new(root.x, root.y, 198.0, root.h);
+            c.fill_rounded_rect(sb, 22.0, theme.surface_card);
+            c.draw_line(
+                sb.right(),
+                root.y + 10.0,
+                sb.right(),
+                root.bottom() - 10.0,
+                theme.glass_divider,
+                0.8,
+            );
+
+            // macOS Traffic Lights (Red = Close, Yellow = Minimize, Green = Recenter) with hover symbols
+            let tl_zone = RectF::new(sb.x + 12.0, sb.y + 12.0, 62.0, 18.0);
+            let tl_hov = hover_pos.is_some_and(|(x, y)| tl_zone.contains(x, y));
+            let close_dot = RectF::new(sb.x + 14.0, sb.y + 14.0, 14.0, 14.0);
+            let min_dot = RectF::new(sb.x + 34.0, sb.y + 14.0, 14.0, 14.0);
+            let mid_dot = RectF::new(sb.x + 54.0, sb.y + 14.0, 14.0, 14.0);
+            c.fill_circle(close_dot.cx(), close_dot.cy(), 6.5, theme.danger);
+            c.fill_circle(min_dot.cx(), min_dot.cy(), 6.5, theme.warn);
+            c.fill_circle(mid_dot.cx(), mid_dot.cy(), 6.5, theme.success);
+            if tl_hov {
+                let sym = Color::rgba(0.18, 0.05, 0.04, 0.85);
+                c.draw_text("×", close_dot, 10.5, TextWeight::Bold, sym, TextAlign::Center);
+                c.draw_text("−", min_dot, 10.5, TextWeight::Bold, sym, TextAlign::Center);
+                c.draw_text("+", mid_dot, 10.0, TextWeight::Bold, sym, TextAlign::Center);
+            }
+            hits.push((close_dot.inset(-3.0, -3.0), SettingHit::Close));
+            hits.push((min_dot.inset(-3.0, -3.0), SettingHit::Minimize));
+            hits.push((mid_dot.inset(-3.0, -3.0), SettingHit::Recenter));
+
+            c.draw_text(
+                "MacDesk Native",
+                RectF::new(sb.x + 16.0, sb.y + 42.0, sb.w - 32.0, 22.0),
+                15.0,
+                TextWeight::Bold,
+                theme.text,
+                TextAlign::Left,
+            );
+            c.draw_text(
+                "Pure Rust · DirectComposition",
+                RectF::new(sb.x + 16.0, sb.y + 64.0, sb.w - 32.0, 16.0),
+                10.5,
+                TextWeight::Medium,
+                theme.accent,
+                TextAlign::Left,
+            );
+
+            for (idx, name) in tabs.iter().enumerate() {
+                let r = RectF::new(sb.x + 12.0, sb.y + 88.0 + idx as f32 * 37.0, sb.w - 24.0, 32.0);
+                let sel = idx == active_tab;
+                let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
+                if sel {
+                    c.fill_rounded_rect(r, 10.0, theme.accent);
+                } else if hov {
+                    c.fill_rounded_rect(r, 10.0, theme.surface_card_hover);
+                }
+                c.draw_text(
+                    name,
+                    r.inset(12.0, 0.0),
+                    12.6,
+                    if sel { TextWeight::SemiBold } else { TextWeight::Medium },
+                    if sel { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.text },
+                    TextAlign::Left,
+                );
+                if idx == 8 && snap.update.has_update {
+                    c.fill_circle(r.right() - 14.0, r.cy(), 4.2, if sel { Color::rgba(1.0, 1.0, 1.0, 0.96) } else { theme.success });
+                }
+                hits.push((r, SettingHit::Tab(idx)));
+            }
+
+            // Sidebar Bottom Clickable GitHub Repository Card
+            let gh_foot = RectF::new(sb.x + 12.0, sb.bottom() - 56.0, sb.w - 24.0, 44.0);
+            let hov_gh = hover_pos.is_some_and(|(x, y)| gh_foot.contains(x, y));
+            c.fill_rounded_rect(
+                gh_foot,
+                11.0,
+                if hov_gh { theme.accent.with_alpha(0.18) } else { theme.card_bg.with_alpha(0.62) },
+            );
+            c.stroke_rounded_rect(
+                gh_foot,
+                11.0,
+                if hov_gh { theme.accent.with_alpha(0.65) } else { theme.glass_divider.with_alpha(0.30) },
+                0.9,
+            );
+            c.draw_text(
+                &format!("GitHub · {}", GITHUB_REPO),
+                RectF::new(gh_foot.x + 10.0, gh_foot.y + 5.0, gh_foot.w - 20.0, 17.0),
+                11.2,
+                TextWeight::SemiBold,
+                if hov_gh { theme.accent } else { theme.text },
+                TextAlign::Left,
+            );
+            c.draw_text(
+                &format!("v{} · 点击打开开源主页", env!("CARGO_PKG_VERSION")),
+                RectF::new(gh_foot.x + 10.0, gh_foot.y + 23.0, gh_foot.w - 20.0, 14.0),
+                9.8,
+                TextWeight::Normal,
+                theme.text_muted,
+                TextAlign::Left,
+            );
+            hits.push((gh_foot, SettingHit::Action(AppAction::OpenUrl(GITHUB_URL.into()))));
+
+            // Content Area + Explicit Top-Right Minimize (−) & Close (×) Window Buttons!
+            let content = RectF::new(sb.right() + 22.0, root.y + 18.0, root.w - sb.w - 44.0, root.h - 36.0);
+            c.draw_text(
+                tabs[active_tab],
+                RectF::new(content.x, content.y + 2.0, content.w - 86.0, 30.0),
+                20.0,
+                TextWeight::Bold,
+                theme.text,
+                TextAlign::Left,
+            );
+
+            let win_min_btn = RectF::new(content.right() - 66.0, content.y + 2.0, 28.0, 28.0);
+            let win_cls_btn = RectF::new(content.right() - 30.0, content.y + 2.0, 28.0, 28.0);
+            let hov_min = hover_pos.is_some_and(|(x, y)| win_min_btn.contains(x, y));
+            let hov_cls = hover_pos.is_some_and(|(x, y)| win_cls_btn.contains(x, y));
+
+            c.fill_rounded_rect(
+                win_min_btn,
+                8.0,
+                if hov_min { theme.surface_card_hover } else { theme.surface_card },
+            );
+            c.draw_text("−", win_min_btn, 15.0, TextWeight::SemiBold, theme.text, TextAlign::Center);
+            hits.push((win_min_btn, SettingHit::Minimize));
+
+            c.fill_rounded_rect(
+                win_cls_btn,
+                8.0,
+                if hov_cls { theme.danger } else { theme.surface_card },
+            );
+            c.draw_text(
+                "×",
+                win_cls_btn,
+                16.0,
+                TextWeight::SemiBold,
+                if hov_cls { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.text },
+                TextAlign::Center,
+            );
+            hits.push((win_cls_btn, SettingHit::Close));
+
+            struct FormBuilder<'a, 'b> {
+                c: &'a GlassCanvas<'b>,
+                content: RectF,
+                row_y: f32,
+                theme: &'a Theme,
+                hover_pos: Option<(f32, f32)>,
+                hits: &'a mut Vec<(RectF, SettingHit)>,
+                sliders: &'a mut Vec<SliderHit>,
+            }
+            impl<'a, 'b> FormBuilder<'a, 'b> {
+                fn add_toggle(&mut self, title: &str, desc: &str, on: bool, key: &'static str) {
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 54.0);
+                    self.c.fill_rounded_rect(card, 14.0, self.theme.card_bg.with_alpha(0.76));
+                    self.c.draw_text(title, RectF::new(card.x + 16.0, card.y + 8.0, card.w - 86.0, 20.0), 13.5, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
+                    self.c.draw_text(desc, RectF::new(card.x + 16.0, card.y + 29.0, card.w - 86.0, 16.0), 11.0, TextWeight::Normal, self.theme.text_muted, TextAlign::Left);
+                    let sw = RectF::new(card.right() - 56.0, card.cy() - 12.0, 42.0, 24.0);
+                    draw_mac_switch(self.c, sw, on, self.theme);
+                    self.hits.push((sw.inset(-8.0, -8.0), SettingHit::Toggle(key)));
+                    self.row_y += 62.0;
+                }
+
+                fn add_choices(&mut self, title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]) {
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 58.0);
+                    self.c.fill_rounded_rect(card, 14.0, self.theme.card_bg.with_alpha(0.76));
+                    self.c.draw_text(title, RectF::new(card.x + 16.0, card.y, 170.0, card.h), 13.5, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
+                    let n = opts.len() as f32;
+                    let area_w = (card.w - 200.0).min(340.0);
+                    let bw = (area_w - (n - 1.0) * 6.0) / n;
+                    let start_x = card.right() - area_w - 14.0;
+                    for (i, (lbl, val)) in opts.iter().enumerate() {
+                        let r = RectF::new(start_x + i as f32 * (bw + 6.0), card.cy() - 14.0, bw, 28.0);
+                        draw_pill_button(self.c, r, lbl, cur == *val, self.hover_pos.is_some_and(|(x, y)| r.contains(x, y)), self.theme);
+                        self.hits.push((r, SettingHit::Choice(key, (*val).into())));
+                    }
+                    self.row_y += 66.0;
+                }
+
+                fn add_slider(&mut self, title: &str, cur_val: f32, min: f32, max: f32, unit: &str, key: &'static str) {
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 60.0);
+                    self.c.fill_rounded_rect(card, 14.0, self.theme.card_bg.with_alpha(0.76));
+                    self.c.draw_text(
+                        &format!("{title}: {cur_val:.0}{unit}"),
+                        RectF::new(card.x + 16.0, card.y + 8.0, card.w - 32.0, 18.0),
+                        13.0,
+                        TextWeight::SemiBold,
+                        self.theme.text,
+                        TextAlign::Left,
+                    );
+                    let sr = RectF::new(card.x + 16.0, card.y + 30.0, card.w - 32.0, 22.0);
+                    let pct = ((cur_val - min) / (max - min).max(1.0) * 100.0).clamp(0.0, 100.0);
+                    draw_mac_slider(self.c, sr, pct, self.theme.accent, self.theme);
+                    self.sliders.push(SliderHit { rect: sr, key, min, max });
+                    self.row_y += 68.0;
+                }
+            }
+
+            let mut fb = FormBuilder {
+                c,
+                content,
+                row_y: content.y + 48.0,
+                theme,
+                hover_pos,
+                hits: &mut hits,
+                sliders: &mut sliders,
+            };
+
+            match active_tab {
+                0 => {
+                    fb.add_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色玻璃", "light"), ("深色玻璃", "dark")]);
+                    fb.add_choices("Windows 原生任务栏", &cfg.taskbar.mode, "taskbar.mode", &[("保持显示", "normal"), ("自动隐藏", "autohide"), ("完全隐藏", "hidden")]);
+                    fb.add_toggle("开机自动启动", "登录 Windows 时自动拉起纯 Rust 原生桌面壳", cfg.launch_at_login, "launchAtLogin");
+                    fb.add_toggle("护眼夜览 (Night Shift)", "硬件 Gamma 色温柔化，保护夜间视力", cfg.night_shift.enabled, "nightShift.enabled");
+                    fb.add_slider("夜览暖色强度", cfg.night_shift.warmth as f32, 10.0, 90.0, "%", "nightShift.warmth");
+                }
+                1 => {
+                    // ---- Wallpaper & Desktop Studio ----
+                    let b_pick = RectF::new(content.x, fb.row_y, 148.0, 32.0);
+                    let b_dir = RectF::new(content.x + 158.0, fb.row_y, 118.0, 32.0);
+                    let b_rst = RectF::new(content.x + 286.0, fb.row_y, 118.0, 32.0);
+                    draw_pill_button(c, b_pick, "+ 选择本地图片...", true, hover_pos.is_some_and(|(x, y)| b_pick.contains(x, y)), theme);
+                    draw_pill_button(c, b_dir, "打开壁纸目录", false, hover_pos.is_some_and(|(x, y)| b_dir.contains(x, y)), theme);
+                    draw_pill_button(c, b_rst, "还原原壁纸", false, hover_pos.is_some_and(|(x, y)| b_rst.contains(x, y)), theme);
+                    fb.hits.push((b_pick, SettingHit::Action(AppAction::PickLocalWallpaper)));
+                    fb.hits.push((b_dir, SettingHit::Action(AppAction::OpenWallpapersFolder)));
+                    fb.hits.push((b_rst, SettingHit::Action(AppAction::RestoreOriginalWallpaper)));
+                    fb.row_y += 42.0;
+
+                    fb.add_toggle(
+                        "显示桌面图标",
+                        "一键隐藏或显示 Windows 桌面杂乱图标，享受极简 macOS 桌面",
+                        snap.desktop_icons_visible,
+                        "desktopIcons",
+                    );
+
+                    // 3-Column Live Wallpaper Gallery
+                    let grid_top = fb.row_y + 2.0;
+                    let grid_h = (content.bottom() - grid_top).max(120.0);
+                    let cols = 3usize;
+                    let gap = 12.0f32;
+                    let card_w = (content.w - gap * (cols as f32 - 1.0)) / cols as f32;
+                    let card_h = 132.0f32;
+                    let rows_cnt = snap.wallpapers.len().div_ceil(cols);
+                    let total_h = rows_cnt as f32 * (card_h + gap);
+                    wall_max_scroll = (total_h - grid_h).max(0.0);
+                    let scroll = wall_scroll.clamp(0.0, wall_max_scroll);
+
+                    let cur_low = snap.current_wallpaper.to_ascii_lowercase();
+                    for (idx, w) in snap.wallpapers.iter().enumerate() {
+                        let r = idx / cols;
+                        let col = idx % cols;
+                        let card = RectF::new(
+                            content.x + col as f32 * (card_w + gap),
+                            grid_top + r as f32 * (card_h + gap) - scroll,
+                            card_w,
+                            card_h,
+                        );
+                        if card.bottom() < grid_top + 6.0 || card.y > content.bottom() - 4.0 {
+                            continue;
+                        }
+                        let is_cur = !cur_low.is_empty() && w.path.to_ascii_lowercase() == cur_low;
+                        let hov = hover_pos.is_some_and(|(x, y)| card.contains(x, y));
+
+                        let img_r = RectF::new(card.x, card.y, card.w, card.h - 26.0);
+                        if let Some(bmp) = gpu.get_cached_bitmap(&w.thumb_key) {
+                            c.draw_bitmap(&bmp, img_r, 1.0);
+                        } else {
+                            let top_c = Color::rgb_u8(w.accent_top[0], w.accent_top[1], w.accent_top[2], 1.0);
+                            let bot_c = Color::rgb_u8(w.accent_bot[0], w.accent_bot[1], w.accent_bot[2], 1.0);
+                            let mid_c = Color::rgb_u8(w.accent_mid[0], w.accent_mid[1], w.accent_mid[2], 0.65);
+                            c.fill_gradient_rounded_rect(img_r, 12.0, top_c, bot_c);
+                            c.fill_circle(img_r.x + img_r.w * 0.68, img_r.y + img_r.h * 0.36, img_r.h * 0.38, mid_c);
+                        }
+                        let border_c = if is_cur {
+                            theme.accent
+                        } else if hov {
+                            theme.accent.with_alpha(0.7)
+                        } else {
+                            theme.glass_divider.with_alpha(0.45)
+                        };
+                        c.stroke_rounded_rect(img_r, 12.0, border_c, if is_cur { 2.4 } else { 1.0 });
+
+                        if is_cur {
+                            let badge = RectF::new(img_r.right() - 62.0, img_r.y + 7.0, 55.0, 20.0);
+                            c.fill_rounded_rect(badge, 10.0, theme.accent);
+                            c.draw_text("当前使用", badge, 9.8, TextWeight::SemiBold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
+                        } else if hov {
+                            let badge = RectF::new(img_r.right() - 52.0, img_r.y + 7.0, 45.0, 20.0);
+                            c.fill_rounded_rect(badge, 10.0, Color::rgba(0.0, 0.0, 0.0, 0.58));
+                            c.draw_text("应用", badge, 10.0, TextWeight::SemiBold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
+                        }
+
+                        c.draw_text_ex(
+                            &w.name,
+                            RectF::new(card.x + 2.0, img_r.bottom() + 4.0, card.w - 4.0, 20.0),
+                            11.5,
+                            if is_cur { TextWeight::Bold } else { TextWeight::Medium },
+                            if is_cur { theme.accent } else { theme.text },
+                            TextAlign::Center,
+                            false,
+                            true,
+                        );
+                        fb.hits.push((card, SettingHit::Action(AppAction::ApplyWallpaper(w.path.clone()))));
+                    }
+                }
+                2 => {
+                    fb.add_toggle("启用程序坞 (Dock)", "底部 180Hz 原生 DirectComposition 波浪程序坞", cfg.dock.enabled, "dock.enabled");
+                    fb.add_choices("悬停放大效果", &cfg.dock.hover_style, "dock.hoverStyle", &[("高斯波浪", "wave"), ("轻弹", "pop"), ("微抬", "lift"), ("关闭", "none")]);
+                    fb.add_choices("自动隐藏模式", &cfg.dock.hide_mode, "dock.hideMode", &[("常驻显示", "never"), ("智能避让", "dodge"), ("始终隐藏", "always")]);
+                    fb.add_slider("基础图标大小", cfg.dock.icon_size, 32.0, 68.0, "px", "dock.iconSize");
+                    fb.add_slider("放大峰值尺寸", cfg.dock.magnify_size, 56.0, 112.0, "px", "dock.magnifySize");
+                    fb.add_toggle("悬停 DWM 实时缩略图", "悬停运行中应用图标时硬件合成实时预览窗口", cfg.dock.show_preview, "dock.showPreview");
+                }
+                3 => {
+                    fb.add_toggle("启用顶部菜单栏", "分翼悬浮玻璃顶栏，最大化窗口时智能融合", cfg.menubar.enabled, "menubar.enabled");
+                    fb.add_toggle("显示日期与星期", "顶栏右侧时钟附带月日与周几", cfg.menubar.show_date, "menubar.showDate");
+                    fb.add_toggle("显示秒数", "时钟精确刷新到秒", cfg.menubar.show_seconds, "menubar.showSeconds");
+                    fb.add_toggle("显示 CPU / 内存占用", "实时展示硬件负载百分比", cfg.menubar.show_stats, "menubar.showStats");
+                    fb.add_toggle("显示实时网速", "物理网卡下行速率监控", cfg.menubar.show_net_speed, "menubar.showNetSpeed");
+                }
+                4 => {
+                    fb.add_toggle("启用灵动岛 (Dynamic Island)", "顶部弹簧形变胶囊：媒体、专注钟、暂存架、隐私与快捷面板", cfg.island.enabled, "island.enabled");
+                    fb.add_choices("灵动岛形态", &cfg.island.placement, "island.placement", &[("分翼悬浮", "split"), ("顶栏下方", "below"), ("顶部刘海", "notch")]);
+                    fb.add_toggle("接管音量 / 亮度 OSD", "调节音量或亮度时由灵动岛平滑弹出指示条", cfg.island.takeover_osd, "island.takeoverOsd");
+                    fb.add_toggle("屏蔽 Win10 原生黑框 OSD", "接管媒体键并隐藏系统左上角黑色音量框", cfg.osd.replace_native, "osd.replaceNative");
+                }
+                5 => {
+                    fb.add_toggle("启用壁纸层桌面小组件", "贴合桌面底层，悬停顶部条可添加/编辑/拖拽小组件", cfg.widgets.enabled, "widgets.enabled");
+                    let btn_gal = RectF::new(content.x, fb.row_y + 2.0, 184.0, 34.0);
+                    let btn_rst = RectF::new(content.x + 196.0, fb.row_y + 2.0, 132.0, 34.0);
+                    draw_pill_button(c, btn_gal, "+ 打开小组件库添加...", true, hover_pos.is_some_and(|(x, y)| btn_gal.contains(x, y)), theme);
+                    draw_pill_button(c, btn_rst, "重置桌面位置", false, hover_pos.is_some_and(|(x, y)| btn_rst.contains(x, y)), theme);
+                    fb.hits.push((btn_gal, SettingHit::Action(AppAction::OpenWidgetGallery)));
+                    fb.hits.push((btn_rst, SettingHit::Action(AppAction::WidgetResetPosition)));
+
+                    let mut ly = fb.row_y + 48.0;
+                    c.draw_text(
+                        &format!("已添加的桌面组件（{} 个 · 支持自由排序、改尺寸与删除）", cfg.widgets.items.len()),
+                        RectF::new(content.x, ly, content.w, 18.0),
+                        11.5,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    ly += 24.0;
+                    for item in cfg.widgets.items.iter().take(7) {
+                        let r = RectF::new(content.x, ly, content.w, 38.0);
+                        c.fill_rounded_rect(r, 11.0, theme.card_bg.with_alpha(0.75));
+                        let sz_lbl = if item.size == "wide" { "2×1 宽幅" } else { "1×1 小号" };
+                        let title = if item.title.is_empty() { &item.kind } else { &item.title };
+                        c.draw_text_ex(
+                            &format!("{title}  ({sz_lbl})"),
+                            RectF::new(r.x + 14.0, r.y, r.w - 220.0, r.h),
+                            12.5,
+                            TextWeight::SemiBold,
+                            theme.text,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        let b_sz = RectF::new(r.right() - 202.0, r.cy() - 12.0, 64.0, 24.0);
+                        let b_up = RectF::new(r.right() - 130.0, r.cy() - 12.0, 30.0, 24.0);
+                        let b_dn = RectF::new(r.right() - 94.0, r.cy() - 12.0, 30.0, 24.0);
+                        let b_rm = RectF::new(r.right() - 56.0, r.cy() - 12.0, 46.0, 24.0);
+                        draw_pill_button(c, b_sz, "切尺寸", false, hover_pos.is_some_and(|(x, y)| b_sz.contains(x, y)), theme);
+                        draw_pill_button(c, b_up, "↑", false, hover_pos.is_some_and(|(x, y)| b_up.contains(x, y)), theme);
+                        draw_pill_button(c, b_dn, "↓", false, hover_pos.is_some_and(|(x, y)| b_dn.contains(x, y)), theme);
+                        c.fill_rounded_rect(b_rm, 12.0, theme.danger.with_alpha(0.20));
+                        c.draw_text("删除", b_rm, 11.0, TextWeight::SemiBold, theme.danger, TextAlign::Center);
+                        fb.hits.push((b_sz, SettingHit::Action(AppAction::WidgetToggleSize(item.id.clone()))));
+                        fb.hits.push((b_up, SettingHit::Action(AppAction::WidgetMove { id: item.id.clone(), delta: -1 })));
+                        fb.hits.push((b_dn, SettingHit::Action(AppAction::WidgetMove { id: item.id.clone(), delta: 1 })));
+                        fb.hits.push((b_rm, SettingHit::Action(AppAction::WidgetRemove(item.id.clone()))));
+                        ly += 44.0;
+                    }
+                }
+                6 => {
+                    fb.add_toggle("启用 AI 额度监控套件", "自动读取 Claude Code / Codex / AGY 本地会话额度", cfg.ai_quota.enabled, "aiQuota.enabled");
+                    fb.add_toggle("在菜单栏显示 AI 状态条", "点击展开完整 AI 监控浮窗", cfg.ai_quota.show_in_menu_bar, "aiQuota.showInMenuBar");
+                    fb.add_toggle("在菜单栏显示台前调度入口", "一键打开 Stage Wall 实时窗口驾驶舱", cfg.stage_wall.show_in_menu_bar, "stageWall.showInMenuBar");
+                    let btn = RectF::new(content.x, fb.row_y + 8.0, 210.0, 36.0);
+                    draw_pill_button(c, btn, "立即打开 Stage Wall 驾驶舱", true, hover_pos.is_some_and(|(x, y)| btn.contains(x, y)), theme);
+                    fb.hits.push((btn, SettingHit::Action(AppAction::ToggleStageWall)));
+                }
+                7 => {
+                    fb.add_choices("单按 Win 键行为", &cfg.keys.win_key_action, "keys.winKeyAction", &[("快捷电源菜单", "powermenu"), ("原生开始", "none"), ("启动台", "launchpad")]);
+                    fb.add_toggle("Win + A 打开控制中心", "保持 Win+D / Win+E / Win+Shift+S 等原生组合键不受影响", cfg.keys.intercept_win_a, "keys.interceptWinA");
+                    fb.add_toggle("启用屏幕触发角", "鼠标移至左下角打开启动台，右下角快速显示桌面", cfg.hot_corners.enabled, "hotCorners.enabled");
+                    let shortcuts = [
+                        ("Win (单按)", "在程序坞上方弹出极简电源与快捷菜单"),
+                        ("Alt + F1", "呼出液态玻璃悬浮启动台 (Launchpad)"),
+                        ("Alt + `", "打开居中应用切换器 (App Switcher)"),
+                        ("Alt + Space", "打开台前驾驶舱 (Stage Wall 空间/聚焦/连排)"),
+                        ("Alt + Shift + C", "启动 9x9 放大镜屏幕取色器"),
+                        ("Alt + T", "临时切换 Windows 原生任务栏"),
+                        ("Ctrl + Alt + 方向键 / C / Enter", "窗口左右上下半屏贴合 / 黄金居中 / 最大化"),
+                    ];
+                    let mut sy = fb.row_y;
+                    for (k, desc) in shortcuts {
+                        let r = RectF::new(content.x, sy, content.w, 29.0);
+                        c.fill_rounded_rect(r, 9.0, theme.card_bg.with_alpha(0.65));
+                        c.draw_text(k, RectF::new(r.x + 14.0, r.y, 200.0, r.h), 11.5, TextWeight::Bold, theme.accent, TextAlign::Left);
+                        c.draw_text(desc, RectF::new(r.x + 220.0, r.y, r.w - 234.0, r.h), 11.5, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                        sy += 34.0;
+                    }
+                }
+                8 => {
+                    // ---- Tab 8: GitHub 开源地址 + 自动更新中心 + 实时引擎遥测 ----
+                    let gh_card = RectF::new(content.x, fb.row_y, content.w, 104.0);
+                    c.fill_rounded_rect(gh_card, 16.0, theme.card_bg.with_alpha(0.78));
+                    c.draw_text(
+                        &format!("MacDesk Native  v{}", env!("CARGO_PKG_VERSION")),
+                        RectF::new(gh_card.x + 16.0, gh_card.y + 12.0, 260.0, 22.0),
+                        15.0,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        "纯 Rust + DirectComposition 180Hz 原生桌面壳（开源 MIT）",
+                        RectF::new(gh_card.x + 16.0, gh_card.y + 35.0, gh_card.w - 32.0, 16.0),
+                        11.2,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        GITHUB_URL,
+                        RectF::new(gh_card.right() - 250.0, gh_card.y + 14.0, 234.0, 18.0),
+                        11.5,
+                        TextWeight::SemiBold,
+                        theme.accent,
+                        TextAlign::Right,
+                    );
+                    let b_repo = RectF::new(gh_card.x + 16.0, gh_card.y + 62.0, 128.0, 29.0);
+                    let b_rel = RectF::new(b_repo.right() + 8.0, gh_card.y + 62.0, 114.0, 29.0);
+                    let b_iss = RectF::new(b_rel.right() + 8.0, gh_card.y + 62.0, 110.0, 29.0);
+                    let b_cpy = RectF::new(b_iss.right() + 8.0, gh_card.y + 62.0, 110.0, 29.0);
+                    draw_pill_button(c, b_repo, "打开 GitHub 主页", true, hover_pos.is_some_and(|(x, y)| b_repo.contains(x, y)), theme);
+                    draw_pill_button(c, b_rel, "Releases 发布页", false, hover_pos.is_some_and(|(x, y)| b_rel.contains(x, y)), theme);
+                    draw_pill_button(c, b_iss, "提交 Issue", false, hover_pos.is_some_and(|(x, y)| b_iss.contains(x, y)), theme);
+                    draw_pill_button(c, b_cpy, "复制仓库地址", false, hover_pos.is_some_and(|(x, y)| b_cpy.contains(x, y)), theme);
+                    fb.hits.push((b_repo, SettingHit::Action(AppAction::OpenUrl(GITHUB_URL.into()))));
+                    fb.hits.push((b_rel, SettingHit::Action(AppAction::OpenUrl(GITHUB_RELEASES_URL.into()))));
+                    fb.hits.push((b_iss, SettingHit::Action(AppAction::OpenUrl(GITHUB_ISSUES_URL.into()))));
+                    fb.hits.push((b_cpy, SettingHit::Action(AppAction::CopyText(GITHUB_URL.into()))));
+                    fb.row_y += 114.0;
+
+                    // Update Preferences
+                    fb.add_toggle(
+                        "启动时自动检查更新",
+                        "后台静默查询 GitHub Releases 最新版本（不卡顿主界面）",
+                        cfg.updates.auto_check,
+                        "updates.autoCheck",
+                    );
+                    fb.add_choices(
+                        "更新下载线路",
+                        &cfg.updates.mirror,
+                        "updates.mirror",
+                        &[
+                            ("GitHub 直连", ""),
+                            ("gh-proxy 加速", "https://gh-proxy.com/"),
+                            ("ghfast 加速", "https://ghfast.top/"),
+                        ],
+                    );
+
+                    // Live Update Status Card
+                    let up_card = RectF::new(content.x, fb.row_y, content.w, 122.0);
+                    c.fill_rounded_rect(up_card, 16.0, theme.card_bg.with_alpha(0.78));
+                    let up_title = if snap.update.checking {
+                        "正在检查更新..."
+                    } else if snap.update.downloading {
+                        "正在下载更新包..."
+                    } else if !snap.update.error.is_empty() {
+                        "检查更新失败"
+                    } else if snap.update.has_update {
+                        "发现新版本可供更新"
+                    } else {
+                        "软件更新状态"
+                    };
+                    let title_col = if !snap.update.error.is_empty() {
+                        theme.danger
+                    } else if snap.update.has_update {
+                        theme.success
+                    } else {
+                        theme.text
+                    };
+                    c.draw_text(
+                        up_title,
+                        RectF::new(up_card.x + 16.0, up_card.y + 12.0, 260.0, 20.0),
+                        13.8,
+                        TextWeight::Bold,
+                        title_col,
+                        TextAlign::Left,
+                    );
+                    if !snap.update.checked_at.is_empty() {
+                        c.draw_text(
+                            &format!("上次检查：{}", snap.update.checked_at),
+                            RectF::new(up_card.right() - 180.0, up_card.y + 14.0, 164.0, 16.0),
+                            10.5,
+                            TextWeight::Normal,
+                            theme.text_tertiary,
+                            TextAlign::Right,
+                        );
+                    }
+                    let msg_line = if !snap.update.error.is_empty() {
+                        snap.update.error.clone()
+                    } else if !snap.update.status_text.is_empty() {
+                        snap.update.status_text.clone()
+                    } else {
+                        format!("当前版本 v{}，点击下方按钮检查 GitHub Releases", env!("CARGO_PKG_VERSION"))
+                    };
+                    c.draw_text_ex(
+                        &msg_line,
+                        RectF::new(up_card.x + 16.0, up_card.y + 36.0, up_card.w - 32.0, 18.0),
+                        11.8,
+                        TextWeight::Medium,
+                        theme.text_muted,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    let sub_line = if !snap.update.release_notes.is_empty() {
+                        snap.update.release_notes.clone()
+                    } else {
+                        format!(
+                            "引擎遥测：内存 {:.1} MB | 活跃帧率 {:.0} FPS | 窗口 {} | 托盘 {} | 启动台 {} | 壁纸 {}",
+                            snap.stats.process_mem_mb,
+                            fps,
+                            snap.windows.len(),
+                            snap.tray_items.len(),
+                            snap.catalog.len(),
+                            snap.wallpapers.len()
+                        )
+                    };
+                    c.draw_text_ex(
+                        &sub_line,
+                        RectF::new(up_card.x + 16.0, up_card.y + 56.0, up_card.w - 32.0, 16.0),
+                        10.8,
+                        TextWeight::Normal,
+                        theme.text_tertiary,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+
+                    let b_chk = RectF::new(up_card.x + 16.0, up_card.y + 82.0, 122.0, 29.0);
+                    draw_pill_button(
+                        c,
+                        b_chk,
+                        if snap.update.checking { "检查中..." } else { "立即检查更新" },
+                        true,
+                        hover_pos.is_some_and(|(x, y)| b_chk.contains(x, y)),
+                        theme,
+                    );
+                    fb.hits.push((b_chk, SettingHit::Action(AppAction::CheckUpdate)));
+
+                    let mut bx = b_chk.right() + 8.0;
+                    if snap.update.has_update && !snap.update.asset_url.is_empty() {
+                        let b_dl = RectF::new(bx, up_card.y + 82.0, 134.0, 29.0);
+                        draw_pill_button(
+                            c,
+                            b_dl,
+                            if snap.update.downloading { "下载中..." } else { "下载最新安装包" },
+                            false,
+                            hover_pos.is_some_and(|(x, y)| b_dl.contains(x, y)),
+                            theme,
+                        );
+                        fb.hits.push((b_dl, SettingHit::Action(AppAction::DownloadUpdate)));
+                        bx = b_dl.right() + 8.0;
+                    }
+                    if !snap.update.downloaded_path.is_empty() {
+                        let b_loc = RectF::new(bx, up_card.y + 82.0, 118.0, 29.0);
+                        draw_pill_button(c, b_loc, "打开安装包位置", false, hover_pos.is_some_and(|(x, y)| b_loc.contains(x, y)), theme);
+                        fb.hits.push((b_loc, SettingHit::Action(AppAction::ShowInFolder(snap.update.downloaded_path.clone()))));
+                    }
+
+                    // Bottom Safe Restore & Quit Row
+                    let foot_y = up_card.bottom() + 14.0;
+                    let restore_btn = RectF::new(content.x, foot_y, 208.0, 34.0);
+                    let quit_btn = RectF::new(content.x + 220.0, foot_y, 138.0, 34.0);
+                    draw_pill_button(c, restore_btn, "一键恢复 Windows 原始状态", false, hover_pos.is_some_and(|(x, y)| restore_btn.contains(x, y)), theme);
+                    c.fill_rounded_rect(quit_btn, 17.0, theme.danger);
+                    c.draw_text("安全退出 MacDesk", quit_btn, 12.0, TextWeight::SemiBold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
+                    fb.hits.push((restore_btn, SettingHit::Action(AppAction::RestoreWindowsDefaults)));
+                    fb.hits.push((quit_btn, SettingHit::Action(AppAction::Quit)));
+                }
+                _ => {
+                    // ---- Tab 9: 诊断与运行日志中心 (实时可滚动日志终端) ----
+                    fb.add_toggle(
+                        "启用 Debug 详细日志",
+                        "开启后记录更细粒度的调试信息，便于排查问题（单文件上限 2MB 自动轮转）",
+                        cfg.logging.debug,
+                        "logging.debug",
+                    );
+
+                    // Action Buttons Row
+                    let b_dir = RectF::new(content.x, fb.row_y, 118.0, 30.0);
+                    let b_cpy = RectF::new(b_dir.right() + 8.0, fb.row_y, 134.0, 30.0);
+                    let b_ref = RectF::new(b_cpy.right() + 8.0, fb.row_y, 76.0, 30.0);
+                    let b_clr = RectF::new(content.right() - 88.0, fb.row_y, 88.0, 30.0);
+                    draw_pill_button(c, b_dir, "打开日志目录", false, hover_pos.is_some_and(|(x, y)| b_dir.contains(x, y)), theme);
+                    draw_pill_button(c, b_cpy, "复制诊断报告", true, hover_pos.is_some_and(|(x, y)| b_cpy.contains(x, y)), theme);
+                    draw_pill_button(c, b_ref, "刷新", false, hover_pos.is_some_and(|(x, y)| b_ref.contains(x, y)), theme);
+                    c.fill_rounded_rect(
+                        b_clr,
+                        15.0,
+                        if hover_pos.is_some_and(|(x, y)| b_clr.contains(x, y)) {
+                            theme.danger
+                        } else {
+                            theme.danger.with_alpha(0.16)
+                        },
+                    );
+                    c.draw_text(
+                        "清空日志",
+                        b_clr,
+                        11.5,
+                        TextWeight::SemiBold,
+                        if hover_pos.is_some_and(|(x, y)| b_clr.contains(x, y)) {
+                            Color::rgba(1.0, 1.0, 1.0, 0.98)
+                        } else {
+                            theme.danger
+                        },
+                        TextAlign::Center,
+                    );
+                    fb.hits.push((b_dir, SettingHit::Action(AppAction::OpenLogFolder)));
+                    fb.hits.push((b_cpy, SettingHit::Action(AppAction::CopyDiagnosticReport)));
+                    fb.hits.push((b_ref, SettingHit::Action(AppAction::RefreshAll)));
+                    fb.hits.push((b_clr, SettingHit::Action(AppAction::ClearLogs)));
+
+                    // File Path & Size Caption
+                    let meta_y = fb.row_y + 38.0;
+                    c.draw_text_ex(
+                        &format!("日志文件：{}  ({} KB · 最近 {} 条 · 滚轮上下翻阅)", snap.log_file_path, snap.log_file_size_kb, snap.recent_logs.len()),
+                        RectF::new(content.x, meta_y, content.w, 16.0),
+                        10.5,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+
+                    // Live Scrollable Dark Log Console
+                    let box_top = meta_y + 22.0;
+                    let console = RectF::new(content.x, box_top, content.w, (content.bottom() - box_top).max(160.0));
+                    c.fill_rounded_rect(console, 14.0, Color::rgb_u8(16, 18, 26, 0.94));
+                    c.stroke_rounded_rect(console, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.14), 1.0);
+
+                    let pad = 10.0;
+                    let line_h = 18.0;
+                    let vp_h = (console.h - pad * 2.0).max(40.0);
+                    let total_h = snap.recent_logs.len() as f32 * line_h;
+                    log_max_scroll = (total_h - vp_h).max(0.0);
+                    // Show newest entries first (reverse order) so latest logs are immediately visible at top!
+                    let scroll = log_scroll.clamp(0.0, log_max_scroll);
+
+                    if snap.recent_logs.is_empty() {
+                        c.draw_text(
+                            "暂无日志记录",
+                            console,
+                            12.0,
+                            TextWeight::Normal,
+                            Color::rgba(0.75, 0.80, 0.90, 0.65),
+                            TextAlign::Center,
+                        );
+                    } else {
+                        for (idx, line) in snap.recent_logs.iter().rev().enumerate() {
+                            let y = console.y + pad + idx as f32 * line_h - scroll;
+                            if y + line_h < console.y + pad || y > console.bottom() - pad {
+                                continue;
+                            }
+                            let col = if line.contains("[ERROR]") || line.contains("[FATAL]") {
+                                Color::rgb_u8(255, 105, 97, 0.98)
+                            } else if line.contains("[WARN]") {
+                                Color::rgb_u8(255, 186, 73, 0.98)
+                            } else if line.contains("[DEBUG]") {
+                                Color::rgb_u8(152, 162, 182, 0.85)
+                            } else {
+                                Color::rgb_u8(216, 228, 248, 0.95)
+                            };
+                            c.draw_text_ex(
+                                line,
+                                RectF::new(console.x + 12.0, y, console.w - 26.0, line_h),
+                                10.8,
+                                TextWeight::Normal,
+                                col,
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+                        }
+                        if log_max_scroll > 1.0 {
+                            let sb_h = (vp_h * (vp_h / total_h)).clamp(24.0, vp_h * 0.8);
+                            let sb_y = console.y + pad + (scroll / log_max_scroll) * (vp_h - sb_h);
+                            c.fill_rounded_rect(
+                                RectF::new(console.right() - 6.0, sb_y, 3.0, sb_h),
+                                1.5,
+                                Color::rgba(1.0, 1.0, 1.0, 0.35),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
+        self.hits = hits;
+        self.sliders = sliders;
+        self.wall_max_scroll = wall_max_scroll;
+        self.log_max_scroll = log_max_scroll;
+        self.dirty = false;
+    }
+}

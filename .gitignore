@@ -1,21 +1,23 @@
-# Dependencies
-node_modules/
+# Rust build artifacts
+/target/
+**/target/
 
-# Auto-compiled native C# helpers (built automatically on first run from src/native-helpers/*.cs)
-bin/
-build-bin/
+# Release packaging & temporary outputs
+/dist/
+/out/
+/release/
 
-# Build & packaging outputs
-dist/
-out/
-release/
+# Legacy local caches (if switching from legacy-electron branch)
+/node_modules/
+/bin/
+/build-bin/
 
 # Logs & temporary files
 *.log
-npm-debug.log*
 *.tmp
 *.bak
 *.swp
+*.part
 
 # OS & editor clutter
 .DS_Store

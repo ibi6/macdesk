@@ -1,4 +1,4 @@
-name: Build & Release Windows
+name: Build & Release Windows (Pure Rust)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.0; defaults to v<package.json version>)'
+        description: 'Release tag (e.g. v1.3.0; defaults to v<Cargo.toml version>)'
         required: false
         default: ''
 
@@ -20,9 +20,9 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: Build & Publish Windows x64
+    name: Build & Publish Windows x64 (Rust)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -30,18 +30,22 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Resolve version & tag
         id: meta
         shell: pwsh
         run: |
-          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
-          $ver = [string]$pkg.version
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -notmatch 'version\s*=\s*"([^"]+)"') {
+            Write-Error "Failed to parse version from Cargo.toml"
+            exit 1
+          }
+          $ver = $Matches[1]
           $tag = if ("${{ github.event_name }}" -eq "push") {
             "${{ github.ref_name }}"
           } elseif ("${{ inputs.tag }}".Trim()) {
@@ -50,94 +54,50 @@ jobs:
             "v$ver"
           }
           if ($tag -ne "v$ver") {
-            Write-Error "Tag '$tag' does not match package.json version 'v$ver'. Please align them before releasing."
+            Write-Error "Tag '$tag' does not match Cargo.toml version 'v$ver'."
             exit 1
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Resolved release tag=$tag version=$ver"
 
-      - name: Cache Electron & electron-builder artifacts
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/AppData/Local/electron/Cache
-            ~/AppData/Local/electron-builder/Cache
-          key: electron-win-x64-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            electron-win-x64-
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Build optimized Release binaries
+        run: cargo build --workspace --release
 
-      - name: Syntax check
-        run: npm run check
-
-      - name: Compile C# native helpers
-        run: npm run prepare-build
-
-      - name: Run full test suite
-        run: npm test
-
-      - name: Package Windows Setup & Portable ZIP
-        run: npx electron-builder --win --x64 --publish never
-
-      - name: Generate SHA-256 checksums & release notes
-        id: notes
+      - name: Package Portable ZIP & SHA-256 checksums
         shell: pwsh
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           $tag = "${{ steps.meta.outputs.tag }}"
-          $setup = "dist/MacDesk-Setup-$ver-x64.exe"
-          $portable = "dist/MacDesk-$ver-x64-Portable.zip"
+          $pkgDir = "dist/MacDesk-$ver-x64-Portable"
+          $zipPath = "dist/MacDesk-$ver-x64-Portable.zip"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          Copy-Item "target/release/macdesk.exe" "$pkgDir/macdesk.exe"
+          Copy-Item "target/release/macdesk-guard.exe" "$pkgDir/macdesk-guard.exe"
+          Copy-Item "tools/恢复Windows任务栏.bat" "$pkgDir/恢复Windows任务栏.bat"
+          Compress-Archive -Path "$pkgDir/*" -DestinationPath $zipPath -Force
 
-          if (-not (Test-Path $setup)) { Write-Error "Missing $setup"; exit 1 }
-          if (-not (Test-Path $portable)) { Write-Error "Missing $portable"; exit 1 }
-
-          $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          $portableHash = (Get-FileHash $portable -Algorithm SHA256).Hash.ToLowerInvariant()
-          $setupMB = [math]::Round((Get-Item $setup).Length / 1MB, 1)
-          $portableMB = [math]::Round((Get-Item $portable).Length / 1MB, 1)
-
-          $sums = @(
-            "$setupHash  MacDesk-Setup-$ver-x64.exe"
-            "$portableHash  MacDesk-$ver-x64-Portable.zip"
-          ) -join "`n"
-          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist\SHA256SUMS.txt'), "$sums`n", [System.Text.UTF8Encoding]::new($false))
-
-          $prevTag = ''
-          try {
-            $prevTag = (git describe --tags --abbrev=0 "HEAD^" 2>$null | Out-String).Trim()
-          } catch {}
-
-          $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
-          $commits = git log $range --no-merges --pretty=format:"- %s (%h)" | Out-String
-          $commits = $commits.Trim()
-          if (-not $commits) { $commits = "- 版本 $tag 构建发布" }
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipKB = [math]::Round((Get-Item $zipPath).Length / 1KB, 1)
+          "$zipHash  MacDesk-$ver-x64-Portable.zip`n" | Set-Content -NoNewline -Encoding utf8 "dist/SHA256SUMS.txt"
 
           $bt = [string][char]96
           $fence = $bt * 3
-          $bodyLines = @(
-            "## MacDesk $tag"
+          $notes = @(
+            "## MacDesk $tag (Pure Rust 180Hz 原生重构版)"
             ""
-            "### 下载说明（Windows 10 / 11 x64）"
-            "- **安装版（推荐）**：${bt}MacDesk-Setup-$ver-x64.exe${bt}（$setupMB MB），双击安装，自动创建桌面与开始菜单快捷方式，支持在 MacDesk 设置 →「关于与更新」中一键检查并下载更新。"
-            "- **便携免安装版**：${bt}MacDesk-$ver-x64-Portable.zip${bt}（$portableMB MB），解压即可直接运行 ${bt}MacDesk.exe${bt}。"
-            ""
-            "> 若首次运行弹出 Windows SmartScreen 提示（开源项目未购买商业代码签名证书），点击「更多信息」→「仍要运行」即可。"
-            ""
-            "### 本次更新内容"
-            $commits
+            "### 下载说明（Windows 10 / 11 x64，绿色免安装）"
+            "- **便携版**：${bt}MacDesk-$ver-x64-Portable.zip${bt}（约 ${zipKB} KB），解压后直接双击运行 ${bt}macdesk.exe${bt}（零 Electron / 零 WebView2 / 零 .NET 依赖）。"
+            "- 如需应急恢复原生任务栏，运行同目录 ${bt}恢复Windows任务栏.bat${bt} 即可。"
             ""
             "### SHA-256 校验值"
             "${fence}text"
-            "$setupHash  MacDesk-Setup-$ver-x64.exe"
-            "$portableHash  MacDesk-$ver-x64-Portable.zip"
+            "$zipHash  MacDesk-$ver-x64-Portable.zip"
             $fence
-          )
-          $body = ($bodyLines -join "`n") + "`n"
-          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist\RELEASE_NOTES.md'), $body, [System.Text.UTF8Encoding]::new($false))
-          Write-Host $body
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist\RELEASE_NOTES.md'), "$notes`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -147,20 +107,16 @@ jobs:
           $ver = "${{ steps.meta.outputs.version }}"
           $tag = "${{ steps.meta.outputs.tag }}"
           $assets = @(
-            "dist/MacDesk-Setup-$ver-x64.exe",
             "dist/MacDesk-$ver-x64-Portable.zip",
             "dist/SHA256SUMS.txt"
           )
-
           $exists = $false
           try {
             gh release view $tag *> $null
             if ($LASTEXITCODE -eq 0) { $exists = $true }
           } catch {}
-
           if ($exists) {
             gh release upload $tag @assets --clobber
-            gh release edit $tag --title "MacDesk $tag" --notes-file dist/RELEASE_NOTES.md --draft=false --latest
           } else {
             gh release create $tag @assets --title "MacDesk $tag" --notes-file dist/RELEASE_NOTES.md --latest
           }

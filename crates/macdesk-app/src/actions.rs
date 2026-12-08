@@ -1,0 +1,118 @@
+use macdesk_core::stage_model::TileMode;
+use macdesk_core::state::{DockAppEntry, TrayAppItem};
+use macdesk_win32::windows::SnapLayout;
+
+/// Every user interaction across MenuBar, Dock, Island, Widgets, Popovers, Overlays, and Settings
+/// emits a clean typed `AppAction` handled centrally by the app controller.
+#[derive(Debug, Clone)]
+pub enum AppAction {
+    // Window & shell toggles
+    OpenSettings(usize),
+    ToggleControlCenter(f32),
+    ToggleCalendar(f32),
+    ToggleNotifications(f32),
+    ToggleTrayPopover(f32),
+    ToggleAiQuotaPopover(f32),
+    ToggleDownloadsPopover(f32),
+    TogglePowerMenu { centered: bool },
+    ToggleLaunchpad,
+    ToggleSwitcher,
+    ToggleStageWall,
+    StartColorPicker,
+    ShowDockPreview { anchor_x: f32, app_name: String, hwnds: Vec<(isize, String, bool)> },
+    ShowDockContextMenu { anchor_x: f32, entry: Option<DockAppEntry> },
+    ClosePopovers,
+
+    // Tray interaction
+    TrayClick { item: TrayAppItem, right_click: bool },
+    SetTrayViewMode(String),
+
+    // Wallpaper & Launchpad Studio
+    ApplyWallpaper(String),
+    PickLocalWallpaper,
+    RestoreOriginalWallpaper,
+    OpenWallpapersFolder,
+    PickCustomAppForDock,
+    RequestCatalogIcons(Vec<String>),
+
+    // Customizable Desktop Widgets
+    OpenWidgetGallery,
+    WidgetAdd { kind: String, size: String, title: String, subtitle: String },
+    WidgetRemove(String),
+    WidgetMove { id: String, delta: i32 },
+    WidgetToggleSize(String),
+    WidgetToggleTodo { id: String, bit: u32 },
+    WidgetResetPosition,
+
+    // Dock & app actions
+    OpenFinder,
+    OpenDownloadsFolder,
+    OpenRecycleBin,
+    EmptyRecycleBin,
+    LaunchPath(String),
+    ShowInFolder(String),
+    FocusWindow(isize),
+    MinimizeWindow(isize),
+    MinimizeAllWindows(Vec<isize>),
+    CloseWindow(isize),
+    CloseAllWindows(Vec<isize>),
+    CycleAppWindow { hwnds: Vec<isize>, delta: i32 },
+    PinFileToDock(String),
+    UnpinDockItem(String),
+    ToggleDockAutoHide,
+
+    // Media & Audio & Brightness
+    MediaControl(&'static str),
+    SetMasterVolume(u8),
+    StepMasterVolume(i32),
+    ToggleMasterMute,
+    SetAudioDevice(String),
+    SetAppVolume { key: String, volume: u8 },
+    ToggleAppMute { key: String, muted: bool },
+    SetBrightness(u8),
+
+    // System tweaks & shortcuts
+    ToggleDarkMode,
+    SetThemeMode(String),
+    ToggleNightShift,
+    SetNightShiftWarmth(u8),
+    ToggleKeepAwake,
+    ToggleDnd,
+    ToggleDesktopIcons,
+    SetTaskbarMode(String),
+    ToggleTaskbarTemp,
+    ShowDesktop,
+    SnapWindow(SnapLayout),
+    PinActiveTop,
+    PowerAction(&'static str),
+    TileStageWindows { mode: TileMode, hwnds: Vec<isize> },
+    StageSendReply { hwnd: isize, text: String, restore_hwnd: Option<isize> },
+
+    // Island features
+    IslandTimerToggle,
+    IslandTimerReset(u32),
+    IslandShelfAdd(Vec<String>),
+    IslandShelfDragOut(String),
+    IslandShelfRemove(usize),
+    IslandShelfClear,
+    CopyText(String),
+
+    // Notifications
+    NotifDismiss(i64),
+    NotifClearAll,
+
+    // GitHub, Updater & Diagnostic Logs
+    OpenUrl(String),
+    CheckUpdate,
+    DownloadUpdate,
+    OpenLogFolder,
+    ClearLogs,
+    CopyDiagnosticReport,
+    ToggleDebugLogging,
+
+    // Config & lifecycle
+    SaveConfig,
+    RestoreWindowsDefaults,
+    RefreshAll,
+    Quit,
+}

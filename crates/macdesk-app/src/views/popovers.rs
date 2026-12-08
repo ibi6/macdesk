@@ -1,0 +1,2153 @@
+use crate::actions::AppAction;
+use chrono::{Datelike, Local, NaiveDate};
+use macdesk_core::config::MacDeskConfig;
+use macdesk_core::dock_metrics::ScreenRect;
+use macdesk_core::lunar::solar_to_lunar;
+use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind};
+use macdesk_gfx::canvas::{GlassCanvas, RectF};
+use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
+use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
+use macdesk_gfx::theme::{Color, Theme};
+use macdesk_gfx::widgets_ui::{
+    draw_mac_slider, draw_pill_button, draw_power_glyph, draw_tile_toggle, slider_value_from_x,
+    PowerGlyph, TileGlyph,
+};
+use macdesk_win32::dwm_thumb::DwmThumbManager;
+use macdesk_win32::windows::{focus_window, get_current_username};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub enum ActivePopover {
+    None,
+    ControlCenter { anchor_x: f32 },
+    Calendar { anchor_x: f32 },
+    Notifications { anchor_x: f32 },
+    Tray { anchor_x: f32 },
+    AiQuota { anchor_x: f32 },
+    Downloads { anchor_x: f32 },
+    PowerMenu { centered: bool },
+    DockContextMenu {
+        anchor_x: f32,
+        entry: Option<DockAppEntry>,
+    },
+    DockPreview {
+        anchor_x: f32,
+        app_name: String,
+        hwnds: Vec<(isize, String, bool)>,
+    },
+}
+
+impl ActivePopover {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+enum DragSlider {
+    MasterVol,
+    Brightness,
+    AppVol(String),
+}
+
+struct Hit {
+    rect: RectF,
+    action: AppAction,
+}
+
+enum CtxRow {
+    Header(String),
+    Divider,
+    Item {
+        label: String,
+        danger: bool,
+        active_dot: bool,
+        action: AppAction,
+    },
+}
+
+/// Shared lazy-allocated DirectComposition popover host:
+/// Only ONE popover is visible at a time -> hides & releases SwapChain immediately when dismissed ->
+/// ZERO idle VRAM/RAM overhead across all 9 popovers!
+pub struct PopoverHost {
+    pub win: ComposedWindow,
+    pub active: ActivePopover,
+    pub opened_at: Option<Instant>,
+    needs_focus: bool,
+    screen_w: i32,
+    screen_h: i32,
+    hits: Vec<Hit>,
+    right_hits: Vec<Hit>,
+    power_confirm_hits: Vec<(RectF, &'static str)>,
+    confirm_power: Option<&'static str>,
+    vol_slider: Option<RectF>,
+    bri_slider: Option<RectF>,
+    app_sliders: Vec<(RectF, String)>,
+    dragging: Option<DragSlider>,
+    hover_pos: Option<(f32, f32)>,
+    cal_month_offset: i32,
+    tray_scroll: f32,
+    tray_max_scroll: f32,
+    notif_scroll: f32,
+    notif_max_scroll: f32,
+    dock_preview_hide_at: Option<Instant>,
+    dwm_thumbs: DwmThumbManager,
+    username: String,
+    pub dirty: bool,
+}
+
+impl PopoverHost {
+    pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
+        let win = ComposedWindow::new(
+            "MacDesk Popover",
+            WindowSpec {
+                x: 0,
+                y: 40,
+                width: 340,
+                height: 400,
+                topmost: true,
+                no_activate: false,
+                accept_drops: false,
+                desktop_layer: false,
+            },
+        )?;
+        Ok(Self {
+            win,
+            active: ActivePopover::None,
+            opened_at: None,
+            needs_focus: false,
+            screen_w,
+            screen_h,
+            hits: Vec::new(),
+            right_hits: Vec::new(),
+            power_confirm_hits: Vec::new(),
+            confirm_power: None,
+            vol_slider: None,
+            bri_slider: None,
+            app_sliders: Vec::new(),
+            dragging: None,
+            hover_pos: None,
+            cal_month_offset: 0,
+            tray_scroll: 0.0,
+            tray_max_scroll: 0.0,
+            notif_scroll: 0.0,
+            notif_max_scroll: 0.0,
+            dock_preview_hide_at: None,
+            dwm_thumbs: DwmThumbManager::default(),
+            username: get_current_username(),
+            dirty: false,
+        })
+    }
+
+    pub fn toggle(&mut self, next: ActivePopover) {
+        let same_kind = std::mem::discriminant(&self.active) == std::mem::discriminant(&next);
+        if same_kind
+            && !matches!(
+                next,
+                ActivePopover::DockPreview { .. } | ActivePopover::DockContextMenu { .. }
+            )
+        {
+            self.close();
+            return;
+        }
+        if !matches!(next, ActivePopover::DockPreview { .. }) {
+            self.dwm_thumbs.clear();
+            self.needs_focus = true;
+        } else {
+            self.needs_focus = false;
+        }
+        self.cal_month_offset = 0;
+        self.tray_scroll = 0.0;
+        self.notif_scroll = 0.0;
+        self.confirm_power = None;
+        self.dragging = None;
+        self.hover_pos = None;
+        self.dock_preview_hide_at = None;
+        self.opened_at = Some(Instant::now());
+        self.active = next;
+        self.dirty = true;
+    }
+
+    pub fn close(&mut self) {
+        self.dwm_thumbs.clear();
+        self.active = ActivePopover::None;
+        self.opened_at = None;
+        self.needs_focus = false;
+        self.confirm_power = None;
+        self.dragging = None;
+        self.dock_preview_hide_at = None;
+        self.win.hide_and_release();
+        self.dirty = false;
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
+    pub fn contains_screen_point(&self, gx_phys: i32, gy_phys: i32) -> bool {
+        if self.active.is_none() {
+            return false;
+        }
+        let scale = self.win.dpi_scale.max(0.5);
+        let pw = (self.win.width as f32 * scale).round() as i32;
+        let ph = (self.win.height as f32 * scale).round() as i32;
+        gx_phys >= self.win.x
+            && gx_phys <= self.win.x + pw
+            && gy_phys >= self.win.y
+            && gy_phys <= self.win.y + ph
+    }
+
+    /// Hover-bridge manager for DockPreview: keeps the multi-window preview rock-solid open while
+    /// the user moves their mouse from the Dock icon up into any browser window card, and dismisses
+    /// smoothly 340ms after leaving both the Dock and the preview card deck!
+    pub fn update_dock_preview_hover(&mut self, gx: f32, gy: f32, dock_hovering_item: bool) {
+        if !matches!(self.active, ActivePopover::DockPreview { .. }) {
+            return;
+        }
+        let scale = self.win.dpi_scale.max(0.5);
+        let px = self.win.x as f32 / scale;
+        let py = self.win.y as f32 / scale;
+        let pw = self.win.width as f32;
+        let ph = self.win.height as f32;
+        let in_preview_or_bridge =
+            gx >= px - 16.0 && gx <= px + pw + 16.0 && gy >= py - 10.0 && gy <= py + ph + 96.0;
+
+        if in_preview_or_bridge || dock_hovering_item {
+            self.dock_preview_hide_at = None;
+        } else {
+            let now = Instant::now();
+            match self.dock_preview_hide_at {
+                None => self.dock_preview_hide_at = Some(now + Duration::from_millis(340)),
+                Some(deadline) if now >= deadline => self.close(),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) {
+        for ev in self.win.drain_events() {
+            match ev {
+                WindowEvent::Deactivated => {
+                    if !matches!(self.active, ActivePopover::DockPreview { .. })
+                        && self
+                            .opened_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(160))
+                    {
+                        self.close();
+                    }
+                }
+                WindowEvent::KeyDown { vk } => {
+                    if vk == 0x1B {
+                        self.close();
+                    } else if matches!(self.active, ActivePopover::PowerMenu { .. }) {
+                        // Convenient single-key shortcuts inside minimal Power Menu
+                        if vk == b'L' as u16 {
+                            actions.push(AppAction::PowerAction("lock"));
+                            self.close();
+                        } else if vk == b'S' as u16 {
+                            actions.push(AppAction::PowerAction("sleep"));
+                            self.close();
+                        }
+                    }
+                }
+                WindowEvent::Wheel { delta, .. } => {
+                    let step = -(delta as f32 / 120.0) * 44.0;
+                    if matches!(self.active, ActivePopover::Tray { .. }) && self.tray_max_scroll > 0.0 {
+                        self.tray_scroll = (self.tray_scroll + step).clamp(0.0, self.tray_max_scroll);
+                        self.dirty = true;
+                    } else if matches!(self.active, ActivePopover::Notifications { .. })
+                        && self.notif_max_scroll > 0.0
+                    {
+                        self.notif_scroll =
+                            (self.notif_scroll + step).clamp(0.0, self.notif_max_scroll);
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::PointerMove { x, y } => {
+                    self.hover_pos = Some((x, y));
+                    if let Some(ref drag) = self.dragging {
+                        match drag {
+                            DragSlider::MasterVol => {
+                                if let Some(r) = self.vol_slider {
+                                    actions.push(AppAction::SetMasterVolume(slider_value_from_x(r, x)));
+                                }
+                            }
+                            DragSlider::Brightness => {
+                                if let Some(r) = self.bri_slider {
+                                    actions.push(AppAction::SetBrightness(slider_value_from_x(r, x)));
+                                }
+                            }
+                            DragSlider::AppVol(key) => {
+                                if let Some((r, _)) = self.app_sliders.iter().find(|(_, k)| k == key) {
+                                    actions.push(AppAction::SetAppVolume {
+                                        key: key.clone(),
+                                        volume: slider_value_from_x(*r, x),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    self.dirty = true;
+                }
+                WindowEvent::PointerLeave => {
+                    self.hover_pos = None;
+                    self.dirty = true;
+                }
+                WindowEvent::PointerUp {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    self.dragging = None;
+                }
+                WindowEvent::PointerDown {
+                    x,
+                    y,
+                    button: MouseButton::Right,
+                } => {
+                    if let Some(hit) = self.right_hits.iter().find(|h| h.rect.contains(x, y)) {
+                        let act = hit.action.clone();
+                        // Close popover BEFORE forwarding right-click so native tray context menu appears unobstructed!
+                        self.close();
+                        actions.push(act);
+                    }
+                }
+                WindowEvent::PointerDown {
+                    x,
+                    y,
+                    button: MouseButton::Left,
+                } => {
+                    if let Some(r) = self.vol_slider {
+                        if r.inset(-4.0, -6.0).contains(x, y) {
+                            self.dragging = Some(DragSlider::MasterVol);
+                            actions.push(AppAction::SetMasterVolume(slider_value_from_x(r, x)));
+                            self.dirty = true;
+                            continue;
+                        }
+                    }
+                    if let Some(r) = self.bri_slider {
+                        if r.inset(-4.0, -6.0).contains(x, y) {
+                            self.dragging = Some(DragSlider::Brightness);
+                            actions.push(AppAction::SetBrightness(slider_value_from_x(r, x)));
+                            self.dirty = true;
+                            continue;
+                        }
+                    }
+                    if let Some((r, key)) = self
+                        .app_sliders
+                        .iter()
+                        .find(|(r, _)| r.inset(-4.0, -6.0).contains(x, y))
+                        .cloned()
+                    {
+                        self.dragging = Some(DragSlider::AppVol(key.clone()));
+                        actions.push(AppAction::SetAppVolume {
+                            key,
+                            volume: slider_value_from_x(r, x),
+                        });
+                        self.dirty = true;
+                        continue;
+                    }
+                    // 2-step safety confirmation for Restart / Shutdown inside PowerMenu
+                    if let Some((_, kind)) =
+                        self.power_confirm_hits.iter().find(|(r, _)| r.contains(x, y))
+                    {
+                        let kind = *kind;
+                        if self.confirm_power == Some(kind) {
+                            self.confirm_power = None;
+                            actions.push(AppAction::PowerAction(kind));
+                            self.close();
+                        } else {
+                            self.confirm_power = Some(kind);
+                            self.dirty = true;
+                        }
+                        continue;
+                    } else if self.confirm_power.is_some() {
+                        self.confirm_power = None;
+                        self.dirty = true;
+                    }
+
+                    // Calendar prev/next month hits
+                    if matches!(self.active, ActivePopover::Calendar { .. }) {
+                        if RectF::new(220.0, 18.0, 30.0, 26.0).contains(x, y) {
+                            self.cal_month_offset -= 1;
+                            self.dirty = true;
+                            continue;
+                        }
+                        if RectF::new(258.0, 18.0, 30.0, 26.0).contains(x, y) {
+                            self.cal_month_offset += 1;
+                            self.dirty = true;
+                            continue;
+                        }
+                    }
+
+                    if let Some(hit) = self.hits.iter().find(|h| h.rect.contains(x, y)) {
+                        let act = hit.action.clone();
+                        let should_close = matches!(
+                            act,
+                            AppAction::FocusWindow(_)
+                                | AppAction::LaunchPath(_)
+                                | AppAction::ShowInFolder(_)
+                                | AppAction::OpenSettings(_)
+                                | AppAction::OpenFinder
+                                | AppAction::OpenDownloadsFolder
+                                | AppAction::OpenRecycleBin
+                                | AppAction::EmptyRecycleBin
+                                | AppAction::OpenWidgetGallery
+                                | AppAction::ToggleLaunchpad
+                                | AppAction::ToggleStageWall
+                                | AppAction::ShowDesktop
+                                | AppAction::PowerAction(_)
+                                | AppAction::TrayClick { .. }
+                                | AppAction::UnpinDockItem(_)
+                                | AppAction::PinFileToDock(_)
+                                | AppAction::MinimizeAllWindows(_)
+                                | AppAction::CloseAllWindows(_)
+                                | AppAction::ToggleDockAutoHide
+                                | AppAction::RestoreWindowsDefaults
+                                | AppAction::Quit
+                        );
+                        let is_popover_switch = matches!(
+                            act,
+                            AppAction::ToggleControlCenter(_)
+                                | AppAction::ToggleNotifications(_)
+                                | AppAction::ToggleDownloadsPopover(_)
+                        );
+                        actions.push(act);
+                        if should_close && !is_popover_switch {
+                            self.close();
+                        } else {
+                            self.dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn build_dock_context_rows(entry: Option<&DockAppEntry>, cfg: &MacDeskConfig) -> Vec<CtxRow> {
+        let mut rows = Vec::new();
+        match entry {
+            Some(e) => match e.kind {
+                DockEntryKind::App => {
+                    let hdr = if e.windows.is_empty() {
+                        e.name.clone()
+                    } else {
+                        format!("{} · {} 个窗口", e.name, e.windows.len())
+                    };
+                    rows.push(CtxRow::Header(hdr));
+
+                    if !e.windows.is_empty() {
+                        for w in e.windows.iter().take(4) {
+                            rows.push(CtxRow::Item {
+                                label: w.title.clone(),
+                                danger: false,
+                                active_dot: w.is_active,
+                                action: AppAction::FocusWindow(w.hwnd),
+                            });
+                        }
+                        rows.push(CtxRow::Divider);
+                    }
+
+                    if !e.exe_path.is_empty() {
+                        rows.push(CtxRow::Item {
+                            label: if e.running {
+                                "新建窗口 / 打开".into()
+                            } else {
+                                "打开".into()
+                            },
+                            danger: false,
+                            active_dot: false,
+                            action: AppAction::LaunchPath(e.exe_path.clone()),
+                        });
+                    }
+
+                    if !e.windows.is_empty() {
+                        let all_hwnds: Vec<isize> = e.windows.iter().map(|w| w.hwnd).collect();
+                        rows.push(CtxRow::Item {
+                            label: if all_hwnds.len() > 1 {
+                                "最小化全部窗口".into()
+                            } else {
+                                "最小化窗口".into()
+                            },
+                            danger: false,
+                            active_dot: false,
+                            action: AppAction::MinimizeAllWindows(all_hwnds.clone()),
+                        });
+                        rows.push(CtxRow::Item {
+                            label: if all_hwnds.len() > 1 {
+                                "关闭全部窗口".into()
+                            } else {
+                                "退出 / 关闭窗口".into()
+                            },
+                            danger: true,
+                            active_dot: false,
+                            action: AppAction::CloseAllWindows(all_hwnds),
+                        });
+                    }
+
+                    rows.push(CtxRow::Divider);
+                    if e.pinned {
+                        rows.push(CtxRow::Item {
+                            label: "从程序坞中移除".into(),
+                            danger: false,
+                            active_dot: false,
+                            action: AppAction::UnpinDockItem(e.uid.clone()),
+                        });
+                    } else if !e.exe_path.is_empty() {
+                        rows.push(CtxRow::Item {
+                            label: "在程序坞中保留 (固定)".into(),
+                            danger: false,
+                            active_dot: false,
+                            action: AppAction::PinFileToDock(e.exe_path.clone()),
+                        });
+                    }
+                    if !e.exe_path.is_empty() {
+                        rows.push(CtxRow::Item {
+                            label: "在资源管理器中显示".into(),
+                            danger: false,
+                            active_dot: false,
+                            action: AppAction::ShowInFolder(e.exe_path.clone()),
+                        });
+                    }
+                    rows.push(CtxRow::Divider);
+                    rows.push(CtxRow::Item {
+                        label: "程序坞偏好设置...".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenSettings(2),
+                    });
+                }
+                DockEntryKind::Finder => {
+                    rows.push(CtxRow::Header("访达 · 文件资源管理器".into()));
+                    rows.push(CtxRow::Item {
+                        label: "新建资源管理器窗口".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenFinder,
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "显示桌面".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::ShowDesktop,
+                    });
+                    rows.push(CtxRow::Divider);
+                    rows.push(CtxRow::Item {
+                        label: "程序坞偏好设置...".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenSettings(2),
+                    });
+                }
+                DockEntryKind::Launchpad => {
+                    rows.push(CtxRow::Header("启动台".into()));
+                    rows.push(CtxRow::Item {
+                        label: "打开启动台 (Alt+F1)".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::ToggleLaunchpad,
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "打开台前驾驶舱 (Alt+Space)".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::ToggleStageWall,
+                    });
+                    rows.push(CtxRow::Divider);
+                    rows.push(CtxRow::Item {
+                        label: "程序坞偏好设置...".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenSettings(2),
+                    });
+                }
+                DockEntryKind::Downloads => {
+                    rows.push(CtxRow::Header("最近下载".into()));
+                    rows.push(CtxRow::Item {
+                        label: "查看最近下载列表".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::ToggleDownloadsPopover(0.0),
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "打开「下载」文件夹".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenDownloadsFolder,
+                    });
+                }
+                DockEntryKind::Trash => {
+                    rows.push(CtxRow::Header("废纸篓".into()));
+                    rows.push(CtxRow::Item {
+                        label: "打开废纸篓".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenRecycleBin,
+                    });
+                    rows.push(CtxRow::Divider);
+                    rows.push(CtxRow::Item {
+                        label: "清倒废纸篓".into(),
+                        danger: true,
+                        active_dot: false,
+                        action: AppAction::EmptyRecycleBin,
+                    });
+                }
+                DockEntryKind::Settings => {
+                    rows.push(CtxRow::Header("MacDesk 偏好设置".into()));
+                    rows.push(CtxRow::Item {
+                        label: "打开偏好设置...".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenSettings(0),
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "打开桌面小组件库...".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenWidgetGallery,
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "检查更新 / GitHub 主页".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenSettings(8),
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "查看运行日志...".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::OpenSettings(9),
+                    });
+                    rows.push(CtxRow::Divider);
+                    rows.push(CtxRow::Item {
+                        label: "恢复 Windows 默认".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::RestoreWindowsDefaults,
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "退出 MacDesk".into(),
+                        danger: true,
+                        active_dot: false,
+                        action: AppAction::Quit,
+                    });
+                }
+            },
+            None => {
+                rows.push(CtxRow::Header("程序坞选项".into()));
+                rows.push(CtxRow::Item {
+                    label: if cfg.dock.hide_mode == "always" {
+                        "关闭自动隐藏程序坞".into()
+                    } else {
+                        "开启自动隐藏程序坞".into()
+                    },
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::ToggleDockAutoHide,
+                });
+                rows.push(CtxRow::Item {
+                    label: "程序坞偏好设置...".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::OpenSettings(2),
+                });
+                rows.push(CtxRow::Item {
+                    label: "更换桌面壁纸...".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::OpenSettings(1),
+                });
+                rows.push(CtxRow::Item {
+                    label: "打开桌面小组件库...".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::OpenWidgetGallery,
+                });
+                rows.push(CtxRow::Item {
+                    label: "打开台前驾驶舱".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::ToggleStageWall,
+                });
+                rows.push(CtxRow::Divider);
+                rows.push(CtxRow::Item {
+                    label: "恢复 Windows 默认".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::RestoreWindowsDefaults,
+                });
+                rows.push(CtxRow::Item {
+                    label: "退出 MacDesk".into(),
+                    danger: true,
+                    active_dot: false,
+                    action: AppAction::Quit,
+                });
+            }
+        }
+        rows
+    }
+
+    pub fn render(
+        &mut self,
+        gpu: &GpuDevice,
+        cfg: &MacDeskConfig,
+        snap: &AppSnapshot,
+        theme: &Theme,
+    ) {
+        if self.active.is_none() {
+            self.win.hide_and_release();
+            return;
+        }
+
+        let ctx_rows = match &self.active {
+            ActivePopover::DockContextMenu { entry, .. } => {
+                Self::build_dock_context_rows(entry.as_ref(), cfg)
+            }
+            _ => Vec::new(),
+        };
+
+        let (w, h, px, py) = match &self.active {
+            ActivePopover::None => return,
+            ActivePopover::ControlCenter { anchor_x } => {
+                let extra = (snap.audio.sessions.len().min(3) as i32) * 34;
+                let h = 408 + extra;
+                let w = 348;
+                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
+                (w, h, x, 38)
+            }
+            ActivePopover::Calendar { anchor_x } => {
+                let w = 312;
+                let h = 354;
+                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
+                (w, h, x, 38)
+            }
+            ActivePopover::Notifications { anchor_x } => {
+                let w = 344;
+                let h = 388;
+                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
+                (w, h, x, 38)
+            }
+            ActivePopover::Tray { anchor_x } => {
+                let is_grid = cfg.tray.view_mode == "grid";
+                let w = if is_grid { 336 } else { 324 };
+                let h = if is_grid { 356 } else { 386 };
+                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
+                (w, h, x, 38)
+            }
+            ActivePopover::AiQuota { anchor_x } => {
+                let rows = snap.ai_quota.providers.len().clamp(1, 5) as i32;
+                let w = 384;
+                let h = (rows * 68 + 68).max(180);
+                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
+                (w, h, x, 38)
+            }
+            ActivePopover::Downloads { anchor_x } => {
+                let w = 316;
+                let h = 344;
+                let ax = if *anchor_x <= 1.0 {
+                    self.screen_w as f32 * 0.72
+                } else {
+                    *anchor_x
+                };
+                let x = (ax as i32 - w / 2).clamp(10, self.screen_w - w - 10);
+                (w, h, x, self.screen_h - h - 94)
+            }
+            ActivePopover::PowerMenu { centered } => {
+                let w = 368;
+                let h = 258;
+                if *centered {
+                    // Hug snugly right above the Dock shelf (centered horizontally above the Dock!)
+                    (w, h, (self.screen_w - w) / 2, self.screen_h - h - 86)
+                } else {
+                    (w, h, 12, 38)
+                }
+            }
+            ActivePopover::DockContextMenu { anchor_x, .. } => {
+                let mut content_h = 26.0f32;
+                for r in &ctx_rows {
+                    content_h += match r {
+                        CtxRow::Header(_) => 24.0,
+                        CtxRow::Divider => 9.0,
+                        CtxRow::Item { .. } => 29.0,
+                    };
+                }
+                let w = 236;
+                let h = (content_h.ceil() as i32).clamp(90, 420);
+                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
+                (w, h, x, self.screen_h - h - 84)
+            }
+            ActivePopover::DockPreview { anchor_x, hwnds, .. } => {
+                let count = hwnds.len().clamp(1, 5) as i32;
+                let w = (count * 224 + 28).min(self.screen_w - 24);
+                let h = 192;
+                let x = (*anchor_x as i32 - w / 2).clamp(12, self.screen_w - w - 12);
+                (w, h, x, self.screen_h - h - 82)
+            }
+        };
+
+        self.win.set_bounds(px, py, w, h);
+        self.win.show();
+        if self.needs_focus {
+            self.needs_focus = false;
+            focus_window(self.win.hwnd_isize());
+        }
+
+        let mut hits = Vec::new();
+        let mut right_hits = Vec::new();
+        let mut power_confirm_hits = Vec::new();
+        let mut vol_slider = None;
+        let mut bri_slider = None;
+        let mut app_sliders = Vec::new();
+        let mut thumb_slots: Vec<(isize, ScreenRect)> = Vec::new();
+        let mut tray_max_scroll = 0.0f32;
+        let mut notif_max_scroll = 0.0f32;
+
+        let hover_pos = self.hover_pos;
+        let active_clone = self.active.clone();
+        let cal_offset = self.cal_month_offset;
+        let tray_scroll = self.tray_scroll;
+        let notif_scroll = self.notif_scroll;
+        let confirm_power = self.confirm_power;
+        let username = self.username.clone();
+        let screen_w = self.screen_w as f32;
+        let dpi = self.win.dpi_scale;
+
+        let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
+            let panel = RectF::new(6.0, 6.0, w as f32 - 12.0, h as f32 - 12.0);
+            c.draw_liquid_glass(panel, 18.0, theme, true);
+
+            match &active_clone {
+                ActivePopover::None => {}
+                ActivePopover::ControlCenter { .. } => {
+                    let inner = panel.inset(14.0, 14.0);
+                    c.draw_text(
+                        "控制中心",
+                        RectF::new(inner.x, inner.y, 140.0, 22.0),
+                        14.5,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let set_btn = RectF::new(inner.right() - 72.0, inner.y - 1.0, 72.0, 24.0);
+                    draw_pill_button(
+                        c,
+                        set_btn,
+                        "偏好设置",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| set_btn.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: set_btn,
+                        action: AppAction::OpenSettings(0),
+                    });
+
+                    // 2x2 Quick Toggles with crisp vector glyphs
+                    let gy = inner.y + 32.0;
+                    let tw = (inner.w - 10.0) * 0.5;
+                    let th = 48.0;
+                    let tiles: &[(&str, &str, bool, Color, TileGlyph, AppAction)] = &[
+                        (
+                            "深色外观",
+                            if snap.dark_mode_os { "已开启" } else { "浅色模式" },
+                            snap.dark_mode_os,
+                            theme.accent,
+                            TileGlyph::Moon,
+                            AppAction::ToggleDarkMode,
+                        ),
+                        (
+                            "护眼夜览",
+                            if cfg.night_shift.enabled { "暖色护眼" } else { "已关闭" },
+                            cfg.night_shift.enabled,
+                            theme.warn,
+                            TileGlyph::SunWarm,
+                            AppAction::ToggleNightShift,
+                        ),
+                        (
+                            "勿扰模式",
+                            if cfg.notifications.dnd { "静默通知" } else { "正常接收" },
+                            cfg.notifications.dnd,
+                            theme.purple,
+                            TileGlyph::BellOff,
+                            AppAction::ToggleDnd,
+                        ),
+                        (
+                            "屏幕常亮",
+                            if snap.keep_awake { "阻止休眠" } else { "默认策略" },
+                            snap.keep_awake,
+                            theme.success,
+                            TileGlyph::Bolt,
+                            AppAction::ToggleKeepAwake,
+                        ),
+                    ];
+                    for (idx, (t, sub, on, acc, glyph, act)) in tiles.iter().enumerate() {
+                        let r = RectF::new(
+                            inner.x + (idx % 2) as f32 * (tw + 10.0),
+                            gy + (idx / 2) as f32 * (th + 10.0),
+                            tw,
+                            th,
+                        );
+                        let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
+                        draw_tile_toggle(c, r, t, sub, *on, hov, *acc, *glyph, theme);
+                        hits.push(Hit {
+                            rect: r,
+                            action: act.clone(),
+                        });
+                    }
+
+                    // Master Volume Slider
+                    let vy = gy + 118.0;
+                    c.draw_text_ex(
+                        &format!("主音量 · {} ({}%)", snap.audio.device_name, snap.audio.volume),
+                        RectF::new(inner.x, vy, inner.w - 54.0, 18.0),
+                        11.5,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    let mute_r = RectF::new(inner.right() - 48.0, vy - 2.0, 48.0, 21.0);
+                    draw_pill_button(
+                        c,
+                        mute_r,
+                        if snap.audio.muted { "已静音" } else { "静音" },
+                        snap.audio.muted,
+                        hover_pos.is_some_and(|(x, y)| mute_r.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: mute_r,
+                        action: AppAction::ToggleMasterMute,
+                    });
+
+                    let vs = RectF::new(inner.x, vy + 22.0, inner.w, 22.0);
+                    draw_mac_slider(
+                        c,
+                        vs,
+                        snap.audio.volume as f32,
+                        if snap.audio.muted { theme.danger } else { theme.accent },
+                        theme,
+                    );
+                    vol_slider = Some(vs);
+
+                    // Hardware Brightness Slider
+                    let by = vy + 52.0;
+                    let bri_val = if snap.stats.brightness >= 0 {
+                        snap.stats.brightness as u8
+                    } else {
+                        75
+                    };
+                    c.draw_text_ex(
+                        &format!("显示器亮度 ({}%)", bri_val),
+                        RectF::new(inner.x, by, inner.w, 18.0),
+                        11.5,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    let bs = RectF::new(inner.x, by + 22.0, inner.w, 22.0);
+                    draw_mac_slider(c, bs, bri_val as f32, theme.warn, theme);
+                    bri_slider = Some(bs);
+
+                    // Output Device Quick Switcher & Taskbar Mode
+                    let dy = by + 54.0;
+                    c.draw_text(
+                        "输出设备 & 任务栏",
+                        RectF::new(inner.x, dy, inner.w, 16.0),
+                        11.0,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let mut dx = inner.x;
+                    for dev in snap.audio.devices.iter().take(2) {
+                        let r = RectF::new(dx, dy + 20.0, (inner.w - 8.0) * 0.5, 27.0);
+                        draw_pill_button(
+                            c,
+                            r,
+                            &dev.name,
+                            dev.is_default,
+                            hover_pos.is_some_and(|(x, y)| r.contains(x, y)),
+                            theme,
+                        );
+                        hits.push(Hit {
+                            rect: r,
+                            action: AppAction::SetAudioDevice(dev.id.clone()),
+                        });
+                        dx += r.w + 8.0;
+                    }
+                    let tby = dy + 54.0;
+                    let modes = [
+                        ("原生显示", "normal"),
+                        ("自动隐藏", "autohide"),
+                        ("隐藏任务栏", "hidden"),
+                    ];
+                    let mw = (inner.w - 12.0) / 3.0;
+                    for (i, (lbl, m)) in modes.iter().enumerate() {
+                        let r = RectF::new(inner.x + i as f32 * (mw + 6.0), tby, mw, 27.0);
+                        draw_pill_button(
+                            c,
+                            r,
+                            lbl,
+                            cfg.taskbar.mode == *m,
+                            hover_pos.is_some_and(|(x, y)| r.contains(x, y)),
+                            theme,
+                        );
+                        hits.push(Hit {
+                            rect: r,
+                            action: AppAction::SetTaskbarMode((*m).into()),
+                        });
+                    }
+
+                    // Per-App Audio Mixer
+                    if !snap.audio.sessions.is_empty() {
+                        let my = tby + 36.0;
+                        c.draw_text(
+                            "独立应用混音器",
+                            RectF::new(inner.x, my, inner.w, 16.0),
+                            11.0,
+                            TextWeight::SemiBold,
+                            theme.text_muted,
+                            TextAlign::Left,
+                        );
+                        for (idx, sess) in snap.audio.sessions.iter().take(3).enumerate() {
+                            let sy = my + 20.0 + idx as f32 * 32.0;
+                            let m_btn = RectF::new(inner.x, sy, 88.0, 22.0);
+                            c.draw_text_ex(
+                                &sess.name,
+                                m_btn,
+                                11.5,
+                                TextWeight::Medium,
+                                if sess.muted { theme.danger } else { theme.text },
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+                            hits.push(Hit {
+                                rect: m_btn,
+                                action: AppAction::ToggleAppMute {
+                                    key: sess.key.clone(),
+                                    muted: !sess.muted,
+                                },
+                            });
+                            let sr = RectF::new(inner.x + 94.0, sy, inner.w - 94.0, 22.0);
+                            draw_mac_slider(
+                                c,
+                                sr,
+                                sess.volume as f32,
+                                if sess.muted { theme.danger } else { theme.success },
+                                theme,
+                            );
+                            app_sliders.push((sr, sess.key.clone()));
+                        }
+                    }
+                }
+                ActivePopover::Calendar { .. } => {
+                    let inner = panel.inset(16.0, 14.0);
+                    let today = Local::now().date_naive();
+                    let total_months = today.year() * 12 + (today.month() as i32 - 1) + cal_offset;
+                    let year = total_months.div_euclid(12);
+                    let month = (total_months.rem_euclid(12) + 1) as u32;
+
+                    c.draw_text(
+                        &format!("{year}年 {month}月"),
+                        RectF::new(inner.x, inner.y, 180.0, 26.0),
+                        16.0,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let prev_r = RectF::new(220.0, 18.0, 30.0, 26.0);
+                    let next_r = RectF::new(258.0, 18.0, 30.0, 26.0);
+                    draw_pill_button(
+                        c,
+                        prev_r,
+                        "‹",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| prev_r.contains(x, y)),
+                        theme,
+                    );
+                    draw_pill_button(
+                        c,
+                        next_r,
+                        "›",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| next_r.contains(x, y)),
+                        theme,
+                    );
+
+                    if let Some(l) = solar_to_lunar(today) {
+                        c.draw_text(
+                            &l.full_text,
+                            RectF::new(inner.x, inner.y + 28.0, inner.w, 18.0),
+                            11.5,
+                            TextWeight::Medium,
+                            theme.accent,
+                            TextAlign::Left,
+                        );
+                    }
+
+                    let weekdays = ["一", "二", "三", "四", "五", "六", "日"];
+                    let cw = inner.w / 7.0;
+                    for (i, wd) in weekdays.iter().enumerate() {
+                        c.draw_text(
+                            wd,
+                            RectF::new(inner.x + i as f32 * cw, inner.y + 52.0, cw, 20.0),
+                            11.5,
+                            TextWeight::SemiBold,
+                            theme.text_muted,
+                            TextAlign::Center,
+                        );
+                    }
+
+                    if let Some(first) = NaiveDate::from_ymd_opt(year, month, 1) {
+                        let start_col = first.weekday().num_days_from_monday() as i32;
+                        let next_m = if month == 12 {
+                            NaiveDate::from_ymd_opt(year + 1, 1, 1)
+                        } else {
+                            NaiveDate::from_ymd_opt(year, month + 1, 1)
+                        };
+                        let days_in_month = next_m
+                            .map(|nm| (nm - first).num_days() as u32)
+                            .unwrap_or(30);
+
+                        for d in 1..=days_in_month {
+                            let idx = start_col + (d as i32 - 1);
+                            let row = idx / 7;
+                            let col = idx % 7;
+                            let cell = RectF::new(
+                                inner.x + col as f32 * cw,
+                                inner.y + 76.0 + row as f32 * 40.0,
+                                cw,
+                                38.0,
+                            );
+                            let cur_date = NaiveDate::from_ymd_opt(year, month, d);
+                            let is_today = cur_date == Some(today);
+                            if is_today {
+                                c.fill_rounded_rect(cell.inset(2.0, 2.0), 10.0, theme.accent);
+                            }
+                            let tc = if is_today {
+                                Color::rgba(1.0, 1.0, 1.0, 0.98)
+                            } else {
+                                theme.text
+                            };
+                            c.draw_text(
+                                &d.to_string(),
+                                RectF::new(cell.x, cell.y + 3.0, cell.w, 18.0),
+                                13.0,
+                                if is_today { TextWeight::Bold } else { TextWeight::Medium },
+                                tc,
+                                TextAlign::Center,
+                            );
+                            if cfg.calendar.show_lunar {
+                                if let Some(ld) = cur_date.and_then(solar_to_lunar) {
+                                    let lc = if is_today {
+                                        Color::rgba(1.0, 1.0, 1.0, 0.85)
+                                    } else if ld.festival.is_some() {
+                                        theme.danger
+                                    } else {
+                                        theme.text_tertiary
+                                    };
+                                    c.draw_text(
+                                        &ld.short_label,
+                                        RectF::new(cell.x, cell.y + 20.0, cell.w, 14.0),
+                                        9.5,
+                                        TextWeight::Normal,
+                                        lc,
+                                        TextAlign::Center,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                ActivePopover::Notifications { .. } => {
+                    let inner = panel.inset(14.0, 14.0);
+                    c.draw_text(
+                        "通知中心",
+                        RectF::new(inner.x, inner.y, 100.0, 22.0),
+                        14.5,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let clr_r = RectF::new(inner.right() - 156.0, inner.y - 1.0, 72.0, 24.0);
+                    let dnd_r = RectF::new(inner.right() - 78.0, inner.y - 1.0, 78.0, 24.0);
+                    if !snap.notifications.is_empty() {
+                        draw_pill_button(
+                            c,
+                            clr_r,
+                            "全部清除",
+                            false,
+                            hover_pos.is_some_and(|(x, y)| clr_r.contains(x, y)),
+                            theme,
+                        );
+                        hits.push(Hit {
+                            rect: clr_r,
+                            action: AppAction::NotifClearAll,
+                        });
+                    }
+                    draw_pill_button(
+                        c,
+                        dnd_r,
+                        if cfg.notifications.dnd { "勿扰中" } else { "勿扰模式" },
+                        cfg.notifications.dnd,
+                        hover_pos.is_some_and(|(x, y)| dnd_r.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: dnd_r,
+                        action: AppAction::ToggleDnd,
+                    });
+
+                    let list_top = inner.y + 34.0;
+                    let list_h = inner.h - 36.0;
+                    if snap.notifications.is_empty() {
+                        c.draw_text(
+                            "暂无未读系统通知",
+                            RectF::new(inner.x, inner.y + 135.0, inner.w, 30.0),
+                            13.0,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Center,
+                        );
+                    } else {
+                        let total_h = snap.notifications.len() as f32 * 54.0;
+                        notif_max_scroll = (total_h - list_h).max(0.0);
+                        let scroll = notif_scroll.clamp(0.0, notif_max_scroll);
+
+                        for (idx, n) in snap.notifications.iter().enumerate() {
+                            let y = list_top + idx as f32 * 54.0 - scroll;
+                            if y + 48.0 < list_top || y > inner.bottom() - 4.0 {
+                                continue;
+                            }
+                            let row = RectF::new(inner.x, y, inner.w - 4.0, 48.0);
+                            let hov = hover_pos.is_some_and(|(px, py)| row.contains(px, py));
+                            c.fill_rounded_rect(
+                                row,
+                                12.0,
+                                if hov { theme.surface_card_hover } else { theme.surface_card },
+                            );
+                            c.draw_text_ex(
+                                &format!("{} · {}", n.app_name, n.title),
+                                RectF::new(row.x + 11.0, row.y + 6.0, row.w - 42.0, 18.0),
+                                12.0,
+                                TextWeight::SemiBold,
+                                theme.text,
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+                            c.draw_text_ex(
+                                &n.body,
+                                RectF::new(row.x + 11.0, row.y + 25.0, row.w - 42.0, 16.0),
+                                11.0,
+                                TextWeight::Normal,
+                                theme.text_muted,
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+                            let x_btn = RectF::new(row.right() - 28.0, row.cy() - 10.0, 20.0, 20.0);
+                            let hov_x = hover_pos.is_some_and(|(px, py)| x_btn.contains(px, py));
+                            c.fill_circle(
+                                x_btn.cx(),
+                                x_btn.cy(),
+                                9.0,
+                                if hov_x { theme.danger } else { theme.surface_card_hover },
+                            );
+                            c.draw_text(
+                                "×",
+                                x_btn,
+                                12.0,
+                                TextWeight::Bold,
+                                if hov_x {
+                                    Color::rgba(1.0, 1.0, 1.0, 0.98)
+                                } else {
+                                    theme.text_muted
+                                },
+                                TextAlign::Center,
+                            );
+                            hits.push(Hit {
+                                rect: x_btn.inset(-3.0, -3.0),
+                                action: AppAction::NotifDismiss(n.id),
+                            });
+                        }
+                    }
+                }
+                ActivePopover::Tray { .. } => {
+                    let inner = panel.inset(14.0, 14.0);
+                    let is_grid = cfg.tray.view_mode == "grid";
+
+                    // Header: Title + live count pill + List/Grid toggle + Refresh
+                    c.draw_text(
+                        "后台托盘",
+                        RectF::new(inner.x, inner.y, 72.0, 24.0),
+                        14.5,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let cnt_r = RectF::new(inner.x + 70.0, inner.y + 3.0, 30.0, 18.0);
+                    c.fill_rounded_rect(cnt_r, 9.0, theme.accent.with_alpha(if theme.dark { 0.25 } else { 0.14 }));
+                    c.draw_text(
+                        &snap.tray_items.len().to_string(),
+                        cnt_r,
+                        10.5,
+                        TextWeight::Bold,
+                        theme.accent,
+                        TextAlign::Center,
+                    );
+
+                    let list_btn = RectF::new(inner.right() - 120.0, inner.y, 44.0, 23.0);
+                    let grid_btn = RectF::new(inner.right() - 72.0, inner.y, 44.0, 23.0);
+                    let ref_btn = RectF::new(inner.right() - 24.0, inner.y, 24.0, 23.0);
+                    draw_pill_button(
+                        c,
+                        list_btn,
+                        "列表",
+                        !is_grid,
+                        hover_pos.is_some_and(|(x, y)| list_btn.contains(x, y)),
+                        theme,
+                    );
+                    draw_pill_button(
+                        c,
+                        grid_btn,
+                        "网格",
+                        is_grid,
+                        hover_pos.is_some_and(|(x, y)| grid_btn.contains(x, y)),
+                        theme,
+                    );
+                    draw_pill_button(
+                        c,
+                        ref_btn,
+                        "↻",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| ref_btn.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: list_btn,
+                        action: AppAction::SetTrayViewMode("list".into()),
+                    });
+                    hits.push(Hit {
+                        rect: grid_btn,
+                        action: AppAction::SetTrayViewMode("grid".into()),
+                    });
+                    hits.push(Hit {
+                        rect: ref_btn,
+                        action: AppAction::RefreshAll,
+                    });
+
+                    let vp_top = inner.y + 32.0;
+                    let vp_bottom = inner.bottom() - 24.0;
+                    let vp_h = (vp_bottom - vp_top).max(60.0);
+                    let mut hovered_tip: Option<String> = None;
+
+                    if snap.tray_items.is_empty() {
+                        c.draw_text(
+                            "暂无后台托盘应用",
+                            RectF::new(inner.x, vp_top + 88.0, inner.w, 26.0),
+                            12.5,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Center,
+                        );
+                    } else if is_grid {
+                        // 4-column sleek macOS icon grid
+                        let cols = 4usize;
+                        let gap = 7.0f32;
+                        let tile_w = (inner.w - 8.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+                        let tile_h = 66.0f32;
+                        let rows_cnt = snap.tray_items.len().div_ceil(cols);
+                        let total_h = rows_cnt as f32 * (tile_h + gap);
+                        tray_max_scroll = (total_h - vp_h).max(0.0);
+                        let scroll = tray_scroll.clamp(0.0, tray_max_scroll);
+
+                        for (idx, it) in snap.tray_items.iter().enumerate() {
+                            let row = idx / cols;
+                            let col = idx % cols;
+                            let r = RectF::new(
+                                inner.x + col as f32 * (tile_w + gap),
+                                vp_top + row as f32 * (tile_h + gap) - scroll,
+                                tile_w,
+                                tile_h,
+                            );
+                            if r.bottom() < vp_top + 4.0 || r.y > vp_bottom - 4.0 {
+                                continue;
+                            }
+                            let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
+                            if hov {
+                                hovered_tip = Some(it.tooltip.clone());
+                            }
+                            c.fill_rounded_rect(
+                                r,
+                                12.0,
+                                if hov { theme.surface_card_hover } else { theme.surface_card },
+                            );
+                            if hov {
+                                c.stroke_rounded_rect(r, 12.0, theme.accent.with_alpha(0.5), 1.0);
+                            }
+                            let icon_r = RectF::new(r.cx() - 13.0, r.y + 10.0, 26.0, 26.0);
+                            draw_tray_icon(c, gpu, icon_r, &it.icon_key, &it.title, it.is_system, theme);
+                            c.draw_text_ex(
+                                &it.title,
+                                RectF::new(r.x + 4.0, r.y + 42.0, r.w - 8.0, 18.0),
+                                10.5,
+                                TextWeight::Medium,
+                                theme.text,
+                                TextAlign::Center,
+                                false,
+                                true,
+                            );
+                            hits.push(Hit {
+                                rect: r,
+                                action: AppAction::TrayClick {
+                                    item: it.clone(),
+                                    right_click: false,
+                                },
+                            });
+                            right_hits.push(Hit {
+                                rect: r,
+                                action: AppAction::TrayClick {
+                                    item: it.clone(),
+                                    right_click: true,
+                                },
+                            });
+                        }
+
+                        // Thin macOS scrollbar thumb if scrollable
+                        if tray_max_scroll > 1.0 {
+                            let sb_h = (vp_h * (vp_h / total_h)).clamp(24.0, vp_h * 0.8);
+                            let sb_y = vp_top + (scroll / tray_max_scroll) * (vp_h - sb_h);
+                            c.fill_rounded_rect(
+                                RectF::new(inner.right() - 3.0, sb_y, 3.0, sb_h),
+                                1.5,
+                                theme.text_tertiary.with_alpha(0.45),
+                            );
+                        }
+                    } else {
+                        // Clean scrollable single-line List view
+                        let row_h = 36.0f32;
+                        let gap = 4.0f32;
+                        let total_h = snap.tray_items.len() as f32 * (row_h + gap);
+                        tray_max_scroll = (total_h - vp_h).max(0.0);
+                        let scroll = tray_scroll.clamp(0.0, tray_max_scroll);
+
+                        for (idx, it) in snap.tray_items.iter().enumerate() {
+                            let y = vp_top + idx as f32 * (row_h + gap) - scroll;
+                            if y + row_h < vp_top + 4.0 || y > vp_bottom - 4.0 {
+                                continue;
+                            }
+                            let row = RectF::new(inner.x, y, inner.w - 6.0, row_h);
+                            let hov = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
+                            if hov {
+                                hovered_tip = Some(it.tooltip.clone());
+                            }
+                            c.fill_rounded_rect(
+                                row,
+                                10.0,
+                                if hov { theme.surface_card_hover } else { theme.surface_card },
+                            );
+                            if hov {
+                                c.stroke_rounded_rect(row, 10.0, theme.accent.with_alpha(0.42), 0.9);
+                            }
+                            let icon_r = RectF::new(row.x + 9.0, row.cy() - 10.5, 21.0, 21.0);
+                            draw_tray_icon(c, gpu, icon_r, &it.icon_key, &it.title, it.is_system, theme);
+
+                            if it.status.is_empty() {
+                                c.draw_text_ex(
+                                    &it.title,
+                                    RectF::new(row.x + 38.0, row.y, row.w - 48.0, row.h),
+                                    12.2,
+                                    TextWeight::Medium,
+                                    theme.text,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                            } else {
+                                c.draw_text_ex(
+                                    &it.title,
+                                    RectF::new(row.x + 38.0, row.y + 3.0, row.w - 48.0, 16.0),
+                                    11.8,
+                                    TextWeight::SemiBold,
+                                    theme.text,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                                c.draw_text_ex(
+                                    &it.status,
+                                    RectF::new(row.x + 38.0, row.y + 19.0, row.w - 48.0, 14.0),
+                                    10.2,
+                                    TextWeight::Normal,
+                                    theme.text_muted,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                            }
+
+                            hits.push(Hit {
+                                rect: row,
+                                action: AppAction::TrayClick {
+                                    item: it.clone(),
+                                    right_click: false,
+                                },
+                            });
+                            right_hits.push(Hit {
+                                rect: row,
+                                action: AppAction::TrayClick {
+                                    item: it.clone(),
+                                    right_click: true,
+                                },
+                            });
+                        }
+
+                        if tray_max_scroll > 1.0 {
+                            let sb_h = (vp_h * (vp_h / total_h)).clamp(24.0, vp_h * 0.8);
+                            let sb_y = vp_top + (scroll / tray_max_scroll) * (vp_h - sb_h);
+                            c.fill_rounded_rect(
+                                RectF::new(inner.right() - 3.0, sb_y, 3.0, sb_h),
+                                1.5,
+                                theme.text_tertiary.with_alpha(0.45),
+                            );
+                        }
+                    }
+
+                    // Bottom clean status/hint line
+                    c.draw_line(
+                        inner.x,
+                        inner.bottom() - 20.0,
+                        inner.right(),
+                        inner.bottom() - 20.0,
+                        theme.glass_divider.with_alpha(0.45),
+                        0.7,
+                    );
+                    let footer = hovered_tip.unwrap_or_else(|| {
+                        if tray_max_scroll > 1.0 {
+                            "左键打开 · 右键原生菜单 · 滚轮查看更多".into()
+                        } else {
+                            "左键打开应用 · 右键呼出原托盘菜单".into()
+                        }
+                    });
+                    c.draw_text_ex(
+                        &footer,
+                        RectF::new(inner.x, inner.bottom() - 17.0, inner.w, 16.0),
+                        10.5,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Center,
+                        false,
+                        true,
+                    );
+                }
+                ActivePopover::AiQuota { .. } => {
+                    let inner = panel.inset(14.0, 14.0);
+                    c.draw_text(
+                        "✦ AI 额度监控中心",
+                        RectF::new(inner.x, inner.y, 180.0, 22.0),
+                        14.5,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let ref_r = RectF::new(inner.right() - 62.0, inner.y - 1.0, 62.0, 24.0);
+                    draw_pill_button(
+                        c,
+                        ref_r,
+                        "刷新",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| ref_r.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: ref_r,
+                        action: AppAction::RefreshAll,
+                    });
+
+                    if snap.ai_quota.providers.is_empty() {
+                        c.draw_text_ex(
+                            "暂未发现本地 Claude Code / Codex 会话。\n请在运行 Claude Code 或 Codex CLI 后自动读取，或在偏好设置中配置 API 中转站。",
+                            RectF::new(inner.x, inner.y + 72.0, inner.w, 80.0),
+                            12.0,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Center,
+                            true,
+                            true,
+                        );
+                    } else {
+                        for (idx, p) in snap.ai_quota.providers.iter().take(4).enumerate() {
+                            let card =
+                                RectF::new(inner.x, inner.y + 34.0 + idx as f32 * 64.0, inner.w, 56.0);
+                            c.fill_rounded_rect(card, 12.0, theme.surface_card);
+                            c.draw_text_ex(
+                                &format!("{} · {}", p.label, p.model),
+                                RectF::new(card.x + 12.0, card.y + 6.0, card.w - 24.0, 18.0),
+                                12.5,
+                                TextWeight::SemiBold,
+                                theme.text,
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+                            c.draw_text_ex(
+                                &p.detail,
+                                RectF::new(card.x + 12.0, card.y + 26.0, card.w - 24.0, 16.0),
+                                11.0,
+                                TextWeight::Normal,
+                                theme.text_muted,
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+                            if let Some(u) = p.used_pct {
+                                let pb = RectF::new(card.x + 12.0, card.y + 45.0, card.w - 24.0, 4.0);
+                                c.fill_rounded_rect(pb, 2.0, theme.slider_track);
+                                c.fill_rounded_rect(
+                                    RectF::new(
+                                        pb.x,
+                                        pb.y,
+                                        pb.w * (u as f32 / 100.0).clamp(0.0, 1.0),
+                                        pb.h,
+                                    ),
+                                    2.0,
+                                    if p.status == "low" { theme.danger } else { theme.purple },
+                                );
+                            }
+                        }
+                    }
+                }
+                ActivePopover::Downloads { .. } => {
+                    let inner = panel.inset(14.0, 14.0);
+                    c.draw_text(
+                        "最近下载",
+                        RectF::new(inner.x, inner.y, 120.0, 22.0),
+                        14.5,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let open_dir = RectF::new(inner.right() - 80.0, inner.y - 1.0, 80.0, 24.0);
+                    draw_pill_button(
+                        c,
+                        open_dir,
+                        "打开目录",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| open_dir.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: open_dir,
+                        action: AppAction::OpenDownloadsFolder,
+                    });
+
+                    for (idx, p) in snap.downloads.iter().take(7).enumerate() {
+                        let row =
+                            RectF::new(inner.x, inner.y + 34.0 + idx as f32 * 38.0, inner.w, 34.0);
+                        let hov = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
+                        c.fill_rounded_rect(
+                            row,
+                            10.0,
+                            if hov { theme.surface_card_hover } else { theme.surface_card },
+                        );
+                        let name = Path::new(p).file_name().and_then(|s| s.to_str()).unwrap_or(p);
+                        c.draw_text_ex(
+                            name,
+                            row.inset(12.0, 0.0),
+                            12.0,
+                            TextWeight::Medium,
+                            theme.text,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        hits.push(Hit {
+                            rect: row,
+                            action: AppAction::LaunchPath(p.clone()),
+                        });
+                    }
+                }
+                ActivePopover::PowerMenu { .. } => {
+                    let inner = panel.inset(16.0, 15.0);
+                    let now = Local::now();
+                    let wd = match now.format("%u").to_string().as_str() {
+                        "1" => "周一",
+                        "2" => "周二",
+                        "3" => "周三",
+                        "4" => "周四",
+                        "5" => "周五",
+                        "6" => "周六",
+                        _ => "周日",
+                    };
+
+                    // 1. Minimal User & Clock Header
+                    let av_cx = inner.x + 17.0;
+                    let av_cy = inner.y + 18.0;
+                    c.fill_circle(av_cx, av_cy, 17.0, theme.accent);
+                    let initial = username
+                        .chars()
+                        .next()
+                        .unwrap_or('U')
+                        .to_uppercase()
+                        .to_string();
+                    c.draw_text(
+                        &initial,
+                        RectF::new(av_cx - 17.0, av_cy - 17.0, 34.0, 34.0),
+                        14.0,
+                        TextWeight::Bold,
+                        Color::rgba(1.0, 1.0, 1.0, 0.98),
+                        TextAlign::Center,
+                    );
+
+                    c.draw_text_ex(
+                        &username,
+                        RectF::new(inner.x + 44.0, inner.y + 1.0, 160.0, 19.0),
+                        14.0,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    c.draw_text_ex(
+                        &format!("{} {}  ·  {}", now.format("%m月%d日"), wd, now.format("%H:%M")),
+                        RectF::new(inner.x + 44.0, inner.y + 20.0, 175.0, 16.0),
+                        11.0,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+
+                    if !snap.notifications.is_empty() {
+                        let nb = RectF::new(inner.right() - 78.0, inner.y + 6.0, 78.0, 24.0);
+                        draw_pill_button(
+                            c,
+                            nb,
+                            &format!("通知 · {}", snap.notifications.len()),
+                            false,
+                            hover_pos.is_some_and(|(x, y)| nb.contains(x, y)),
+                            theme,
+                        );
+                        hits.push(Hit {
+                            rect: nb,
+                            action: AppAction::ToggleNotifications(screen_w - 220.0),
+                        });
+                    } else {
+                        let badge = RectF::new(inner.right() - 70.0, inner.y + 7.0, 70.0, 22.0);
+                        c.fill_rounded_rect(badge, 11.0, theme.surface_card);
+                        c.draw_text(
+                            "快捷电源",
+                            badge,
+                            10.5,
+                            TextWeight::Medium,
+                            theme.text_muted,
+                            TextAlign::Center,
+                        );
+                    }
+
+                    // 2. 4 Clean Primary Power Tiles: Lock / Sleep / Restart / Shutdown
+                    let py_row = inner.y + 48.0;
+                    let gap = 9.0;
+                    let tw = (inner.w - gap * 3.0) / 4.0;
+                    let th = 82.0;
+
+                    let power_tiles: &[(&str, &str, &str, Color, PowerGlyph, bool)] = &[
+                        ("锁屏", "L", "lock", Color::rgb_u8(10, 132, 255, 1.0), PowerGlyph::Lock, false),
+                        ("睡眠", "S", "sleep", Color::rgb_u8(94, 92, 230, 1.0), PowerGlyph::Sleep, false),
+                        ("重启", "再次确认", "restart", Color::rgb_u8(255, 159, 10, 1.0), PowerGlyph::Restart, true),
+                        ("关机", "再次确认", "shutdown", Color::rgb_u8(255, 69, 58, 1.0), PowerGlyph::Shutdown, true),
+                    ];
+
+                    for (i, &(label, sub, key, col, glyph, needs_confirm)) in power_tiles.iter().enumerate() {
+                        let r = RectF::new(inner.x + i as f32 * (tw + gap), py_row, tw, th);
+                        let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
+                        let armed = confirm_power == Some(key);
+                        let card_bg = if armed {
+                            col.with_alpha(0.92)
+                        } else if hov {
+                            col.with_alpha(if theme.dark { 0.24 } else { 0.14 })
+                        } else {
+                            theme.surface_card
+                        };
+                        c.fill_rounded_rect(r, 14.0, card_bg);
+                        if armed || hov {
+                            c.stroke_rounded_rect(r, 14.0, col.with_alpha(0.75), 1.1);
+                        }
+
+                        let circ_cx = r.cx();
+                        let circ_cy = r.y + 29.0;
+                        let circ_bg = if armed {
+                            Color::rgba(1.0, 1.0, 1.0, 0.24)
+                        } else {
+                            col
+                        };
+                        c.fill_circle(circ_cx, circ_cy, 16.5, circ_bg);
+                        draw_power_glyph(
+                            c,
+                            circ_cx,
+                            circ_cy,
+                            glyph,
+                            Color::rgba(1.0, 1.0, 1.0, 0.98),
+                            circ_bg,
+                        );
+
+                        let title_txt = if armed {
+                            if key == "restart" { "确认重启?" } else { "确认关机?" }
+                        } else {
+                            label
+                        };
+                        c.draw_text(
+                            title_txt,
+                            RectF::new(r.x + 2.0, r.y + 52.0, r.w - 4.0, 16.0),
+                            12.0,
+                            TextWeight::SemiBold,
+                            if armed { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.text },
+                            TextAlign::Center,
+                        );
+                        let hint_txt = if armed {
+                            "再次点击"
+                        } else if needs_confirm {
+                            "点击确认"
+                        } else {
+                            sub
+                        };
+                        c.draw_text(
+                            hint_txt,
+                            RectF::new(r.x + 2.0, r.y + 66.0, r.w - 4.0, 12.0),
+                            9.5,
+                            TextWeight::Normal,
+                            if armed {
+                                Color::rgba(1.0, 1.0, 1.0, 0.85)
+                            } else {
+                                theme.text_tertiary
+                            },
+                            TextAlign::Center,
+                        );
+
+                        if needs_confirm {
+                            let static_key: &'static str = if key == "restart" { "restart" } else { "shutdown" };
+                            power_confirm_hits.push((r, static_key));
+                        } else {
+                            let static_key: &'static str = if key == "lock" { "lock" } else { "sleep" };
+                            hits.push(Hit {
+                                rect: r,
+                                action: AppAction::PowerAction(static_key),
+                            });
+                        }
+                    }
+
+                    // 3. Divider + 4 Minimal Quick Utility Pills
+                    let div_y = py_row + th + 12.0;
+                    c.draw_line(
+                        inner.x,
+                        div_y,
+                        inner.right(),
+                        div_y,
+                        theme.glass_divider.with_alpha(0.5),
+                        0.7,
+                    );
+
+                    let qy = div_y + 10.0;
+                    let qw = (inner.w - 18.0) / 4.0;
+                    let quick_items: &[(&str, AppAction)] = &[
+                        ("偏好设置", AppAction::OpenSettings(0)),
+                        ("更换壁纸", AppAction::OpenSettings(1)),
+                        ("台前调度", AppAction::ToggleStageWall),
+                        ("显示桌面", AppAction::ShowDesktop),
+                    ];
+                    for (i, (lbl, act)) in quick_items.iter().enumerate() {
+                        let qr = RectF::new(inner.x + i as f32 * (qw + 6.0), qy, qw, 29.0);
+                        draw_pill_button(
+                            c,
+                            qr,
+                            lbl,
+                            false,
+                            hover_pos.is_some_and(|(x, y)| qr.contains(x, y)),
+                            theme,
+                        );
+                        hits.push(Hit {
+                            rect: qr,
+                            action: act.clone(),
+                        });
+                    }
+
+                    // 4. Clean Bottom Footer Row
+                    let fy = qy + 39.0;
+                    let rest_r = RectF::new(inner.x, fy, 118.0, 26.0);
+                    let quit_r = RectF::new(inner.right() - 104.0, fy, 104.0, 26.0);
+                    let hov_rest = hover_pos.is_some_and(|(x, y)| rest_r.contains(x, y));
+                    let hov_quit = hover_pos.is_some_and(|(x, y)| quit_r.contains(x, y));
+                    if hov_rest {
+                        c.fill_rounded_rect(rest_r, 8.0, theme.surface_card_hover);
+                    }
+                    c.draw_text(
+                        "恢复原生任务栏",
+                        rest_r,
+                        11.2,
+                        TextWeight::Medium,
+                        theme.text_muted,
+                        TextAlign::Center,
+                    );
+                    hits.push(Hit {
+                        rect: rest_r,
+                        action: AppAction::RestoreWindowsDefaults,
+                    });
+
+                    c.fill_rounded_rect(
+                        quit_r,
+                        8.0,
+                        if hov_quit {
+                            theme.danger
+                        } else {
+                            theme.danger.with_alpha(if theme.dark { 0.16 } else { 0.10 })
+                        },
+                    );
+                    c.draw_text(
+                        "退出 MacDesk",
+                        quit_r,
+                        11.2,
+                        TextWeight::SemiBold,
+                        if hov_quit {
+                            Color::rgba(1.0, 1.0, 1.0, 0.98)
+                        } else {
+                            theme.danger
+                        },
+                        TextAlign::Center,
+                    );
+                    hits.push(Hit {
+                        rect: quit_r,
+                        action: AppAction::Quit,
+                    });
+                }
+                ActivePopover::DockContextMenu { .. } => {
+                    let inner = panel.inset(8.0, 8.0);
+                    let mut ry = inner.y;
+                    for row in &ctx_rows {
+                        match row {
+                            CtxRow::Header(txt) => {
+                                c.draw_text_ex(
+                                    txt,
+                                    RectF::new(inner.x + 10.0, ry + 2.0, inner.w - 20.0, 19.0),
+                                    11.0,
+                                    TextWeight::SemiBold,
+                                    theme.text_tertiary,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                                ry += 24.0;
+                            }
+                            CtxRow::Divider => {
+                                c.draw_line(
+                                    inner.x + 8.0,
+                                    ry + 4.5,
+                                    inner.right() - 8.0,
+                                    ry + 4.5,
+                                    theme.glass_divider.with_alpha(0.6),
+                                    0.7,
+                                );
+                                ry += 9.0;
+                            }
+                            CtxRow::Item {
+                                label,
+                                danger,
+                                active_dot,
+                                action,
+                            } => {
+                                let r = RectF::new(inner.x, ry, inner.w, 27.0);
+                                let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
+                                if hov {
+                                    c.fill_rounded_rect(
+                                        r,
+                                        7.0,
+                                        if *danger { theme.danger } else { theme.accent },
+                                    );
+                                }
+                                let col = if hov {
+                                    Color::rgba(1.0, 1.0, 1.0, 0.98)
+                                } else if *danger {
+                                    theme.danger
+                                } else {
+                                    theme.text
+                                };
+                                let txt = if *active_dot {
+                                    format!("● {label}")
+                                } else {
+                                    label.clone()
+                                };
+                                c.draw_text_ex(
+                                    &txt,
+                                    r.inset(10.0, 0.0),
+                                    12.2,
+                                    if *active_dot { TextWeight::SemiBold } else { TextWeight::Medium },
+                                    col,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                                hits.push(Hit {
+                                    rect: r,
+                                    action: action.clone(),
+                                });
+                                ry += 29.0;
+                            }
+                        }
+                    }
+                }
+                ActivePopover::DockPreview { app_name, hwnds, .. } => {
+                    c.draw_text_ex(
+                        &format!("{app_name} · {} 个窗口（点击切换）", hwnds.len()),
+                        RectF::new(18.0, 12.0, w as f32 - 36.0, 20.0),
+                        12.0,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+
+                    let count = hwnds.len().clamp(1, 5);
+                    let card_w =
+                        ((w as f32 - 28.0 - (count as f32 - 1.0) * 10.0) / count as f32).min(218.0);
+                    let start_x =
+                        (w as f32 - (count as f32 * card_w + (count as f32 - 1.0) * 10.0)) * 0.5;
+
+                    for (idx, (hwnd, title, is_active)) in hwnds.iter().take(5).enumerate() {
+                        let card =
+                            RectF::new(start_x + idx as f32 * (card_w + 10.0), 36.0, card_w, 142.0);
+                        let hov = hover_pos.is_some_and(|(x, y)| card.contains(x, y));
+                        let bg = if hov {
+                            theme.accent.with_alpha(0.18)
+                        } else if *is_active {
+                            theme.accent.with_alpha(0.10)
+                        } else {
+                            theme.surface_card
+                        };
+                        c.fill_rounded_rect(card, 12.0, bg);
+                        if *is_active || hov {
+                            c.stroke_rounded_rect(
+                                card,
+                                12.0,
+                                theme.accent.with_alpha(if hov { 0.95 } else { 0.65 }),
+                                1.5,
+                            );
+                        }
+
+                        let close_r = RectF::new(card.right() - 24.0, card.y + 4.0, 18.0, 18.0);
+                        let hov_close = hover_pos.is_some_and(|(x, y)| close_r.contains(x, y));
+                        c.fill_circle(
+                            close_r.cx(),
+                            close_r.cy(),
+                            8.0,
+                            if hov_close { theme.danger } else { theme.surface_card_hover },
+                        );
+                        c.draw_text(
+                            "×",
+                            close_r,
+                            11.5,
+                            TextWeight::Bold,
+                            if hov_close {
+                                Color::rgba(1.0, 1.0, 1.0, 0.98)
+                            } else {
+                                theme.text_muted
+                            },
+                            TextAlign::Center,
+                        );
+                        hits.push(Hit {
+                            rect: close_r.inset(-2.0, -2.0),
+                            action: AppAction::CloseWindow(*hwnd),
+                        });
+
+                        let title_prefix = if *is_active { "● " } else { "" };
+                        c.draw_text_ex(
+                            &format!("{title_prefix}{title}"),
+                            RectF::new(card.x + 8.0, card.y + 4.0, card.w - 36.0, 20.0),
+                            11.0,
+                            if *is_active { TextWeight::Bold } else { TextWeight::SemiBold },
+                            if *is_active { theme.accent } else { theme.text },
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+
+                        let thumb_rect = ScreenRect {
+                            left: ((card.x + 8.0) * dpi).round() as i32,
+                            top: ((card.y + 26.0) * dpi).round() as i32,
+                            right: ((card.right() - 8.0) * dpi).round() as i32,
+                            bottom: ((card.bottom() - 8.0) * dpi).round() as i32,
+                        };
+                        thumb_slots.push((*hwnd, thumb_rect));
+                        hits.push(Hit {
+                            rect: RectF::new(card.x, card.y + 24.0, card.w, card.h - 24.0),
+                            action: AppAction::FocusWindow(*hwnd),
+                        });
+                        hits.push(Hit {
+                            rect: RectF::new(card.x, card.y, card.w - 28.0, 24.0),
+                            action: AppAction::FocusWindow(*hwnd),
+                        });
+                    }
+                }
+            }
+        });
+
+        if !thumb_slots.is_empty() {
+            self.dwm_thumbs.sync_slots(self.win.hwnd_isize(), &thumb_slots);
+        } else {
+            self.dwm_thumbs.clear();
+        }
+
+        self.hits = hits;
+        self.right_hits = right_hits;
+        self.power_confirm_hits = power_confirm_hits;
+        self.vol_slider = vol_slider;
+        self.bri_slider = bri_slider;
+        self.app_sliders = app_sliders;
+        self.tray_max_scroll = tray_max_scroll;
+        self.notif_max_scroll = notif_max_scroll;
+        self.dirty = false;
+    }
+}
+
+fn draw_tray_icon(
+    c: &GlassCanvas<'_>,
+    gpu: &GpuDevice,
+    rect: RectF,
+    icon_key: &str,
+    title: &str,
+    is_system: bool,
+    theme: &Theme,
+) {
+    if let Some(bmp) = gpu.get_cached_bitmap(icon_key) {
+        c.draw_bitmap(&bmp, rect, 1.0);
+        return;
+    }
+    // Crisp fallback monogram/device badge (never an ugly Explorer yellow folder!)
+    let badge_col = if is_system {
+        theme.accent.with_alpha(0.85)
+    } else {
+        theme.purple.with_alpha(0.82)
+    };
+    c.fill_rounded_rect(rect, rect.w * 0.28, badge_col);
+    let ch = title
+        .chars()
+        .find(|ch| ch.is_alphanumeric() || !ch.is_ascii())
+        .unwrap_or('•')
+        .to_uppercase()
+        .to_string();
+    c.draw_text(
+        &ch,
+        rect,
+        rect.h * 0.52,
+        TextWeight::Bold,
+        Color::rgba(1.0, 1.0, 1.0, 0.98),
+        TextAlign::Center,
+    );
+}
