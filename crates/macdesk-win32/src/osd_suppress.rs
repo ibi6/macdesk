@@ -21,6 +21,7 @@ struct OsdState {
 
 static OSD_STATE: OnceLock<Mutex<OsdState>> = OnceLock::new();
 static HIDE_OSD: AtomicBool = AtomicBool::new(false);
+static HIDE_TASKBAR: AtomicBool = AtomicBool::new(false);
 static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 static EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
 
@@ -121,12 +122,12 @@ fn suppress_osd_hwnd(hwnd: HWND) {
             st.clipped_hwnds.insert(hid)
         };
 
-        // Clip 100% of pixels to an empty 0x0 region AND park off-screen synchronously
-        // so Frame 1 of Windows 10's black Volume/Media box NEVER flashes!
+        // Clip 100% of pixels to an empty 0x0 region AND park off-screen asynchronously
+        // (SWP_ASYNCWINDOWPOS avoids cross-process blocking on Explorer's UI thread during startup!)
         if first_clip || on_screen {
             let empty_rgn = CreateRectRgn(0, 0, 0, 0);
             if !empty_rgn.is_invalid() {
-                if SetWindowRgn(hwnd, Some(empty_rgn), true) == 0 {
+                if SetWindowRgn(hwnd, Some(empty_rgn), false) == 0 {
                     let _ = DeleteObject(empty_rgn.into());
                 }
             }
@@ -137,7 +138,7 @@ fn suppress_osd_hwnd(hwnd: HWND) {
                 -32000,
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             );
         }
 
@@ -209,14 +210,34 @@ unsafe extern "system" fn osd_winevent_proc(
     _thread: u32,
     _time: u32,
 ) {
-    if !HIDE_OSD.load(Ordering::Relaxed) || id_object != 0 || id_child != 0 || hwnd.0.is_null() {
+    if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
     if event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_CREATE {
         return;
     }
+    let hide_osd = HIDE_OSD.load(Ordering::Relaxed);
+    let hide_tb = HIDE_TASKBAR.load(Ordering::Relaxed);
+    if !hide_osd && !hide_tb {
+        return;
+    }
     let exp_pid = EXPLORER_PID.load(Ordering::Relaxed);
     let cls = get_class_name(hwnd);
+    if hide_tb && (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") {
+        unsafe {
+            let empty_rgn = CreateRectRgn(0, 0, 0, 0);
+            if !empty_rgn.is_invalid() {
+                if SetWindowRgn(hwnd, Some(empty_rgn), false) == 0 {
+                    let _ = DeleteObject(empty_rgn.into());
+                }
+            }
+            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        }
+        return;
+    }
+    if !hide_osd {
+        return;
+    }
     if cls == "NativeHWNDHost" {
         if is_native_osd_host(hwnd, exp_pid) {
             suppress_osd_hwnd(hwnd);
@@ -270,9 +291,19 @@ pub fn suppress_win10_native_osd(hide: bool) {
     HIDE_OSD.store(hide, Ordering::Relaxed);
     if hide {
         ensure_osd_hook_thread();
-        scan_and_clip_all_native_osd();
+        // Run initial Explorer OSD scan off the UI thread so startup NEVER blocks on explorer.exe!
+        std::thread::spawn(scan_and_clip_all_native_osd);
     } else {
         restore_all_native_osd();
+    }
+}
+
+/// Event-driven Win10/11 Taskbar hide guard inside the same zero-CPU Explorer `SetWinEventHook`
+/// (replaces 1.2s polling of `ensure_taskbar_hidden()`!).
+pub fn set_taskbar_guard_hidden(hide: bool) {
+    HIDE_TASKBAR.store(hide, Ordering::Relaxed);
+    if hide {
+        ensure_osd_hook_thread();
     }
 }
 

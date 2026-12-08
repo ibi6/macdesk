@@ -24,6 +24,7 @@ enum OverlayHitKind {
     ClearSearch,
     PrevPage,
     NextPage,
+    JumpPage(usize),
     Close,
 }
 
@@ -56,7 +57,7 @@ pub struct OverlayHost {
 }
 
 impl OverlayHost {
-    const LP_COLS: usize = 7;
+    const LP_COLS: usize = 6;
     const LP_ROWS: usize = 4;
     const LP_PER_PAGE: usize = Self::LP_COLS * Self::LP_ROWS;
 
@@ -66,8 +67,8 @@ impl OverlayHost {
             WindowSpec {
                 x: 0,
                 y: 0,
-                width: 960,
-                height: 620,
+                width: 720,
+                height: 468,
                 topmost: true,
                 no_activate: false,
                 accept_drops: false,
@@ -292,6 +293,12 @@ impl OverlayHost {
                                     self.dirty = true;
                                 }
                             }
+                            OverlayHitKind::JumpPage(p) => {
+                                if p < self.total_pages && p != self.page {
+                                    self.page = p;
+                                    self.dirty = true;
+                                }
+                            }
                             OverlayHitKind::Close => self.close(),
                         }
                     } else if matches!(self.active, ActiveOverlay::Switcher { .. }) {
@@ -336,33 +343,50 @@ impl OverlayHost {
             return;
         }
 
+        let scale = self.win.dpi_scale.max(0.5);
+        let log_screen_w = (self.screen_w as f32 / scale).round();
+        let log_screen_h = (self.screen_h as f32 / scale).round();
+
         let (x, y, w, h) = match &self.active {
             ActiveOverlay::None => return,
             ActiveOverlay::Launchpad => {
-                // Floating Liquid-Glass Launchpad panel snugly ABOVE the Dock (Dock stays visible underneath!)
-                let pw = ((self.screen_w as f32) * 0.78).round().clamp(840.0, 1240.0) as i32;
-                let ph = ((self.screen_h as f32) - 148.0).round().clamp(480.0, 740.0) as i32;
+                // Sleek, compact macOS floating glass Launchpad cleanly centered above the Dock
+                // (DPI-aware so it NEVER bloats or overflows on 125%/150% displays!)
+                let max_w = (log_screen_w * 0.56).clamp(560.0, 748.0);
+                let max_h = (log_screen_h - 168.0).clamp(396.0, 476.0);
+                let lw = max_w.round() as i32;
+                let lh = max_h.round() as i32;
+                let pw = (lw as f32 * scale).round() as i32;
+                let ph = (lh as f32 * scale).round() as i32;
                 let px = (self.screen_w - pw) / 2;
-                let py = (self.screen_h - ph - 88).max(40);
-                (px, py, pw, ph)
+                let bottom_gap = (88.0 * scale).round() as i32;
+                let py = (self.screen_h - ph - bottom_gap).max((44.0 * scale).round() as i32);
+                (px, py, lw, lh)
             }
             ActiveOverlay::Switcher { .. } => {
-                let sw = (snap.windows.len().clamp(1, 8) as i32 * 106 + 44).min(self.screen_w - 80);
-                let sh = 148;
-                ((self.screen_w - sw) / 2, (self.screen_h - sh) / 2, sw, sh)
+                let sw = (snap.windows.len().clamp(1, 8) as i32 * 102 + 40)
+                    .min((log_screen_w as i32 - 80).max(240));
+                let sh = 142;
+                let pw = (sw as f32 * scale).round() as i32;
+                let ph = (sh as f32 * scale).round() as i32;
+                ((self.screen_w - pw) / 2, (self.screen_h - ph) / 2, sw, sh)
             }
             ActiveOverlay::ColorPicker => {
                 let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
-                let pw = 176;
-                let ph = 204;
+                let lw = 176;
+                let lh = 204;
+                let pw = (lw as f32 * scale).round() as i32;
+                let ph = (lh as f32 * scale).round() as i32;
                 let px = if gx + pw + 24 > self.screen_w { gx - pw - 18 } else { gx + 20 };
                 let py = if gy + ph + 24 > self.screen_h { gy - ph - 18 } else { gy + 20 };
-                (px, py, pw, ph)
+                (px, py, lw, lh)
             }
             ActiveOverlay::Osd { .. } => {
-                let ow = 224;
-                let oh = 156;
-                ((self.screen_w - ow) / 2, self.screen_h - 240, ow, oh)
+                let ow = 212;
+                let oh = 146;
+                let pw = (ow as f32 * scale).round() as i32;
+                let py = self.screen_h - (228.0 * scale).round() as i32;
+                ((self.screen_w - pw) / 2, py.max(48), ow, oh)
             }
         };
 
@@ -413,58 +437,52 @@ impl OverlayHost {
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| match &active_clone {
             ActiveOverlay::None => {}
             ActiveOverlay::Launchpad => {
-                let panel = RectF::new(10.0, 10.0, w as f32 - 20.0, h as f32 - 20.0);
-                // Deep smoky macOS Liquid-Glass floating Launchpad card matching reference design
-                for (dy, spread, a) in [(6.0, 6.0, 0.24), (3.0, 3.0, 0.30)] {
-                    c.fill_rounded_rect(
-                        RectF::new(
-                            panel.x - spread,
-                            panel.y + dy - spread * 0.4,
-                            panel.w + spread * 2.0,
-                            panel.h + spread * 1.4,
-                        ),
-                        28.0,
-                        Color::rgba(0.0, 0.0, 0.0, a),
-                    );
-                }
-                c.fill_gradient_rounded_rect(
-                    panel,
-                    26.0,
-                    Color::rgba(0.12, 0.17, 0.28, 0.80),
-                    Color::rgba(0.05, 0.08, 0.15, 0.86),
-                );
-                // Luminous specular top glass sheen + hairline luminous rim
-                c.fill_gradient_rounded_rect(
-                    RectF::new(panel.x + 1.0, panel.y + 1.0, panel.w - 2.0, panel.h * 0.26),
-                    25.0,
-                    Color::rgba(1.0, 1.0, 1.0, 0.14),
-                    Color::rgba(1.0, 1.0, 1.0, 0.0),
-                );
-                c.stroke_rounded_rect(panel, 26.0, Color::rgba(1.0, 1.0, 1.0, 0.36), 1.25);
+                let panel = RectF::new(8.0, 8.0, w as f32 - 16.0, h as f32 - 16.0);
+                // Refined theme-adaptive Liquid-Glass floating Launchpad card
+                c.draw_liquid_glass(panel, 24.0, theme, true);
 
-                let white = Color::rgba(1.0, 1.0, 1.0, 0.96);
-                let muted = Color::rgba(0.86, 0.90, 0.98, 0.68);
+                let fg = theme.text;
+                let muted = theme.text_muted;
+                let chip_bg = if theme.dark {
+                    Color::rgba(1.0, 1.0, 1.0, 0.10)
+                } else {
+                    Color::rgba(0.08, 0.12, 0.22, 0.06)
+                };
+                let chip_rim = if theme.dark {
+                    Color::rgba(1.0, 1.0, 1.0, 0.20)
+                } else {
+                    Color::rgba(0.08, 0.12, 0.22, 0.12)
+                };
 
-                // Centered Liquid-Glass Search Pill + circular '+' button right beside it!
-                let sb_w = 340.0f32.min(panel.w - 140.0);
-                let sb_h = 36.0f32;
-                let sb_x = panel.cx() - sb_w * 0.5 - 20.0;
-                let sb_y = panel.y + 20.0;
+                // Sleek Centered Search Pill + compact '+' add button
+                let sb_w = 290.0f32.min(panel.w - 136.0);
+                let sb_h = 32.0f32;
+                let sb_x = panel.cx() - sb_w * 0.5 - 16.0;
+                let sb_y = panel.y + 16.0;
                 let sb = RectF::new(sb_x, sb_y, sb_w, sb_h);
-                c.fill_rounded_rect(sb, 18.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
-                c.stroke_rounded_rect(sb, 18.0, Color::rgba(1.0, 1.0, 1.0, 0.34), 1.0);
+                c.fill_rounded_rect(sb, 16.0, chip_bg);
+                c.stroke_rounded_rect(
+                    sb,
+                    16.0,
+                    if !search_display.is_empty() {
+                        theme.accent.with_alpha(0.65)
+                    } else {
+                        chip_rim
+                    },
+                    1.0,
+                );
 
-                // Vector magnifying glass icon inside search bar
-                let gx = sb.x + 19.0;
+                // Vector magnifying glass icon inside search pill
+                let gx = sb.x + 17.0;
                 let gy = sb.cy() - 1.0;
-                c.stroke_circle(gx, gy, 5.2, muted, 1.5);
-                c.draw_line(gx + 3.8, gy + 3.8, gx + 7.2, gy + 7.2, muted, 1.6);
+                c.stroke_circle(gx, gy, 4.6, muted, 1.4);
+                c.draw_line(gx + 3.4, gy + 3.4, gx + 6.4, gy + 6.4, muted, 1.5);
 
                 if search_display.is_empty() {
                     c.draw_text_ex(
-                        "搜索应用...（直接打字，Enter 启动）",
-                        RectF::new(sb.x + 34.0, sb.y, sb.w - 64.0, sb.h),
-                        12.8,
+                        "搜索应用（直接键入，Enter 启动）",
+                        RectF::new(sb.x + 31.0, sb.y, sb.w - 48.0, sb.h),
+                        12.0,
                         TextWeight::Normal,
                         muted,
                         TextAlign::Left,
@@ -474,73 +492,88 @@ impl OverlayHost {
                 } else {
                     c.draw_text_ex(
                         &format!("{search_display}|"),
-                        RectF::new(sb.x + 34.0, sb.y, sb.w - 68.0, sb.h),
-                        13.2,
+                        RectF::new(sb.x + 31.0, sb.y, sb.w - 60.0, sb.h),
+                        12.4,
                         TextWeight::Medium,
-                        white,
+                        fg,
                         TextAlign::Left,
                         false,
                         true,
                     );
-                    let clr_r = RectF::new(sb.right() - 28.0, sb.cy() - 10.0, 20.0, 20.0);
+                    let clr_r = RectF::new(sb.right() - 25.0, sb.cy() - 9.0, 18.0, 18.0);
                     let hov_clr = hover_pos.is_some_and(|(hx, hy)| clr_r.contains(hx, hy));
                     c.fill_circle(
                         clr_r.cx(),
                         clr_r.cy(),
-                        9.0,
-                        Color::rgba(1.0, 1.0, 1.0, if hov_clr { 0.32 } else { 0.18 }),
+                        8.0,
+                        if hov_clr {
+                            theme.accent.with_alpha(0.32)
+                        } else {
+                            chip_bg
+                        },
                     );
-                    c.draw_text("×", clr_r, 12.0, TextWeight::Bold, white, TextAlign::Center);
+                    c.draw_text("×", clr_r, 11.5, TextWeight::Bold, fg, TextAlign::Center);
                     hits.push(Hit {
                         rect: clr_r.inset(-3.0, -3.0),
                         kind: OverlayHitKind::ClearSearch,
                     });
                 }
 
-                // Circular '+' button right next to search pill (Add/Pin custom app)
-                let plus_r = RectF::new(sb.right() + 12.0, sb.y + 1.0, 34.0, 34.0);
+                // Compact '+' button beside search pill (Pin local app)
+                let plus_r = RectF::new(sb.right() + 10.0, sb.y + 1.0, 30.0, 30.0);
                 let hov_plus = hover_pos.is_some_and(|(hx, hy)| plus_r.contains(hx, hy));
                 c.fill_circle(
                     plus_r.cx(),
                     plus_r.cy(),
-                    17.0,
-                    Color::rgba(1.0, 1.0, 1.0, if hov_plus { 0.26 } else { 0.14 }),
+                    15.0,
+                    if hov_plus {
+                        theme.accent.with_alpha(0.24)
+                    } else {
+                        chip_bg
+                    },
                 );
-                c.stroke_circle(plus_r.cx(), plus_r.cy(), 17.0, Color::rgba(1.0, 1.0, 1.0, 0.30), 1.0);
-                c.draw_text("+", plus_r, 18.0, TextWeight::Normal, white, TextAlign::Center);
+                c.stroke_circle(plus_r.cx(), plus_r.cy(), 15.0, chip_rim, 1.0);
+                c.draw_text("+", plus_r, 16.5, TextWeight::Normal, fg, TextAlign::Center);
                 hits.push(Hit {
                     rect: plus_r,
                     kind: OverlayHitKind::ActionKeepOpen(AppAction::PickCustomAppForDock),
                 });
 
                 // Subtle top-right close button '×'
-                let cls_r = RectF::new(panel.right() - 44.0, panel.y + 22.0, 28.0, 28.0);
+                let cls_r = RectF::new(panel.right() - 38.0, panel.y + 18.0, 24.0, 24.0);
                 let hov_cls = hover_pos.is_some_and(|(hx, hy)| cls_r.contains(hx, hy));
                 c.fill_circle(
                     cls_r.cx(),
                     cls_r.cy(),
-                    14.0,
-                    if hov_cls { theme.danger } else { Color::rgba(1.0, 1.0, 1.0, 0.10) },
+                    12.0,
+                    if hov_cls { theme.danger } else { chip_bg },
                 );
-                c.draw_text("×", cls_r, 15.0, TextWeight::Medium, white, TextAlign::Center);
+                c.draw_text(
+                    "×",
+                    cls_r,
+                    13.5,
+                    TextWeight::Medium,
+                    if hov_cls { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { muted },
+                    TextAlign::Center,
+                );
                 hits.push(Hit {
-                    rect: cls_r,
+                    rect: cls_r.inset(-3.0, -3.0),
                     kind: OverlayHitKind::Close,
                 });
 
-                // 7x4 App Grid inside the floating glass panel
-                let grid_x = panel.x + 36.0;
-                let grid_y = sb.bottom() + 22.0;
-                let grid_w = panel.w - 72.0;
-                let grid_h = (panel.bottom() - 52.0 - grid_y).max(160.0);
+                // 6x4 Compact Crisp App Grid (24 apps/page, refined 46px icons!)
+                let grid_x = panel.x + 22.0;
+                let grid_y = sb.bottom() + 14.0;
+                let grid_w = panel.w - 44.0;
+                let grid_h = (panel.bottom() - 42.0 - grid_y).max(160.0);
                 let cell_w = grid_w / Self::LP_COLS as f32;
-                let cell_h = (grid_h / Self::LP_ROWS as f32).min(126.0);
+                let cell_h = (grid_h / Self::LP_ROWS as f32).min(92.0);
 
                 if lp_page_items.is_empty() {
                     c.draw_text(
                         "未找到匹配的应用",
-                        RectF::new(panel.x, grid_y + grid_h * 0.36, panel.w, 32.0),
-                        14.0,
+                        RectF::new(panel.x, grid_y + grid_h * 0.36, panel.w, 28.0),
+                        13.5,
                         TextWeight::Medium,
                         muted,
                         TextAlign::Center,
@@ -550,31 +583,79 @@ impl OverlayHost {
                         let r = idx / Self::LP_COLS;
                         let col = idx % Self::LP_COLS;
                         let cell = RectF::new(
-                            grid_x + col as f32 * cell_w + 4.0,
-                            grid_y + r as f32 * cell_h + 4.0,
-                            cell_w - 8.0,
-                            cell_h - 8.0,
+                            grid_x + col as f32 * cell_w + 3.0,
+                            grid_y + r as f32 * cell_h + 2.0,
+                            cell_w - 6.0,
+                            cell_h - 4.0,
                         );
                         let hov = hover_pos.is_some_and(|(hx, hy)| cell.contains(hx, hy));
                         if hov {
-                            c.fill_rounded_rect(cell, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
-                            c.stroke_rounded_rect(cell, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.22), 0.9);
+                            c.fill_rounded_rect(
+                                cell,
+                                14.0,
+                                if theme.dark {
+                                    Color::rgba(1.0, 1.0, 1.0, 0.12)
+                                } else {
+                                    theme.accent.with_alpha(0.11)
+                                },
+                            );
+                            c.stroke_rounded_rect(
+                                cell,
+                                14.0,
+                                if theme.dark {
+                                    Color::rgba(1.0, 1.0, 1.0, 0.22)
+                                } else {
+                                    theme.accent.with_alpha(0.28)
+                                },
+                                0.9,
+                            );
                         }
-                        let icon_sz = (cell_h - 46.0).clamp(46.0, 62.0);
-                        let icon_r = RectF::new(cell.cx() - icon_sz * 0.5, cell.y + 8.0, icon_sz, icon_sz);
+                        let base_icon = (cell_h - 38.0).clamp(40.0, 46.0);
+                        let icon_sz = if hov { base_icon + 3.0 } else { base_icon };
+                        let icon_r = RectF::new(
+                            cell.cx() - icon_sz * 0.5,
+                            cell.y + 8.0 - if hov { 1.5 } else { 0.0 },
+                            icon_sz,
+                            icon_sz,
+                        );
+                        // Subtle drop shadow under each icon for floating macOS polish
+                        c.fill_rounded_rect(
+                            RectF::new(icon_r.x + 2.0, icon_r.y + 4.0, icon_r.w - 4.0, icon_r.h - 2.0),
+                            11.0,
+                            Color::rgba(0.0, 0.0, 0.0, if theme.dark { 0.26 } else { 0.10 }),
+                        );
                         if let Some(bmp) = gpu.get_cached_bitmap(&app.icon_key) {
                             c.draw_bitmap(&bmp, icon_r, 1.0);
                         } else {
-                            c.fill_gradient_rounded_rect(icon_r, 14.0, theme.accent, theme.purple);
-                            let ch = app.name.chars().next().unwrap_or('A').to_uppercase().to_string();
-                            c.draw_text(&ch, icon_r, 24.0, TextWeight::Bold, white, TextAlign::Center);
+                            // Subtle monochrome placeholder shimmer while background thread delivers crisp icon
+                            c.fill_gradient_rounded_rect(
+                                icon_r,
+                                11.0,
+                                theme.accent.with_alpha(0.82),
+                                theme.purple.with_alpha(0.76),
+                            );
+                            let ch = app
+                                .name
+                                .chars()
+                                .next()
+                                .unwrap_or('A')
+                                .to_uppercase()
+                                .to_string();
+                            c.draw_text(
+                                &ch,
+                                icon_r,
+                                19.0,
+                                TextWeight::SemiBold,
+                                Color::rgba(1.0, 1.0, 1.0, 0.95),
+                                TextAlign::Center,
+                            );
                         }
                         c.draw_text_ex(
                             &app.name,
-                            RectF::new(cell.x + 4.0, icon_r.bottom() + 6.0, cell.w - 8.0, 22.0),
-                            11.8,
-                            TextWeight::Medium,
-                            white,
+                            RectF::new(cell.x + 3.0, icon_r.bottom() + 5.0, cell.w - 6.0, 20.0),
+                            11.0,
+                            if hov { TextWeight::SemiBold } else { TextWeight::Medium },
+                            fg,
                             TextAlign::Center,
                             false,
                             true,
@@ -587,64 +668,86 @@ impl OverlayHost {
                     }
                 }
 
-                // Bottom Centered Pagination Bar: '<    1 / 6    >' (exact match to screenshot!)
-                let pag_y = panel.bottom() - 38.0;
-                let prev_r = RectF::new(panel.cx() - 68.0, pag_y, 28.0, 26.0);
-                let next_r = RectF::new(panel.cx() + 40.0, pag_y, 28.0, 26.0);
-                let hov_prev = hover_pos.is_some_and(|(hx, hy)| prev_r.contains(hx, hy));
-                let hov_next = hover_pos.is_some_and(|(hx, hy)| next_r.contains(hx, hy));
+                // Bottom macOS-Style Clickable Page Dots + Arrows
+                let pag_y = panel.bottom() - 32.0;
+                let dot_count = total_pages.min(10);
+                let dot_gap = 13.0f32;
+                let dots_w = if dot_count > 1 {
+                    (dot_count as f32 - 1.0) * dot_gap + 16.0
+                } else {
+                    16.0
+                };
+                let dots_x0 = panel.cx() - dots_w * 0.5;
 
-                if hov_prev && cur_page > 0 {
-                    c.fill_rounded_rect(prev_r, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.16));
-                }
-                if hov_next && cur_page + 1 < total_pages {
-                    c.fill_rounded_rect(next_r, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.16));
-                }
-                c.draw_text(
-                    "‹",
-                    prev_r,
-                    16.0,
-                    TextWeight::SemiBold,
-                    if cur_page > 0 { white } else { Color::rgba(1.0, 1.0, 1.0, 0.25) },
-                    TextAlign::Center,
-                );
-                c.draw_text(
-                    &format!("{} / {}", cur_page + 1, total_pages),
-                    RectF::new(panel.cx() - 38.0, pag_y, 76.0, 26.0),
-                    12.0,
-                    TextWeight::Medium,
-                    muted,
-                    TextAlign::Center,
-                );
-                c.draw_text(
-                    "›",
-                    next_r,
-                    16.0,
-                    TextWeight::SemiBold,
-                    if cur_page + 1 < total_pages { white } else { Color::rgba(1.0, 1.0, 1.0, 0.25) },
-                    TextAlign::Center,
-                );
-                hits.push(Hit {
-                    rect: prev_r,
-                    kind: OverlayHitKind::PrevPage,
-                });
-                hits.push(Hit {
-                    rect: next_r,
-                    kind: OverlayHitKind::NextPage,
-                });
+                if total_pages > 1 {
+                    let prev_r = RectF::new(dots_x0 - 34.0, pag_y, 24.0, 22.0);
+                    let next_r = RectF::new(dots_x0 + dots_w + 10.0, pag_y, 24.0, 22.0);
+                    let hov_prev = hover_pos.is_some_and(|(hx, hy)| prev_r.contains(hx, hy));
+                    let hov_next = hover_pos.is_some_and(|(hx, hy)| next_r.contains(hx, hy));
+                    if hov_prev && cur_page > 0 {
+                        c.fill_rounded_rect(prev_r, 11.0, chip_bg);
+                    }
+                    if hov_next && cur_page + 1 < total_pages {
+                        c.fill_rounded_rect(next_r, 11.0, chip_bg);
+                    }
+                    c.draw_text(
+                        "‹",
+                        prev_r,
+                        15.0,
+                        TextWeight::SemiBold,
+                        if cur_page > 0 { fg } else { muted.with_alpha(0.32) },
+                        TextAlign::Center,
+                    );
+                    c.draw_text(
+                        "›",
+                        next_r,
+                        15.0,
+                        TextWeight::SemiBold,
+                        if cur_page + 1 < total_pages { fg } else { muted.with_alpha(0.32) },
+                        TextAlign::Center,
+                    );
+                    hits.push(Hit { rect: prev_r, kind: OverlayHitKind::PrevPage });
+                    hits.push(Hit { rect: next_r, kind: OverlayHitKind::NextPage });
 
-                // Subtle bottom-right hint or toast feedback
+                    for p in 0..dot_count {
+                        let dcx = dots_x0 + 8.0 + p as f32 * dot_gap;
+                        let dcy = pag_y + 11.0;
+                        let active_dot = p == cur_page;
+                        if active_dot {
+                            c.fill_rounded_rect(
+                                RectF::new(dcx - 7.0, dcy - 3.0, 14.0, 6.0),
+                                3.0,
+                                theme.accent,
+                            );
+                        } else {
+                            c.fill_circle(dcx, dcy, 3.0, muted.with_alpha(0.42));
+                        }
+                        hits.push(Hit {
+                            rect: RectF::new(dcx - 6.0, pag_y, 12.0, 22.0),
+                            kind: OverlayHitKind::JumpPage(p),
+                        });
+                    }
+                }
+
+                // Bottom-right status toast or clean hint
                 if let Some(msg) = &toast {
-                    let tr = RectF::new(panel.right() - 220.0, pag_y, 200.0, 24.0);
-                    c.fill_rounded_rect(tr, 12.0, theme.success.with_alpha(0.88));
-                    c.draw_text(msg, tr, 11.0, TextWeight::SemiBold, white, TextAlign::Center);
+                    let tr = RectF::new(panel.right() - 196.0, pag_y, 180.0, 22.0);
+                    c.fill_rounded_rect(tr, 11.0, theme.success.with_alpha(0.90));
+                    c.draw_text(
+                        msg,
+                        tr,
+                        10.5,
+                        TextWeight::SemiBold,
+                        Color::rgba(1.0, 1.0, 1.0, 0.98),
+                        TextAlign::Center,
+                    );
                 } else {
                     c.draw_text(
-                        "右键图标可固定到程序坞 · 滚轮翻页",
-                        RectF::new(panel.right() - 236.0, pag_y, 214.0, 26.0),
-                        10.5,
+                        "右键固定到程序坞 | 滚轮翻页",
+                        RectF::new(panel.right() - 192.0, pag_y, 174.0, 22.0),
+                        10.0,
                         TextWeight::Normal,
-                        Color::rgba(0.85, 0.90, 0.98, 0.45),
+                        muted.with_alpha(0.58),
                         TextAlign::Right,
                     );
                 }

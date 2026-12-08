@@ -1,34 +1,52 @@
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use macdesk_core::ai_quota::collect_local_ai_quota;
+use macdesk_core::ai_quota::{AiQuotaCollector, AiQuotaSnapshot};
 use macdesk_core::config::MacDeskConfig;
+use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
-use macdesk_core::state::{AppSnapshot, TrayAppItem, UpdateStatus};
+use macdesk_core::state::{
+    AppCatalogItem, AudioState, MediaState, NotificationItem, ProxyStatus, SystemStats,
+    TrayAppItem, UpdateStatus, WallpaperItem,
+};
 use macdesk_win32::apps::{list_recent_downloads, scan_app_catalog};
 use macdesk_win32::audio;
 use macdesk_win32::brightness;
 use macdesk_win32::icons::{
     extract_icon_bgra, extract_tray_hicon_bgra, extract_window_icon_bgra, IconBitmap,
 };
-use macdesk_win32::media;
-use macdesk_win32::net_stats::{check_privacy_in_use, StatsSampler};
-use macdesk_win32::notifications::read_windows_notifications;
-use macdesk_win32::osd_suppress::suppress_win10_native_osd;
+use macdesk_win32::media::{self, MediaWatcher};
+use macdesk_win32::net_stats::{
+    check_privacy_in_use, query_recycle_bin_count, PrivacyRegWatcher, StatsSampler,
+};
+use macdesk_win32::notifications::{
+    read_windows_notifications_if_changed, NotificationDirWatcher, WpnDbStamp,
+};
+use macdesk_win32::osd_suppress::{set_taskbar_guard_hidden, suppress_win10_native_osd};
 use macdesk_win32::proxy::probe_proxy_status;
 use macdesk_win32::traybridge::{click_tray_item, list_tray_items};
 use macdesk_win32::updater::{check_github_update, download_release_asset};
 use macdesk_win32::util::{is_os_dark_mode, shell_open};
 use macdesk_win32::wallpapers::{
-    apply_wallpaper, current_wallpaper, discover_wallpapers, extract_wallpaper_thumb_bgra,
-    pick_file_dialog,
+    apply_wallpaper, build_frosted_wallpaper_bgra, current_wallpaper, discover_wallpapers,
+    extract_wallpaper_thumb_bgra, pick_file_dialog,
 };
 use macdesk_win32::windows::{
-    ensure_taskbar_hidden, get_desktop_icons_visible, scan_desktop_windows, send_reply_to_window,
+    get_desktop_icons_visible, get_primary_monitor_rects, scan_desktop_windows,
+    send_reply_to_window, spawn_desktop_window_event_hook, WindowScanResult,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForMultipleObjects,
+    THREAD_PRIORITY_BELOW_NORMAL,
+};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct DismissedNotifs {
@@ -62,14 +80,18 @@ impl DismissedNotifs {
         id > self.cleared_before_id && !self.dismissed_ids.contains(&id)
     }
 }
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 #[derive(Debug, Clone)]
 pub enum WorkerCommand {
     RefreshNow,
+    LoadTray,
+    LoadDownloads,
+    LoadCatalog,
+    LoadWallpapers,
+    LoadAudioAndBrightness,
+    LoadLogs,
+    RefreshOsEnv,
+    RefreshNotifications,
     ExtractIcon(String),
     ExtractIconsBatch(Vec<String>),
     ApplyWallpaper(String),
@@ -94,12 +116,27 @@ pub enum WorkerCommand {
     DownloadUpdate { url: String, name: String, mirror: String },
     SendWindowReply { hwnd: isize, text: String, restore_hwnd: Option<isize> },
     UpdateConfig(Box<MacDeskConfig>),
+    Shutdown,
 }
 
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
-    Snapshot(Box<AppSnapshot>),
+    WindowsUpdated(Box<WindowScanResult>),
+    StatsUpdated(SystemStats),
+    AudioUpdated(Box<AudioState>),
+    MediaUpdated(Box<MediaState>),
+    PrivacyUpdated { mic: bool, cam: bool },
+    NotificationsUpdated(Vec<NotificationItem>),
+    AiQuotaUpdated(Box<AiQuotaSnapshot>),
+    ProxyUpdated(Box<ProxyStatus>),
+    TrayUpdated(Vec<TrayAppItem>),
+    DownloadsUpdated(Vec<String>),
+    CatalogUpdated(Vec<AppCatalogItem>),
+    WallpapersUpdated { list: Vec<WallpaperItem>, current: String },
+    OsEnvUpdated { dark_mode: bool, desktop_icons_visible: bool, current_wallpaper: String },
+    LogsUpdated { lines: Vec<String>, file_size_kb: u64, log_file_path: String },
     IconReady(String, Arc<IconBitmap>),
+    BackdropReady(Arc<IconBitmap>),
     PruneTrayIcons(HashSet<String>),
     VolumeOsd { volume: u8, muted: bool },
     BrightnessOsd { brightness: u8 },
@@ -113,6 +150,7 @@ pub struct BackgroundRuntime {
     pub cmd_tx: Sender<WorkerCommand>,
     pub event_rx: Receiver<WorkerEvent>,
     stop: Arc<AtomicBool>,
+    stop_event_raw: isize,
     own_hwnds: Arc<Mutex<HashSet<isize>>>,
 }
 
@@ -120,6 +158,7 @@ impl BackgroundRuntime {
     pub fn start(
         wake_hwnd: isize,
         wake_msg: u32,
+        dpi_scale: f32,
         initial_cfg: MacDeskConfig,
         logger: Arc<Logger>,
     ) -> Self {
@@ -127,11 +166,35 @@ impl BackgroundRuntime {
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let stop = Arc::new(AtomicBool::new(false));
         let temp_tb_vis = Arc::new(AtomicBool::new(false));
-        let force_audio_refresh = Arc::new(AtomicBool::new(false));
-        let shared_brightness = Arc::new(AtomicI32::new(brightness::query_ddc_brightness()));
+        // NEVER run blocking DDC/CI I2C (~61ms NVIDIA DPC hitch!) or SHQueryRecycleBinW (~17ms disk I/O)
+        // synchronously on the main thread during boot! Brightness is queried lazily when Control Center opens,
+        // and recycle bin count is deferred gently in the background hub.
+        let shared_brightness = Arc::new(AtomicI32::new(-1));
+        let shared_recycle = Arc::new(AtomicU64::new(0));
         let bri_written_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let own_hwnds = Arc::new(Mutex::new(HashSet::new()));
         let dismissed_notifs = Arc::new(Mutex::new(DismissedNotifs::load()));
+        let seen_icons: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::with_capacity(64)));
+        let cfg_shared = Arc::new(Mutex::new(initial_cfg.clone()));
+
+        // Create kernel event handles for zero-polling OS-event waits
+        let stop_event = unsafe {
+            CreateEventW(None, true, false, PCWSTR::null()).unwrap_or(HANDLE::default())
+        };
+        let win_wake_event = unsafe {
+            CreateEventW(None, false, true, PCWSTR::null()).unwrap_or(HANDLE::default())
+        };
+        let media_wake_event = unsafe {
+            CreateEventW(None, false, false, PCWSTR::null()).unwrap_or(HANDLE::default())
+        };
+        let hub_wake_event = unsafe {
+            CreateEventW(None, false, false, PCWSTR::null()).unwrap_or(HANDLE::default())
+        };
+
+        let stop_event_raw = stop_event.0 as isize;
+        let hub_wake_raw = hub_wake_event.0 as isize;
+        let win_wake_raw = win_wake_event.0 as isize;
+        let media_wake_raw = media_wake_event.0 as isize;
 
         let notify_ui = move || unsafe {
             if wake_hwnd != 0 {
@@ -144,59 +207,64 @@ impl BackgroundRuntime {
             }
         };
 
-        // Thread 0: Real-time CoreAudio IAudioEndpointVolumeCallback (<1ms instant OSD for ALL hardware volume keys!)
+        // Sync initial event-driven taskbar hide guard inside Explorer SetWinEventHook
+        set_taskbar_guard_hidden(initial_cfg.taskbar.mode == "hidden");
+
+        // Thread 0: Zero-wakeup CoreAudio IAudioEndpointVolumeCallback + IMMNotificationClient
+        // (NO sleep(250ms), NO extra bridge thread — direct event push!)
         {
-            let (vtx, vrx) = unbounded::<(u8, bool)>();
-            audio::spawn_volume_callback_thread(vtx, stop.clone());
             let ev_tx_v = event_tx.clone();
-            let stop_v = stop.clone();
+            let ev_tx_d = event_tx.clone();
             let notify_v = notify_ui;
-            std::thread::Builder::new()
-                .name("macdesk-vol-bridge".into())
-                .spawn(move || {
-                    while !stop_v.load(Ordering::Relaxed) {
-                        match vrx.recv_timeout(Duration::from_millis(200)) {
-                            Ok((vol, muted)) => {
-                                let _ = ev_tx_v.send(WorkerEvent::VolumeOsd { volume: vol, muted });
-                                notify_v();
-                            }
-                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
-                })
-                .ok();
+            let notify_d = notify_ui;
+            audio::spawn_volume_callback_thread(
+                move |vol, muted| {
+                    let _ = ev_tx_v.send(WorkerEvent::VolumeOsd { volume: vol, muted });
+                    notify_v();
+                },
+                move || {
+                    let st = audio::query_audio_state();
+                    let _ = ev_tx_d.send(WorkerEvent::AudioUpdated(Box::new(st)));
+                    notify_d();
+                },
+                stop_event,
+            );
         }
 
-        // Thread 1: Fast command executor & icon extractor (zero duplicate CPU icon retention!)
+        // Thread 1: Pure blocking command executor & on-demand lazy data loader (0 wakeups/sec at idle!)
         {
-            let stop_c = stop.clone();
             let temp_tb_c = temp_tb_vis.clone();
-            let force_audio_c = force_audio_refresh.clone();
             let shared_bri_c = shared_brightness.clone();
+            let shared_rec_c = shared_recycle.clone();
             let bri_written_c = bri_written_at.clone();
             let ev_tx = event_tx.clone();
             let dismissed_c = dismissed_notifs.clone();
+            let seen_c = seen_icons.clone();
+            let cfg_c = cfg_shared.clone();
             let log_c = logger.clone();
             let notify = notify_ui;
-            let cfg_shared = Arc::new(Mutex::new(initial_cfg.clone()));
-            let cfg_for_poll = cfg_shared.clone();
 
             std::thread::Builder::new()
                 .name("macdesk-cmd-worker".into())
                 .spawn(move || {
-                    while !stop_c.load(Ordering::Relaxed) {
-                        let first_cmd = match cmd_rx.recv_timeout(Duration::from_millis(120)) {
-                            Ok(c) => c,
-                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                        };
-                        // Coalesce burst slider drag commands so rapid 180Hz drags NEVER build a queue backlog!
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    let mut catalog_loaded = false;
+                    let mut cached_catalog: Vec<AppCatalogItem> = Vec::new();
+                    let mut wallpapers_loaded = false;
+                    let mut cached_wallpapers: Vec<WallpaperItem> = Vec::new();
+
+                    // Pure blocking recv() — literally 0.000% idle CPU and 0 wakeups/sec!
+                    while let Ok(first_cmd) = cmd_rx.recv() {
+                        // Coalesce burst slider drags so rapid 180Hz drags never build a backlog
                         let mut batch = Vec::with_capacity(8);
                         let mut latest_vol: Option<u8> = None;
                         let mut latest_bri: Option<u8> = None;
                         let mut latest_app_vols: HashMap<String, u8> = HashMap::new();
+                        let mut should_exit = false;
                         let mut classify = |c: WorkerCommand| match c {
+                            WorkerCommand::Shutdown => should_exit = true,
                             WorkerCommand::SetVolume(v) => latest_vol = Some(v),
                             WorkerCommand::SetBrightness(b) => latest_bri = Some(b),
                             WorkerCommand::SetAppVolume(k, v) => {
@@ -207,6 +275,9 @@ impl BackgroundRuntime {
                         classify(first_cmd);
                         while let Ok(more) = cmd_rx.try_recv() {
                             classify(more);
+                        }
+                        if should_exit {
+                            break;
                         }
                         if let Some(v) = latest_vol {
                             batch.push(WorkerCommand::SetVolume(v));
@@ -220,17 +291,122 @@ impl BackgroundRuntime {
 
                         for cmd in batch {
                             match cmd {
-                                WorkerCommand::ExtractIcon(path) => {
-                                    if let Some(bmp) = extract_icon_bgra(&path, 96) {
-                                        let _ = ev_tx.send(WorkerEvent::IconReady(path, Arc::new(bmp)));
+                                WorkerCommand::Shutdown => return,
+                                WorkerCommand::LoadTray => {
+                                    let items = list_tray_items();
+                                    let mut active_keys: HashSet<String> =
+                                        HashSet::with_capacity(items.len());
+                                    let mut new_icons = Vec::new();
+                                    {
+                                        let mut seen = seen_c.lock();
+                                        for t in &items {
+                                            if !t.icon_key.is_empty() {
+                                                active_keys.insert(t.icon_key.clone());
+                                                if seen.insert(t.icon_key.clone()) {
+                                                    new_icons.push((
+                                                        t.icon_key.clone(),
+                                                        t.h_icon,
+                                                        t.is_system,
+                                                        t.exe_path.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        let before = seen.len();
+                                        seen.retain(|k| {
+                                            !k.starts_with("tray:") || active_keys.contains(k)
+                                        });
+                                        if seen.len() < before {
+                                            let _ = ev_tx
+                                                .send(WorkerEvent::PruneTrayIcons(active_keys));
+                                        }
+                                    }
+                                    for (key, h_icon, is_sys, exe_path) in new_icons {
+                                        let bmp_opt = extract_tray_hicon_bgra(h_icon, 48).or_else(
+                                            || {
+                                                if !is_sys && !exe_path.is_empty() {
+                                                    extract_icon_bgra(&exe_path, 64)
+                                                } else {
+                                                    None
+                                                }
+                                            },
+                                        );
+                                        if let Some(bmp) = bmp_opt {
+                                            let _ = ev_tx
+                                                .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
+                                        }
+                                    }
+                                    let _ = ev_tx.send(WorkerEvent::TrayUpdated(items));
+                                    notify();
+                                }
+                                WorkerCommand::LoadDownloads => {
+                                    let dl = list_recent_downloads(24);
+                                    let _ = ev_tx.send(WorkerEvent::DownloadsUpdated(dl));
+                                    notify();
+                                }
+                                WorkerCommand::LoadCatalog => {
+                                    if !catalog_loaded {
+                                        cached_catalog = scan_app_catalog();
+                                        catalog_loaded = true;
+                                    }
+                                    let _ = ev_tx
+                                        .send(WorkerEvent::CatalogUpdated(cached_catalog.clone()));
+                                    notify();
+                                    // Lazily extract up to 48 Start Menu icons ONLY now that user opened Launchpad/Spotlight!
+                                    let mut to_extract = Vec::new();
+                                    {
+                                        let mut seen = seen_c.lock();
+                                        for app in cached_catalog.iter().take(48) {
+                                            if !app.icon_key.is_empty()
+                                                && seen.insert(app.icon_key.clone())
+                                            {
+                                                to_extract.push(app.icon_key.clone());
+                                            }
+                                        }
+                                    }
+                                    let mut batch_count = 0usize;
+                                    for key in to_extract {
+                                        if let Some(bmp) = extract_icon_bgra(&key, 112) {
+                                            let _ = ev_tx
+                                                .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
+                                            batch_count += 1;
+                                            if batch_count % 6 == 0 {
+                                                notify();
+                                            }
+                                        }
+                                    }
+                                    if batch_count % 6 != 0 {
                                         notify();
                                     }
                                 }
-                                WorkerCommand::ExtractIconsBatch(paths) => {
+                                WorkerCommand::LoadWallpapers => {
+                                    if !wallpapers_loaded {
+                                        cached_wallpapers = discover_wallpapers();
+                                        wallpapers_loaded = true;
+                                    }
+                                    let cur = current_wallpaper();
+                                    let _ = ev_tx.send(WorkerEvent::WallpapersUpdated {
+                                        list: cached_wallpapers.clone(),
+                                        current: cur,
+                                    });
+                                    notify();
+                                    let mut to_thumb = Vec::new();
+                                    {
+                                        let mut seen = seen_c.lock();
+                                        for w in &cached_wallpapers {
+                                            if seen.insert(w.thumb_key.clone()) {
+                                                to_thumb
+                                                    .push((w.thumb_key.clone(), w.path.clone()));
+                                            }
+                                        }
+                                    }
                                     let mut sent = false;
-                                    for path in paths {
-                                        if let Some(bmp) = extract_icon_bgra(&path, 96) {
-                                            let _ = ev_tx.send(WorkerEvent::IconReady(path, Arc::new(bmp)));
+                                    for (key, path) in to_thumb {
+                                        if let Some(bmp) =
+                                            extract_wallpaper_thumb_bgra(&path, 260, 146)
+                                        {
+                                            let _ = ev_tx
+                                                .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
                                             sent = true;
                                         }
                                     }
@@ -238,11 +414,132 @@ impl BackgroundRuntime {
                                         notify();
                                     }
                                 }
+                                WorkerCommand::LoadAudioAndBrightness => {
+                                    let st = audio::query_audio_state();
+                                    let _ = ev_tx.send(WorkerEvent::AudioUpdated(Box::new(st)));
+                                    let recent_write = bri_written_c
+                                        .lock()
+                                        .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                                    if !recent_write {
+                                        let hw_bri = brightness::query_ddc_brightness();
+                                        if hw_bri >= 0 {
+                                            shared_bri_c.store(hw_bri, Ordering::Relaxed);
+                                        }
+                                    }
+                                    unsafe {
+                                        let _ = SetEvent(HANDLE(hub_wake_raw as *mut _));
+                                    }
+                                    notify();
+                                }
+                                WorkerCommand::LoadLogs => {
+                                    let lines = log_c.read_tail_lines(120);
+                                    let size_kb = log_c.file_size_kb();
+                                    let path = log_c.log_file().to_string_lossy().to_string();
+                                    let _ = ev_tx.send(WorkerEvent::LogsUpdated {
+                                        lines,
+                                        file_size_kb: size_kb,
+                                        log_file_path: path,
+                                    });
+                                    notify();
+                                }
+                                WorkerCommand::RefreshOsEnv => {
+                                    let wall = current_wallpaper();
+                                    let _ = ev_tx.send(WorkerEvent::OsEnvUpdated {
+                                        dark_mode: is_os_dark_mode(),
+                                        desktop_icons_visible: get_desktop_icons_visible(),
+                                        current_wallpaper: wall.clone(),
+                                    });
+                                    let (mon, _) = get_primary_monitor_rects();
+                                    if let Some(bmp) = build_frosted_wallpaper_bgra(
+                                        &wall,
+                                        mon.width().max(1280),
+                                        mon.height().max(720),
+                                    ) {
+                                        let _ = ev_tx.send(WorkerEvent::BackdropReady(Arc::new(bmp)));
+                                    }
+                                    notify();
+                                }
+                                WorkerCommand::RefreshNotifications => {
+                                    let mut stamp = None;
+                                    if let Some(raw) =
+                                        read_windows_notifications_if_changed(25, &mut stamp)
+                                    {
+                                        let d = dismissed_c.lock();
+                                        let vis: Vec<_> = raw
+                                            .into_iter()
+                                            .filter(|n| d.is_visible(n.id))
+                                            .collect();
+                                        let _ = ev_tx.send(WorkerEvent::NotificationsUpdated(vis));
+                                        notify();
+                                    }
+                                }
+                                WorkerCommand::RefreshNow => {
+                                    catalog_loaded = false;
+                                    wallpapers_loaded = false;
+                                    let st = audio::query_audio_state();
+                                    let _ = ev_tx.send(WorkerEvent::AudioUpdated(Box::new(st)));
+                                    shared_rec_c
+                                        .store(query_recycle_bin_count(), Ordering::Relaxed);
+                                    let wall = current_wallpaper();
+                                    let _ = ev_tx.send(WorkerEvent::OsEnvUpdated {
+                                        dark_mode: is_os_dark_mode(),
+                                        desktop_icons_visible: get_desktop_icons_visible(),
+                                        current_wallpaper: wall.clone(),
+                                    });
+                                    let (mon, _) = get_primary_monitor_rects();
+                                    if let Some(bmp) = build_frosted_wallpaper_bgra(
+                                        &wall,
+                                        mon.width().max(1280),
+                                        mon.height().max(720),
+                                    ) {
+                                        let _ = ev_tx.send(WorkerEvent::BackdropReady(Arc::new(bmp)));
+                                    }
+                                    unsafe {
+                                        let _ = SetEvent(HANDLE(win_wake_raw as *mut _));
+                                        let _ = SetEvent(HANDLE(hub_wake_raw as *mut _));
+                                    }
+                                    notify();
+                                }
+                                WorkerCommand::ExtractIcon(path) => {
+                                    if let Some(bmp) = extract_icon_bgra(&path, 96) {
+                                        let _ = ev_tx
+                                            .send(WorkerEvent::IconReady(path, Arc::new(bmp)));
+                                        notify();
+                                    }
+                                }
+                                WorkerCommand::ExtractIconsBatch(paths) => {
+                                    let mut sent = 0usize;
+                                    for path in paths {
+                                        if let Some(bmp) = extract_icon_bgra(&path, 112) {
+                                            let _ = ev_tx
+                                                .send(WorkerEvent::IconReady(path, Arc::new(bmp)));
+                                            sent += 1;
+                                            if sent % 6 == 0 {
+                                                notify();
+                                            }
+                                        }
+                                    }
+                                    if sent % 6 != 0 {
+                                        notify();
+                                    }
+                                }
                                 WorkerCommand::ApplyWallpaper(path) => {
                                     if apply_wallpaper(&path) {
-                                        if let Some(bmp) = extract_wallpaper_thumb_bgra(&path, 260, 146) {
+                                        if let Some(bmp) =
+                                            extract_wallpaper_thumb_bgra(&path, 260, 146)
+                                        {
                                             let key = format!("wall:{}", path.to_ascii_lowercase());
-                                            let _ = ev_tx.send(WorkerEvent::IconReady(key, Arc::new(bmp)));
+                                            let _ = ev_tx
+                                                .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
+                                        }
+                                        let (mon, _) = get_primary_monitor_rects();
+                                        if let Some(bg) = build_frosted_wallpaper_bgra(
+                                            &path,
+                                            mon.width().max(1280),
+                                            mon.height().max(720),
+                                        ) {
+                                            let _ = ev_tx
+                                                .send(WorkerEvent::BackdropReady(Arc::new(bg)));
                                         }
                                         let _ = ev_tx.send(WorkerEvent::WallpaperApplied(path));
                                         notify();
@@ -258,11 +555,30 @@ impl BackgroundRuntime {
                                             "*.jpg;*.jpeg;*.png;*.bmp;*.webp",
                                         ) {
                                             if apply_wallpaper(&picked) {
-                                                if let Some(bmp) = extract_wallpaper_thumb_bgra(&picked, 260, 146) {
-                                                    let key = format!("wall:{}", picked.to_ascii_lowercase());
-                                                    let _ = ev_tx2.send(WorkerEvent::IconReady(key, Arc::new(bmp)));
+                                                if let Some(bmp) =
+                                                    extract_wallpaper_thumb_bgra(&picked, 260, 146)
+                                                {
+                                                    let key = format!(
+                                                        "wall:{}",
+                                                        picked.to_ascii_lowercase()
+                                                    );
+                                                    let _ = ev_tx2.send(WorkerEvent::IconReady(
+                                                        key,
+                                                        Arc::new(bmp),
+                                                    ));
                                                 }
-                                                let _ = ev_tx2.send(WorkerEvent::WallpaperApplied(picked));
+                                                let (mon, _) = get_primary_monitor_rects();
+                                                if let Some(bg) = build_frosted_wallpaper_bgra(
+                                                    &picked,
+                                                    mon.width().max(1280),
+                                                    mon.height().max(720),
+                                                ) {
+                                                    let _ = ev_tx2.send(WorkerEvent::BackdropReady(
+                                                        Arc::new(bg),
+                                                    ));
+                                                }
+                                                let _ = ev_tx2
+                                                    .send(WorkerEvent::WallpaperApplied(picked));
                                                 notify2();
                                             }
                                         }
@@ -277,14 +593,14 @@ impl BackgroundRuntime {
                                             "应用程序 (*.exe;*.lnk)",
                                             "*.exe;*.lnk",
                                         ) {
-                                            let _ = ev_tx2.send(WorkerEvent::PickedAppToPin(picked));
+                                            let _ =
+                                                ev_tx2.send(WorkerEvent::PickedAppToPin(picked));
                                             notify2();
                                         }
                                     });
                                 }
                                 WorkerCommand::SetVolume(v) => {
                                     audio::set_master_volume(v);
-                                    force_audio_c.store(true, Ordering::Relaxed);
                                     let _ = ev_tx.send(WorkerEvent::VolumeOsd {
                                         volume: v,
                                         muted: v == 0,
@@ -293,43 +609,56 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::StepVolume(d) => {
                                     let (v, m) = audio::step_master_volume(d);
-                                    force_audio_c.store(true, Ordering::Relaxed);
-                                    let _ = ev_tx.send(WorkerEvent::VolumeOsd { volume: v, muted: m });
+                                    let _ = ev_tx
+                                        .send(WorkerEvent::VolumeOsd { volume: v, muted: m });
                                     notify();
                                 }
                                 WorkerCommand::ToggleMute => {
                                     let (v, m) = audio::toggle_master_mute();
-                                    force_audio_c.store(true, Ordering::Relaxed);
-                                    let _ = ev_tx.send(WorkerEvent::VolumeOsd { volume: v, muted: m });
+                                    let _ = ev_tx
+                                        .send(WorkerEvent::VolumeOsd { volume: v, muted: m });
                                     notify();
                                 }
                                 WorkerCommand::SetAudioDevice(id) => {
                                     audio::set_default_audio_device(&id);
-                                    force_audio_c.store(true, Ordering::Relaxed);
+                                    let st = audio::query_audio_state();
+                                    let _ = ev_tx.send(WorkerEvent::AudioUpdated(Box::new(st)));
+                                    notify();
                                 }
                                 WorkerCommand::SetAppVolume(key, vol) => {
                                     audio::set_app_session_volume(&key, vol, None);
-                                    force_audio_c.store(true, Ordering::Relaxed);
                                 }
                                 WorkerCommand::SetAppMute(key, muted) => {
                                     audio::set_app_session_volume(&key, 0, Some(muted));
-                                    force_audio_c.store(true, Ordering::Relaxed);
                                 }
                                 WorkerCommand::SetBrightness(b) => {
                                     shared_bri_c.store(b as i32, Ordering::Relaxed);
                                     *bri_written_c.lock() = Some(Instant::now());
                                     let _ = brightness::set_ddc_brightness(b);
-                                    let _ = ev_tx.send(WorkerEvent::BrightnessOsd { brightness: b });
+                                    let _ =
+                                        ev_tx.send(WorkerEvent::BrightnessOsd { brightness: b });
                                     notify();
                                 }
                                 WorkerCommand::MediaCmd(act) => {
                                     media::media_control(act);
+                                    unsafe {
+                                        let _ = SetEvent(HANDLE(media_wake_raw as *mut _));
+                                    }
                                 }
                                 WorkerCommand::LaunchApp(p) => {
-                                    shell_open(&p, "");
+                                    // Smartly wake already-running tray apps (WeChat/Weixin/QQ/DingTalk/Feishu/etc.)
+                                    // instead of spawning a duplicate login window!
+                                    if !macdesk_win32::traybridge::try_wake_running_app(&p) {
+                                        shell_open(&p, "");
+                                    }
                                 }
                                 WorkerCommand::EmptyRecycleBin => {
                                     macdesk_win32::net_stats::empty_recycle_bin();
+                                    shared_rec_c
+                                        .store(query_recycle_bin_count(), Ordering::Relaxed);
+                                    unsafe {
+                                        let _ = SetEvent(HANDLE(hub_wake_raw as *mut _));
+                                    }
                                 }
                                 WorkerCommand::SuppressOsd(hide) => {
                                     suppress_win10_native_osd(hide);
@@ -356,6 +685,8 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::SetTempTaskbarVisible(vis) => {
                                     temp_tb_c.store(vis, Ordering::Relaxed);
+                                    let tb_hidden = cfg_c.lock().taskbar.mode == "hidden";
+                                    set_taskbar_guard_hidden(tb_hidden && !vis);
                                 }
                                 WorkerCommand::CheckUpdate {
                                     current_version,
@@ -365,14 +696,23 @@ impl BackgroundRuntime {
                                     let log2 = log_c.clone();
                                     let notify2 = notify;
                                     std::thread::spawn(move || {
-                                        log2.info("updater", format!("开始检查 GitHub 更新 (当前 v{current_version}, 镜像=\"{mirror}\")"));
+                                        log2.info(
+                                            "updater",
+                                            format!(
+                                                "开始检查 GitHub 更新 (当前 v{current_version}, 镜像=\"{mirror}\")"
+                                            ),
+                                        );
                                         let st = check_github_update(&current_version, &mirror);
                                         if st.error.is_empty() {
                                             log2.info("updater", &st.status_text);
                                         } else {
-                                            log2.warn("updater", format!("更新检查失败: {}", st.error));
+                                            log2.warn(
+                                                "updater",
+                                                format!("更新检查失败: {}", st.error),
+                                            );
                                         }
-                                        let _ = ev_tx2.send(WorkerEvent::UpdateChecked(Box::new(st)));
+                                        let _ = ev_tx2
+                                            .send(WorkerEvent::UpdateChecked(Box::new(st)));
                                         notify2();
                                     });
                                 }
@@ -386,8 +726,14 @@ impl BackgroundRuntime {
                                             .map(|p| p.to_string_lossy().to_string())
                                             .map_err(|e| e.to_string());
                                         match &res {
-                                            Ok(p) => log2.info("updater", format!("更新包下载完成: {p}")),
-                                            Err(e) => log2.error("updater", format!("更新包下载失败: {e}")),
+                                            Ok(p) => log2.info(
+                                                "updater",
+                                                format!("更新包下载完成: {p}"),
+                                            ),
+                                            Err(e) => log2.error(
+                                                "updater",
+                                                format!("更新包下载失败: {e}"),
+                                            ),
                                         }
                                         let _ = ev_tx2.send(WorkerEvent::UpdateDownloaded(res));
                                         notify2();
@@ -401,254 +747,428 @@ impl BackgroundRuntime {
                                     send_reply_to_window(hwnd, &text, restore_hwnd);
                                 }
                                 WorkerCommand::UpdateConfig(c) => {
-                                    *cfg_shared.lock() = *c;
-                                }
-                                WorkerCommand::RefreshNow => {
-                                    force_audio_c.store(true, Ordering::Relaxed);
+                                    let tb_hidden = c.taskbar.mode == "hidden";
+                                    let tv = temp_tb_c.load(Ordering::Relaxed);
+                                    set_taskbar_guard_hidden(tb_hidden && !tv);
+                                    *cfg_c.lock() = *c;
+                                    unsafe {
+                                        let _ = SetEvent(HANDLE(hub_wake_raw as *mut _));
+                                    }
                                 }
                             }
                         }
                     }
                 })
                 .ok();
+        }
 
-            // Thread 2: Non-blocking system/window/media/audio/stats/notif/AI-quota poller
-            let stop_p = stop.clone();
-            let temp_tb_p = temp_tb_vis.clone();
-            let force_audio_p = force_audio_refresh.clone();
-            let shared_bri_p = shared_brightness.clone();
-            let bri_written_p = bri_written_at.clone();
-            let ev_tx_p = event_tx.clone();
-            let hwnds_p = own_hwnds.clone();
-            let dismissed_p = dismissed_notifs.clone();
-            let log_p = logger.clone();
-            let notify_p = notify_ui;
+        // Thread 2: Unified OS Event-Driven Hub (`WaitForMultipleObjects`)
+        // Replaces 450ms EnumWindows + 1.2s registry/recycle/audio/media + 4s WPN copy/AI/tray/downloads
+        // + 30s catalog/wallpaper polling with true OS kernel push events!
+        {
+            let stop_h = stop.clone();
+            let shared_bri_h = shared_brightness.clone();
+            let shared_rec_h = shared_recycle.clone();
+            let ev_tx_h = event_tx.clone();
+            let hwnds_h = own_hwnds.clone();
+            let dismissed_h = dismissed_notifs.clone();
+            let seen_h = seen_icons.clone();
+            let cfg_h = cfg_shared.clone();
+            let notify_h = notify_ui;
 
             std::thread::Builder::new()
-                .name("macdesk-sys-poller".into())
+                .name("macdesk-event-hub".into())
                 .spawn(move || {
+                    // Run background telemetry / icon / probe hub at BELOW_NORMAL priority so it
+                    // NEVER competes with user input, DWM, Explorer, or foreground apps on boot!
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    let hub_boot = Instant::now();
+
+                    // Start zero-CPU SetWinEventHook for desktop window changes
+                    spawn_desktop_window_event_hook(HANDLE(win_wake_raw as *mut _));
+
+                    let privacy_watcher = PrivacyRegWatcher::new();
+                    let notif_watcher = NotificationDirWatcher::new();
+                    let mut media_watcher: Option<MediaWatcher> = None;
                     let mut stats_sampler = StatsSampler::default();
-                    let mut cached_catalog = Vec::new();
-                    let mut cached_wallpapers = Vec::new();
-                    let mut cached_cur_wall = current_wallpaper();
-                    let mut cached_downloads = Vec::new();
-                    let mut cached_notifs = Vec::new();
-                    let mut cached_tray = Vec::new();
-                    let mut cached_ai = collect_local_ai_quota(&cfg_for_poll.lock().ai_quota);
-                    let mut cached_proxy = {
-                        let c = cfg_for_poll.lock();
-                        probe_proxy_status(
-                            &c.stage_wall.proxy_controller_url,
-                            &c.stage_wall.proxy_secret,
-                        )
+                    let mut ai_collector = AiQuotaCollector::default();
+                    let mut wpn_stamp: Option<WpnDbStamp> = None;
+
+                    // ---- Stage 1 (t = 0ms): Instant lightweight shell hydration ONLY ----
+                    // Heavy WinRT SMTC, SQLite notifications, RecycleBin, AI Quota disk scans, and
+                    // Proxy HTTP probes are staggered cleanly at +450ms / +1050ms to keep boot buttery smooth!
+                    let init_cfg = cfg_h.lock().clone();
+                    let init_wall = current_wallpaper();
+                    let _ = ev_tx_h.send(WorkerEvent::OsEnvUpdated {
+                        dark_mode: is_os_dark_mode(),
+                        desktop_icons_visible: get_desktop_icons_visible(),
+                        current_wallpaper: init_wall.clone(),
+                    });
+                    let mut last_stats = stats_sampler.sample_with_recycle(-1, 0);
+                    let _ = ev_tx_h.send(WorkerEvent::StatsUpdated(last_stats.clone()));
+                    notify_h();
+
+                    // Build Gaussian-blurred vibrant wallpaper backdrop on background thread (~2ms!)
+                    let (mon_rect_h, _) = get_primary_monitor_rects();
+                    if let Some(bg_bmp) = build_frosted_wallpaper_bgra(
+                        &init_wall,
+                        mon_rect_h.width().max(1280),
+                        mon_rect_h.height().max(720),
+                    ) {
+                        let _ = ev_tx_h.send(WorkerEvent::BackdropReady(Arc::new(bg_bmp)));
+                        notify_h();
+                    }
+
+                    // Stream pinned Dock icons in micro-batches so Dock looks alive immediately
+                    let mut pin_sent = 0usize;
+                    for pin in &init_cfg.pins {
+                        if !pin.path.is_empty() && seen_h.lock().insert(pin.path.clone()) {
+                            if let Some(bmp) = extract_icon_bgra(&pin.path, 112) {
+                                let _ = ev_tx_h
+                                    .send(WorkerEvent::IconReady(pin.path.clone(), Arc::new(bmp)));
+                                pin_sent += 1;
+                                if pin_sent % 4 == 0 {
+                                    notify_h();
+                                }
+                            }
+                        }
+                    }
+                    if pin_sent % 4 != 0 {
+                        notify_h();
+                    }
+
+                    let mut last_media = MediaState::default();
+                    let mut last_privacy = (false, false);
+                    let mut last_proxy: Option<ProxyStatus> = None;
+                    let mut stage2_done = false;
+                    let mut stage3_done = false;
+
+                    let mut last_win_sig: u64 = 0;
+                    let mut win_dirty = true;
+                    let mut win_dirty_since = Instant::now() - Duration::from_secs(1);
+                    let mut notif_dirty = false;
+                    let mut notif_dirty_since = Instant::now();
+                    let mut last_stats_at = Instant::now();
+                    let mut last_proxy_at = Instant::now();
+                    let mut last_recycle_at = Instant::now();
+
+                    // Build static handle array for WaitForMultipleObjects
+                    let mut handles: Vec<HANDLE> = Vec::with_capacity(6);
+                    handles.push(HANDLE(stop_event_raw as *mut _)); // idx 0: stop
+                    handles.push(HANDLE(win_wake_raw as *mut _)); // idx 1: window hook
+                    handles.push(HANDLE(hub_wake_raw as *mut _)); // idx 2: manual/config wake
+                    handles.push(HANDLE(media_wake_raw as *mut _)); // idx 3: SMTC event
+                    let privacy_idx = if let Some(ref pw) = privacy_watcher {
+                        let idx = handles.len() as u32;
+                        handles.push(pw.event_handle());
+                        Some(idx)
+                    } else {
+                        None
                     };
-                    let mut cached_brightness = shared_bri_p.load(Ordering::Relaxed);
-                    let mut cached_audio = audio::query_audio_state();
-                    let mut cached_media = media::query_media_state();
-                    let mut cached_stats = stats_sampler.sample(cached_brightness);
-                    let mut cached_privacy = check_privacy_in_use();
+                    let notif_idx = if let Some(ref nw) = notif_watcher {
+                        let idx = handles.len() as u32;
+                        handles.push(nw.handle());
+                        Some(idx)
+                    } else {
+                        None
+                    };
 
-                    let mut last_slow = Instant::now() - Duration::from_secs(10);
-                    let mut last_med = Instant::now();
-                    let mut last_very_slow = Instant::now() - Duration::from_secs(40);
-                    let mut seen_icons: HashSet<String> = HashSet::new();
-                    let mut last_log_rev: u64 = 0;
-                    let mut cached_logs: Vec<String> = Vec::new();
-                    let log_file_path_str = log_p.log_file().to_string_lossy().to_string();
+                    while !stop_h.load(Ordering::Relaxed) {
+                        let cfg = cfg_h.lock().clone();
+                        let need_live_stats = cfg.menubar.show_stats
+                            || cfg.menubar.show_net_speed
+                            || cfg.widgets.enabled;
 
-                    while !stop_p.load(Ordering::Relaxed) {
-                        let cfg = cfg_for_poll.lock().clone();
-                        let own = hwnds_p.lock().clone();
-                        let scan = scan_desktop_windows(&own, 34, 78);
-
-                        // Lazily extract crisp normalized macOS-squircle HICONs directly for GPU upload
-                        // (zero duplicate CPU-side bitmap retention after upload!)
-                        for w in &scan.windows {
-                            let key = if !w.exe_path.is_empty() {
-                                w.exe_path.clone()
-                            } else {
-                                format!("hwnd:{}", w.hwnd)
-                            };
-                            if seen_icons.insert(key.clone()) {
-                                let is_uwp = w.exe_path.to_ascii_lowercase().ends_with("applicationframehost.exe");
-                                let bmp_opt = if is_uwp || w.exe_path.is_empty() {
-                                    extract_window_icon_bgra(w.hwnd, 112)
-                                        .or_else(|| extract_icon_bgra(&w.exe_path, 112))
-                                } else {
-                                    extract_icon_bgra(&w.exe_path, 112)
-                                        .or_else(|| extract_window_icon_bgra(w.hwnd, 112))
-                                };
-                                if let Some(bmp) = bmp_opt {
-                                    let _ = ev_tx_p.send(WorkerEvent::IconReady(key, Arc::new(bmp)));
-                                }
-                            }
-                        }
-                        for pin in &cfg.pins {
-                            if !pin.path.is_empty() && seen_icons.insert(pin.path.clone()) {
-                                if let Some(bmp) = extract_icon_bgra(&pin.path, 112) {
-                                    let _ = ev_tx_p.send(WorkerEvent::IconReady(pin.path.clone(), Arc::new(bmp)));
-                                }
-                            }
+                        // Compute exact minimum wait timeout so the thread sleeps deeply when idle!
+                        let mut timeout_ms: u32 = if win_dirty {
+                            let rem = Duration::from_millis(75)
+                                .saturating_sub(win_dirty_since.elapsed());
+                            rem.as_millis().min(75) as u32
+                        } else if notif_dirty {
+                            let rem = Duration::from_millis(300)
+                                .saturating_sub(notif_dirty_since.elapsed());
+                            rem.as_millis().min(300) as u32
+                        } else if need_live_stats {
+                            let rem = Duration::from_millis(1500)
+                                .saturating_sub(last_stats_at.elapsed());
+                            rem.as_millis().clamp(50, 1500) as u32
+                        } else {
+                            15_000
+                        };
+                        if !stage2_done {
+                            let rem = Duration::from_millis(450).saturating_sub(hub_boot.elapsed());
+                            timeout_ms = timeout_ms.min(rem.as_millis().clamp(15, 450) as u32);
+                        } else if !stage3_done {
+                            let rem = Duration::from_millis(1050).saturating_sub(hub_boot.elapsed());
+                            timeout_ms = timeout_ms.min(rem.as_millis().clamp(15, 1050) as u32);
                         }
 
-                        let audio_dirty = force_audio_p.swap(false, Ordering::Relaxed);
-                        if audio_dirty {
-                            cached_audio = audio::query_audio_state();
-                        }
-                        cached_brightness = shared_bri_p.load(Ordering::Relaxed);
-                        cached_stats.brightness = cached_brightness;
+                        let wait =
+                            unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+                        let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0);
 
-                        if last_med.elapsed() >= Duration::from_millis(1200) {
-                            last_med = Instant::now();
-                            if !audio_dirty {
-                                cached_audio = audio::query_audio_state();
+                        if idx == 0 || stop_h.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if idx == 1 {
+                            if !win_dirty {
+                                win_dirty = true;
+                                win_dirty_since = Instant::now();
                             }
-                            cached_media = media::query_media_state();
-                            cached_stats = stats_sampler.sample(cached_brightness);
-                            cached_privacy = check_privacy_in_use();
-                            if cfg.osd.replace_native {
-                                suppress_win10_native_osd(true);
-                            }
-                            if cfg.taskbar.mode == "hidden" && !temp_tb_p.load(Ordering::Relaxed) {
-                                if ensure_taskbar_hidden() {
-                                    log_p.debug("taskbar", "检测到 Win10 任务栏尝试重显，已重新隐藏");
+                        } else if idx == 2 {
+                            // Config/manual wake: check new pins & brightness immediately
+                            for pin in &cfg.pins {
+                                if !pin.path.is_empty() && seen_h.lock().insert(pin.path.clone()) {
+                                    if let Some(bmp) = extract_icon_bgra(&pin.path, 112) {
+                                        let _ = ev_tx_h.send(WorkerEvent::IconReady(
+                                            pin.path.clone(),
+                                            Arc::new(bmp),
+                                        ));
+                                        notify_h();
+                                    }
                                 }
                             }
-                        }
-
-                        if last_slow.elapsed() >= Duration::from_secs(4) {
-                            last_slow = Instant::now();
-                            // Sync external/Fn-key brightness changes smoothly when user is not actively dragging
-                            let recent_write = bri_written_p
-                                .lock()
-                                .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-                            if !recent_write {
-                                let hw_bri = brightness::query_ddc_brightness();
-                                if hw_bri >= 0 {
-                                    shared_bri_p.store(hw_bri, Ordering::Relaxed);
-                                    cached_stats.brightness = hw_bri;
-                                }
-                            }
-                            let raw_notifs = read_windows_notifications(25);
+                            let cur_bri = shared_bri_h.load(Ordering::Relaxed);
+                            let cur_rec = shared_rec_h.load(Ordering::Relaxed);
+                            if cur_bri != last_stats.brightness
+                                || cur_rec != last_stats.recycle_count
                             {
-                                let d = dismissed_p.lock();
-                                cached_notifs = raw_notifs
+                                last_stats.brightness = cur_bri;
+                                last_stats.recycle_count = cur_rec;
+                                let _ = ev_tx_h.send(WorkerEvent::StatsUpdated(last_stats.clone()));
+                                notify_h();
+                            }
+                        } else if idx == 3 {
+                            if let Some(ref mut mw) = media_watcher {
+                                let m = mw.read_state();
+                                if m.active != last_media.active
+                                    || m.playing != last_media.playing
+                                    || m.title != last_media.title
+                                    || m.artist != last_media.artist
+                                {
+                                    last_media = m.clone();
+                                    let _ = ev_tx_h.send(WorkerEvent::MediaUpdated(Box::new(m)));
+                                    notify_h();
+                                }
+                            }
+                        } else if privacy_idx == Some(idx) {
+                            if let Some(ref pw) = privacy_watcher {
+                                pw.rearm();
+                            }
+                            let p = check_privacy_in_use();
+                            if p != last_privacy {
+                                last_privacy = p;
+                                let _ = ev_tx_h.send(WorkerEvent::PrivacyUpdated {
+                                    mic: p.0,
+                                    cam: p.1,
+                                });
+                                notify_h();
+                            }
+                        } else if notif_idx == Some(idx) {
+                            if let Some(ref nw) = notif_watcher {
+                                nw.rearm();
+                            }
+                            if !notif_dirty {
+                                notif_dirty = true;
+                                notif_dirty_since = Instant::now();
+                            }
+                        }
+
+                        // Staggered Stage 2 (+450ms): WinRT SMTC, Privacy, WPN notifications, Recycle Bin
+                        if !stage2_done && hub_boot.elapsed() >= Duration::from_millis(450) {
+                            stage2_done = true;
+                            media_watcher = MediaWatcher::new(HANDLE(media_wake_raw as *mut _));
+                            if let Some(ref mut mw) = media_watcher {
+                                let m = mw.read_state();
+                                if m.active {
+                                    last_media = m.clone();
+                                    let _ = ev_tx_h.send(WorkerEvent::MediaUpdated(Box::new(m)));
+                                }
+                            }
+                            let p = check_privacy_in_use();
+                            if p != last_privacy {
+                                last_privacy = p;
+                                let _ = ev_tx_h.send(WorkerEvent::PrivacyUpdated {
+                                    mic: p.0,
+                                    cam: p.1,
+                                });
+                            }
+                            if let Some(raw_notifs) =
+                                read_windows_notifications_if_changed(25, &mut wpn_stamp)
+                            {
+                                let d = dismissed_h.lock();
+                                let vis: Vec<_> = raw_notifs
                                     .into_iter()
                                     .filter(|n| d.is_visible(n.id))
                                     .collect();
+                                let _ = ev_tx_h.send(WorkerEvent::NotificationsUpdated(vis));
                             }
-                            cached_tray = list_tray_items();
-                            let mut active_tray_keys: HashSet<String> = HashSet::with_capacity(cached_tray.len());
-                            for t in &cached_tray {
-                                if !t.icon_key.is_empty() {
-                                    active_tray_keys.insert(t.icon_key.clone());
-                                    if seen_icons.insert(t.icon_key.clone()) {
-                                        let bmp_opt = extract_tray_hicon_bgra(t.h_icon, 48).or_else(|| {
-                                            if !t.is_system && !t.exe_path.is_empty() {
-                                                extract_icon_bgra(&t.exe_path, 64)
-                                            } else {
-                                                None
-                                            }
-                                        });
-                                        if let Some(bmp) = bmp_opt {
-                                            let _ = ev_tx_p.send(WorkerEvent::IconReady(
-                                                t.icon_key.clone(),
-                                                Arc::new(bmp),
-                                            ));
-                                        }
+                            let rec = query_recycle_bin_count();
+                            shared_rec_h.store(rec, Ordering::Relaxed);
+                            if rec != last_stats.recycle_count {
+                                last_stats.recycle_count = rec;
+                                let _ = ev_tx_h.send(WorkerEvent::StatsUpdated(last_stats.clone()));
+                            }
+                            notify_h();
+                        }
+
+                        // Staggered Stage 3 (+1050ms): Slow AI Quota disk scan & Proxy HTTP probe
+                        if stage2_done
+                            && !stage3_done
+                            && hub_boot.elapsed() >= Duration::from_millis(1050)
+                        {
+                            stage3_done = true;
+                            let mut any_s3 = false;
+                            if cfg.ai_quota.enabled {
+                                if let Some(ai) = ai_collector.collect_if_due(&cfg.ai_quota, true) {
+                                    let _ = ev_tx_h.send(WorkerEvent::AiQuotaUpdated(Box::new(ai)));
+                                    any_s3 = true;
+                                }
+                            }
+                            if cfg.stage_wall.show_proxy_in_menu_bar {
+                                last_proxy_at = Instant::now();
+                                let p = probe_proxy_status(
+                                    &cfg.stage_wall.proxy_controller_url,
+                                    &cfg.stage_wall.proxy_secret,
+                                );
+                                let _ = ev_tx_h.send(WorkerEvent::ProxyUpdated(Box::new(p.clone())));
+                                last_proxy = Some(p);
+                                any_s3 = true;
+                            }
+                            if any_s3 {
+                                notify_h();
+                            }
+                        }
+
+                        // 1. Debounced desktop window scan (ONLY triggered by OS SetWinEventHook!)
+                        if win_dirty && win_dirty_since.elapsed() >= Duration::from_millis(65) {
+                            win_dirty = false;
+                            let own = hwnds_h.lock().clone();
+                            let dpi_s = dpi_scale.max(0.5);
+                            let top_bar_h = if cfg.menubar.enabled && cfg.menubar.reserve {
+                                (32.0 * dpi_s).round() as i32
+                            } else {
+                                0
+                            };
+                            let dock_zone_h = ((cfg.dock.icon_size + cfg.dock.bottom_offset + 24.0)
+                                * dpi_s)
+                                .round() as i32;
+                            let scan = scan_desktop_windows(&own, top_bar_h, dock_zone_h);
+
+                            // Lazily extract icons ONLY for newly-seen running windows
+                            let mut new_icon_sent = false;
+                            for w in &scan.windows {
+                                let key = if !w.exe_path.is_empty() {
+                                    w.exe_path.clone()
+                                } else {
+                                    format!("hwnd:{}", w.hwnd)
+                                };
+                                if seen_h.lock().insert(key.clone()) {
+                                    let is_uwp = w
+                                        .exe_path
+                                        .to_ascii_lowercase()
+                                        .ends_with("applicationframehost.exe");
+                                    let bmp_opt = if is_uwp || w.exe_path.is_empty() {
+                                        extract_window_icon_bgra(w.hwnd, 112)
+                                            .or_else(|| extract_icon_bgra(&w.exe_path, 112))
+                                    } else {
+                                        extract_icon_bgra(&w.exe_path, 112)
+                                            .or_else(|| extract_window_icon_bgra(w.hwnd, 112))
+                                    };
+                                    if let Some(bmp) = bmp_opt {
+                                        let _ = ev_tx_h
+                                            .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
+                                        new_icon_sent = true;
                                     }
                                 }
                             }
-                            // Prune stale dynamic tray HICON keys from both seen_icons and GPU cache!
-                            let before_seen = seen_icons.len();
-                            seen_icons.retain(|k| !k.starts_with("tray:") || active_tray_keys.contains(k));
-                            if seen_icons.len() < before_seen {
-                                let _ = ev_tx_p.send(WorkerEvent::PruneTrayIcons(active_tray_keys));
+
+                            let sig = compute_window_scan_sig(&scan);
+                            if sig != last_win_sig {
+                                last_win_sig = sig;
+                                let _ = ev_tx_h.send(WorkerEvent::WindowsUpdated(Box::new(scan)));
+                                notify_h();
+                            } else if new_icon_sent {
+                                notify_h();
                             }
-                            cached_downloads = list_recent_downloads(24);
-                            cached_ai = collect_local_ai_quota(&cfg.ai_quota);
-                            cached_proxy = probe_proxy_status(
+                        }
+
+                        // 2. Debounced event-driven WPN notification read (0 idle SSD write!)
+                        if notif_dirty && notif_dirty_since.elapsed() >= Duration::from_millis(280)
+                        {
+                            notif_dirty = false;
+                            if let Some(raw) =
+                                read_windows_notifications_if_changed(25, &mut wpn_stamp)
+                            {
+                                let d = dismissed_h.lock();
+                                let vis: Vec<_> = raw
+                                    .into_iter()
+                                    .filter(|n| d.is_visible(n.id))
+                                    .collect();
+                                let _ = ev_tx_h.send(WorkerEvent::NotificationsUpdated(vis));
+                                notify_h();
+                            }
+                        }
+
+                        // 3. Lightweight system stats (CPU / RAM / Battery / Net, ~20us, 0 disk I/O!)
+                        if need_live_stats
+                            && last_stats_at.elapsed() >= Duration::from_millis(1500)
+                        {
+                            last_stats_at = Instant::now();
+                            // Slowly refresh recycle bin count once per 60s (instead of 1.2s!)
+                            if last_recycle_at.elapsed() >= Duration::from_secs(60) {
+                                last_recycle_at = Instant::now();
+                                shared_rec_h.store(query_recycle_bin_count(), Ordering::Relaxed);
+                            }
+                            let next = stats_sampler.sample_with_recycle(
+                                shared_bri_h.load(Ordering::Relaxed),
+                                shared_rec_h.load(Ordering::Relaxed),
+                            );
+                            if stats_visibly_changed(&last_stats, &next) {
+                                last_stats = next.clone();
+                                let _ = ev_tx_h.send(WorkerEvent::StatsUpdated(next));
+                                notify_h();
+                            }
+                        }
+
+                        // 4. AI Quota (strictly obeys cfg.ai_quota.refresh_sec + file mtime/len cache!)
+                        if stage3_done && cfg.ai_quota.enabled {
+                            if let Some(ai) = ai_collector.collect_if_due(&cfg.ai_quota, false) {
+                                let _ = ev_tx_h.send(WorkerEvent::AiQuotaUpdated(Box::new(ai)));
+                                notify_h();
+                            }
+                        }
+
+                        // 5. Proxy status (only every 20s and ONLY if shown in menu bar!)
+                        if stage3_done
+                            && cfg.stage_wall.show_proxy_in_menu_bar
+                            && last_proxy_at.elapsed() >= Duration::from_secs(20)
+                        {
+                            last_proxy_at = Instant::now();
+                            let p = probe_proxy_status(
                                 &cfg.stage_wall.proxy_controller_url,
                                 &cfg.stage_wall.proxy_secret,
                             );
-                        }
-
-                        if last_very_slow.elapsed() >= Duration::from_secs(30) {
-                            last_very_slow = Instant::now();
-                            cached_catalog = scan_app_catalog();
-                            for app in cached_catalog.iter().take(48) {
-                                if !app.icon_key.is_empty() && seen_icons.insert(app.icon_key.clone()) {
-                                    if let Some(bmp) = extract_icon_bgra(&app.icon_key, 96) {
-                                        let _ = ev_tx_p.send(WorkerEvent::IconReady(
-                                            app.icon_key.clone(),
-                                            Arc::new(bmp),
-                                        ));
-                                    }
-                                }
-                            }
-                            cached_wallpapers = discover_wallpapers();
-                            cached_cur_wall = current_wallpaper();
-                            for w in &cached_wallpapers {
-                                if seen_icons.insert(w.thumb_key.clone()) {
-                                    if let Some(bmp) = extract_wallpaper_thumb_bgra(&w.path, 260, 146) {
-                                        let _ = ev_tx_p.send(WorkerEvent::IconReady(
-                                            w.thumb_key.clone(),
-                                            Arc::new(bmp),
-                                        ));
-                                    }
-                                }
+                            let changed = last_proxy.as_ref().is_none_or(|prev| {
+                                prev.active != p.active
+                                    || prev.delay_ms != p.delay_ms
+                                    || prev.mode != p.mode
+                                    || prev.node_name != p.node_name
+                            });
+                            if changed {
+                                last_proxy = Some(p.clone());
+                                let _ = ev_tx_h.send(WorkerEvent::ProxyUpdated(Box::new(p)));
+                                notify_h();
                             }
                         }
+                    }
 
-                        // Always filter cached_notifs against dismissed_p on EVERY snapshot tick so cleared
-                        // notifications NEVER bounce back during the 4-second slow poll interval!
-                        {
-                            let d = dismissed_p.lock();
-                            cached_notifs.retain(|n| d.is_visible(n.id));
-                        }
-
-                        // Refresh in-memory logs ONLY when logger revision actually incremented (0 disk I/O!)
-                        let cur_rev = log_p.revision();
-                        if cur_rev != last_log_rev {
-                            last_log_rev = cur_rev;
-                            cached_logs = log_p.read_tail_lines(120);
-                        }
-
-                        let snap = AppSnapshot {
-                            active_hwnd: scan.active_hwnd,
-                            active_app_name: scan.active_app_name,
-                            active_window_title: scan.active_window_title,
-                            fullscreen_active: scan.fullscreen_active,
-                            primary_has_maximized: scan.primary_has_maximized,
-                            dock_overlapped: scan.dock_overlapped,
-                            windows: scan.windows,
-                            audio: cached_audio.clone(),
-                            media: cached_media.clone(),
-                            stats: cached_stats.clone(),
-                            notifications: cached_notifs.clone(),
-                            tray_items: cached_tray.clone(),
-                            ai_quota: cached_ai.clone(),
-                            proxy: cached_proxy.clone(),
-                            update: UpdateStatus::default(),
-                            recent_logs: cached_logs.clone(),
-                            log_file_path: log_file_path_str.clone(),
-                            log_file_size_kb: log_p.file_size_kb(),
-                            catalog: cached_catalog.clone(),
-                            wallpapers: cached_wallpapers.clone(),
-                            current_wallpaper: cached_cur_wall.clone(),
-                            downloads: cached_downloads.clone(),
-                            dark_mode_os: is_os_dark_mode(),
-                            desktop_icons_visible: get_desktop_icons_visible(),
-                            keep_awake: false,
-                            night_shift: cfg.night_shift.enabled,
-                            mic_in_use: cached_privacy.0,
-                            cam_in_use: cached_privacy.1,
-                        };
-
-                        let _ = ev_tx_p.send(WorkerEvent::Snapshot(Box::new(snap)));
-                        notify_p();
-
-                        std::thread::sleep(Duration::from_millis(450));
+                    unsafe {
+                        let _ = CloseHandle(HANDLE(win_wake_raw as *mut _));
+                        let _ = CloseHandle(HANDLE(hub_wake_raw as *mut _));
+                        let _ = CloseHandle(HANDLE(media_wake_raw as *mut _));
                     }
                 })
                 .ok();
@@ -658,6 +1178,7 @@ impl BackgroundRuntime {
             cmd_tx,
             event_rx,
             stop,
+            stop_event_raw,
             own_hwnds,
         }
     }
@@ -673,6 +1194,47 @@ impl BackgroundRuntime {
 
 impl Drop for BackgroundRuntime {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+        if self.stop_event_raw != 0 {
+            unsafe {
+                let h = HANDLE(self.stop_event_raw as *mut _);
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+            }
+            self.stop_event_raw = 0;
+        }
     }
+}
+
+fn stats_visibly_changed(a: &SystemStats, b: &SystemStats) -> bool {
+    a.cpu_pct != b.cpu_pct
+        || a.ram_pct != b.ram_pct
+        || a.battery_pct != b.battery_pct
+        || a.battery_charging != b.battery_charging
+        || a.has_battery != b.has_battery
+        || a.brightness != b.brightness
+        || a.recycle_count != b.recycle_count
+        || format_net_speed_short(a.net_rx_bps) != format_net_speed_short(b.net_rx_bps)
+        || (a.process_mem_mb - b.process_mem_mb).abs() >= 0.5
+}
+
+fn compute_window_scan_sig(scan: &WindowScanResult) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    scan.active_hwnd.hash(&mut h);
+    scan.active_app_name.hash(&mut h);
+    scan.active_window_title.hash(&mut h);
+    scan.fullscreen_active.hash(&mut h);
+    scan.primary_has_maximized.hash(&mut h);
+    scan.dock_overlapped.hash(&mut h);
+    scan.windows.len().hash(&mut h);
+    for w in &scan.windows {
+        w.hwnd.hash(&mut h);
+        w.title.hash(&mut h);
+        w.minimized.hash(&mut h);
+        w.maximized.hash(&mut h);
+        w.is_active.hash(&mut h);
+    }
+    h.finish()
 }

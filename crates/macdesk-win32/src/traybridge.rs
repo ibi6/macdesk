@@ -1,11 +1,20 @@
-use crate::util::{friendly_app_name, from_wide_slice, hwnd_from_isize, hwnd_to_isize, to_wide};
+use crate::icons::resolve_shortcut;
+use crate::util::{
+    friendly_app_name, from_wide_slice, hwnd_from_isize, hwnd_to_isize, shell_open, to_wide,
+};
 use macdesk_core::state::TrayAppItem;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+};
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    REG_DWORD, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -15,12 +24,13 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, FindWindowW,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadIconW, PostMessageW,
-    SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE,
-    IDI_APPLICATION, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION,
+    AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, LoadIconW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
+    ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, IDI_APPLICATION, SMTO_ABORTIFHUNG,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION, WS_CHILD,
     WS_EX_TOOLWINDOW,
 };
 
@@ -327,8 +337,409 @@ pub fn list_tray_items() -> Vec<TrayAppItem> {
         }
     }
 
+    // Windows 11 22H2 / 23H2 / 24H2 removed legacy `ToolbarWindow32` from Shell_TrayWnd and
+    // NotifyIconOverflowWindow (replaced by XAML). When Tier 1 finds zero items, automatically
+    // discover live Win11 background tray apps via `HKCU\Control Panel\NotifyIconSettings`
+    // cross-referenced with active processes + hidden tray-resident main windows!
+    if items.is_empty() {
+        items = discover_win11_tray_items(self_pid);
+    }
+
     // Third-party apps FIRST, useful Windows hardware items (Bluetooth / USB Eject) at the end
     items.sort_by_key(|it| it.is_system);
+    items
+}
+
+/// Expands Windows 11 `NotifyIconSettings` KnownFolder GUID prefixes (e.g.
+/// `{6D809377-6AF0-444B-8957-A3773F02200E}\Tencent\Weixin\Weixin.exe`) into real filesystem paths.
+pub(crate) fn expand_known_folder_guid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return trimmed.to_string();
+    }
+    let Some(end) = trimmed.find('}') else {
+        return trimmed.to_string();
+    };
+    let guid = trimmed[..=end].to_ascii_uppercase();
+    let rest = &trimmed[end + 1..];
+    let base: Option<String> = match guid.as_str() {
+        // FOLDERID_ProgramFiles
+        "{905E63B6-C1BF-494E-B29C-65B732D3D21A}" | "{6D809377-6AF0-444B-8957-A3773F02200E}" => {
+            std::env::var("ProgramFiles").ok().or_else(|| Some("C:\\Program Files".into()))
+        }
+        // FOLDERID_ProgramFilesX86
+        "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}" => {
+            std::env::var("ProgramFiles(x86)")
+                .ok()
+                .or_else(|| Some("C:\\Program Files (x86)".into()))
+        }
+        // FOLDERID_System / SystemX86
+        "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}" => std::env::var("SystemRoot")
+            .ok()
+            .map(|r| format!("{r}\\System32"))
+            .or_else(|| Some("C:\\Windows\\System32".into())),
+        "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}" => std::env::var("SystemRoot")
+            .ok()
+            .map(|r| format!("{r}\\SysWOW64"))
+            .or_else(|| Some("C:\\Windows\\SysWOW64".into())),
+        // FOLDERID_Windows
+        "{F38BF404-1D43-42F2-9305-67DE0B28FC23}" => {
+            std::env::var("SystemRoot").ok().or_else(|| Some("C:\\Windows".into()))
+        }
+        // FOLDERID_LocalAppData
+        "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}" => std::env::var("LOCALAPPDATA").ok(),
+        // FOLDERID_RoamingAppData
+        "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}" => std::env::var("APPDATA").ok(),
+        // FOLDERID_Profile
+        "{5E6C858F-0E22-4760-9AFE-EA3317B67173}" => std::env::var("USERPROFILE").ok(),
+        // FOLDERID_Desktop
+        "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}" => {
+            dirs::desktop_dir().map(|p| p.to_string_lossy().to_string())
+        }
+        // FOLDERID_ProgramData
+        "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}" => std::env::var("ProgramData").ok(),
+        _ => None,
+    };
+    if let Some(prefix) = base {
+        format!("{}{}", prefix.trim_end_matches('\\'), rest)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_win11_system_shell_noise(stem: &str) -> bool {
+    matches!(
+        stem,
+        "" | "explorer"
+            | "sihost"
+            | "shellexperiencehost"
+            | "startmenuexperiencehost"
+            | "searchhost"
+            | "searchapp"
+            | "textinputhost"
+            | "ctfmon"
+            | "runtimebroker"
+            | "svchost"
+            | "dwm"
+            | "csrss"
+            | "conhost"
+            | "applicationframehost"
+            | "systemsettings"
+            | "lockapp"
+            | "widgets"
+            | "widgetservice"
+            | "phoneexperiencehost"
+            | "macdesk"
+            | "macdesk-guard"
+    )
+}
+
+unsafe fn reg_read_string(hkey: HKEY, name: &str) -> Option<String> {
+    let wname = to_wide(name);
+    let mut ty = REG_VALUE_TYPE(0);
+    let mut size = 0u32;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    if !ok || ty != REG_SZ || size < 2 || size > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize / 2) + 1];
+    let ok2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    if !ok2 {
+        return None;
+    }
+    let s = from_wide_slice(&buf).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+unsafe fn reg_read_u32(hkey: HKEY, name: &str) -> Option<u32> {
+    let wname = to_wide(name);
+    let mut ty = REG_VALUE_TYPE(0);
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    if ok && ty == REG_DWORD {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
+    // 1. Snapshot all live running processes
+    let mut pids = vec![0u32; 2048];
+    let mut bytes_returned = 0u32;
+    let ok = unsafe {
+        EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return Vec::new();
+    }
+    let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+    let mut running_by_path: HashMap<String, (u32, String)> = HashMap::new();
+    let mut running_by_stem: HashMap<String, (u32, String)> = HashMap::new();
+    for &pid in &pids[..count.min(pids.len())] {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let exe = query_pid_exe(pid);
+        if exe.is_empty() {
+            continue;
+        }
+        let stem = exe_stem_lower(&exe);
+        if is_win11_system_shell_noise(&stem) || is_helper_subprocess_stem(&stem) {
+            continue;
+        }
+        let low = exe.to_ascii_lowercase();
+        running_by_path.entry(low).or_insert((pid, exe.clone()));
+        let norm = normalize_wake_app_stem(&stem).to_string();
+        running_by_stem.entry(norm).or_insert((pid, exe));
+    }
+
+    // 2. Scan top-level windows to know which exes have hidden tray-resident main windows vs visible windows
+    struct WinCtx {
+        self_pid: u32,
+        pid_exe_cache: HashMap<u32, String>,
+        visible_exes: HashSet<String>,
+        hidden_main_by_exe: HashMap<String, (u32, isize, String, String, i32)>,
+    }
+    unsafe extern "system" fn scan_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lp.0 as *mut WinCtx);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            let score = score_restorable_window(hwnd);
+            if score <= 0 {
+                return BOOL(1);
+            }
+            let exe = ctx
+                .pid_exe_cache
+                .entry(pid)
+                .or_insert_with(|| query_pid_exe(pid))
+                .clone();
+            if exe.is_empty() {
+                return BOOL(1);
+            }
+            let low = exe.to_ascii_lowercase();
+            if IsWindowVisible(hwnd).as_bool() {
+                ctx.visible_exes.insert(low);
+            } else {
+                let title = window_title_string(hwnd);
+                let replace = ctx
+                    .hidden_main_by_exe
+                    .get(&low)
+                    .is_none_or(|prev| score > prev.4);
+                if replace {
+                    ctx.hidden_main_by_exe
+                        .insert(low, (pid, hwnd_to_isize(hwnd), exe, title, score));
+                }
+            }
+            BOOL(1)
+        }
+    }
+    let mut wctx = WinCtx {
+        self_pid,
+        pid_exe_cache: HashMap::new(),
+        visible_exes: HashSet::new(),
+        hidden_main_by_exe: HashMap::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(scan_cb), LPARAM(&mut wctx as *mut WinCtx as isize));
+    }
+
+    let mut items = Vec::new();
+    let mut seen_exes: HashSet<String> = HashSet::new();
+
+    // 3. Read Win11 `HKCU\Control Panel\NotifyIconSettings` intersected with live running processes
+    unsafe {
+        let subkey = to_wide("Control Panel\\NotifyIconSettings");
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut root,
+        )
+        .is_ok()
+        {
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 128];
+                let mut name_len = name_buf.len() as u32;
+                if RegEnumKeyExW(
+                    root,
+                    idx,
+                    Some(PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                idx += 1;
+
+                let mut child = HKEY::default();
+                if RegOpenKeyExW(
+                    root,
+                    PCWSTR(name_buf.as_ptr()),
+                    Some(0),
+                    KEY_READ,
+                    &mut child,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+
+                let raw_exe = reg_read_string(child, "ExecutablePath").unwrap_or_default();
+                let tip = reg_read_string(child, "InitialTooltip").unwrap_or_default();
+                let is_promoted = reg_read_u32(child, "IsPromoted").unwrap_or(0);
+                let uid = reg_read_u32(child, "UID").unwrap_or(idx);
+                let _ = RegCloseKey(child);
+
+                if raw_exe.is_empty() {
+                    continue;
+                }
+                let expanded = expand_known_folder_guid(&raw_exe);
+                let exp_low = expanded.to_ascii_lowercase();
+                let stem = exe_stem_lower(&expanded);
+                if is_win11_system_shell_noise(&stem) || is_helper_subprocess_stem(&stem) {
+                    continue;
+                }
+                let norm = normalize_wake_app_stem(&stem);
+
+                let matched = running_by_path
+                    .get(&exp_low)
+                    .or_else(|| running_by_stem.get(norm))
+                    .cloned();
+                let Some((run_pid, real_exe)) = matched else {
+                    continue;
+                };
+                let real_low = real_exe.to_ascii_lowercase();
+                if !seen_exes.insert(real_low.clone()) {
+                    continue;
+                }
+
+                let hidden_info = wctx.hidden_main_by_exe.get(&real_low);
+                let best_pid = hidden_info.map(|h| h.0).unwrap_or(run_pid);
+                let best_hwnd = hidden_info.map(|h| h.1).unwrap_or(0);
+                let is_hidden_tray = hidden_info.is_some() && !wctx.visible_exes.contains(&real_low);
+
+                let first_line = tip
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                let title = if !first_line.is_empty() && first_line.chars().count() <= 22 {
+                    first_line.to_string()
+                } else {
+                    friendly_app_name(&real_exe, first_line)
+                };
+                let status = if is_hidden_tray {
+                    "已隐藏到托盘".to_string()
+                } else if is_promoted == 1 {
+                    "置顶托盘".to_string()
+                } else {
+                    "后台运行".to_string()
+                };
+                let is_system = exe_stem_lower(&real_exe) == "securityhealthsystray";
+
+                items.push(TrayAppItem {
+                    id: format!("win11:{real_low}"),
+                    hwnd: best_hwnd,
+                    uid,
+                    callback_msg: 0,
+                    u_version: 0,
+                    pid: best_pid,
+                    h_icon: 0,
+                    title: title.clone(),
+                    status: status.clone(),
+                    tooltip: if tip.is_empty() { title } else { tip },
+                    exe_path: real_exe.clone(),
+                    icon_key: real_exe,
+                    is_system,
+                });
+            }
+            let _ = RegCloseKey(root);
+        }
+    }
+
+    // 4. Fallback: also surface any running single-instance app that currently has a hidden
+    //    tray-resident main window (catches portable apps not yet listed in NotifyIconSettings)
+    for (exe_low, (pid, hwnd, exe_path, win_title, _)) in wctx.hidden_main_by_exe {
+        if wctx.visible_exes.contains(&exe_low) || seen_exes.contains(&exe_low) {
+            continue;
+        }
+        let stem = exe_stem_lower(&exe_path);
+        let norm = normalize_wake_app_stem(&stem);
+        if is_win11_system_shell_noise(&stem)
+            || is_helper_subprocess_stem(&stem)
+            || is_multi_window_launch_app(norm)
+        {
+            continue;
+        }
+        seen_exes.insert(exe_low.clone());
+        let title = friendly_app_name(&exe_path, &win_title);
+        items.push(TrayAppItem {
+            id: format!("win11-hid:{exe_low}"),
+            hwnd,
+            uid: pid,
+            callback_msg: 0,
+            u_version: 0,
+            pid,
+            h_icon: 0,
+            title: title.clone(),
+            status: "已隐藏到托盘".into(),
+            tooltip: if win_title.is_empty() { title } else { win_title },
+            exe_path: exe_path.clone(),
+            icon_key: exe_path,
+            is_system: false,
+        });
+    }
+
+    items.sort_by(|a, b| a.is_system.cmp(&b.is_system).then_with(|| a.title.cmp(&b.title)));
     items
 }
 
@@ -354,14 +765,264 @@ fn make_word_pair(lo: i32, hi: i32) -> usize {
     (((hi as u16) as usize) << 16) | ((lo as u16) as usize)
 }
 
+fn exe_stem_lower(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Normalizes common Chinese/desktop app launcher & main-process aliases so e.g.
+/// `WeChat.exe` and WeChat 4.0's `Weixin.exe`, or `QQScLauncher.exe` and `QQ.exe`,
+/// cleanly recognize the same running instance.
+pub(crate) fn normalize_wake_app_stem(stem: &str) -> &str {
+    match stem {
+        "wechat" | "weixin" => "wechat",
+        "qq" | "qqnt" | "qqsclauncher" => "qq",
+        "dingtalk" | "dingtalklauncher" => "dingtalk",
+        "feishu" | "lark" => "feishu",
+        other => other,
+    }
+}
+
+fn is_helper_subprocess_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "wechatappex"
+            | "wechatbrowser"
+            | "wechatplayer"
+            | "wechatupdate"
+            | "wechatocr"
+            | "weixinappex"
+            | "qqprotect"
+            | "qqexternal"
+            | "steamwebhelper"
+            | "crashpad_handler"
+            | "crashreporter"
+            | "updater"
+            | "update"
+            | "uninst"
+            | "uninstall"
+    )
+}
+
+/// Multi-window apps (browsers, terminals, Explorer, editors) should open fresh windows
+/// when explicitly launched instead of hijacking a background/tray helper process.
+pub(crate) fn is_multi_window_launch_app(norm_stem: &str) -> bool {
+    matches!(
+        norm_stem,
+        "" | "explorer"
+            | "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "arc"
+            | "vivaldi"
+            | "opera"
+            | "wt"
+            | "windowsterminal"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "notepad"
+            | "code"
+            | "cursor"
+            | "windsurf"
+            | "antigravity"
+    )
+}
+
+pub(crate) fn wake_exe_matches(
+    candidate_exe: &str,
+    target_exe_low: &str,
+    target_norm: &str,
+) -> bool {
+    if candidate_exe.is_empty() {
+        return false;
+    }
+    let cand_low = candidate_exe.to_ascii_lowercase();
+    if !target_exe_low.is_empty() && cand_low == target_exe_low {
+        return true;
+    }
+    let cand_stem = exe_stem_lower(candidate_exe);
+    if cand_stem.is_empty() || is_helper_subprocess_stem(&cand_stem) {
+        return false;
+    }
+    !target_norm.is_empty() && normalize_wake_app_stem(&cand_stem) == target_norm
+}
+
+unsafe fn window_class_string(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        String::new()
+    }
+}
+
+unsafe fn window_title_string(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize).min(256) + 1];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize]).trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Scores a top-level HWND as a restorable main window for an app hidden/minimized to tray.
+/// Supports BOTH classic `WS_CAPTION` windows AND frameless custom-chrome apps (WeChat 3.9/4.0,
+/// QQ/QQNT, DingTalk, Feishu, NetEase CloudMusic, Clash, Telegram, Steam) while strictly
+/// rejecting tiny/0x0 message-only, IME, shadow, tooltip, and child helper windows!
+unsafe fn score_restorable_window(hwnd: HWND) -> i32 {
+    unsafe {
+        let st = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if (st & WS_CHILD.0) != 0 {
+            return 0;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return 0;
+        }
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.0.is_null() {
+                return 0;
+            }
+        }
+
+        let cls = window_class_string(hwnd);
+        let cls_low = cls.to_ascii_lowercase();
+        if cls_low.is_empty()
+            || matches!(
+                cls.as_str(),
+                "IME"
+                    | "MSCTFIME UI"
+                    | "GDI+ Hook Window Class"
+                    | "OleMainThreadWndClass"
+                    | "CicMarshalWndClass"
+                    | "tooltips_class32"
+                    | "Chrome_WidgetWin_0"
+                    | "Chrome_WidgetWin_2"
+                    | "Chrome_SystemMessageWindow"
+                    | "Static"
+                    | "Button"
+                    | "ComboLBox"
+            )
+            || cls_low.contains("toolsavebits")
+            || cls_low.contains("popupdropshadow")
+            || cls_low.contains("dropshadow")
+            || cls_low.contains("shadow")
+            || cls_low.contains("tooltip")
+            || cls_low.contains("trayicon")
+            || cls_low.contains("messageonly")
+        {
+            return 0;
+        }
+
+        let title = window_title_string(hwnd);
+        let title_low = title.to_ascii_lowercase();
+        if matches!(
+            title.as_str(),
+            "Default IME" | "MSCTFIME UI" | "GDI+ Window" | "Program Manager"
+        ) || title_low.starts_with("__wails_hidden")
+            || title_low.contains("wails_hidden")
+        {
+            return 0;
+        }
+
+        let is_known_main_cls = matches!(
+            cls.as_str(),
+            "WeChatMainWndForPC"
+                | "WeChatLoginWndForPC"
+                | "TXGuiFoundation"
+                | "OrpheusBrowserHost"
+                | "StandardFrame_DingTalk"
+                | "Chrome_WidgetWin_1"
+                | "mmui::MainWindow"
+                | "SDL_app"
+                | "vguiPopupWindow"
+        ) || cls.ends_with("QWindowIcon")
+            || cls.ends_with("QWindowOwnDCIcon");
+
+        let has_title = !title.is_empty();
+        let has_cap = (st & WS_CAPTION.0) == WS_CAPTION.0;
+        if !has_title && !is_known_main_cls {
+            return 0;
+        }
+
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let iconic = IsIconic(hwnd).as_bool();
+        let mut rc = RECT::default();
+        let (rw, rh) = if GetWindowRect(hwnd, &mut rc).is_ok() {
+            ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+        } else {
+            (0, 0)
+        };
+
+        // Never wake a 0x0 or tiny hidden message/helper window (prevents ghost blank boxes!)
+        let large_enough = rw >= 200 && rh >= 150;
+        if !visible && !iconic && !large_enough {
+            return 0;
+        }
+        if visible && !iconic && (rw < 80 || rh < 60) {
+            return 0;
+        }
+
+        let mut score = 100;
+        if visible {
+            score += 10_000;
+        }
+        if is_known_main_cls {
+            score += 3_000;
+        }
+        if has_title {
+            score += 800;
+        }
+        if has_cap {
+            score += 400;
+        }
+        if iconic {
+            score += 200;
+        }
+        let area_bonus = ((rw as i64 * rh as i64).min(2_000_000) / 2_000) as i32;
+        score + area_bonus
+    }
+}
+
+unsafe fn activate_restored_window(hwnd: HWND, pid: u32) {
+    unsafe {
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let cmd = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOWNORMAL
+        };
+        let _ = ShowWindowAsync(hwnd, cmd);
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        }
+        // Use full AttachThreadInput + SwitchToThisWindow foreground handoff so waking
+        // hidden tray apps from the background worker thread NEVER gets stuck behind another app!
+        crate::windows::focus_window(hwnd_to_isize(hwnd));
+    }
+}
+
 fn try_restore_pid_window(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     struct Ctx {
         pid: u32,
-        best_vis: HWND,
-        best_hid: HWND,
+        best_hwnd: HWND,
+        best_score: i32,
     }
     unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         unsafe {
@@ -371,60 +1032,151 @@ fn try_restore_pid_window(pid: u32) -> bool {
             if p != ctx.pid {
                 return BOOL(1);
             }
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
-                return BOOL(1);
-            }
-            let st = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            let has_title = GetWindowTextLengthW(hwnd) > 0;
-            let has_cap = (st & WS_CAPTION.0) == WS_CAPTION.0;
-            if !has_title && !has_cap {
-                return BOOL(1);
-            }
-            if IsWindowVisible(hwnd).as_bool() {
-                if ctx.best_vis.0.is_null() {
-                    ctx.best_vis = hwnd;
-                }
-            } else if has_title && has_cap && ctx.best_hid.0.is_null() {
-                ctx.best_hid = hwnd;
+            let score = score_restorable_window(hwnd);
+            if score > ctx.best_score {
+                ctx.best_score = score;
+                ctx.best_hwnd = hwnd;
             }
             BOOL(1)
         }
     }
     let mut ctx = Ctx {
         pid,
-        best_vis: HWND::default(),
-        best_hid: HWND::default(),
+        best_hwnd: HWND::default(),
+        best_score: 0,
     };
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
-        let target = if !ctx.best_vis.0.is_null() {
-            ctx.best_vis
-        } else {
-            ctx.best_hid
-        };
-        if target.0.is_null() {
+        if ctx.best_hwnd.0.is_null() {
             return false;
         }
-        let _ = AllowSetForegroundWindow(pid);
-        let _ = ShowWindowAsync(
-            target,
-            if IsIconic(target).as_bool() {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
-        let _ = BringWindowToTop(target);
-        let _ = SetForegroundWindow(target);
+        activate_restored_window(ctx.best_hwnd, pid);
         true
+    }
+}
+
+fn try_restore_matching_exe_window(target_exe_low: &str, target_norm: &str) -> bool {
+    struct Ctx<'a> {
+        target_exe_low: &'a str,
+        target_norm: &'a str,
+        pid_exe_cache: HashMap<u32, String>,
+        best_hwnd: HWND,
+        best_pid: u32,
+        best_score: i32,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lp.0 as *mut Ctx<'_>);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return BOOL(1);
+            }
+            let exe = ctx
+                .pid_exe_cache
+                .entry(pid)
+                .or_insert_with(|| query_pid_exe(pid));
+            if !wake_exe_matches(exe, ctx.target_exe_low, ctx.target_norm) {
+                return BOOL(1);
+            }
+            let score = score_restorable_window(hwnd);
+            if score > ctx.best_score {
+                ctx.best_score = score;
+                ctx.best_hwnd = hwnd;
+                ctx.best_pid = pid;
+            }
+            BOOL(1)
+        }
+    }
+    let mut ctx = Ctx {
+        target_exe_low,
+        target_norm,
+        pid_exe_cache: HashMap::new(),
+        best_hwnd: HWND::default(),
+        best_pid: 0,
+        best_score: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx<'_> as isize));
+        if ctx.best_hwnd.0.is_null() {
+            return false;
+        }
+        activate_restored_window(ctx.best_hwnd, ctx.best_pid);
+        true
+    }
+}
+
+/// Smartly wakes an already-running tray / background-resident app (WeChat / Weixin / QQ /
+/// DingTalk / Feishu / Steam / Clash / NetEase CloudMusic / etc.) when clicked from the Dock
+/// or Launchpad, instead of spawning a duplicate process or second login window!
+///
+/// Strategy:
+/// 1. Resolve `.lnk` shortcut to the real target `.exe` (with WeChat/Weixin & QQ/QQNT alias normalization).
+/// 2. Skip multi-window apps (browsers, terminals, Explorer, code editors) so they still launch fresh windows.
+/// 3. Pass 1: Match live system tray icons (`list_tray_items()`) and trigger a native tray click.
+/// 4. Pass 2 (Win11 XAML overflow fallback): Scan `EnumWindows` for a hidden/minimized main window
+///    belonging to the same app (including frameless Qt/Electron/DirectUI windows) and restore it cleanly.
+pub fn try_wake_running_app(path: &str) -> bool {
+    let resolved = resolve_shortcut(path)
+        .filter(|r| !r.target_path.is_empty())
+        .map(|r| r.target_path)
+        .unwrap_or_else(|| path.to_string());
+    let target_exe_low = resolved.trim().to_ascii_lowercase();
+    let stem = exe_stem_lower(&resolved);
+    let target_norm = normalize_wake_app_stem(&stem);
+
+    if target_norm.is_empty() || is_multi_window_launch_app(target_norm) {
+        return false;
+    }
+
+    // Pass 1: Native tray icon click (works on Win10 & Win11 classic notification area,
+    // even if the app destroyed its main window when closed to tray!)
+    let tray_items = list_tray_items();
+    if let Some(item) = tray_items
+        .iter()
+        .find(|it| !it.is_system && wake_exe_matches(&it.exe_path, &target_exe_low, target_norm))
+    {
+        click_tray_item(item, false);
+        return true;
+    }
+
+    // Pass 2: Win11 XAML overflow tray & hidden-window fallback
+    try_restore_matching_exe_window(&target_exe_low, target_norm)
+}
+
+fn is_pid_foreground(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        fg_pid == pid
     }
 }
 
 pub fn click_tray_item(item: &TrayAppItem, right_click: bool) {
     unsafe {
         let hwnd = hwnd_from_isize(item.hwnd);
-        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+        // Win11 XAML-discovered tray items have `callback_msg == 0` (no legacy ToolbarWindow32 target).
+        // Wake their hidden/background main window directly (with multi-process sibling PID + launch fallback)!
+        if item.callback_msg == 0 || hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            if !try_restore_pid_window(item.pid) {
+                let mut woke = false;
+                if !item.exe_path.is_empty() {
+                    let low = item.exe_path.to_ascii_lowercase();
+                    let stem = exe_stem_lower(&item.exe_path);
+                    let norm = normalize_wake_app_stem(&stem);
+                    woke = try_restore_matching_exe_window(&low, norm);
+                }
+                if !woke && !right_click && !item.exe_path.is_empty() {
+                    shell_open(&item.exe_path, "");
+                }
+            }
             return;
         }
         let mut pid = item.pid;
@@ -462,22 +1214,28 @@ pub fn click_tray_item(item: &TrayAppItem, right_click: bool) {
                 post_ev(WM_CONTEXTMENU);
             }
         } else {
+            // Send single-click first so toggle-style tray apps (WeChat / QQ / Clash / NetEase Music)
+            // don't open on LBUTTONUP and immediately re-hide on a redundant LBUTTONDBLCLK!
             post_ev(WM_MOUSEMOVE);
             post_ev(WM_LBUTTONDOWN);
             post_ev(WM_LBUTTONUP);
-            post_ev(WM_LBUTTONDBLCLK);
             if is_v4 {
                 post_ev(NIN_SELECT);
             }
-            // If app didn't respond by activating its window within 80ms, restore its main window directly
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            let fg = GetForegroundWindow();
-            let mut fg_pid = 0u32;
-            if !fg.0.is_null() {
-                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-            }
-            if fg_pid != pid {
-                let _ = try_restore_pid_window(pid);
+            std::thread::sleep(std::time::Duration::from_millis(75));
+            if !is_pid_foreground(pid) {
+                // Retry with double-click for legacy Win32 tray apps that only wake on DBLCLK
+                post_ev(WM_LBUTTONDBLCLK);
+                std::thread::sleep(std::time::Duration::from_millis(65));
+                if !is_pid_foreground(pid) && !try_restore_pid_window(pid) {
+                    // Multi-process apps (Weixin 4.0 / QQNT) may host their main window on a sibling PID!
+                    if !item.exe_path.is_empty() {
+                        let low = item.exe_path.to_ascii_lowercase();
+                        let stem = exe_stem_lower(&item.exe_path);
+                        let norm = normalize_wake_app_stem(&stem);
+                        let _ = try_restore_matching_exe_window(&low, norm);
+                    }
+                }
             }
         }
     }
@@ -530,5 +1288,55 @@ impl Drop for OwnTrayIcon {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wechat_weixin_and_qq_aliases_match_excluding_helpers() {
+        assert_eq!(normalize_wake_app_stem("weixin"), "wechat");
+        assert_eq!(normalize_wake_app_stem("qqnt"), "qq");
+        assert!(wake_exe_matches(
+            "D:\\Tencent\\Weixin\\Weixin.exe",
+            "c:\\program files\\tencent\\wechat\\wechat.exe",
+            "wechat"
+        ));
+        assert!(!wake_exe_matches(
+            "D:\\Tencent\\WeChat\\WeChatAppEx.exe",
+            "d:\\tencent\\wechat\\wechat.exe",
+            "wechat"
+        ));
+        assert!(!wake_exe_matches(
+            "C:\\Program Files (x86)\\Steam\\bin\\cef\\steamwebhelper.exe",
+            "c:\\program files (x86)\\steam\\steam.exe",
+            "steam"
+        ));
+    }
+
+    #[test]
+    fn multi_window_apps_do_not_hijack_launch() {
+        assert!(is_multi_window_launch_app("msedge"));
+        assert!(is_multi_window_launch_app("chrome"));
+        assert!(is_multi_window_launch_app("windowsterminal"));
+        assert!(!is_multi_window_launch_app("wechat"));
+        assert!(!is_multi_window_launch_app("qq"));
+        assert!(!is_multi_window_launch_app("dingtalk"));
+        assert!(!is_multi_window_launch_app("cloudmusic"));
+    }
+
+    #[test]
+    fn win11_known_folder_guid_expansion_works() {
+        let p = expand_known_folder_guid(
+            "{6D809377-6AF0-444B-8957-A3773F02200E}\\Tencent\\Weixin\\Weixin.exe",
+        );
+        assert!(p.ends_with("\\Tencent\\Weixin\\Weixin.exe"));
+        assert!(!p.starts_with('{'));
+        assert_eq!(
+            expand_known_folder_guid("D:\\qq\\QQ.exe"),
+            "D:\\qq\\QQ.exe"
+        );
     }
 }

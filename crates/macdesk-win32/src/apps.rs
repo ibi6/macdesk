@@ -1,9 +1,146 @@
+use crate::icons::resolve_shortcut;
 use macdesk_core::state::AppCatalogItem;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Scans Start Menu programs for Launchpad app catalog (fast, pure filesystem, deduplicated).
+fn is_ignored_start_folder(dir_name_low: &str) -> bool {
+    matches!(
+        dir_name_low,
+        "administrative tools"
+            | "windows administrative tools"
+            | "system tools"
+            | "accessibility"
+            | "maintenance"
+            | "startup"
+            | "windows powershell"
+            | "windows system"
+            | "管理工具"
+            | "windows 管理工具"
+            | "系统工具"
+            | "轻松使用"
+            | "维护"
+            | "启动"
+    )
+}
+
+fn is_junk_shortcut_name(low: &str) -> bool {
+    const BLOCKLIST: &[&str] = &[
+        "uninstall",
+        "卸载",
+        "readme",
+        "help",
+        "帮助",
+        "manual",
+        "手册",
+        "文档",
+        "guide",
+        "license",
+        "release notes",
+        "changelog",
+        "website",
+        "官网",
+        "主页",
+        "feedback",
+        "反馈",
+        "updater",
+        "update",
+        "更新",
+        "repair",
+        "修复",
+        "installer",
+        "install ",
+        "setup",
+        "diagnostics",
+        "诊断",
+        "隐私浏览",
+        "incognito",
+        "safe mode",
+        "安全模式",
+        "command prompt",
+        "developer powershell",
+        "developer command",
+        "x64 native",
+        "x86 native",
+        "cross tools",
+        "crash",
+        "reporter",
+        "dfrgui",
+        "iscsi",
+        "fax",
+        "wordpad",
+        "character map",
+        "speech recognition",
+        "immersive control panel",
+        "component services",
+        "computer management",
+        "disk cleanup",
+        "event viewer",
+        "memory diagnostics",
+        "steps recorder",
+        "quick assist",
+        "windows media player",
+        "live kernel",
+        "macdesk",
+    ];
+    BLOCKLIST.iter().any(|kw| low.contains(kw))
+}
+
+fn is_featured_app_name(low: &str) -> bool {
+    const FEATURED: &[&str] = &[
+        "chrome",
+        "edge",
+        "firefox",
+        "微信",
+        "wechat",
+        "weixin",
+        "qq",
+        "抖音",
+        "douyin",
+        "腾讯会议",
+        "feishu",
+        "飞书",
+        "钉钉",
+        "dingtalk",
+        "telegram",
+        "discord",
+        "visual studio code",
+        "vs code",
+        "cursor",
+        "antigravity",
+        "trae",
+        "windsurf",
+        "windows terminal",
+        "终端",
+        "clash",
+        "flclash",
+        "v2ray",
+        "steam",
+        "网易云",
+        "spotify",
+        "bilibili",
+        "哔哩哔哩",
+        "剪映",
+        "photoshop",
+        "wps",
+        "notion",
+        "obsidian",
+        "obs",
+        "potplayer",
+        "vlc",
+        "7-zip",
+        "wireshark",
+        "notepad",
+        "paint",
+        "snipping",
+    ];
+    FEATURED.iter().any(|kw| low.contains(kw))
+}
+
+/// Scans Start Menu programs for Launchpad app catalog:
+/// - Drops `.url` bookmarks & Windows Admin/System/Uninstall/Help clutter
+/// - Resolves `.lnk` targets to deduplicate duplicate shortcuts & share GPU icon caches with Dock
+/// - Ranks curated everyday apps & top-level Programs shortcuts onto Page 1!
 pub fn scan_app_catalog() -> Vec<AppCatalogItem> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(pd) = std::env::var("ProgramData") {
@@ -13,22 +150,27 @@ pub fn scan_app_catalog() -> Vec<AppCatalogItem> {
         roots.push(PathBuf::from(ad).join("Microsoft\\Windows\\Start Menu\\Programs"));
     }
 
-    let mut seen = HashSet::new();
-    let mut items = Vec::with_capacity(128);
+    let mut seen_names = HashSet::new();
+    let mut seen_targets = HashSet::new();
+    let mut ranked: Vec<(u8, AppCatalogItem)> = Vec::with_capacity(96);
     for root in roots {
-        walk_shortcuts(&root, 4, &mut seen, &mut items);
+        walk_shortcuts(&root, 0, &mut seen_names, &mut seen_targets, &mut ranked);
     }
-    items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    items
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+    });
+    ranked.into_iter().map(|(_, item)| item).collect()
 }
 
 fn walk_shortcuts(
     dir: &Path,
     depth: usize,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<AppCatalogItem>,
+    seen_names: &mut HashSet<String>,
+    seen_targets: &mut HashSet<String>,
+    out: &mut Vec<(u8, AppCatalogItem)>,
 ) {
-    if depth == 0 {
+    if depth >= 4 {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -37,7 +179,15 @@ fn walk_shortcuts(
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            walk_shortcuts(&p, depth - 1, seen, out);
+            let dir_low = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_ignored_start_folder(&dir_low) {
+                continue;
+            }
+            walk_shortcuts(&p, depth + 1, seen_names, seen_targets, out);
             continue;
         }
         let ext = p
@@ -45,7 +195,7 @@ fn walk_shortcuts(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ext != "lnk" && ext != "exe" && ext != "url" {
+        if ext != "lnk" && ext != "exe" {
             continue;
         }
         let name = p
@@ -58,23 +208,64 @@ fn walk_shortcuts(
             continue;
         }
         let low = name.to_ascii_lowercase();
-        if low.contains("uninstall")
-            || low.contains("卸载")
-            || low.contains("readme")
-            || low.contains("help")
-            || low.contains("帮助")
-        {
-            continue;
-        }
-        if !seen.insert(low) {
+        if is_junk_shortcut_name(&low) {
             continue;
         }
         let path_str = p.to_string_lossy().to_string();
-        out.push(AppCatalogItem {
-            name,
-            icon_key: path_str.clone(),
-            path: path_str,
-        });
+        let mut icon_key = path_str.clone();
+        if ext == "lnk" {
+            if let Some(res) = resolve_shortcut(&path_str) {
+                let t_low = res.target_path.to_ascii_lowercase();
+                if !t_low.is_empty() {
+                    if t_low.ends_with(".chm")
+                        || t_low.ends_with(".pdf")
+                        || t_low.ends_with(".txt")
+                        || t_low.ends_with(".html")
+                        || t_low.ends_with(".htm")
+                        || t_low.ends_with(".url")
+                        || t_low.ends_with(".bat")
+                        || t_low.ends_with(".cmd")
+                        || t_low.ends_with(".msc")
+                        || t_low.ends_with(".cpl")
+                        || t_low.contains("unins")
+                        || t_low.contains("uninstall")
+                    {
+                        continue;
+                    }
+                    if t_low.ends_with(".exe") {
+                        if !Path::new(&res.target_path).exists() {
+                            continue;
+                        }
+                        // Skip duplicate shortcuts targeting the exact same exe (e.g. Firefox + Private mode)
+                        if !seen_targets.insert(t_low) {
+                            continue;
+                        }
+                        // Share cached GPU icon texture with Dock whenever no custom .ico override exists!
+                        if res.icon_path.is_empty() {
+                            icon_key = res.target_path;
+                        }
+                    }
+                }
+            }
+        }
+        if !seen_names.insert(low.clone()) {
+            continue;
+        }
+        let tier = if is_featured_app_name(&low) {
+            0
+        } else if depth == 0 {
+            1
+        } else {
+            2
+        };
+        out.push((
+            tier,
+            AppCatalogItem {
+                name,
+                icon_key,
+                path: path_str,
+            },
+        ));
     }
 }
 

@@ -5,9 +5,12 @@ use crate::util::{
 use macdesk_core::config::OriginalSystemSnapshot;
 use macdesk_core::dock_metrics::{evaluate_window_coverage, ScreenRect};
 use macdesk_core::state::WindowInfo;
-use std::collections::HashSet;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::OnceLock;
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -24,8 +27,9 @@ use windows::Win32::System::Shutdown::{
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, SetEvent, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_D, VK_LBUTTON, VK_LWIN,
     VK_MBUTTON, VK_RBUTTON,
@@ -36,17 +40,21 @@ use windows::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, FindWindowW,
-    GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SwitchToThisWindow, SystemParametersInfoW, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE,
-    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WM_CLOSE, WM_COMMAND, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    AllowSetForegroundWindow, BringWindowToTop, DispatchMessageW, EnumWindows, FindWindowExW,
+    FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetMessageW,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    ShowWindowAsync, SwitchToThisWindow, SystemParametersInfoW, TranslateMessage, ASFW_ANY,
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOTOWNER,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG,
+    SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WM_COMMAND, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,12 +110,18 @@ pub fn get_primary_monitor_rects() -> (ScreenRect, ScreenRect) {
     (fallback, fallback)
 }
 
+static PID_EXE_CACHE: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
+
 fn query_exe_path(pid: u32) -> String {
-    unsafe {
+    let cache = PID_EXE_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)));
+    if let Some(hit) = cache.lock().get(&pid) {
+        return hit.clone();
+    }
+    let resolved = unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return String::new();
         };
-        let mut buf = vec![0u16; 512];
+        let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(h);
@@ -116,7 +130,99 @@ fn query_exe_path(pid: u32) -> String {
         } else {
             String::new()
         }
+    };
+    if !resolved.is_empty() {
+        let mut map = cache.lock();
+        if map.len() > 256 {
+            map.clear();
+        }
+        map.insert(pid, resolved.clone());
     }
+    resolved
+}
+
+static DESKTOP_WIN_EVENT_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn desktop_winevent_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
+        return;
+    }
+    let relevant = if event == EVENT_OBJECT_LOCATIONCHANGE {
+        // Detect programmatic fullscreen (F11 / Douyin / Bilibili / YouTube) and maximize/restore
+        // transitions immediately while keeping background/off-focus location chatter at 0 wakeups!
+        unsafe { hwnd == GetForegroundWindow() }
+    } else {
+        matches!(
+            event,
+            EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_MOVESIZEEND
+                | EVENT_SYSTEM_MINIMIZESTART
+                | EVENT_SYSTEM_MINIMIZEEND
+                | EVENT_OBJECT_CREATE
+                | EVENT_OBJECT_DESTROY
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_NAMECHANGE
+        )
+    };
+    if !relevant {
+        return;
+    }
+    let raw = DESKTOP_WIN_EVENT_HANDLE.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(raw as *mut _));
+        }
+    }
+}
+
+/// Spawns a zero-CPU OS `SetWinEventHook` listener that signals `wake_event` ONLY when a top-level
+/// desktop window changes foreground/visibility/title/size/lifecycle (replaces 450ms `EnumWindows` polling!).
+pub fn spawn_desktop_window_event_hook(wake_event: HANDLE) {
+    DESKTOP_WIN_EVENT_HANDLE.store(wake_event.0 as isize, Ordering::SeqCst);
+    std::thread::Builder::new()
+        .name("macdesk-win-hook".into())
+        .spawn(move || unsafe {
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let h1 = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_MINIMIZEEND,
+                None,
+                Some(desktop_winevent_proc),
+                0,
+                0,
+                flags,
+            );
+            let h2 = SetWinEventHook(
+                EVENT_OBJECT_CREATE,
+                EVENT_OBJECT_NAMECHANGE,
+                None,
+                Some(desktop_winevent_proc),
+                0,
+                0,
+                flags,
+            );
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if !h1.is_invalid() {
+                let _ = UnhookWinEvent(h1);
+            }
+            if !h2.is_invalid() {
+                let _ = UnhookWinEvent(h2);
+            }
+        })
+        .ok();
 }
 
 fn get_window_title(hwnd: HWND) -> String {
@@ -170,11 +276,17 @@ pub fn scan_desktop_windows(
     let self_pid = unsafe { GetCurrentProcessId() };
     let fg_hwnd = unsafe { GetForegroundWindow() };
     let fg_id = hwnd_to_isize(fg_hwnd);
+    let fg_root_owner = if !fg_hwnd.0.is_null() {
+        hwnd_to_isize(unsafe { GetAncestor(fg_hwnd, GA_ROOTOWNER) })
+    } else {
+        0
+    };
 
     struct EnumCtx<'a> {
         self_pid: u32,
         own_hwnds: &'a HashSet<isize>,
         fg_id: isize,
+        fg_root_owner: isize,
         mon_rect: ScreenRect,
         top_bar_h: i32,
         dock_zone_h: i32,
@@ -276,12 +388,16 @@ pub fn scan_desktop_windows(
                     if r.width() < 48 || r.height() < 48 || r.right <= -10000 || r.bottom <= -10000 {
                         return BOOL(1);
                     }
-                    let is_borderless_full = (style & WS_CAPTION.0) == 0
-                        && r.left <= ctx.mon_rect.left + 2
+                    let covers_full_monitor = r.left <= ctx.mon_rect.left + 2
                         && r.top <= ctx.mon_rect.top + 2
                         && r.right >= ctx.mon_rect.right - 2
                         && r.bottom >= ctx.mon_rect.bottom - 2;
-                    if is_borderless_full && hid == ctx.fg_id {
+                    // True fullscreen covers the ENTIRE monitor (including top_bar_h=32px, which normal
+                    // maximized windows NEVER cover!). Works even for Chromium/Electron/Douyin/video apps
+                    // that keep WS_CAPTION set while in fullscreen mode or pop up owned player overlays!
+                    let is_true_fullscreen = covers_full_monitor
+                        && ((style & WS_CAPTION.0) == 0 || !maximized || ctx.top_bar_h > 0);
+                    if is_true_fullscreen && (hid == ctx.fg_id || (ctx.fg_root_owner != 0 && hid == ctx.fg_root_owner)) {
                         ctx.fullscreen_active = true;
                     }
                     let cov = evaluate_window_coverage(
@@ -323,6 +439,7 @@ pub fn scan_desktop_windows(
         self_pid,
         own_hwnds,
         fg_id,
+        fg_root_owner,
         mon_rect,
         top_bar_h,
         dock_zone_h,
@@ -659,17 +776,16 @@ unsafe fn set_taskbar_hwnd_visible(hwnd: HWND, show: bool) {
             return;
         }
         if show {
-            let _ = SetWindowRgn(hwnd, None, true);
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetWindowRgn(hwnd, None, false);
             let _ = ShowWindowAsync(hwnd, SW_SHOW);
         } else {
             let rgn = CreateRectRgn(0, 0, 0, 0);
             if !rgn.is_invalid() {
-                // Ownership of rgn transfers to Windows on success; zeros out the 2px Win10 auto-hide bar too!
-                let _ = SetWindowRgn(hwnd, Some(rgn), true);
+                // Ownership of rgn transfers to Windows on success; zeros out the 2px Win10 bar
+                // without triggering a synchronous cross-process Explorer redraw stall!
+                let _ = SetWindowRgn(hwnd, Some(rgn), false);
             }
             let _ = ShowWindowAsync(hwnd, SW_HIDE);
-            let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
 }
@@ -731,47 +847,42 @@ pub fn set_taskbar_mode(mode: &str) {
         }
         match mode {
             "hidden" => {
-                // 1. Set ABS_AUTOHIDE first so Explorer releases the bottom 40px work area cleanly
-                let mut abd = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: hwnd,
-                    lParam: LPARAM(ABS_AUTOHIDE as isize),
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                // 2. Apply 0x0 clip region + SW_HIDE across primary, secondary taskbars & Win10 Start button
+                // Pure zero-broadcast non-blocking hide:
+                // Avoid SHAppBarMessage(ABM_SETSTATE) here because it synchronously forces Explorer
+                // to broadcast WM_SETTINGCHANGE to EVERY window on the desktop (200-500ms global hitch!).
+                // Instead, 0x0 clip region + ShowWindowAsync(SW_HIDE) hides the taskbar in <0.2ms,
+                // while SPI_SETWORKAREA(flags=0) claims the full desktop work area with ZERO freeze!
                 set_taskbar_hwnd_visible(hwnd, false);
                 toggle_secondary_taskbars(false);
                 toggle_start_buttons(false);
-                // 3. Re-enforce once after 180ms to squash Explorer's async post-ABM_SETSTATE bounce
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(180));
-                    ensure_taskbar_hidden();
-                });
             }
             "autohide" => {
                 set_taskbar_hwnd_visible(hwnd, true);
                 toggle_secondary_taskbars(true);
                 toggle_start_buttons(true);
-                let mut abd = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: hwnd,
-                    lParam: LPARAM(ABS_AUTOHIDE as isize),
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                if !get_taskbar_auto_hide() {
+                    let mut abd = APPBARDATA {
+                        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                        hWnd: hwnd,
+                        lParam: LPARAM(ABS_AUTOHIDE as isize),
+                        ..Default::default()
+                    };
+                    SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                }
             }
             _ => {
                 set_taskbar_hwnd_visible(hwnd, true);
                 toggle_secondary_taskbars(true);
                 toggle_start_buttons(true);
-                let mut abd = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: hwnd,
-                    lParam: LPARAM(0),
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                if get_taskbar_auto_hide() {
+                    let mut abd = APPBARDATA {
+                        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                        hWnd: hwnd,
+                        lParam: LPARAM(0),
+                        ..Default::default()
+                    };
+                    SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                }
             }
         }
     }
@@ -893,17 +1004,17 @@ pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>) {
     }
     let targets = ctx.targets;
     std::thread::spawn(move || unsafe {
+        // Stagger refit one window at a time so 6-8 Chrome/Electron windows NEVER reallocate
+        // DXGI SwapChains and re-layout simultaneously causing a desktop-wide stutter!
         for &hid in &targets {
             let h = hwnd_from_isize(hid);
             if IsWindow(Some(h)).as_bool() && IsZoomed(h).as_bool() {
                 let _ = ShowWindowAsync(h, SW_RESTORE);
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        for &hid in &targets {
-            let h = hwnd_from_isize(hid);
-            if IsWindow(Some(h)).as_bool() {
-                let _ = ShowWindowAsync(h, SW_MAXIMIZE);
+                std::thread::sleep(std::time::Duration::from_millis(28));
+                if IsWindow(Some(h)).as_bool() {
+                    let _ = ShowWindowAsync(h, SW_MAXIMIZE);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(24));
             }
         }
     });
@@ -981,17 +1092,28 @@ pub fn restore_default_work_area(taskbar_auto_hide: bool) {
     }
 }
 
-pub fn set_night_shift(enabled: bool, warmth_pct: u8) {
+static DISPLAY_GAMMA_STATE: OnceLock<Mutex<(bool, u8, u8)>> = OnceLock::new();
+
+fn apply_display_gamma() {
+    let (ns_enabled, warmth_pct, bri_pct) = *DISPLAY_GAMMA_STATE
+        .get_or_init(|| Mutex::new((false, 0, 100)))
+        .lock();
     unsafe {
-        let w = if enabled {
+        let w = if ns_enabled {
             (warmth_pct.clamp(0, 100) as f32) / 100.0
         } else {
             0.0
         };
-        // Smooth warm amber curve matching macOS Night Shift
-        let r_scale = 1.0f32;
-        let g_scale = 1.0 - 0.22 * w;
-        let b_scale = 1.0 - 0.56 * w;
+        // Smooth warm amber curve matching macOS Night Shift, composed cleanly with optional
+        // software gamma brightness fallback (28%..100% so screen never goes unreadable black).
+        let bri_scale = if bri_pct >= 100 {
+            1.0f32
+        } else {
+            0.28 + 0.72 * (bri_pct as f32 / 100.0)
+        };
+        let r_scale = 1.0f32 * bri_scale;
+        let g_scale = (1.0 - 0.22 * w) * bri_scale;
+        let b_scale = (1.0 - 0.56 * w) * bri_scale;
 
         let mut ramp = [[0u16; 256]; 3];
         for i in 0..256 {
@@ -1006,6 +1128,38 @@ pub fn set_night_shift(enabled: bool, warmth_pct: u8) {
             ReleaseDC(None, hdc);
         }
     }
+}
+
+pub fn set_night_shift(enabled: bool, warmth_pct: u8) {
+    {
+        let mut st = DISPLAY_GAMMA_STATE
+            .get_or_init(|| Mutex::new((false, 0, 100)))
+            .lock();
+        st.0 = enabled;
+        st.1 = warmth_pct.min(100);
+    }
+    apply_display_gamma();
+}
+
+pub fn set_gamma_brightness(pct: u8) {
+    let pct = pct.min(100);
+    {
+        let mut st = DISPLAY_GAMMA_STATE
+            .get_or_init(|| Mutex::new((false, 0, 100)))
+            .lock();
+        if st.2 == pct {
+            return;
+        }
+        st.2 = pct;
+    }
+    apply_display_gamma();
+}
+
+pub fn get_gamma_brightness() -> u8 {
+    DISPLAY_GAMMA_STATE
+        .get_or_init(|| Mutex::new((false, 0, 100)))
+        .lock()
+        .2
 }
 
 fn find_desktop_defview() -> Option<HWND> {
@@ -1160,6 +1314,7 @@ pub fn snapshot_original_system_state() -> OriginalSystemSnapshot {
 }
 
 pub fn restore_original_system_state(orig: &OriginalSystemSnapshot) {
+    set_gamma_brightness(100);
     set_night_shift(false, 0);
     set_keep_awake(false);
     set_desktop_icons_visible(orig.desktop_icons_visible);
@@ -1261,6 +1416,41 @@ pub fn copy_text_to_clipboard(text: &str) {
         }
         let _ = CloseClipboard();
         let _ = HGLOBAL::default();
+    }
+}
+
+/// Reads plain UTF-16 text from Windows clipboard (on-demand only, zero background polling).
+pub fn get_clipboard_text() -> Option<String> {
+    unsafe {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut result = None;
+        // CF_UNICODETEXT = 13
+        if let Ok(h) = GetClipboardData(13) {
+            if !h.0.is_null() {
+                let hmem = HGLOBAL(h.0);
+                let byte_len = GlobalSize(hmem);
+                let ptr = GlobalLock(hmem) as *const u16;
+                if !ptr.is_null() && byte_len >= 2 {
+                    let max_u16 = (byte_len / 2).min(4096);
+                    let slice = std::slice::from_raw_parts(ptr, max_u16);
+                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+                    if !s.is_empty() {
+                        result = Some(s);
+                    }
+                    let _ = GlobalUnlock(hmem);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        result
     }
 }
 

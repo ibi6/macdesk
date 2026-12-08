@@ -1,19 +1,22 @@
 use crossbeam_channel::{unbounded, Sender};
+use macdesk_core::config::{parse_hotkey_combo, KeysConfig, ParsedHotkey};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_F1, VK_LEFT, VK_LWIN, VK_MENU, VK_OEM_3,
-    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
-    VK_VOLUME_UP,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN,
+    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
+    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const LLKHF_INJECTED: u32 = 0x10;
@@ -52,13 +55,79 @@ struct HookState {
     swallowed_key: u16,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CompiledHotkeys {
+    launchpad: Option<ParsedHotkey>,
+    switcher: Option<ParsedHotkey>,
+    stage_wall: Option<ParsedHotkey>,
+    color_picker: Option<ParsedHotkey>,
+    toggle_taskbar: Option<ParsedHotkey>,
+    window_snap_enabled: bool,
+}
+
+impl Default for CompiledHotkeys {
+    fn default() -> Self {
+        Self::from_config(&KeysConfig::default())
+    }
+}
+
+impl CompiledHotkeys {
+    fn from_config(keys: &KeysConfig) -> Self {
+        let compile = |b: &macdesk_core::config::HotkeyBinding| -> Option<ParsedHotkey> {
+            if b.enabled {
+                parse_hotkey_combo(&b.combo)
+            } else {
+                None
+            }
+        };
+        Self {
+            launchpad: compile(&keys.launchpad),
+            switcher: compile(&keys.switcher),
+            stage_wall: compile(&keys.stage_wall),
+            color_picker: compile(&keys.color_picker),
+            toggle_taskbar: compile(&keys.toggle_taskbar),
+            window_snap_enabled: keys.window_snap_enabled,
+        }
+    }
+
+    #[inline]
+    fn matches(slot: Option<ParsedHotkey>, ctrl: bool, alt: bool, shift: bool, vk: u16) -> bool {
+        slot.is_some_and(|h| h.vk == vk && h.ctrl == ctrl && h.alt == alt && h.shift == shift)
+    }
+}
+
 static HOOK_TX: OnceLock<Mutex<Option<Sender<HotkeyEvent>>>> = OnceLock::new();
 static MASK_TX: OnceLock<Mutex<Option<Sender<MaskCmd>>>> = OnceLock::new();
 static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
+static COMPILED_HOTKEYS: OnceLock<Mutex<CompiledHotkeys>> = OnceLock::new();
 
 static INTERCEPT_VOL: AtomicBool = AtomicBool::new(true);
 static INTERCEPT_WIN_TAP: AtomicBool = AtomicBool::new(false);
 static INTERCEPT_WIN_A: AtomicBool = AtomicBool::new(false);
+static GLOBAL_HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
+static RECORDING_HOTKEY: AtomicBool = AtomicBool::new(false);
+static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
+static WAKE_MSG: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_hotkey_wake_target(hwnd: isize, msg: u32) {
+    WAKE_HWND.store(hwnd, Ordering::Relaxed);
+    WAKE_MSG.store(msg, Ordering::Relaxed);
+}
+
+/// Temporarily pauses global hotkey interception while the user is recording a custom
+/// key combination inside Preferences so their chosen shortcut reaches the recorder cleanly.
+pub fn set_hotkey_recording(recording: bool) {
+    RECORDING_HOTKEY.store(recording, Ordering::Relaxed);
+}
+
+/// Returns live `(ctrl, alt, shift)` modifier key state for the Settings shortcut recorder.
+pub fn current_modifier_state() -> (bool, bool, bool) {
+    (
+        key_down(VK_CONTROL.0 as i32),
+        key_down(VK_MENU.0 as i32),
+        key_down(VK_SHIFT.0 as i32),
+    )
+}
 
 fn key_down(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
@@ -93,6 +162,13 @@ fn emit(ev: HotkeyEvent) {
     if let Some(lock) = HOOK_TX.get() {
         if let Some(tx) = lock.lock().as_ref() {
             let _ = tx.try_send(ev);
+        }
+    }
+    let h = WAKE_HWND.load(Ordering::Relaxed);
+    let m = WAKE_MSG.load(Ordering::Relaxed);
+    if h != 0 && m != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), m, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -215,20 +291,26 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 }
             }
 
-            // 3. MacDesk Global Hotkeys
-            if is_down {
+            // 3. MacDesk Global Hotkeys (fully toggleable & user-customizable!)
+            if is_down
+                && !RECORDING_HOTKEY.load(Ordering::Relaxed)
+                && GLOBAL_HOTKEYS_ENABLED.load(Ordering::Relaxed)
+            {
+                let hk = *COMPILED_HOTKEYS
+                    .get_or_init(|| Mutex::new(CompiledHotkeys::default()))
+                    .lock();
                 let mut ev: Option<HotkeyEvent> = None;
-                if alt && !ctrl && !shift && vk == VK_F1.0 {
+                if CompiledHotkeys::matches(hk.launchpad, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleLaunchpad);
-                } else if alt && !ctrl && !shift && vk == VK_OEM_3.0 {
+                } else if CompiledHotkeys::matches(hk.switcher, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleSwitcher);
-                } else if alt && !ctrl && !shift && vk == VK_SPACE.0 {
+                } else if CompiledHotkeys::matches(hk.stage_wall, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleStageWall);
-                } else if alt && shift && !ctrl && vk == b'C' as u16 {
+                } else if CompiledHotkeys::matches(hk.color_picker, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::StartColorPicker);
-                } else if alt && !ctrl && !shift && vk == b'T' as u16 {
+                } else if CompiledHotkeys::matches(hk.toggle_taskbar, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleTaskbar);
-                } else if ctrl && alt && !shift {
+                } else if hk.window_snap_enabled && ctrl && alt && !shift {
                     ev = match vk {
                         x if x == VK_LEFT.0 => Some(HotkeyEvent::SnapLeft),
                         x if x == VK_RIGHT.0 => Some(HotkeyEvent::SnapRight),
@@ -251,10 +333,14 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     }
 }
 
-pub fn configure_hook_flags(intercept_vol: bool, intercept_win_tap: bool, intercept_win_a: bool) {
+pub fn configure_hotkeys(intercept_vol: bool, keys: &KeysConfig) {
     INTERCEPT_VOL.store(intercept_vol, Ordering::Relaxed);
-    INTERCEPT_WIN_TAP.store(intercept_win_tap, Ordering::Relaxed);
-    INTERCEPT_WIN_A.store(intercept_win_a, Ordering::Relaxed);
+    INTERCEPT_WIN_TAP.store(keys.win_key_action != "none", Ordering::Relaxed);
+    INTERCEPT_WIN_A.store(keys.intercept_win_a, Ordering::Relaxed);
+    GLOBAL_HOTKEYS_ENABLED.store(keys.global_enabled, Ordering::Relaxed);
+    let compiled = CompiledHotkeys::from_config(keys);
+    let lock = COMPILED_HOTKEYS.get_or_init(|| Mutex::new(CompiledHotkeys::default()));
+    *lock.lock() = compiled;
 }
 
 /// Spawns:
@@ -287,6 +373,9 @@ pub fn spawn_keyboard_hook_thread(tx: Sender<HotkeyEvent>) {
     std::thread::Builder::new()
         .name("macdesk-keyhook".into())
         .spawn(move || unsafe {
+            // Keep WH_KEYBOARD_LL thread above normal so system-wide keyboard responsiveness
+            // NEVER hitches even while background apps or startup tasks are busy!
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0)
             else {
                 return;

@@ -46,9 +46,27 @@ impl Color {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlassStyle {
+    /// Classic velvety macOS Ventura/Sonoma frosted matte acrylic (calm, uniform, zero wet glare).
+    Frosted,
+    /// Glossy refractive macOS Liquid Glass (translucent crystal body, specular sheen & luminous rim).
+    Liquid,
+}
+
+impl GlassStyle {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "liquid" => Self::Liquid,
+            _ => Self::Frosted,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
+    pub glass_style: GlassStyle,
     pub accent: Color,
     pub danger: Color,
     pub success: Color,
@@ -79,19 +97,20 @@ pub struct Theme {
 impl Theme {
     pub const LIGHT: Self = Self {
         dark: false,
+        glass_style: GlassStyle::Frosted,
         accent: Color::rgb_u8(0, 122, 255, 1.0),
         danger: Color::rgb_u8(255, 59, 48, 1.0),
         success: Color::rgb_u8(52, 199, 89, 1.0),
         warn: Color::rgb_u8(255, 149, 0, 1.0),
         purple: Color::rgb_u8(175, 82, 222, 1.0),
-        glass_bg: Color::rgb_u8(246, 247, 252, 0.80),
-        glass_bg_strong: Color::rgb_u8(250, 250, 254, 0.93),
-        glass_top_sheen: Color::rgba(1.0, 1.0, 1.0, 0.42),
-        glass_border: Color::rgba(1.0, 1.0, 1.0, 0.65),
-        glass_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.14),
-        glass_shadow: Color::rgba(0.0, 0.0, 0.0, 0.22),
-        glass_hover: Color::rgba(0.0, 0.0, 0.0, 0.08),
-        glass_divider: Color::rgba(0.0, 0.0, 0.0, 0.16),
+        glass_bg: Color::rgb_u8(246, 248, 252, 0.85),
+        glass_bg_strong: Color::rgb_u8(249, 250, 253, 0.93),
+        glass_top_sheen: Color::rgba(1.0, 1.0, 1.0, 0.50),
+        glass_border: Color::rgba(1.0, 1.0, 1.0, 0.68),
+        glass_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.12),
+        glass_shadow: Color::rgba(0.0, 0.0, 0.0, 0.17),
+        glass_hover: Color::rgba(0.0, 0.0, 0.0, 0.075),
+        glass_divider: Color::rgba(0.0, 0.0, 0.0, 0.14),
         text: Color::rgb_u8(28, 28, 30, 1.0),
         text_muted: Color::rgb_u8(28, 28, 30, 0.68),
         text_tertiary: Color::rgb_u8(110, 110, 115, 0.85),
@@ -108,19 +127,20 @@ impl Theme {
 
     pub const DARK: Self = Self {
         dark: true,
+        glass_style: GlassStyle::Frosted,
         accent: Color::rgb_u8(10, 132, 255, 1.0),
         danger: Color::rgb_u8(255, 69, 58, 1.0),
         success: Color::rgb_u8(48, 209, 88, 1.0),
         warn: Color::rgb_u8(255, 159, 10, 1.0),
         purple: Color::rgb_u8(191, 90, 242, 1.0),
-        glass_bg: Color::rgb_u8(28, 29, 36, 0.80),
-        glass_bg_strong: Color::rgb_u8(30, 31, 38, 0.93),
-        glass_top_sheen: Color::rgba(1.0, 1.0, 1.0, 0.14),
-        glass_border: Color::rgba(1.0, 1.0, 1.0, 0.22),
-        glass_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.55),
-        glass_shadow: Color::rgba(0.0, 0.0, 0.0, 0.48),
-        glass_hover: Color::rgba(1.0, 1.0, 1.0, 0.12),
-        glass_divider: Color::rgba(1.0, 1.0, 1.0, 0.20),
+        glass_bg: Color::rgb_u8(30, 32, 40, 0.85),
+        glass_bg_strong: Color::rgb_u8(28, 30, 38, 0.93),
+        glass_top_sheen: Color::rgba(1.0, 1.0, 1.0, 0.20),
+        glass_border: Color::rgba(1.0, 1.0, 1.0, 0.18),
+        glass_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.44),
+        glass_shadow: Color::rgba(0.0, 0.0, 0.0, 0.38),
+        glass_hover: Color::rgba(1.0, 1.0, 1.0, 0.11),
+        glass_divider: Color::rgba(1.0, 1.0, 1.0, 0.17),
         text: Color::rgb_u8(245, 245, 247, 1.0),
         text_muted: Color::rgb_u8(235, 235, 245, 0.68),
         text_tertiary: Color::rgb_u8(152, 152, 160, 0.85),
@@ -136,10 +156,29 @@ impl Theme {
     };
 
     pub const fn for_mode(dark: bool) -> Self {
-        if dark {
-            Self::DARK
-        } else {
-            Self::LIGHT
+        Self::for_mode_and_style(dark, GlassStyle::Frosted)
+    }
+
+    pub const fn for_mode_and_style(dark: bool, style: GlassStyle) -> Self {
+        let mut t = if dark { Self::DARK } else { Self::LIGHT };
+        t.glass_style = style;
+        if matches!(style, GlassStyle::Liquid) {
+            if dark {
+                t.glass_bg = Color::rgb_u8(22, 26, 36, 0.62);
+                t.glass_bg_strong = Color::rgb_u8(24, 28, 38, 0.82);
+                t.glass_top_sheen = Color::rgba(1.0, 1.0, 1.0, 0.26);
+                t.glass_border = Color::rgba(1.0, 1.0, 1.0, 0.34);
+                t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.58);
+                t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.52);
+            } else {
+                t.glass_bg = Color::rgb_u8(244, 248, 255, 0.60);
+                t.glass_bg_strong = Color::rgb_u8(248, 250, 255, 0.80);
+                t.glass_top_sheen = Color::rgba(1.0, 1.0, 1.0, 0.68);
+                t.glass_border = Color::rgba(1.0, 1.0, 1.0, 0.88);
+                t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.16);
+                t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.26);
+            }
         }
+        t
     }
 }

@@ -1,11 +1,12 @@
 use crate::actions::AppAction;
-use macdesk_core::config::MacDeskConfig;
+use macdesk_core::config::{format_hotkey_combo, KeysConfig, MacDeskConfig};
 use macdesk_core::state::AppSnapshot;
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
 use macdesk_gfx::widgets_ui::{draw_mac_slider, draw_mac_switch, draw_pill_button, slider_value_from_x};
+use macdesk_win32::keyhook::{current_modifier_state, set_hotkey_recording};
 use macdesk_win32::updater::{GITHUB_ISSUES_URL, GITHUB_RELEASES_URL, GITHUB_REPO, GITHUB_URL};
 
 #[derive(Clone)]
@@ -16,6 +17,8 @@ enum SettingHit {
     Recenter,
     Toggle(&'static str),
     Choice(&'static str, String),
+    RecordHotkey(&'static str),
+    ResetHotkeys,
     Action(AppAction),
 }
 
@@ -46,6 +49,7 @@ pub struct SettingsView {
     dragging_window: bool,
     drag_offset: (f32, f32),
     dragging_slider: Option<&'static str>,
+    recording_hotkey: Option<&'static str>,
     hover_pos: Option<(f32, f32)>,
     pub dirty: bool,
 }
@@ -56,11 +60,11 @@ impl SettingsView {
     const TAB_COUNT: usize = 10;
 
     pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
-        let win = ComposedWindow::new(
+        let mut win = ComposedWindow::new(
             "MacDesk 偏好设置",
             WindowSpec {
-                x: (screen_w - Self::W) / 2,
-                y: (screen_h - Self::H) / 2,
+                x: 0,
+                y: 0,
                 width: Self::W,
                 height: Self::H,
                 topmost: false,
@@ -69,6 +73,15 @@ impl SettingsView {
                 desktop_layer: false,
             },
         )?;
+        let dpi = win.dpi_scale.max(0.5);
+        let pw = (Self::W as f32 * dpi).round() as i32;
+        let ph = (Self::H as f32 * dpi).round() as i32;
+        win.set_bounds(
+            ((screen_w - pw) / 2).max(0),
+            ((screen_h - ph) / 2).max(0),
+            Self::W,
+            Self::H,
+        );
         Ok(Self {
             win,
             open: false,
@@ -86,6 +99,7 @@ impl SettingsView {
             dragging_window: false,
             drag_offset: (0.0, 0.0),
             dragging_slider: None,
+            recording_hotkey: None,
             hover_pos: None,
             dirty: false,
         })
@@ -100,7 +114,16 @@ impl SettingsView {
         self.dirty = true;
     }
 
+    fn stop_recording(&mut self) {
+        if self.recording_hotkey.is_some() {
+            self.recording_hotkey = None;
+            set_hotkey_recording(false);
+            self.dirty = true;
+        }
+    }
+
     pub fn minimize(&mut self) {
+        self.stop_recording();
         self.minimized = true;
         if self.dragging_window || self.dragging_slider.is_some() {
             self.win.release_capture();
@@ -112,6 +135,7 @@ impl SettingsView {
     }
 
     pub fn close(&mut self) {
+        self.stop_recording();
         self.open = false;
         self.minimized = false;
         self.needs_front = false;
@@ -127,8 +151,33 @@ impl SettingsView {
     pub fn handle_events(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
         for ev in self.win.drain_events() {
             match ev {
-                WindowEvent::CloseRequested | WindowEvent::KeyDown { vk: 0x1B } => {
+                WindowEvent::CloseRequested => {
                     self.close();
+                }
+                WindowEvent::Deactivated => {
+                    self.stop_recording();
+                }
+                WindowEvent::KeyDown { vk } => {
+                    if let Some(slot_key) = self.recording_hotkey {
+                        if vk == 0x1B {
+                            // Esc cancels shortcut recording without closing Settings
+                            self.stop_recording();
+                        } else if vk == 0x08 || vk == 0x2E {
+                            // Backspace / Delete disables this shortcut cleanly
+                            Self::set_hotkey_enabled(cfg, slot_key, false);
+                            self.stop_recording();
+                            actions.push(AppAction::SaveConfig);
+                        } else {
+                            let (ctrl, alt, shift) = current_modifier_state();
+                            if let Some(combo) = format_hotkey_combo(ctrl, alt, shift, vk) {
+                                Self::set_hotkey_combo(cfg, slot_key, combo);
+                                self.stop_recording();
+                                actions.push(AppAction::SaveConfig);
+                            }
+                        }
+                    } else if vk == 0x1B {
+                        self.close();
+                    }
                 }
                 WindowEvent::CaptureLost => {
                     if self.dragging_slider.is_some() {
@@ -154,6 +203,7 @@ impl SettingsView {
                         let nx = gx - (self.drag_offset.0 * self.win.dpi_scale).round() as i32;
                         let ny = gy - (self.drag_offset.1 * self.win.dpi_scale).round() as i32;
                         self.win.set_bounds(nx, ny, Self::W, Self::H);
+                        self.dirty = true;
                     } else if let Some(skey) = self.dragging_slider {
                         if let Some(sh) = self.sliders.iter().find(|s| s.key == skey) {
                             let pct = slider_value_from_x(sh.rect, x) as f32 / 100.0;
@@ -210,6 +260,7 @@ impl SettingsView {
                     {
                         match hit {
                             SettingHit::Tab(idx) => {
+                                self.stop_recording();
                                 self.active_tab = idx;
                                 self.wall_scroll = 0.0;
                                 self.log_scroll = 0.0;
@@ -218,31 +269,60 @@ impl SettingsView {
                             SettingHit::Close => self.close(),
                             SettingHit::Minimize => self.minimize(),
                             SettingHit::Recenter => {
+                                let dpi = self.win.dpi_scale.max(0.5);
+                                let pw = (Self::W as f32 * dpi).round() as i32;
+                                let ph = (Self::H as f32 * dpi).round() as i32;
                                 self.win.set_bounds(
-                                    (self.screen_w - Self::W) / 2,
-                                    (self.screen_h - Self::H) / 2,
+                                    ((self.screen_w - pw) / 2).max(0),
+                                    ((self.screen_h - ph) / 2).max(0),
                                     Self::W,
                                     Self::H,
                                 );
                                 self.dirty = true;
                             }
                             SettingHit::Toggle(k) => {
+                                self.stop_recording();
                                 Self::apply_toggle(cfg, k, actions);
                                 actions.push(AppAction::SaveConfig);
                                 self.dirty = true;
                             }
                             SettingHit::Choice(k, v) => {
+                                self.stop_recording();
                                 Self::apply_choice(cfg, k, v, actions);
                                 actions.push(AppAction::SaveConfig);
                                 self.dirty = true;
                             }
+                            SettingHit::RecordHotkey(slot) => {
+                                if self.recording_hotkey == Some(slot) {
+                                    self.stop_recording();
+                                } else {
+                                    self.recording_hotkey = Some(slot);
+                                    set_hotkey_recording(true);
+                                    self.dirty = true;
+                                }
+                            }
+                            SettingHit::ResetHotkeys => {
+                                self.stop_recording();
+                                let def = KeysConfig::default();
+                                cfg.keys.global_enabled = def.global_enabled;
+                                cfg.keys.launchpad = def.launchpad;
+                                cfg.keys.switcher = def.switcher;
+                                cfg.keys.stage_wall = def.stage_wall;
+                                cfg.keys.color_picker = def.color_picker;
+                                cfg.keys.toggle_taskbar = def.toggle_taskbar;
+                                cfg.keys.window_snap_enabled = def.window_snap_enabled;
+                                actions.push(AppAction::SaveConfig);
+                                self.dirty = true;
+                            }
                             SettingHit::Action(act) => {
+                                self.stop_recording();
                                 actions.push(act);
                                 self.dirty = true;
                             }
                         }
                         continue;
                     }
+                    self.stop_recording();
                     // Titlebar drag
                     if y <= 54.0 {
                         self.dragging_window = true;
@@ -302,6 +382,19 @@ impl SettingsView {
             "nightShift.enabled" => actions.push(AppAction::ToggleNightShift),
             "hotCorners.enabled" => cfg.hot_corners.enabled = !cfg.hot_corners.enabled,
             "keys.interceptWinA" => cfg.keys.intercept_win_a = !cfg.keys.intercept_win_a,
+            "keys.globalEnabled" => cfg.keys.global_enabled = !cfg.keys.global_enabled,
+            "keys.launchpad.enabled" => cfg.keys.launchpad.enabled = !cfg.keys.launchpad.enabled,
+            "keys.switcher.enabled" => cfg.keys.switcher.enabled = !cfg.keys.switcher.enabled,
+            "keys.stageWall.enabled" => cfg.keys.stage_wall.enabled = !cfg.keys.stage_wall.enabled,
+            "keys.colorPicker.enabled" => {
+                cfg.keys.color_picker.enabled = !cfg.keys.color_picker.enabled;
+            }
+            "keys.toggleTaskbar.enabled" => {
+                cfg.keys.toggle_taskbar.enabled = !cfg.keys.toggle_taskbar.enabled;
+            }
+            "keys.windowSnap.enabled" => {
+                cfg.keys.window_snap_enabled = !cfg.keys.window_snap_enabled;
+            }
             "osd.replaceNative" => cfg.osd.replace_native = !cfg.osd.replace_native,
             "updates.autoCheck" => cfg.updates.auto_check = !cfg.updates.auto_check,
             "logging.debug" => actions.push(AppAction::ToggleDebugLogging),
@@ -312,6 +405,7 @@ impl SettingsView {
     fn apply_choice(cfg: &mut MacDeskConfig, key: &str, val: String, actions: &mut Vec<AppAction>) {
         match key {
             "theme" => actions.push(AppAction::SetThemeMode(val)),
+            "glassStyle" => cfg.glass_style = val,
             "taskbar.mode" => actions.push(AppAction::SetTaskbarMode(val)),
             "dock.hoverStyle" => cfg.dock.hover_style = val,
             "dock.hideMode" => {
@@ -321,6 +415,43 @@ impl SettingsView {
             "island.placement" => cfg.island.placement = val,
             "keys.winKeyAction" => cfg.keys.win_key_action = val,
             "updates.mirror" => cfg.updates.mirror = val,
+            _ => {}
+        }
+    }
+
+    fn set_hotkey_combo(cfg: &mut MacDeskConfig, slot: &str, combo: String) {
+        match slot {
+            "launchpad" => {
+                cfg.keys.launchpad.combo = combo;
+                cfg.keys.launchpad.enabled = true;
+            }
+            "switcher" => {
+                cfg.keys.switcher.combo = combo;
+                cfg.keys.switcher.enabled = true;
+            }
+            "stageWall" => {
+                cfg.keys.stage_wall.combo = combo;
+                cfg.keys.stage_wall.enabled = true;
+            }
+            "colorPicker" => {
+                cfg.keys.color_picker.combo = combo;
+                cfg.keys.color_picker.enabled = true;
+            }
+            "toggleTaskbar" => {
+                cfg.keys.toggle_taskbar.combo = combo;
+                cfg.keys.toggle_taskbar.enabled = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn set_hotkey_enabled(cfg: &mut MacDeskConfig, slot: &str, enabled: bool) {
+        match slot {
+            "launchpad" => cfg.keys.launchpad.enabled = enabled,
+            "switcher" => cfg.keys.switcher.enabled = enabled,
+            "stageWall" => cfg.keys.stage_wall.enabled = enabled,
+            "colorPicker" => cfg.keys.color_picker.enabled = enabled,
+            "toggleTaskbar" => cfg.keys.toggle_taskbar.enabled = enabled,
             _ => {}
         }
     }
@@ -361,6 +492,7 @@ impl SettingsView {
         let hover_pos = self.hover_pos;
         let wall_scroll = self.wall_scroll;
         let log_scroll = self.log_scroll;
+        let recording_hotkey = self.recording_hotkey;
         let mut wall_max_scroll = 0.0f32;
         let mut log_max_scroll = 0.0f32;
         let mut hits = Vec::new();
@@ -580,7 +712,8 @@ impl SettingsView {
 
             match active_tab {
                 0 => {
-                    fb.add_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色玻璃", "light"), ("深色玻璃", "dark")]);
+                    fb.add_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色模式", "light"), ("深色模式", "dark")]);
+                    fb.add_choices("界面材质风格", &cfg.glass_style, "glassStyle", &[("经典磨砂", "frosted"), ("液态玻璃", "liquid")]);
                     fb.add_choices("Windows 原生任务栏", &cfg.taskbar.mode, "taskbar.mode", &[("保持显示", "normal"), ("自动隐藏", "autohide"), ("完全隐藏", "hidden")]);
                     fb.add_toggle("开机自动启动", "登录 Windows 时自动拉起纯 Rust 原生桌面壳", cfg.launch_at_login, "launchAtLogin");
                     fb.add_toggle("护眼夜览 (Night Shift)", "硬件 Gamma 色温柔化，保护夜间视力", cfg.night_shift.enabled, "nightShift.enabled");
@@ -795,23 +928,123 @@ impl SettingsView {
                     fb.add_choices("单按 Win 键行为", &cfg.keys.win_key_action, "keys.winKeyAction", &[("快捷电源菜单", "powermenu"), ("原生开始", "none"), ("启动台", "launchpad")]);
                     fb.add_toggle("Win + A 打开控制中心", "保持 Win+D / Win+E / Win+Shift+S 等原生组合键不受影响", cfg.keys.intercept_win_a, "keys.interceptWinA");
                     fb.add_toggle("启用屏幕触发角", "鼠标移至左下角打开启动台，右下角快速显示桌面", cfg.hot_corners.enabled, "hotCorners.enabled");
-                    let shortcuts = [
-                        ("Win (单按)", "在程序坞上方弹出极简电源与快捷菜单"),
-                        ("Alt + F1", "呼出液态玻璃悬浮启动台 (Launchpad)"),
-                        ("Alt + `", "打开居中应用切换器 (App Switcher)"),
-                        ("Alt + Space", "打开台前驾驶舱 (Stage Wall 空间/聚焦/连排)"),
-                        ("Alt + Shift + C", "启动 9x9 放大镜屏幕取色器"),
-                        ("Alt + T", "临时切换 Windows 原生任务栏"),
-                        ("Ctrl + Alt + 方向键 / C / Enter", "窗口左右上下半屏贴合 / 黄金居中 / 最大化"),
+
+                    // Interactive Global Hotkeys Header + Master Switch + Reset Defaults
+                    let hdr = RectF::new(content.x, fb.row_y + 2.0, content.w, 28.0);
+                    c.draw_text(
+                        "全局快捷键（点击左侧键位录制新组合键，Esc 取消，Backspace 关闭）",
+                        RectF::new(hdr.x + 2.0, hdr.y, hdr.w - 150.0, hdr.h),
+                        11.0,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let reset_btn = RectF::new(hdr.right() - 134.0, hdr.y + 2.0, 74.0, 24.0);
+                    draw_pill_button(
+                        c,
+                        reset_btn,
+                        "恢复默认",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| reset_btn.contains(x, y)),
+                        theme,
+                    );
+                    fb.hits.push((reset_btn, SettingHit::ResetHotkeys));
+                    let master_sw = RectF::new(hdr.right() - 46.0, hdr.y + 3.0, 42.0, 22.0);
+                    draw_mac_switch(c, master_sw, cfg.keys.global_enabled, theme);
+                    fb.hits.push((master_sw.inset(-4.0, -4.0), SettingHit::Toggle("keys.globalEnabled")));
+
+                    let custom_rows: [(&'static str, &'static str, &str, &str, bool); 5] = [
+                        ("launchpad", "keys.launchpad.enabled", &cfg.keys.launchpad.combo, "呼出悬浮启动台 (Launchpad)", cfg.keys.launchpad.enabled),
+                        ("switcher", "keys.switcher.enabled", &cfg.keys.switcher.combo, "打开居中应用切换器 (App Switcher)", cfg.keys.switcher.enabled),
+                        ("stageWall", "keys.stageWall.enabled", &cfg.keys.stage_wall.combo, "打开台前控制台 (Stage Wall)", cfg.keys.stage_wall.enabled),
+                        ("colorPicker", "keys.colorPicker.enabled", &cfg.keys.color_picker.combo, "启动 9x9 放大镜屏幕取色器", cfg.keys.color_picker.enabled),
+                        ("toggleTaskbar", "keys.toggleTaskbar.enabled", &cfg.keys.toggle_taskbar.combo, "临时切换 Windows 原生任务栏", cfg.keys.toggle_taskbar.enabled),
                     ];
-                    let mut sy = fb.row_y;
-                    for (k, desc) in shortcuts {
-                        let r = RectF::new(content.x, sy, content.w, 29.0);
-                        c.fill_rounded_rect(r, 9.0, theme.card_bg.with_alpha(0.65));
-                        c.draw_text(k, RectF::new(r.x + 14.0, r.y, 200.0, r.h), 11.5, TextWeight::Bold, theme.accent, TextAlign::Left);
-                        c.draw_text(desc, RectF::new(r.x + 220.0, r.y, r.w - 234.0, r.h), 11.5, TextWeight::Normal, theme.text_muted, TextAlign::Left);
-                        sy += 34.0;
+                    let mut sy = hdr.bottom() + 6.0;
+                    for (slot, tog_key, combo, desc, enabled) in custom_rows {
+                        let r = RectF::new(content.x, sy, content.w, 33.0);
+                        let is_rec = recording_hotkey == Some(slot);
+                        let active = cfg.keys.global_enabled && enabled;
+                        c.fill_rounded_rect(r, 10.0, theme.card_bg.with_alpha(if active { 0.76 } else { 0.45 }));
+
+                        // Clickable Keycap Pill -> Live Hotkey Recorder!
+                        let key_r = RectF::new(r.x + 8.0, r.y + 4.0, 152.0, 25.0);
+                        let key_hov = hover_pos.is_some_and(|(x, y)| key_r.contains(x, y));
+                        let key_bg = if is_rec {
+                            theme.accent
+                        } else if key_hov {
+                            theme.accent.with_alpha(0.20)
+                        } else {
+                            theme.surface_card
+                        };
+                        c.fill_rounded_rect(key_r, 8.0, key_bg);
+                        c.stroke_rounded_rect(
+                            key_r,
+                            8.0,
+                            if is_rec || key_hov {
+                                theme.accent.with_alpha(0.85)
+                            } else {
+                                theme.glass_divider.with_alpha(0.45)
+                            },
+                            1.0,
+                        );
+                        let key_label = if is_rec {
+                            "请按下组合键...".to_string()
+                        } else if combo.is_empty() {
+                            "点击设置".to_string()
+                        } else {
+                            combo.replace('+', " + ")
+                        };
+                        let key_fg = if is_rec {
+                            Color::rgba(1.0, 1.0, 1.0, 0.98)
+                        } else if active {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        };
+                        c.draw_text(&key_label, key_r, 11.2, TextWeight::Bold, key_fg, TextAlign::Center);
+                        fb.hits.push((key_r, SettingHit::RecordHotkey(slot)));
+
+                        c.draw_text(
+                            desc,
+                            RectF::new(key_r.right() + 12.0, r.y, r.w - key_r.w - 76.0, r.h),
+                            11.5,
+                            TextWeight::Normal,
+                            if active { theme.text } else { theme.text_muted },
+                            TextAlign::Left,
+                        );
+
+                        let sw_r = RectF::new(r.right() - 48.0, r.cy() - 10.0, 38.0, 20.0);
+                        draw_mac_switch(c, sw_r, active, theme);
+                        fb.hits.push((sw_r.inset(-4.0, -4.0), SettingHit::Toggle(tog_key)));
+                        sy += 37.0;
                     }
+
+                    // Window Snapping Combo Toggle Row
+                    let snap_r = RectF::new(content.x, sy, content.w, 33.0);
+                    let snap_active = cfg.keys.global_enabled && cfg.keys.window_snap_enabled;
+                    c.fill_rounded_rect(snap_r, 10.0, theme.card_bg.with_alpha(if snap_active { 0.76 } else { 0.45 }));
+                    let snap_badge = RectF::new(snap_r.x + 8.0, snap_r.y + 4.0, 152.0, 25.0);
+                    c.fill_rounded_rect(snap_badge, 8.0, theme.surface_card);
+                    c.draw_text(
+                        "Ctrl + Alt + 方向 / C / ↵",
+                        snap_badge,
+                        10.2,
+                        TextWeight::SemiBold,
+                        if snap_active { theme.accent } else { theme.text_muted },
+                        TextAlign::Center,
+                    );
+                    c.draw_text(
+                        "窗口半屏贴合 / 居中 / 最大化 / 置顶 (Ctrl+Alt+T)",
+                        RectF::new(snap_badge.right() + 12.0, snap_r.y, snap_r.w - snap_badge.w - 76.0, snap_r.h),
+                        11.3,
+                        TextWeight::Normal,
+                        if snap_active { theme.text } else { theme.text_muted },
+                        TextAlign::Left,
+                    );
+                    let snap_sw = RectF::new(snap_r.right() - 48.0, snap_r.cy() - 10.0, 38.0, 20.0);
+                    draw_mac_switch(c, snap_sw, snap_active, theme);
+                    fb.hits.push((snap_sw.inset(-4.0, -4.0), SettingHit::Toggle("keys.windowSnap.enabled")));
                 }
                 8 => {
                     // ---- Tab 8: GitHub 开源地址 + 自动更新中心 + 实时引擎遥测 ----
@@ -995,18 +1228,18 @@ impl SettingsView {
                     fb.hits.push((quit_btn, SettingHit::Action(AppAction::Quit)));
                 }
                 _ => {
-                    // ---- Tab 9: 诊断与运行日志中心 (实时可滚动日志终端) ----
+                    // ---- Tab 9: 运行状态与精简日志中心（默认只关注报错/警告与关键里程碑，无噪音！） ----
                     fb.add_toggle(
-                        "启用 Debug 详细日志",
-                        "开启后记录更细粒度的调试信息，便于排查问题（单文件上限 2MB 自动轮转）",
+                        "记录详细 Debug 日志（默认关闭）",
+                        "关闭时仅显示报错、警告与关键状态；仅在排查异常时开启",
                         cfg.logging.debug,
                         "logging.debug",
                     );
 
                     // Action Buttons Row
-                    let b_dir = RectF::new(content.x, fb.row_y, 118.0, 30.0);
-                    let b_cpy = RectF::new(b_dir.right() + 8.0, fb.row_y, 134.0, 30.0);
-                    let b_ref = RectF::new(b_cpy.right() + 8.0, fb.row_y, 76.0, 30.0);
+                    let b_dir = RectF::new(content.x, fb.row_y, 112.0, 30.0);
+                    let b_cpy = RectF::new(b_dir.right() + 8.0, fb.row_y, 128.0, 30.0);
+                    let b_ref = RectF::new(b_cpy.right() + 8.0, fb.row_y, 72.0, 30.0);
                     let b_clr = RectF::new(content.right() - 88.0, fb.row_y, 88.0, 30.0);
                     draw_pill_button(c, b_dir, "打开日志目录", false, hover_pos.is_some_and(|(x, y)| b_dir.contains(x, y)), theme);
                     draw_pill_button(c, b_cpy, "复制诊断报告", true, hover_pos.is_some_and(|(x, y)| b_cpy.contains(x, y)), theme);
@@ -1037,44 +1270,91 @@ impl SettingsView {
                     fb.hits.push((b_ref, SettingHit::Action(AppAction::RefreshAll)));
                     fb.hits.push((b_clr, SettingHit::Action(AppAction::ClearLogs)));
 
-                    // File Path & Size Caption
-                    let meta_y = fb.row_y + 38.0;
-                    c.draw_text_ex(
-                        &format!("日志文件：{}  ({} KB · 最近 {} 条 · 滚轮上下翻阅)", snap.log_file_path, snap.log_file_size_kb, snap.recent_logs.len()),
-                        RectF::new(content.x, meta_y, content.w, 16.0),
-                        10.5,
-                        TextWeight::Normal,
-                        theme.text_muted,
+                    // Filter out noisy [DEBUG] lines unless user explicitly enabled Debug mode!
+                    let display_logs: Vec<&String> = if cfg.logging.debug {
+                        snap.recent_logs.iter().collect()
+                    } else {
+                        snap.recent_logs
+                            .iter()
+                            .filter(|l| !l.contains("[DEBUG]"))
+                            .collect()
+                    };
+                    let err_count = display_logs
+                        .iter()
+                        .filter(|l| l.contains("[ERROR]") || l.contains("[FATAL]"))
+                        .count();
+                    let warn_count = display_logs
+                        .iter()
+                        .filter(|l| l.contains("[WARN]"))
+                        .count();
+
+                    // Health Summary Banner (instant green/amber/red glance!)
+                    let banner_y = fb.row_y + 38.0;
+                    let banner = RectF::new(content.x, banner_y, content.w, 34.0);
+                    let (b_col, b_txt) = if err_count > 0 {
+                        (
+                            theme.danger,
+                            format!(
+                                "▲ 检测到 {err_count} 条错误 / {warn_count} 条警告  |  共 {} 条关键记录 ({} KB)",
+                                display_logs.len(),
+                                snap.log_file_size_kb
+                            ),
+                        )
+                    } else if warn_count > 0 {
+                        (
+                            theme.warn,
+                            format!(
+                                "▲ 检测到 {warn_count} 条警告，0 错误  |  共 {} 条关键记录 ({} KB)",
+                                display_logs.len(),
+                                snap.log_file_size_kb
+                            ),
+                        )
+                    } else {
+                        (
+                            theme.success,
+                            format!(
+                                "● 系统运行正常（0 错误 / 0 警告）  |  {}模式 · {} 条记录 ({} KB)",
+                                if cfg.logging.debug { "详细调试" } else { "精简" },
+                                display_logs.len(),
+                                snap.log_file_size_kb
+                            ),
+                        )
+                    };
+                    c.fill_rounded_rect(banner, 10.0, b_col.with_alpha(0.14));
+                    c.stroke_rounded_rect(banner, 10.0, b_col.with_alpha(0.45), 1.0);
+                    c.draw_text(
+                        &b_txt,
+                        banner.inset(12.0, 0.0),
+                        11.5,
+                        TextWeight::SemiBold,
+                        b_col,
                         TextAlign::Left,
-                        false,
-                        true,
                     );
 
-                    // Live Scrollable Dark Log Console
-                    let box_top = meta_y + 22.0;
-                    let console = RectF::new(content.x, box_top, content.w, (content.bottom() - box_top).max(160.0));
+                    // Clean Scrollable Dark Log Console
+                    let box_top = banner.bottom() + 10.0;
+                    let console = RectF::new(content.x, box_top, content.w, (content.bottom() - box_top).max(150.0));
                     c.fill_rounded_rect(console, 14.0, Color::rgb_u8(16, 18, 26, 0.94));
                     c.stroke_rounded_rect(console, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.14), 1.0);
 
                     let pad = 10.0;
-                    let line_h = 18.0;
+                    let line_h = 19.0;
                     let vp_h = (console.h - pad * 2.0).max(40.0);
-                    let total_h = snap.recent_logs.len() as f32 * line_h;
+                    let total_h = display_logs.len() as f32 * line_h;
                     log_max_scroll = (total_h - vp_h).max(0.0);
-                    // Show newest entries first (reverse order) so latest logs are immediately visible at top!
                     let scroll = log_scroll.clamp(0.0, log_max_scroll);
 
-                    if snap.recent_logs.is_empty() {
+                    if display_logs.is_empty() {
                         c.draw_text(
-                            "暂无日志记录",
+                            "暂无错误或警告，系统运行平稳",
                             console,
-                            12.0,
-                            TextWeight::Normal,
-                            Color::rgba(0.75, 0.80, 0.90, 0.65),
+                            12.5,
+                            TextWeight::Medium,
+                            Color::rgb_u8(52, 211, 153, 0.90),
                             TextAlign::Center,
                         );
                     } else {
-                        for (idx, line) in snap.recent_logs.iter().rev().enumerate() {
+                        for (idx, line) in display_logs.iter().rev().enumerate() {
                             let y = console.y + pad + idx as f32 * line_h - scroll;
                             if y + line_h < console.y + pad || y > console.bottom() - pad {
                                 continue;
@@ -1084,9 +1364,9 @@ impl SettingsView {
                             } else if line.contains("[WARN]") {
                                 Color::rgb_u8(255, 186, 73, 0.98)
                             } else if line.contains("[DEBUG]") {
-                                Color::rgb_u8(152, 162, 182, 0.85)
+                                Color::rgb_u8(152, 162, 182, 0.80)
                             } else {
-                                Color::rgb_u8(216, 228, 248, 0.95)
+                                Color::rgb_u8(216, 228, 248, 0.92)
                             };
                             c.draw_text_ex(
                                 line,

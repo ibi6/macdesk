@@ -18,13 +18,18 @@ use crate::worker::{BackgroundRuntime, WorkerCommand, WorkerEvent};
 use crossbeam_channel::unbounded;
 use macdesk_core::config::{ConfigStore, DockPin, WidgetItemConfig};
 use macdesk_core::dock_metrics::should_reserve_dock_work_area;
+use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
-use macdesk_core::stage_model::compute_desktop_tile_rects;
 use macdesk_core::state::AppSnapshot;
-use macdesk_gfx::{GpuDevice, Theme, WM_APP_TRAY, WM_APP_WAKE};
-use macdesk_win32::net_stats::trim_self_working_set;
+use macdesk_gfx::{
+    register_raw_mouse_sink, take_raw_mouse_flags, GlassStyle, GpuDevice, RendererMode, Theme,
+    WM_APP_TRAY, WM_APP_WAKE,
+};
 use macdesk_win32::drag_drop::start_file_drag_out;
-use macdesk_win32::keyhook::{configure_hook_flags, spawn_keyboard_hook_thread, HotkeyEvent};
+use macdesk_win32::keyhook::{
+    configure_hotkeys, set_hotkey_wake_target, spawn_keyboard_hook_thread, HotkeyEvent,
+};
+use macdesk_win32::net_stats::{query_self_telemetry, ProcessTelemetry};
 use macdesk_win32::osd_suppress::{suppress_win10_native_osd, CrashGuardHandle};
 use macdesk_win32::traybridge::OwnTrayIcon;
 use macdesk_win32::util::{
@@ -34,11 +39,12 @@ use macdesk_win32::util::{
 use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
 use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, focus_window, get_cursor_pos, get_primary_monitor_rects,
-    is_any_mouse_button_down, is_window_foreground, minimize_window, position_window_rect,
-    power_action, refit_maximized_windows_to_work_area, restore_default_work_area,
-    restore_original_system_state, set_desktop_icons_visible, set_keep_awake, set_night_shift,
-    set_primary_work_area_insets, set_taskbar_mode, show_desktop, snap_foreground_window,
-    snapshot_original_system_state, toggle_pin_top, unregister_appbar, SnapLayout,
+    is_any_mouse_button_down, is_window_foreground, minimize_window, power_action,
+    refit_maximized_windows_to_work_area, restore_default_work_area, restore_original_system_state,
+    set_desktop_icons_visible, set_gamma_brightness, set_keep_awake, set_night_shift,
+    set_primary_work_area_insets,
+    set_taskbar_mode, show_desktop, snap_foreground_window, snapshot_original_system_state,
+    toggle_pin_top, unregister_appbar, SnapLayout,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -75,10 +81,26 @@ fn run() -> anyhow::Result<()> {
         .windows(2)
         .find(|w| w[0] == "--smoke-test")
         .and_then(|w| w[1].parse().ok());
+    let bench_dock = args.iter().any(|a| a == "--bench-dock");
+    let renderer_mode = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--renderer=").and_then(RendererMode::from_str_opt))
+        .or_else(|| {
+            args.windows(2)
+                .find(|w| w[0] == "--renderer")
+                .and_then(|w| RendererMode::from_str_opt(&w[1]))
+        })
+        .unwrap_or(RendererMode::Warp);
     let open_settings_on_start = args.iter().any(|a| a == "--settings");
+    let is_test_run = smoke_test_secs.is_some() || bench_dock;
 
-    // 2. Single-instance OS mutex
-    let mutex_name = to_wide("Local\\MacDeskRS_SingleInstance_v2");
+    // 2. Single-instance OS mutex (isolated for automated benchmark / smoke runs so live shell stays untouched!)
+    let mutex_str = if is_test_run {
+        format!("Local\\MacDeskRS_Bench_{}", std::process::id())
+    } else {
+        "Local\\MacDeskRS_SingleInstance_v2".to_string()
+    };
+    let mutex_name = to_wide(&mutex_str);
     let _instance_mutex = unsafe {
         let h = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -93,14 +115,6 @@ fn run() -> anyhow::Result<()> {
         cfg_store.data_dir().join("logs"),
         cfg_store.data.logging.debug,
     ));
-    logger.info(
-        "boot",
-        format!(
-            "MacDesk Native v{} (Pure Rust DirectComposition 180Hz) starting | {}",
-            env!("CARGO_PKG_VERSION"),
-            GITHUB_URL
-        ),
-    );
 
     if cfg_store.data.original.is_none() {
         let orig = snapshot_original_system_state();
@@ -112,47 +126,64 @@ fn run() -> anyhow::Result<()> {
         let _ = cfg_store.save();
     }
 
-    // 4. Spawn standalone <400KB Crash Guard watchdog
+    // 4. Spawn standalone Crash Guard watchdog (skipped during isolated benchmark runs)
     let orig_autohide = cfg_store
         .data
         .original
         .as_ref()
         .map(|o| o.taskbar_auto_hide)
         .unwrap_or(false);
-    let mut guard = CrashGuardHandle::spawn(orig_autohide);
+    let mut guard = if is_test_run {
+        None
+    } else {
+        Some(CrashGuardHandle::spawn(orig_autohide))
+    };
 
-    // 5. Create shared singleton Direct3D11 + DXGI + DirectComposition + Direct2D1.1 + DirectWrite GPU device
-    let gpu = GpuDevice::new()?;
+    // 5. Create shared singleton rendering device (WARP or display-matched single GPU)
+    let gpu = GpuDevice::new_with_mode(renderer_mode)?;
+    logger.info(
+        "boot",
+        format!(
+            "MacDesk Native v{} starting | renderer={} | {}",
+            env!("CARGO_PKG_VERSION"),
+            gpu.renderer_name,
+            GITHUB_URL
+        ),
+    );
     let (mon_rect, _) = get_primary_monitor_rects();
-    let dpi_approx = 1.0f32;
     let screen_w = mon_rect.width().max(1280);
     let screen_h = mon_rect.height().max(720);
 
     // 6. Create all DirectComposition views (Popovers/Overlays/Settings stay hidden = 0 VRAM until opened!)
     let mut menubar = MenuBarView::new(screen_w)?;
+    let init_dpi = menubar.win.dpi_scale.max(0.5);
+    gpu.set_screen_logical_size(screen_w as f32 / init_dpi, screen_h as f32 / init_dpi);
     let mut dock = DockView::new(screen_w, screen_h, &cfg_store.data)?;
     let mut island = DynamicIslandView::new(screen_w)?;
-    let mut widgets = WidgetsView::new(screen_w, &cfg_store.data)?;
+    let mut widgets = WidgetsView::new(screen_w, screen_h, &cfg_store.data)?;
     let mut popovers = PopoverHost::new(screen_w, screen_h)?;
     let mut overlays = OverlayHost::new(screen_w, screen_h)?;
     let mut stage_wall = StageWallView::new(screen_w, screen_h)?;
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
     let mut settings = SettingsView::new(screen_w, screen_h)?;
 
-    // Convert logical width using actual window DPI
-    let logical_w = ((screen_w as f32) / menubar.win.dpi_scale).round() as i32;
-    if (menubar.win.dpi_scale - dpi_approx).abs() > 0.01 {
-        menubar.win.set_bounds(0, 0, logical_w, 36);
-        let dock_h = macdesk_core::dock_metrics::compute_dock_win_height(&cfg_store.data.dock);
-        dock.win
-            .set_bounds(0, screen_h - (dock_h as f32 * dock.win.dpi_scale).round() as i32, logical_w, dock_h);
-    }
+    // Register zero-polling Win32 Raw Input mouse sink on MenuBar HWND so idle main loop sleeps at 0 Hz!
+    let raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
+    set_hotkey_wake_target(menubar.win.hwnd_isize(), WM_APP_WAKE);
 
     // Own system tray icon hosted on MenuBar HWND
-    let _own_tray = OwnTrayIcon::add(menubar.win.hwnd(), WM_APP_TRAY, "MacDesk Native (Rust 180Hz)");
+    let _own_tray = if is_test_run {
+        None
+    } else {
+        Some(OwnTrayIcon::add(
+            menubar.win.hwnd(),
+            WM_APP_TRAY,
+            "MacDesk Native (Rust 180Hz)",
+        ))
+    };
 
     // Apply initial system preferences safely
-    if cfg_store.data.taskbar.mode != "normal" && smoke_test_secs.is_none() {
+    if cfg_store.data.taskbar.mode != "normal" && !is_test_run {
         set_taskbar_mode(&cfg_store.data.taskbar.mode);
     }
     // Reserve top MenuBar + bottom Dock work areas cleanly so maximized windows NEVER lose their
@@ -181,7 +212,7 @@ fn run() -> anyhow::Result<()> {
             0
         };
         let bottom_px = if should_reserve_dock_work_area(&cfg.dock, false, &cfg.taskbar.mode) {
-            ((cfg.dock.icon_size + 22.0) * dpi_s).round() as i32
+            ((cfg.dock.icon_size + cfg.dock.bottom_offset + 22.0) * dpi_s).round() as i32
         } else {
             0
         };
@@ -192,30 +223,43 @@ fn run() -> anyhow::Result<()> {
         }
     };
 
-    if smoke_test_secs.is_none() {
-        sync_appbars(
-            &cfg_store.data,
-            menubar.win.dpi_scale,
-            &own_hwnd_set,
-            true,
+    if !is_test_run {
+        // Set work-area inset immediately (zero-broadcast SPI_SETWORKAREA flags=0) WITHOUT
+        // triggering a duplicate refit storm before Frame 1 renders! A single gentle staggered
+        // refit runs once at +220ms ONLY for pre-existing maximized windows overlapping MenuBar.
+        let dpi_s = menubar.win.dpi_scale;
+        let top_px = if cfg_store.data.menubar.enabled && cfg_store.data.menubar.reserve {
+            (32.0 * dpi_s).round() as i32
+        } else {
+            0
+        };
+        let bottom_px =
+            if should_reserve_dock_work_area(&cfg_store.data.dock, false, &cfg_store.data.taskbar.mode)
+            {
+                ((cfg_store.data.dock.icon_size + cfg_store.data.dock.bottom_offset + 22.0) * dpi_s)
+                    .round() as i32
+            } else {
+                0
+            };
+        let _ = set_primary_work_area_insets(
+            top_px,
+            bottom_px,
+            cfg_store.data.taskbar.mode == "normal",
         );
     }
-    if cfg_store.data.night_shift.enabled {
+    if cfg_store.data.night_shift.enabled && !is_test_run {
         set_night_shift(true, cfg_store.data.night_shift.warmth);
     }
-    if cfg_store.data.osd.replace_native && smoke_test_secs.is_none() {
+    if cfg_store.data.osd.replace_native && !is_test_run {
         suppress_win10_native_osd(true);
     }
-    configure_hook_flags(
-        cfg_store.data.osd.replace_native,
-        cfg_store.data.keys.win_key_action != "none",
-        cfg_store.data.keys.intercept_win_a,
-    );
+    configure_hotkeys(cfg_store.data.osd.replace_native, &cfg_store.data.keys);
 
-    // 7. Start non-blocking background worker threads + dedicated WH_KEYBOARD_LL thread
+    // 7. Start zero-polling OS-event-driven background runtime + dedicated WH_KEYBOARD_LL thread
     let bg = BackgroundRuntime::start(
         menubar.win.hwnd_isize(),
         WM_APP_WAKE,
+        menubar.win.dpi_scale,
         cfg_store.data.clone(),
         logger.clone(),
     );
@@ -234,36 +278,45 @@ fn run() -> anyhow::Result<()> {
     }
 
     let (hk_tx, hk_rx) = unbounded::<HotkeyEvent>();
-    if smoke_test_secs.is_none() {
+    if !is_test_run {
         spawn_keyboard_hook_thread(hk_tx);
     }
 
     if open_settings_on_start {
         settings.open_tab(0);
+        bg.send(WorkerCommand::LoadCatalog);
+        bg.send(WorkerCommand::LoadWallpapers);
+        bg.send(WorkerCommand::LoadLogs);
     }
 
-    // 8. Main 180Hz DWM-Synced Event & Render Loop (0% CPU/GPU when idle, instant 180Hz during interaction!)
+    // 8. Main 180Hz DWM-Synced / 0Hz Idle-Sleeping Event & Render Loop
     let mut snap = AppSnapshot::default();
+    snap.log_file_path = logger.log_file().to_string_lossy().to_string();
     snap.update.current_version = env!("CARGO_PKG_VERSION").to_string();
     snap.update.release_url = GITHUB_RELEASES_URL.to_string();
     snap.update.status_text = format!("当前版本 v{}（点击检查 GitHub 最新版本）", env!("CARGO_PKG_VERSION"));
     let mut auto_update_checked = false;
-    let mut fullscreen_streak: u8 = 0;
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
     let mut last_frame = Instant::now();
     let mut last_clock_sec = chrono::Local::now().timestamp();
+    let mut last_clock_poll = Instant::now();
+    let mut last_mid_cursor_at = Instant::now() - Duration::from_secs(1);
+    let mut last_cursor_in_mid = false;
     let mut last_corner_trigger = Instant::now() - Duration::from_secs(5);
     let mut keep_awake = false;
     let mut temp_taskbar_visible = false;
     let mut prev_mouse_down = false;
     let mut smoothed_fps = 180.0f32;
     let mut running = true;
-    let mut trimmed_after_boot = false;
     let mut was_heavy_open = false;
     let mut trim_due_at: Option<Instant> = None;
-    let mut last_periodic_trim = Instant::now();
     let mut last_wa_check = Instant::now();
     let mut post_boot_wa_done = false;
+    let mut first_cursor_sync = true;
+    let mut prev_any_animating = false;
+    let mut woke_from_sleep = true;
+    let mut smoke_baseline: Option<(Instant, ProcessTelemetry)> = None;
+    let mut bench_done = false;
     let boot_at = Instant::now();
     let mut vol_override_until: Option<Instant> = None;
     let mut bri_override_until: Option<Instant> = None;
@@ -289,101 +342,39 @@ fn run() -> anyhow::Result<()> {
             break;
         }
 
-        // Drain background worker snapshots, GPU icons, & OSD events
+        // Drain granular OS-event-driven background updates (zero monolithic AppSnapshot cloning!)
         while let Ok(ev) = bg.event_rx.try_recv() {
             match ev {
-                WorkerEvent::Snapshot(new_snap) => {
-                    let mut s = *new_snap;
-                    s.keep_awake = keep_awake;
-                    s.update = snap.update.clone();
-                    if !snap.current_wallpaper.is_empty() && s.current_wallpaper.is_empty() {
-                        s.current_wallpaper = snap.current_wallpaper.clone();
-                    }
-                    // Preserve optimistic slider & device states during active drag/settling so 450ms snapshots NEVER snap sliders backward!
-                    let now_snap = Instant::now();
-                    let dragging_cc = matches!(popovers.active, ActivePopover::ControlCenter { .. })
-                        && popovers.is_dragging();
-                    if dragging_cc || vol_override_until.is_some_and(|t| now_snap < t) {
-                        s.audio.volume = snap.audio.volume;
-                        s.audio.muted = snap.audio.muted;
-                    }
-                    if dragging_cc || bri_override_until.is_some_and(|t| now_snap < t) {
-                        s.stats.brightness = snap.stats.brightness;
-                    }
-                    app_vol_overrides.retain(|_, (_, _, until)| now_snap < *until);
-                    for sess in &mut s.audio.sessions {
-                        if let Some(&(ov_vol, ov_muted, _)) = app_vol_overrides.get(&sess.key) {
-                            sess.volume = ov_vol;
-                            sess.muted = ov_muted;
-                        }
-                    }
-                    if let Some((ref ov_id, ref ov_name, until)) = audio_dev_override {
-                        if now_snap < until {
-                            s.audio.default_id = ov_id.clone();
-                            if !ov_name.is_empty() {
-                                s.audio.device_name = ov_name.clone();
-                            }
-                            for d in &mut s.audio.devices {
-                                d.is_default = d.id == *ov_id;
-                            }
-                        } else {
-                            audio_dev_override = None;
-                        }
-                    }
-                    // Immediately filter any in-flight snapshot against locally dismissed/cleared notifications
-                    // so clicking Clear ONCE removes them permanently without ever bouncing back!
-                    if local_cleared_notif_id > 0 || !local_dismissed_notifs.is_empty() {
-                        s.notifications.retain(|n| {
-                            n.id > local_cleared_notif_id && !local_dismissed_notifs.contains(&n.id)
-                        });
-                    }
-                    // Debounce fullscreen hide across 2 scans (~900ms) so transient borderless/splash windows never blink the shell
-                    if s.fullscreen_active {
-                        fullscreen_streak = fullscreen_streak.saturating_add(1);
-                    } else {
-                        fullscreen_streak = 0;
-                    }
-                    s.fullscreen_active = fullscreen_streak >= 2;
-
+                WorkerEvent::WindowsUpdated(scan) => {
+                    let s = *scan;
+                    let next_fs = s.fullscreen_active;
                     let mb_changed = s.active_app_name != snap.active_app_name
-                        || s.fullscreen_active != snap.fullscreen_active
-                        || s.primary_has_maximized != snap.primary_has_maximized
-                        || s.stats.cpu_pct != snap.stats.cpu_pct
-                        || s.stats.ram_pct != snap.stats.ram_pct
-                        || s.stats.net_rx_bps != snap.stats.net_rx_bps
-                        || s.stats.battery_pct != snap.stats.battery_pct
-                        || s.ai_quota.compact_text != snap.ai_quota.compact_text
-                        || s.proxy.delay_ms != snap.proxy.delay_ms
-                        || s.proxy.active != snap.proxy.active
-                        || s.tray_items.len() != snap.tray_items.len()
-                        || s.notifications.len() != snap.notifications.len()
-                        || s.dark_mode_os != snap.dark_mode_os;
-
+                        || next_fs != snap.fullscreen_active
+                        || s.primary_has_maximized != snap.primary_has_maximized;
                     let dock_changed = s.active_hwnd != snap.active_hwnd
-                        || s.fullscreen_active != snap.fullscreen_active
+                        || next_fs != snap.fullscreen_active
                         || s.primary_has_maximized != snap.primary_has_maximized
                         || s.dock_overlapped != snap.dock_overlapped
                         || s.windows.len() != snap.windows.len()
-                        || s.stats.recycle_count != snap.stats.recycle_count
-                        || s.dark_mode_os != snap.dark_mode_os;
+                        || s.windows
+                            .iter()
+                            .zip(snap.windows.iter())
+                            .any(|(a, b)| a.hwnd != b.hwnd || a.minimized != b.minimized || a.is_active != b.is_active);
+                    let island_changed = next_fs != snap.fullscreen_active;
 
-                    let island_changed = s.fullscreen_active != snap.fullscreen_active
-                        || s.media.title != snap.media.title
-                        || s.media.playing != snap.media.playing
-                        || s.mic_in_use != snap.mic_in_use
-                        || s.cam_in_use != snap.cam_in_use
-                        || s.notifications.len() != snap.notifications.len()
-                        || s.dark_mode_os != snap.dark_mode_os;
+                    snap.active_hwnd = s.active_hwnd;
+                    snap.active_app_name = s.active_app_name;
+                    snap.active_window_title = s.active_window_title;
+                    snap.fullscreen_active = next_fs;
+                    snap.primary_has_maximized = s.primary_has_maximized;
+                    snap.dock_overlapped = s.dock_overlapped;
+                    snap.windows = s.windows;
 
-                    let widgets_changed = s.stats.cpu_pct != snap.stats.cpu_pct
-                        || s.stats.ram_pct != snap.stats.ram_pct
-                        || s.stats.net_rx_bps != snap.stats.net_rx_bps
-                        || s.media.title != snap.media.title
-                        || s.media.playing != snap.media.playing
-                        || s.ai_quota.compact_text != snap.ai_quota.compact_text
-                        || s.dark_mode_os != snap.dark_mode_os;
+                    dock.sync_hide_target(&cfg_store.data, &snap);
+                    if next_fs && matches!(popovers.active, ActivePopover::DockPreview { .. }) {
+                        popovers.close();
+                    }
 
-                    snap = s;
                     if mb_changed {
                         menubar.dirty = true;
                     }
@@ -391,32 +382,55 @@ fn run() -> anyhow::Result<()> {
                         dock.dirty = true;
                     }
                     if island_changed {
-                        island.dirty = true;
-                    }
-                    if widgets_changed {
-                        widgets.dirty = true;
-                    }
-                    if !popovers.active.is_none() {
-                        popovers.dirty = true;
-                    }
-                    if overlays.active != ActiveOverlay::None {
-                        overlays.dirty = true;
+                        island.mark_state_dirty();
                     }
                     if stage_wall.open {
                         stage_wall.dirty = true;
                     }
-                    if settings.open {
-                        settings.dirty = true;
+                    if matches!(overlays.active, ActiveOverlay::Switcher { .. }) {
+                        overlays.dirty = true;
                     }
                 }
-                WorkerEvent::IconReady(path, bmp) => {
-                    gpu.get_or_upload_bgra(&path, bmp.width, bmp.height, &bmp.pixels);
-                    dock.dirty = true;
-                    if !popovers.active.is_none() {
-                        popovers.dirty = true;
+                WorkerEvent::StatsUpdated(mut next) => {
+                    let now_s = Instant::now();
+                    let dragging_cc = matches!(popovers.active, ActivePopover::ControlCenter { .. })
+                        && popovers.is_dragging();
+                    if dragging_cc || bri_override_until.is_some_and(|t| now_s < t) {
+                        next.brightness = snap.stats.brightness;
                     }
-                    if overlays.active != ActiveOverlay::None {
-                        overlays.dirty = true;
+                    // Compare FORMATTED text so 1 B/s background TCP noise NEVER triggers full repaints!
+                    let net_text_changed = format_net_speed_short(next.net_rx_bps)
+                        != format_net_speed_short(snap.stats.net_rx_bps);
+                    let mb_changed = next.cpu_pct != snap.stats.cpu_pct
+                        || next.ram_pct != snap.stats.ram_pct
+                        || (cfg_store.data.menubar.show_net_speed && net_text_changed)
+                        || next.battery_pct != snap.stats.battery_pct
+                        || next.battery_charging != snap.stats.battery_charging;
+                    let dock_changed = next.recycle_count != snap.stats.recycle_count;
+                    let has_stats_widget = if cfg_store.data.widgets.items.is_empty() {
+                        cfg_store.data.widgets.stats
+                    } else {
+                        cfg_store.data.widgets.items.iter().any(|w| w.kind == "stats")
+                    };
+                    let widgets_changed = cfg_store.data.widgets.enabled
+                        && has_stats_widget
+                        && (next.cpu_pct != snap.stats.cpu_pct
+                            || next.ram_pct != snap.stats.ram_pct
+                            || net_text_changed);
+                    let cc_changed = next.brightness != snap.stats.brightness;
+
+                    snap.stats = next;
+                    if mb_changed {
+                        menubar.dirty = true;
+                    }
+                    if dock_changed {
+                        dock.dirty = true;
+                    }
+                    if widgets_changed {
+                        widgets.dirty = true;
+                    }
+                    if cc_changed && matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
+                        popovers.dirty = true;
                     }
                     if stage_wall.open {
                         stage_wall.dirty = true;
@@ -425,13 +439,241 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
+                WorkerEvent::AudioUpdated(new_audio) => {
+                    let mut a = *new_audio;
+                    let now_s = Instant::now();
+                    let dragging_cc = matches!(popovers.active, ActivePopover::ControlCenter { .. })
+                        && popovers.is_dragging();
+                    if dragging_cc || vol_override_until.is_some_and(|t| now_s < t) {
+                        a.volume = snap.audio.volume;
+                        a.muted = snap.audio.muted;
+                    }
+                    app_vol_overrides.retain(|_, (_, _, until)| now_s < *until);
+                    for sess in &mut a.sessions {
+                        if let Some(&(ov_vol, ov_muted, _)) = app_vol_overrides.get(&sess.key) {
+                            sess.volume = ov_vol;
+                            sess.muted = ov_muted;
+                        }
+                    }
+                    if let Some((ref ov_id, ref ov_name, until)) = audio_dev_override {
+                        if now_s < until {
+                            a.default_id = ov_id.clone();
+                            if !ov_name.is_empty() {
+                                a.device_name = ov_name.clone();
+                            }
+                            for d in &mut a.devices {
+                                d.is_default = d.id == *ov_id;
+                            }
+                        } else {
+                            audio_dev_override = None;
+                        }
+                    }
+                    snap.audio = a;
+                    if matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
+                        popovers.dirty = true;
+                    }
+                }
+                WorkerEvent::MediaUpdated(m) => {
+                    let m = *m;
+                    let changed = m.active != snap.media.active
+                        || m.playing != snap.media.playing
+                        || m.title != snap.media.title
+                        || m.artist != snap.media.artist;
+                    snap.media = m;
+                    if changed {
+                        island.mark_state_dirty();
+                        let has_media_widget = if cfg_store.data.widgets.items.is_empty() {
+                            cfg_store.data.widgets.media
+                        } else {
+                            cfg_store.data.widgets.items.iter().any(|w| w.kind == "media")
+                        };
+                        if cfg_store.data.widgets.enabled && has_media_widget {
+                            widgets.dirty = true;
+                        }
+                    }
+                }
+                WorkerEvent::PrivacyUpdated { mic, cam } => {
+                    if snap.mic_in_use != mic || snap.cam_in_use != cam {
+                        snap.mic_in_use = mic;
+                        snap.cam_in_use = cam;
+                        island.mark_state_dirty();
+                    }
+                }
+                WorkerEvent::NotificationsUpdated(mut list) => {
+                    if local_cleared_notif_id > 0 || !local_dismissed_notifs.is_empty() {
+                        list.retain(|n| {
+                            n.id > local_cleared_notif_id && !local_dismissed_notifs.contains(&n.id)
+                        });
+                    }
+                    let count_changed = list.len() != snap.notifications.len();
+                    snap.notifications = list;
+                    if count_changed {
+                        menubar.dirty = true;
+                        island.mark_state_dirty();
+                    }
+                    if matches!(popovers.active, ActivePopover::Notifications { .. }) {
+                        popovers.dirty = true;
+                    }
+                }
+                WorkerEvent::AiQuotaUpdated(ai) => {
+                    let ai = *ai;
+                    let changed = ai.compact_text != snap.ai_quota.compact_text
+                        || ai.is_low != snap.ai_quota.is_low;
+                    snap.ai_quota = ai;
+                    if changed {
+                        menubar.dirty = true;
+                        island.mark_state_dirty();
+                        let has_ai_widget = if cfg_store.data.widgets.items.is_empty() {
+                            cfg_store.data.widgets.ai_quota
+                        } else {
+                            cfg_store.data.widgets.items.iter().any(|w| w.kind == "ai_quota")
+                        };
+                        if cfg_store.data.widgets.enabled && has_ai_widget {
+                            widgets.dirty = true;
+                        }
+                    }
+                    if matches!(popovers.active, ActivePopover::AiQuota { .. }) {
+                        popovers.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
+                }
+                WorkerEvent::ProxyUpdated(p) => {
+                    let p = *p;
+                    let changed = p.active != snap.proxy.active || p.delay_ms != snap.proxy.delay_ms;
+                    snap.proxy = p;
+                    if changed {
+                        menubar.dirty = true;
+                        if stage_wall.open {
+                            stage_wall.dirty = true;
+                        }
+                    }
+                }
+                WorkerEvent::TrayUpdated(items) => {
+                    snap.tray_items = items;
+                    if matches!(popovers.active, ActivePopover::Tray { .. }) {
+                        popovers.dirty = true;
+                    }
+                }
+                WorkerEvent::DownloadsUpdated(items) => {
+                    snap.downloads = items;
+                    if matches!(popovers.active, ActivePopover::Downloads { .. }) {
+                        popovers.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
+                }
+                WorkerEvent::CatalogUpdated(items) => {
+                    snap.catalog = items;
+                    if overlays.active == ActiveOverlay::Launchpad {
+                        overlays.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                WorkerEvent::WallpapersUpdated { list, current } => {
+                    snap.wallpapers = list;
+                    if !current.is_empty() {
+                        snap.current_wallpaper = current;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                WorkerEvent::OsEnvUpdated {
+                    dark_mode,
+                    desktop_icons_visible,
+                    current_wallpaper,
+                } => {
+                    let dark_changed = snap.dark_mode_os != dark_mode;
+                    snap.dark_mode_os = dark_mode;
+                    snap.desktop_icons_visible = desktop_icons_visible;
+                    if !current_wallpaper.is_empty() {
+                        snap.current_wallpaper = current_wallpaper;
+                    }
+                    if dark_changed {
+                        menubar.dirty = true;
+                        dock.dirty = true;
+                        island.mark_state_dirty();
+                        if cfg_store.data.widgets.enabled {
+                            widgets.dirty = true;
+                        }
+                        if !popovers.active.is_none() {
+                            popovers.dirty = true;
+                        }
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
+                    }
+                }
+                WorkerEvent::LogsUpdated {
+                    lines,
+                    file_size_kb,
+                    log_file_path,
+                } => {
+                    snap.recent_logs = lines;
+                    snap.log_file_size_kb = file_size_kb;
+                    if !log_file_path.is_empty() {
+                        snap.log_file_path = log_file_path;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                WorkerEvent::BackdropReady(bmp) => {
+                    if gpu.set_frosted_wallpaper(bmp.width, bmp.height, &bmp.pixels) {
+                        menubar.dirty = true;
+                        dock.dirty = true;
+                        if cfg_store.data.widgets.enabled {
+                            widgets.dirty = true;
+                        }
+                        if !popovers.active.is_none() {
+                            popovers.dirty = true;
+                        }
+                        if overlays.active != ActiveOverlay::None {
+                            overlays.dirty = true;
+                        }
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
+                        if widget_gallery.open {
+                            widget_gallery.dirty = true;
+                        }
+                    }
+                }
+                WorkerEvent::IconReady(path, bmp) => {
+                    gpu.get_or_upload_bgra(&path, bmp.width, bmp.height, &bmp.pixels);
+                    // Only dirty the exact view(s) that actually render this icon category!
+                    let is_tray = path.starts_with("tray:");
+                    let is_wall = path.starts_with("wall:");
+                    if !is_tray && !is_wall {
+                        dock.dirty = true;
+                    }
+                    if !popovers.active.is_none()
+                        && (is_tray || !is_wall)
+                    {
+                        popovers.dirty = true;
+                    }
+                    if overlays.active != ActiveOverlay::None && !is_tray && !is_wall {
+                        overlays.dirty = true;
+                    }
+                    if stage_wall.open && !is_tray && !is_wall {
+                        stage_wall.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
                 WorkerEvent::PruneTrayIcons(active_keys) => {
                     let evicted = gpu.prune_stale_tray_bitmaps(&active_keys);
-                    if evicted > 0 {
+                    if evicted >= 3 {
                         logger.debug(
                             "tray",
                             format!(
-                                "清理过期托盘 GPU 纹理 {evicted} 个 (当前缓存 {})",
+                                "批量清理过期托盘 GPU 纹理 {evicted} 个 (当前缓存 {})",
                                 gpu.cached_bitmap_count()
                             ),
                         );
@@ -554,92 +796,133 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 HotkeyEvent::WinA => {
-                    actions.push(AppAction::ToggleControlCenter(screen_w as f32 - 220.0));
+                    let log_screen_w = screen_w as f32 / menubar.win.dpi_scale.max(0.5);
+                    actions.push(AppAction::ToggleControlCenter(log_screen_w - 220.0));
                 }
             }
         }
 
-        // Update global cursor hit-regions (enables click-through on transparent margins + Hot Corners)
-        let (gx_phys, gy_phys) = get_cursor_pos();
-        let scale = menubar.win.dpi_scale.max(0.5);
-        let gx = gx_phys as f32 / scale;
-        let gy = gy_phys as f32 / scale;
-        menubar.update_click_through(gx, gy);
-        dock.update_global_cursor(gx, gy, &cfg_store.data, &snap);
-        island.update_global_cursor(gx, gy);
-        popovers.update_dock_preview_hover(gx, gy, dock.is_pointer_hovering_item());
-
-        // Global Click-Outside Auto-Dismiss for ALL popovers, expanded Dynamic Island, & Widget Gallery!
-        let mouse_down_now = is_any_mouse_button_down();
-        let mouse_just_pressed = mouse_down_now && !prev_mouse_down;
-        prev_mouse_down = mouse_down_now;
-        if mouse_just_pressed {
-            if !popovers.active.is_none()
-                && !popovers.is_dragging()
-                && popovers
-                    .opened_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(180))
-                && !popovers.contains_screen_point(gx_phys, gy_phys)
-            {
-                let clicking_menubar = gy <= 34.0 && menubar.is_over_wing(gx, gy);
-                if !clicking_menubar {
-                    popovers.close();
-                }
-            }
-            if island.expanded && !island.contains_screen_point(gx_phys, gy_phys) {
-                island.expanded = false;
-                island.dirty = true;
-            }
-            if widget_gallery.open
-                && widget_gallery
-                    .opened_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(220))
-                && !widget_gallery.contains_screen_point(gx_phys, gy_phys)
-            {
-                widget_gallery.close();
-            }
-            if matches!(overlays.active, ActiveOverlay::Launchpad | ActiveOverlay::Switcher { .. })
-                && overlays
-                    .opened_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
-                && !overlays.contains_screen_point(gx_phys, gy_phys)
-            {
-                overlays.close();
-            }
-        }
-
-        // Hot Corners detection
-        if cfg_store.data.hot_corners.enabled
-            && !snap.fullscreen_active
-            && last_corner_trigger.elapsed() >= Duration::from_millis(900)
+        // Event-driven cursor hit-regions + click-outside dismiss + hot corners!
+        // Powered by Win32 Raw Input (`WM_INPUT`), so when mouse is stationary ZERO cursor syscalls run!
+        // When moving a 1000Hz gaming mouse in the middle dead-zone of the screen (far from MenuBar/Dock
+        // with no popovers/animations active), coalesce to 60Hz (16ms) to slash idle CPU wakeups by >90%,
+        // while keeping screen edges, clicks, hover & animations at zero-latency 180Hz!
+        let (raw_mouse_ev, raw_click) = take_raw_mouse_flags();
+        let can_throttle_mid = raw_mouse_ev
+            && !raw_click
+            && !first_cursor_sync
+            && !prev_any_animating
+            && raw_sink_ok
+            && last_cursor_in_mid
+            && popovers.active.is_none()
+            && overlays.active == ActiveOverlay::None
+            && !island.expanded
+            && dock.hovered_uid().is_none()
+            && last_mid_cursor_at.elapsed() < Duration::from_millis(16);
+        if (!can_throttle_mid && raw_mouse_ev)
+            || raw_click
+            || first_cursor_sync
+            || prev_any_animating
+            || !raw_sink_ok
         {
-            let lw = (screen_w as f32 / scale).round();
-            let lh = (screen_h as f32 / scale).round();
-            let corner_act = if gx <= 3.0 && gy >= lh - 3.0 {
-                cfg_store.data.hot_corners.bottom_left.as_str()
-            } else if gx >= lw - 3.0 && gy >= lh - 3.0 {
-                cfg_store.data.hot_corners.bottom_right.as_str()
-            } else if gx <= 3.0 && gy <= 3.0 {
-                cfg_store.data.hot_corners.top_left.as_str()
-            } else if gx >= lw - 3.0 && gy <= 3.0 {
-                cfg_store.data.hot_corners.top_right.as_str()
+            first_cursor_sync = false;
+            let (gx_phys, gy_phys) = get_cursor_pos();
+            let scale = menubar.win.dpi_scale.max(0.5);
+            let gx = gx_phys as f32 / scale;
+            let gy = gy_phys as f32 / scale;
+            let log_screen_h = screen_h as f32 / scale;
+            last_cursor_in_mid = gy > 68.0 && gy < (log_screen_h - 180.0);
+            if last_cursor_in_mid {
+                last_mid_cursor_at = Instant::now();
+            }
+            menubar.update_click_through(gx, gy);
+            dock.update_global_cursor(gx, gy, &cfg_store.data, &snap);
+            island.update_global_cursor(gx, gy);
+            popovers.update_dock_preview_hover(
+                gx,
+                gy,
+                dock.hovered_uid(),
+                dock.hovered_has_windows(),
+                dock.is_hidden_or_hiding(),
+            );
+
+            // Global Click-Outside Auto-Dismiss for ALL popovers, expanded Dynamic Island, & Widget Gallery!
+            let mouse_just_pressed = if raw_sink_ok {
+                raw_click
             } else {
-                "none"
+                let down = is_any_mouse_button_down();
+                let edge = down && !prev_mouse_down;
+                prev_mouse_down = down;
+                edge
             };
-            match corner_act {
-                "launchpad" => {
-                    actions.push(AppAction::ToggleLaunchpad);
-                    last_corner_trigger = Instant::now();
+            if mouse_just_pressed {
+                if !popovers.active.is_none()
+                    && !popovers.is_dragging()
+                    && popovers
+                        .opened_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(180))
+                    && !popovers.contains_screen_point(gx_phys, gy_phys)
+                {
+                    let clicking_menubar = gy <= 34.0 && menubar.is_over_wing(gx, gy);
+                    if !clicking_menubar {
+                        popovers.close();
+                    }
                 }
-                "desktop" => {
-                    actions.push(AppAction::ShowDesktop);
-                    last_corner_trigger = Instant::now();
+                if island.expanded && !island.contains_screen_point(gx_phys, gy_phys) {
+                    island.expanded = false;
+                    island.mark_state_dirty();
                 }
-                "stage" => {
-                    actions.push(AppAction::ToggleStageWall);
-                    last_corner_trigger = Instant::now();
+                if widget_gallery.open
+                    && widget_gallery
+                        .opened_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(220))
+                    && !widget_gallery.contains_screen_point(gx_phys, gy_phys)
+                {
+                    widget_gallery.close();
                 }
-                _ => {}
+                if matches!(overlays.active, ActiveOverlay::Launchpad | ActiveOverlay::Switcher { .. })
+                    && overlays
+                        .opened_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
+                    && !overlays.contains_screen_point(gx_phys, gy_phys)
+                {
+                    overlays.close();
+                }
+            }
+
+            // Hot Corners detection
+            if cfg_store.data.hot_corners.enabled
+                && !snap.fullscreen_active
+                && last_corner_trigger.elapsed() >= Duration::from_millis(900)
+            {
+                let lw = (screen_w as f32 / scale).round();
+                let lh = (screen_h as f32 / scale).round();
+                let corner_act = if gx <= 3.0 && gy >= lh - 3.0 {
+                    cfg_store.data.hot_corners.bottom_left.as_str()
+                } else if gx >= lw - 3.0 && gy >= lh - 3.0 {
+                    cfg_store.data.hot_corners.bottom_right.as_str()
+                } else if gx <= 3.0 && gy <= 3.0 {
+                    cfg_store.data.hot_corners.top_left.as_str()
+                } else if gx >= lw - 3.0 && gy <= 3.0 {
+                    cfg_store.data.hot_corners.top_right.as_str()
+                } else {
+                    "none"
+                };
+                match corner_act {
+                    "launchpad" => {
+                        actions.push(AppAction::ToggleLaunchpad);
+                        last_corner_trigger = Instant::now();
+                    }
+                    "desktop" => {
+                        actions.push(AppAction::ShowDesktop);
+                        last_corner_trigger = Instant::now();
+                    }
+                    "stage" => {
+                        actions.push(AppAction::ToggleStageWall);
+                        last_corner_trigger = Instant::now();
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -660,34 +943,51 @@ fn run() -> anyhow::Result<()> {
                 AppAction::OpenSettings(tab) => {
                     logger.debug("ui", format!("打开/置顶偏好设置 (tab={tab})"));
                     settings.open_tab(tab);
+                    bg.send(WorkerCommand::LoadCatalog);
+                    bg.send(WorkerCommand::LoadWallpapers);
+                    bg.send(WorkerCommand::LoadLogs);
                 }
                 AppAction::ToggleControlCenter(ax) => {
                     popovers.toggle(ActivePopover::ControlCenter { anchor_x: ax });
+                    if matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
+                        bg.send(WorkerCommand::LoadAudioAndBrightness);
+                    }
                 }
                 AppAction::ToggleCalendar(ax) => {
                     popovers.toggle(ActivePopover::Calendar { anchor_x: ax });
                 }
                 AppAction::ToggleNotifications(ax) => {
                     popovers.toggle(ActivePopover::Notifications { anchor_x: ax });
+                    if matches!(popovers.active, ActivePopover::Notifications { .. }) {
+                        bg.send(WorkerCommand::RefreshNotifications);
+                    }
                 }
                 AppAction::ToggleTrayPopover(ax) => {
                     popovers.toggle(ActivePopover::Tray { anchor_x: ax });
+                    if matches!(popovers.active, ActivePopover::Tray { .. }) {
+                        bg.send(WorkerCommand::LoadTray);
+                    }
                 }
                 AppAction::ToggleAiQuotaPopover(ax) => {
                     popovers.toggle(ActivePopover::AiQuota { anchor_x: ax });
                 }
                 AppAction::ToggleDownloadsPopover(ax) => {
                     popovers.toggle(ActivePopover::Downloads { anchor_x: ax });
+                    if matches!(popovers.active, ActivePopover::Downloads { .. }) {
+                        bg.send(WorkerCommand::LoadDownloads);
+                    }
                 }
                 AppAction::TogglePowerMenu { centered } => {
                     popovers.toggle(ActivePopover::PowerMenu { centered });
                 }
                 AppAction::ShowDockPreview {
+                    source_uid,
                     anchor_x,
                     app_name,
                     hwnds,
                 } => {
                     popovers.toggle(ActivePopover::DockPreview {
+                        source_uid,
                         anchor_x,
                         app_name,
                         hwnds,
@@ -795,7 +1095,8 @@ fn run() -> anyhow::Result<()> {
                 AppAction::WidgetResetPosition => {
                     cfg_store.data.widgets.x = None;
                     cfg_store.data.widgets.y = None;
-                    widgets.win.set_bounds(screen_w - 366, 52, 344, widgets.win.height);
+                    let (rx, ry) = widgets.default_pos();
+                    widgets.win.set_bounds(rx, ry, widgets.win.width, widgets.win.height);
                     let _ = cfg_store.save();
                     widgets.dirty = true;
                 }
@@ -806,6 +1107,7 @@ fn run() -> anyhow::Result<()> {
                     } else {
                         logger.debug("ui", "打开悬浮启动台");
                         overlays.open(ActiveOverlay::Launchpad);
+                        bg.send(WorkerCommand::LoadCatalog);
                     }
                 }
                 AppAction::ToggleSwitcher => {
@@ -819,6 +1121,9 @@ fn run() -> anyhow::Result<()> {
                     overlays.close();
                     popovers.close();
                     stage_wall.toggle(&cfg_store.data);
+                    if stage_wall.open {
+                        bg.send(WorkerCommand::LoadDownloads);
+                    }
                     logger.debug(
                         "stage",
                         format!("台前驾驶舱 -> {}", if stage_wall.open { "打开" } else { "关闭" }),
@@ -923,11 +1228,10 @@ fn run() -> anyhow::Result<()> {
                     }
                     let mut extract_paths = Vec::new();
                     for rec in recs {
-                        let exists = cfg_store
-                            .data
-                            .pins
-                            .iter()
-                            .any(|p| p.path.eq_ignore_ascii_case(&rec.path));
+                        let exists = cfg_store.data.pins.iter().any(|p| {
+                            p.path.eq_ignore_ascii_case(&rec.path)
+                                || (!rec.name.is_empty() && p.name.eq_ignore_ascii_case(&rec.name))
+                        });
                         if !exists {
                             extract_paths.push(rec.path.clone());
                             cfg_store.data.pins.push(rec);
@@ -1043,7 +1347,7 @@ fn run() -> anyhow::Result<()> {
                     snap.dark_mode_os = next;
                     menubar.dirty = true;
                     dock.dirty = true;
-                    island.dirty = true;
+                    island.mark_state_dirty();
                     widgets.dirty = true;
                     popovers.dirty = true;
                     settings.dirty = true;
@@ -1053,10 +1357,35 @@ fn run() -> anyhow::Result<()> {
                     let _ = cfg_store.save();
                     menubar.dirty = true;
                     dock.dirty = true;
-                    island.dirty = true;
+                    island.mark_state_dirty();
                     widgets.dirty = true;
                     popovers.dirty = true;
                     settings.dirty = true;
+                }
+                AppAction::ToggleGlassStyle => {
+                    cfg_store.data.glass_style = if cfg_store.data.glass_style == "liquid" {
+                        "frosted".into()
+                    } else {
+                        "liquid".into()
+                    };
+                    let _ = cfg_store.save();
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    menubar.dirty = true;
+                    dock.dirty = true;
+                    island.mark_state_dirty();
+                    widgets.dirty = true;
+                    if !popovers.active.is_none() {
+                        popovers.dirty = true;
+                    }
+                    if overlays.active != ActiveOverlay::None {
+                        overlays.dirty = true;
+                    }
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
                 }
                 AppAction::ToggleNightShift => {
                     cfg_store.data.night_shift.enabled = !cfg_store.data.night_shift.enabled;
@@ -1080,14 +1409,14 @@ fn run() -> anyhow::Result<()> {
                     keep_awake = !keep_awake;
                     set_keep_awake(keep_awake);
                     snap.keep_awake = keep_awake;
-                    island.dirty = true;
+                    island.mark_state_dirty();
                     popovers.dirty = true;
                 }
                 AppAction::ToggleDnd => {
                     cfg_store.data.notifications.dnd = !cfg_store.data.notifications.dnd;
                     let _ = cfg_store.save();
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
-                    island.dirty = true;
+                    island.mark_state_dirty();
                     popovers.dirty = true;
                     settings.dirty = true;
                 }
@@ -1130,13 +1459,6 @@ fn run() -> anyhow::Result<()> {
                     let _ = toggle_pin_top(0);
                 }
                 AppAction::PowerAction(act) => power_action(act),
-                AppAction::TileStageWindows { mode, hwnds } => {
-                    let (_, wa) = get_primary_monitor_rects();
-                    let rects = compute_desktop_tile_rects(mode, hwnds.len(), wa, 8);
-                    for (h, r) in hwnds.into_iter().zip(rects.into_iter()) {
-                        position_window_rect(h, r);
-                    }
-                }
                 AppAction::StageSendReply {
                     hwnd,
                     text,
@@ -1150,13 +1472,13 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::IslandTimerToggle => {
                     island.timer_running = !island.timer_running;
-                    island.dirty = true;
+                    island.mark_state_dirty();
                 }
                 AppAction::IslandTimerReset(sec) => {
                     island.timer_running = false;
                     island.timer_total_sec = sec;
                     island.timer_remaining_sec = sec;
-                    island.dirty = true;
+                    island.mark_state_dirty();
                 }
                 AppAction::IslandShelfAdd(paths) => {
                     for p in paths {
@@ -1164,7 +1486,7 @@ fn run() -> anyhow::Result<()> {
                             island.shelf_files.push(p);
                         }
                     }
-                    island.dirty = true;
+                    island.mark_state_dirty();
                 }
                 AppAction::IslandShelfDragOut(path) => {
                     let _ = start_file_drag_out(vec![path]);
@@ -1172,12 +1494,12 @@ fn run() -> anyhow::Result<()> {
                 AppAction::IslandShelfRemove(idx) => {
                     if idx < island.shelf_files.len() {
                         island.shelf_files.remove(idx);
-                        island.dirty = true;
+                        island.mark_state_dirty();
                     }
                 }
                 AppAction::IslandShelfClear => {
                     island.shelf_files.clear();
-                    island.dirty = true;
+                    island.mark_state_dirty();
                 }
                 AppAction::CopyText(txt) => copy_text_to_clipboard(&txt),
                 AppAction::NotifDismiss(id) => {
@@ -1185,7 +1507,7 @@ fn run() -> anyhow::Result<()> {
                     snap.notifications.retain(|n| n.id != id);
                     bg.send(WorkerCommand::DismissNotif(id));
                     menubar.dirty = true;
-                    island.dirty = true;
+                    island.mark_state_dirty();
                     popovers.dirty = true;
                 }
                 AppAction::NotifClearAll => {
@@ -1204,7 +1526,7 @@ fn run() -> anyhow::Result<()> {
                     snap.notifications.clear();
                     bg.send(WorkerCommand::ClearAllNotifs(local_cleared_notif_id));
                     menubar.dirty = true;
-                    island.dirty = true;
+                    island.mark_state_dirty();
                     popovers.dirty = true;
                 }
                 AppAction::OpenUrl(url) => {
@@ -1249,12 +1571,19 @@ fn run() -> anyhow::Result<()> {
                     settings.dirty = true;
                 }
                 AppAction::CopyDiagnosticReport => {
+                    let tel = query_self_telemetry();
                     let lines = logger.read_tail_lines(80).join("\n");
                     let report = format!(
-                        "MacDesk Native v{}\nGitHub: {}\nRAM: {:.1} MB | Windows: {} | Tray: {} | Catalog: {}\nLogFile: {}\n--- Recent Logs ---\n{}",
+                        "MacDesk Native v{}\nGitHub: {}\nRenderer: {}\nPrivateCommit: {:.1} MB | WorkingSet: {:.1} MB | PageFaults: {}\nIO Read: {:.2} MB | IO Write: {:.2} MB | OtherIO: {}\nWindows: {} | Tray: {} | Catalog: {}\nLogFile: {}\n--- Recent Logs ---\n{}",
                         env!("CARGO_PKG_VERSION"),
                         GITHUB_URL,
-                        snap.stats.process_mem_mb,
+                        gpu.renderer_name,
+                        tel.private_commit_mb,
+                        tel.working_set_mb,
+                        tel.page_faults,
+                        tel.io_read_bytes as f64 / (1024.0 * 1024.0),
+                        tel.io_write_bytes as f64 / (1024.0 * 1024.0),
+                        tel.other_io_ops,
                         snap.windows.len(),
                         snap.tray_items.len(),
                         snap.catalog.len(),
@@ -1280,10 +1609,13 @@ fn run() -> anyhow::Result<()> {
                     snap.recent_logs = logger.read_tail_lines(120);
                     settings.dirty = true;
                 }
+                AppAction::OsSettingChanged => {
+                    bg.send(WorkerCommand::RefreshOsEnv);
+                }
                 AppAction::SaveConfig => {
                     logger.debug("config", "保存配置并同步后台工作线程");
                     let _ = cfg_store.save();
-                    if smoke_test_secs.is_none() {
+                    if !is_test_run {
                         let (_, wa_before) = get_primary_monitor_rects();
                         sync_appbars(
                             &cfg_store.data,
@@ -1296,20 +1628,28 @@ fn run() -> anyhow::Result<()> {
                             refit_maximized_windows_to_work_area(&own_hwnd_set);
                         }
                     }
-                    if cfg_store.data.osd.replace_native && smoke_test_secs.is_none() {
+                    if cfg_store.data.osd.replace_native && !is_test_run {
                         suppress_win10_native_osd(true);
                     }
-                    configure_hook_flags(
-                        cfg_store.data.osd.replace_native,
-                        cfg_store.data.keys.win_key_action != "none",
-                        cfg_store.data.keys.intercept_win_a,
-                    );
+                    configure_hotkeys(cfg_store.data.osd.replace_native, &cfg_store.data.keys);
                     bg.send(WorkerCommand::SuppressOsd(cfg_store.data.osd.replace_native));
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     menubar.dirty = true;
                     dock.dirty = true;
-                    island.dirty = true;
+                    island.mark_state_dirty();
                     widgets.dirty = true;
+                    if !popovers.active.is_none() {
+                        popovers.dirty = true;
+                    }
+                    if overlays.active != ActiveOverlay::None {
+                        overlays.dirty = true;
+                    }
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
                 }
                 AppAction::RestoreWindowsDefaults => {
                     temp_taskbar_visible = false;
@@ -1321,7 +1661,8 @@ fn run() -> anyhow::Result<()> {
                         restore_original_system_state(orig);
                     } else {
                         set_taskbar_mode("normal");
-                        set_night_shift(false, 0);
+                        set_gamma_brightness(100);
+        set_night_shift(false, 0);
                     }
                     cfg_store.data.taskbar.mode = "normal".into();
                     cfg_store.data.night_shift.enabled = false;
@@ -1335,42 +1676,68 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
-        // Advance 180Hz spring animations
+        // Advance 180Hz spring animations (NEVER inject a 50ms dt teleport spike on Frame 1 waking from 0Hz sleep!)
         let now = Instant::now();
-        let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.001, 0.05);
+        let dt = if woke_from_sleep {
+            1.0 / 180.0
+        } else {
+            now.duration_since(last_frame)
+                .as_secs_f32()
+                .clamp(0.001, 0.033)
+        };
         last_frame = now;
         if dt > 0.001 {
             let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
             smoothed_fps = smoothed_fps * 0.9 + inst_fps * 0.1;
         }
 
-        let sec_now = chrono::Local::now().timestamp();
-        if sec_now != last_clock_sec {
-            let minute_changed = (sec_now / 60) != (last_clock_sec / 60);
-            last_clock_sec = sec_now;
-            if cfg_store.data.menubar.show_seconds || minute_changed {
-                menubar.dirty = true;
-            }
-            if minute_changed {
-                widgets.dirty = true;
-                if stage_wall.open {
-                    stage_wall.dirty = true;
+        // Gate OS timezone clock lookup to <=5Hz (zero overhead during 180Hz animations / 1000Hz mouse sweeps)
+        if now.duration_since(last_clock_poll) >= Duration::from_millis(200) {
+            last_clock_poll = now;
+            let sec_now = chrono::Local::now().timestamp();
+            if sec_now != last_clock_sec {
+                let minute_changed = (sec_now / 60) != (last_clock_sec / 60);
+                last_clock_sec = sec_now;
+                if cfg_store.data.menubar.show_seconds || minute_changed {
+                    menubar.dirty = true;
+                }
+                if minute_changed {
+                    let has_time_widget = if cfg_store.data.widgets.items.is_empty() {
+                        cfg_store.data.widgets.clock || cfg_store.data.widgets.calendar
+                    } else {
+                        cfg_store
+                            .data
+                            .widgets
+                            .items
+                            .iter()
+                            .any(|w| matches!(w.kind.as_str(), "clock" | "calendar" | "countdown"))
+                    };
+                    if cfg_store.data.widgets.enabled && has_time_widget {
+                        widgets.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
                 }
             }
         }
 
         let mut any_animating = false;
+        dock.active_preview_uid = popovers.dock_preview_source_uid().map(str::to_string);
         any_animating |= dock.tick(dt, &cfg_store.data, &mut actions);
+        popovers.tick();
         any_animating |= island.tick(dt, &cfg_store.data, &snap);
         any_animating |= overlays.tick();
+        prev_any_animating = any_animating;
 
-        // Compute effective theme
+        // Compute effective theme & glass material (Classic Frosted Matte vs Liquid Glass)
         let dark_effective = match cfg_store.data.theme.as_str() {
             "dark" => true,
             "light" => false,
             _ => snap.dark_mode_os,
         };
-        let theme = Theme::for_mode(dark_effective);
+        let glass_style = GlassStyle::from_config_str(&cfg_store.data.glass_style);
+        let theme = Theme::for_mode_and_style(dark_effective, glass_style);
 
         // Render ONLY dirty windows, then commit DirectComposition atomically in ONE frame!
         let mut rendered_any = false;
@@ -1403,7 +1770,7 @@ fn run() -> anyhow::Result<()> {
             rendered_any = true;
         }
         if stage_wall.dirty {
-            stage_wall.render(&gpu, &snap, &theme);
+            stage_wall.render(&gpu, &cfg_store.data, &snap, &theme);
             rendered_any = true;
         }
         if widget_gallery.dirty {
@@ -1418,8 +1785,8 @@ fn run() -> anyhow::Result<()> {
             gpu.commit_composition();
         }
         if !post_boot_wa_done
-            && smoke_test_secs.is_none()
-            && boot_at.elapsed() >= Duration::from_millis(450)
+            && !is_test_run
+            && boot_at.elapsed() >= Duration::from_millis(220)
         {
             post_boot_wa_done = true;
             sync_appbars(
@@ -1429,10 +1796,10 @@ fn run() -> anyhow::Result<()> {
                 true,
             );
         } else if post_boot_wa_done
-            && smoke_test_secs.is_none()
+            && !is_test_run
             && !snap.fullscreen_active
             && !temp_taskbar_visible
-            && last_wa_check.elapsed() >= Duration::from_secs(3)
+            && last_wa_check.elapsed() >= Duration::from_secs(10)
         {
             last_wa_check = Instant::now();
             let dpi_s = menubar.win.dpi_scale;
@@ -1443,7 +1810,7 @@ fn run() -> anyhow::Result<()> {
             };
             let bottom_px =
                 if should_reserve_dock_work_area(&cfg_store.data.dock, false, &cfg_store.data.taskbar.mode) {
-                    ((cfg_store.data.dock.icon_size + 22.0) * dpi_s).round() as i32
+                    ((cfg_store.data.dock.icon_size + cfg_store.data.dock.bottom_offset + 22.0) * dpi_s).round() as i32
                 } else {
                     0
                 };
@@ -1453,20 +1820,7 @@ fn run() -> anyhow::Result<()> {
                 }
             }
         }
-        if !trimmed_after_boot && boot_at.elapsed() >= Duration::from_millis(1200) {
-            trimmed_after_boot = true;
-            gpu.trim_gpu_memory();
-            trim_self_working_set();
-            logger.debug(
-                "perf",
-                format!(
-                    "启动完成首次内存回收: {:.1} MB (GPU 纹理={})",
-                    macdesk_win32::net_stats::query_self_private_mb(),
-                    gpu.cached_bitmap_count()
-                ),
-            );
-        }
-        // Smart Post-Close + Periodic Idle Memory/VRAM Reclaim (keeps 8h+ long-session RAM ~18-28 MB!)
+        // Honest GPU/DXGI resource trim ONLY when closing heavy overlays (NO K32EmptyWorkingSet page-eviction thrashing!)
         let heavy_open = (settings.open && !settings.minimized)
             || stage_wall.open
             || widget_gallery.open
@@ -1479,34 +1833,22 @@ fn run() -> anyhow::Result<()> {
         }
         was_heavy_open = heavy_open;
 
-        let should_periodic_trim = !heavy_open
-            && !any_animating
-            && last_periodic_trim.elapsed() >= Duration::from_secs(180);
-        if trim_due_at.is_some_and(|t| now >= t) || should_periodic_trim {
-            let reason = if trim_due_at.take().is_some() {
-                "关窗后回收"
-            } else {
-                "空闲定时巡检"
-            };
-            last_periodic_trim = now;
-            let before = macdesk_win32::net_stats::query_self_private_mb();
-            if reason == "关窗后回收" || before > 34.0 {
-                gpu.trim_gpu_memory();
-                trim_self_working_set();
-                let after = macdesk_win32::net_stats::query_self_private_mb();
-                logger.debug(
-                    "perf",
-                    format!(
-                        "{reason}: 工作集 {:.1} MB -> {:.1} MB (GPU 纹理={})",
-                        before,
-                        after,
-                        gpu.cached_bitmap_count()
-                    ),
-                );
-            }
+        if trim_due_at.is_some_and(|t| now >= t) {
+            trim_due_at = None;
+            gpu.trim_gpu_memory();
+            let tel = query_self_telemetry();
+            logger.debug(
+                "perf",
+                format!(
+                    "关窗后 DXGI Trim: PrivateCommit={:.1} MB | WorkingSet={:.1} MB | 纹理={}",
+                    tel.private_commit_mb,
+                    tel.working_set_mb,
+                    gpu.cached_bitmap_count()
+                ),
+            );
         }
         if !auto_update_checked
-            && smoke_test_secs.is_none()
+            && !is_test_run
             && cfg_store.data.updates.auto_check
             && boot_at.elapsed() >= Duration::from_secs(5)
         {
@@ -1514,38 +1856,133 @@ fn run() -> anyhow::Result<()> {
             actions.push(AppAction::CheckUpdate);
         }
 
-        // Automated smoke-test exit (prints verified real RAM & FPS telemetry to log)
+        // Automated 180Hz Dock Benchmark (--bench-dock)
+        if bench_dock && !bench_done && boot_at.elapsed() >= Duration::from_millis(1200) {
+            bench_done = true;
+            let (p50, p95, p99) =
+                dock.bench_hover_render(&gpu, &cfg_store.data, &snap, &theme, 360);
+            let tel = query_self_telemetry();
+            let line = format!(
+                "BENCH_DOCK_OK renderer=\"{}\" dock_w={} dock_h={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} private_commit_mb={:.2} working_set_mb={:.2} page_faults={} io_read_kb={:.1} io_write_kb={:.1} other_io={} textures={}",
+                gpu.renderer_name,
+                dock.win.width,
+                dock.win.height,
+                p50,
+                p95,
+                p99,
+                tel.private_commit_mb,
+                tel.working_set_mb,
+                tel.page_faults,
+                tel.io_read_bytes as f64 / 1024.0,
+                tel.io_write_bytes as f64 / 1024.0,
+                tel.other_io_ops,
+                gpu.cached_bitmap_count()
+            );
+            logger.info("bench", &line);
+            if smoke_test_secs.is_none() {
+                break;
+            }
+        }
+
+        // Automated Idle Soak & Smoke Test (--smoke-test <secs>)
         if let Some(secs) = smoke_test_secs {
+            let warmup = secs.min(3);
+            if smoke_baseline.is_none() && boot_at.elapsed() >= Duration::from_secs(warmup) {
+                smoke_baseline = Some((Instant::now(), query_self_telemetry()));
+            }
             if boot_at.elapsed() >= Duration::from_secs(secs) {
-                let mem_mb = macdesk_win32::net_stats::query_self_private_mb();
+                let tel = query_self_telemetry();
+                let (soak_s, d_read_kb, d_write_kb, d_other, d_pf) =
+                    if let Some((t0, b0)) = smoke_baseline {
+                        (
+                            t0.elapsed().as_secs_f64(),
+                            tel.io_read_bytes.saturating_sub(b0.io_read_bytes) as f64 / 1024.0,
+                            tel.io_write_bytes.saturating_sub(b0.io_write_bytes) as f64 / 1024.0,
+                            tel.other_io_ops.saturating_sub(b0.other_io_ops),
+                            tel.page_faults.saturating_sub(b0.page_faults),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0, 0, 0)
+                    };
                 logger.info(
                     "smoke",
                     format!(
-                        "SMOKE_OK elapsed={:.2}s working_set_mb={:.2} windows={} catalog={} wallpapers={} tray={} ai_providers={} ai_text=\"{}\" proxy_active={} proxy_ms={:?}",
+                        "SMOKE_OK renderer=\"{}\" elapsed={:.2}s soak={:.2}s private_commit_mb={:.2} working_set_mb={:.2} delta_read_kb={:.2} delta_write_kb={:.2} delta_other_io={} delta_page_faults={} windows={} ai_text=\"{}\" proxy_active={} textures={}",
+                        gpu.renderer_name,
                         boot_at.elapsed().as_secs_f32(),
-                        mem_mb,
+                        soak_s,
+                        tel.private_commit_mb,
+                        tel.working_set_mb,
+                        d_read_kb,
+                        d_write_kb,
+                        d_other,
+                        d_pf,
                         snap.windows.len(),
-                        snap.catalog.len(),
-                        snap.wallpapers.len(),
-                        snap.tray_items.len(),
-                        snap.ai_quota.providers.len(),
                         snap.ai_quota.compact_text,
                         snap.proxy.active,
-                        snap.proxy.delay_ms
+                        gpu.cached_bitmap_count()
                     ),
                 );
                 break;
             }
         }
 
-        // Frame pacing:
-        // - When actively animating -> lock cleanly to DWM VSync (exact 180Hz on 180Hz panel!)
-        // - When completely idle -> zero-CPU sleep waiting for next Win32 message / worker wakeup (max 16ms for smooth cursor aura)
+        // True 0Hz Event-Driven Idle Frame Pacing:
+        // - Actively animating -> lock cleanly to DWM VSync (exact 180Hz!)
+        // - Completely idle -> sleep until the exact next clock/OSD/deadline event (up to 60s!)
+        //   and wake in <50us on ANY Raw Input mouse move/click, global hotkey, or OS worker event!
         unsafe {
-            if any_animating {
+            if !actions.is_empty() && !any_animating {
+                // Immediately dispatch newly queued actions (e.g. hover preview timer firing) without sleeping!
+                woke_from_sleep = false;
+            } else if any_animating {
                 let _ = DwmFlush();
+                woke_from_sleep = false;
             } else {
-                MsgWaitForMultipleObjects(None, false, 16, QS_ALLINPUT);
+                let sleep_ms = if !raw_sink_ok {
+                    16
+                } else {
+                    let now_dt = chrono::Local::now();
+                    let sub_ms = now_dt.timestamp_subsec_millis().min(999);
+                    let mut ms: u32 = if cfg_store.data.menubar.show_seconds {
+                        1000u32.saturating_sub(sub_ms).max(20)
+                    } else {
+                        let rem_sec = 59u32.saturating_sub((now_dt.timestamp().rem_euclid(60)) as u32);
+                        (rem_sec * 1000 + 1000u32.saturating_sub(sub_ms)).clamp(50, 60_000)
+                    };
+                    if let Some(d) = island.next_deadline_ms() {
+                        ms = ms.min(d);
+                    }
+                    if let Some(d) = dock.next_deadline_ms(cfg_store.data.dock.show_preview) {
+                        ms = ms.min(d);
+                    }
+                    if let Some(d) = popovers.next_deadline_ms() {
+                        ms = ms.min(d);
+                    }
+                    if matches!(overlays.active, ActiveOverlay::Osd { .. }) {
+                        ms = ms.min(100);
+                    }
+                    if let Some(due) = trim_due_at {
+                        ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().clamp(20, 1000) as u32);
+                    }
+                    if !post_boot_wa_done && !is_test_run {
+                        ms = ms.min(100);
+                    }
+                    if !auto_update_checked && !is_test_run && cfg_store.data.updates.auto_check {
+                        let rem = Duration::from_secs(5).saturating_sub(boot_at.elapsed());
+                        ms = ms.min(rem.as_millis().clamp(50, 5000) as u32);
+                    }
+                    if bench_dock && !bench_done {
+                        ms = ms.min(100);
+                    }
+                    if let Some(secs) = smoke_test_secs {
+                        let rem = Duration::from_secs(secs).saturating_sub(boot_at.elapsed());
+                        ms = ms.min(rem.as_millis().clamp(50, 2000) as u32);
+                    }
+                    ms
+                };
+                MsgWaitForMultipleObjects(None, false, sleep_ms, QS_ALLINPUT);
+                woke_from_sleep = true;
             }
         }
     }
@@ -1553,26 +1990,31 @@ fn run() -> anyhow::Result<()> {
     // 9. Graceful shutdown: release docked real windows, restore taskbar, AppBars, Win10 OSD, Gamma, and signal CrashGuard clean exit!
     stage_wall.close();
     logger.info("shutdown", "MacDesk Native exiting cleanly");
-    unregister_appbar(menubar.win.hwnd_isize());
-    unregister_appbar(dock.win.hwnd_isize());
-    suppress_win10_native_osd(false);
-    set_keep_awake(false);
-    set_night_shift(false, 0);
-    if cfg_store.data.taskbar.mode != "normal" && smoke_test_secs.is_none() {
-        if let Some(orig) = &cfg_store.data.original {
-            set_taskbar_mode(if orig.taskbar_auto_hide {
-                "autohide"
+    if !is_test_run {
+        unregister_appbar(menubar.win.hwnd_isize());
+        unregister_appbar(dock.win.hwnd_isize());
+        suppress_win10_native_osd(false);
+        set_keep_awake(false);
+        set_gamma_brightness(100);
+        set_night_shift(false, 0);
+        if cfg_store.data.taskbar.mode != "normal" {
+            if let Some(orig) = &cfg_store.data.original {
+                set_taskbar_mode(if orig.taskbar_auto_hide {
+                    "autohide"
+                } else {
+                    "normal"
+                });
+                restore_default_work_area(orig.taskbar_auto_hide);
             } else {
-                "normal"
-            });
-            restore_default_work_area(orig.taskbar_auto_hide);
+                set_taskbar_mode("normal");
+                restore_default_work_area(false);
+            }
         } else {
-            set_taskbar_mode("normal");
-            restore_default_work_area(false);
+            restore_default_work_area(orig_autohide);
         }
-    } else if smoke_test_secs.is_none() {
-        restore_default_work_area(orig_autohide);
     }
-    guard.signal_clean_exit();
+    if let Some(ref mut g) = guard {
+        g.signal_clean_exit();
+    }
     Ok(())
 }

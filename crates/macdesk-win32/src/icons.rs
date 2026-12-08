@@ -1,22 +1,106 @@
-use crate::util::{hwnd_from_isize, to_wide};
+use crate::util::{from_wide_slice, hwnd_from_isize, to_wide};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
     SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    STGM,
+};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON, SIIGBF, SIIGBF_ICONONLY,
+    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW, ShellLink,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIIGBF, SIIGBF_ICONONLY, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, GetClassLongPtrW, GetIconInfo, SendMessageTimeoutW, DI_NORMAL,
-    GCLP_HICON, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON,
+    DestroyIcon, DrawIconEx, GetClassLongPtrW, GetIconInfo, PrivateExtractIconsW,
+    SendMessageTimeoutW, DI_NORMAL, GCLP_HICON, HICON, ICONINFO, ICON_BIG, ICON_SMALL2,
+    SMTO_ABORTIFHUNG, WM_GETICON,
 };
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedShortcut {
+    pub target_path: String,
+    pub icon_path: String,
+    pub icon_index: i32,
+}
+
+fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(var_name);
+                    out.push('%');
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Resolves a `.lnk` Windows Start Menu shortcut via COM `IShellLinkW` + `IPersistFile`
+/// so we can extract crisp, arrow-free native app icons from the underlying `.exe`/`.ico`
+/// and deduplicate shortcuts pointing to the exact same executable.
+pub fn resolve_shortcut(lnk_path: &str) -> Option<ResolvedShortcut> {
+    if !lnk_path.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wide = to_wide(lnk_path);
+        persist.Load(PCWSTR(wide.as_ptr()), STGM(0)).ok()?;
+
+        let mut target_buf = [0u16; 520];
+        let mut target = String::new();
+        if link
+            .GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .is_ok()
+        {
+            let s = from_wide_slice(&target_buf);
+            if !s.is_empty() {
+                target = expand_env_vars(s.trim());
+            }
+        }
+
+        let mut icon_buf = [0u16; 520];
+        let mut icon_idx = 0i32;
+        let mut icon_path = String::new();
+        if link.GetIconLocation(&mut icon_buf, &mut icon_idx).is_ok() {
+            let s = from_wide_slice(&icon_buf);
+            if !s.is_empty() {
+                icon_path = expand_env_vars(s.trim());
+            }
+        }
+
+        Some(ResolvedShortcut {
+            target_path: target,
+            icon_path,
+            icon_index: icon_idx,
+        })
+    }
+}
 
 /// Premultiplied BGRA32 bitmap ready for zero-copy upload to Direct2D (`DXGI_FORMAT_B8G8R8A8_UNORM`).
 #[derive(Debug, Clone)]
@@ -285,11 +369,42 @@ pub fn extract_window_icon_bgra(hwnd_id: isize, out_size: u32) -> Option<IconBit
     }
 }
 
-pub fn extract_icon_bgra(path: &str, desired_size: i32) -> Option<IconBitmap> {
+fn extract_indexed_icon_bgra(path: &str, icon_index: i32, out_dim: u32) -> Option<IconBitmap> {
+    if path.is_empty() || !Path::new(path).exists() {
+        return None;
+    }
+    let wide = to_wide(path);
+    if wide.len() > 260 {
+        return None;
+    }
+    let mut path_buf = [0u16; 260];
+    path_buf[..wide.len()].copy_from_slice(&wide);
+    unsafe {
+        let mut hicons = [HICON::default(); 1];
+        let got = PrivateExtractIconsW(
+            &path_buf,
+            icon_index,
+            256,
+            256,
+            Some(&mut hicons),
+            None,
+            0,
+        );
+        if got > 0 && !hicons[0].is_invalid() {
+            let raw = hicon_to_straight_bgra(hicons[0]);
+            let _ = DestroyIcon(hicons[0]);
+            if let Some(img) = raw {
+                return Some(normalize_and_premultiply(img, out_dim));
+            }
+        }
+    }
+    None
+}
+
+fn extract_direct_shell_image(path: &str, out_dim: u32) -> Option<IconBitmap> {
     if path.is_empty() {
         return None;
     }
-    let out_dim = desired_size.clamp(64, 128) as u32;
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let wide = to_wide(path);
@@ -330,6 +445,39 @@ pub fn extract_icon_bgra(path: &str, desired_size: i32) -> Option<IconBitmap> {
         }
     }
     None
+}
+
+pub fn extract_icon_bgra(path: &str, desired_size: i32) -> Option<IconBitmap> {
+    if path.is_empty() {
+        return None;
+    }
+    let out_dim = desired_size.clamp(64, 128) as u32;
+
+    // For `.lnk` shortcuts, resolve the custom IconLocation or target `.exe` FIRST so we extract
+    // crisp 256px native icons WITHOUT Windows' ugly shortcut-arrow overlay!
+    if path.to_ascii_lowercase().ends_with(".lnk") {
+        if let Some(res) = resolve_shortcut(path) {
+            if !res.icon_path.is_empty() && Path::new(&res.icon_path).exists() {
+                if res.icon_index != 0 {
+                    if let Some(bmp) = extract_indexed_icon_bgra(&res.icon_path, res.icon_index, out_dim) {
+                        return Some(bmp);
+                    }
+                } else if let Some(bmp) = extract_direct_shell_image(&res.icon_path, out_dim) {
+                    return Some(bmp);
+                }
+            }
+            if !res.target_path.is_empty()
+                && res.target_path.to_ascii_lowercase().ends_with(".exe")
+                && Path::new(&res.target_path).exists()
+            {
+                if let Some(bmp) = extract_direct_shell_image(&res.target_path, out_dim) {
+                    return Some(bmp);
+                }
+            }
+        }
+    }
+
+    extract_direct_shell_image(path, out_dim)
 }
 
 unsafe fn hicon_to_straight_bgra(hicon: HICON) -> Option<IconBitmap> {
@@ -532,8 +680,8 @@ fn normalize_and_premultiply(src: IconBitmap, out_size: u32) -> IconBitmap {
         return premultiply_resize(&src, min_x, min_y, w, h, out_size, true, false);
     }
 
-    // Case 2: Tiny legacy Win32 icon (or wireframe-stripped) -> wrap inside glossy macOS squircle tile
-    if stripped_wireframe || side <= 56 {
+    // Case 2: Tiny legacy Win32 icon (or wireframe-stripped) -> wrap inside refined macOS squircle tile
+    if stripped_wireframe || side <= 44 {
         return premultiply_resize(&src, min_x, min_y, w, h, out_size, false, true);
     }
 
@@ -600,6 +748,49 @@ fn sample_bilinear(img: &IconBitmap, fx: f32, fy: f32) -> [f32; 4] {
     out
 }
 
+/// Exact area-averaging box filter for razor-sharp Retina downscaling (256px -> 96/112px)
+/// without bilinear pixel-skipping aliasing or muddy edges!
+fn sample_area(img: &IconBitmap, u0: f32, v0: f32, u1: f32, v1: f32) -> [f32; 4] {
+    let w = img.width as i32;
+    let h = img.height as i32;
+    let ix0 = (u0.floor() as i32).max(0);
+    let iy0 = (v0.floor() as i32).max(0);
+    let ix1 = (u1.ceil() as i32).min(w);
+    let iy1 = (v1.ceil() as i32).min(h);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return [0.0; 4];
+    }
+    let mut acc = [0.0f32; 4];
+    let mut weight_sum = 0.0f32;
+    for y in iy0..iy1 {
+        let wy = ((y as f32 + 1.0).min(v1) - (y as f32).max(v0)).max(0.0);
+        if wy <= 0.0 {
+            continue;
+        }
+        let row = (y as usize) * (img.width as usize) * 4;
+        for x in ix0..ix1 {
+            let wx = ((x as f32 + 1.0).min(u1) - (x as f32).max(u0)).max(0.0);
+            let wt = wx * wy;
+            if wt <= 0.0 {
+                continue;
+            }
+            let i = row + (x as usize) * 4;
+            let a = img.pixels[i + 3] as f32 / 255.0;
+            acc[0] += img.pixels[i] as f32 * a * wt;
+            acc[1] += img.pixels[i + 1] as f32 * a * wt;
+            acc[2] += img.pixels[i + 2] as f32 * a * wt;
+            acc[3] += a * wt;
+            weight_sum += wt;
+        }
+    }
+    if weight_sum > 1e-6 {
+        let inv = 1.0 / weight_sum;
+        [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv]
+    } else {
+        [0.0; 4]
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn premultiply_resize(
     src: &IconBitmap,
@@ -660,12 +851,32 @@ fn premultiply_resize(
                 bg_a = mask_alpha;
             }
 
-            let u = (px - dst_x0) / scale;
-            let v = (py - dst_y0) / scale;
-            let fg = if u >= 0.0 && v >= 0.0 && u <= sw as f32 && v <= sh as f32 {
-                sample_bilinear(src, sx as f32 + u - 0.5, sy as f32 + v - 0.5)
+            let fg = if scale < 0.85 {
+                let u0 = sx as f32 + (px - 0.5 - dst_x0) / scale;
+                let v0 = sy as f32 + (py - 0.5 - dst_y0) / scale;
+                let u1 = sx as f32 + (px + 0.5 - dst_x0) / scale;
+                let v1 = sy as f32 + (py + 0.5 - dst_y0) / scale;
+                let bx0 = sx as f32;
+                let by0 = sy as f32;
+                let bx1 = (sx + sw) as f32;
+                let by1 = (sy + sh) as f32;
+                let cu0 = u0.max(bx0);
+                let cv0 = v0.max(by0);
+                let cu1 = u1.min(bx1);
+                let cv1 = v1.min(by1);
+                if cu1 > cu0 && cv1 > cv0 {
+                    sample_area(src, cu0, cv0, cu1, cv1)
+                } else {
+                    [0.0; 4]
+                }
             } else {
-                [0.0; 4]
+                let u = (px - dst_x0) / scale;
+                let v = (py - dst_y0) / scale;
+                if u >= 0.0 && v >= 0.0 && u <= sw as f32 && v <= sh as f32 {
+                    sample_bilinear(src, sx as f32 + u - 0.5, sy as f32 + v - 0.5)
+                } else {
+                    [0.0; 4]
+                }
             };
 
             let (mut out_b, mut out_g, mut out_r, mut out_a) = if glossy_tile_bg {

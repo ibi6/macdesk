@@ -132,11 +132,11 @@ impl WidgetGalleryView {
     const H: i32 = 468;
 
     pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
-        let win = ComposedWindow::new(
+        let mut win = ComposedWindow::new(
             "MacDesk 小组件库",
             WindowSpec {
-                x: (screen_w - Self::W) / 2,
-                y: (screen_h - Self::H) / 2,
+                x: 0,
+                y: 0,
                 width: Self::W,
                 height: Self::H,
                 topmost: true,
@@ -145,6 +145,15 @@ impl WidgetGalleryView {
                 desktop_layer: false,
             },
         )?;
+        let dpi = win.dpi_scale.max(0.5);
+        let pw = (Self::W as f32 * dpi).round() as i32;
+        let ph = (Self::H as f32 * dpi).round() as i32;
+        win.set_bounds(
+            ((screen_w - pw) / 2).max(0),
+            ((screen_h - ph) / 2).max(0),
+            Self::W,
+            Self::H,
+        );
         Ok(Self {
             win,
             open: false,
@@ -198,6 +207,7 @@ impl WidgetGalleryView {
                         let nx = gx - (self.drag_offset.0 * self.win.dpi_scale).round() as i32;
                         let ny = gy - (self.drag_offset.1 * self.win.dpi_scale).round() as i32;
                         self.win.set_bounds(nx, ny, Self::W, Self::H);
+                        self.dirty = true;
                     } else {
                         self.dirty = true;
                     }

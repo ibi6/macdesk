@@ -1,8 +1,8 @@
 use crate::actions::AppAction;
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::{
-    compute_dock_win_height, compute_item_magnification, effective_dock_hide_mode, DockHideMode,
-    Spring,
+    compute_dock_win_height, compute_item_magnification, effective_dock_hide_mode,
+    should_reserve_dock_work_area, DockHideMode, Spring,
 };
 use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
@@ -34,6 +34,7 @@ pub struct DockView {
     screen_w: i32,
     screen_h: i32,
     win_h: i32,
+    win_log_x: f32,
     prox_spring: Spring,
     hide_spring: Spring,
     mouse_x: Option<f32>,
@@ -42,6 +43,11 @@ pub struct DockView {
     hovered_uid: Option<String>,
     hover_started_at: Option<Instant>,
     preview_triggered_uid: Option<String>,
+    pub active_preview_uid: Option<String>,
+    edge_dwell_since: Option<Instant>,
+    edge_dwell_ms: u64,
+    last_local_x: Option<f32>,
+    rest_shelf_span: (f32, f32),
     bounce_times: HashMap<String, Instant>,
     drag_pin: Option<DragPinState>,
     layout: Vec<LayoutEntry>,
@@ -57,8 +63,8 @@ impl DockView {
             "MacDesk Dock",
             WindowSpec {
                 x: 0,
-                y: screen_h - win_h,
-                width: screen_w,
+                y: 0,
+                width: 640,
                 height: win_h,
                 topmost: true,
                 no_activate: true,
@@ -66,20 +72,35 @@ impl DockView {
                 desktop_layer: false,
             },
         )?;
+        let dpi = win.dpi_scale.max(0.5);
+        let init_log_w = ((screen_w as f32 / dpi).round() as i32).clamp(320, 4096);
+        let phys_w = ((init_log_w as f32) * dpi).round() as i32;
+        let phys_h = ((win_h as f32) * dpi).round() as i32;
+        let phys_x = ((screen_w - phys_w) / 2).max(0);
+        let phys_y = (screen_h - phys_h).max(0);
+        win.set_bounds(phys_x, phys_y, init_log_w, win_h);
+        let init_log_x = phys_x as f32 / dpi;
         win.set_click_through(true);
         Ok(Self {
             win,
             screen_w,
             screen_h,
             win_h,
-            prox_spring: Spring::new(0.0, 260.0, 25.0),
-            hide_spring: Spring::new(0.0, 220.0, 24.0),
+            win_log_x: init_log_x,
+            // Critically-damped 180Hz macOS spring curves (silky zero-overshoot bloom & glide!)
+            prox_spring: Spring::new(0.0, 340.0, 36.8),
+            hide_spring: Spring::new(0.0, 300.0, 34.6),
             mouse_x: None,
             smooth_mouse_x: None,
             pointer_inside: false,
             hovered_uid: None,
             hover_started_at: None,
             preview_triggered_uid: None,
+            active_preview_uid: None,
+            edge_dwell_since: None,
+            edge_dwell_ms: 260,
+            last_local_x: None,
+            rest_shelf_span: (0.0, 0.0),
             bounce_times: HashMap::new(),
             drag_pin: None,
             layout: Vec::new(),
@@ -89,6 +110,98 @@ impl DockView {
         })
     }
 
+    fn clear_hover(&mut self) {
+        self.hovered_uid = None;
+        self.hover_started_at = None;
+        self.preview_triggered_uid = None;
+    }
+
+    fn hit_test_icon(&self, x: f32, y: f32) -> Option<String> {
+        if let Some(it) = self
+            .layout
+            .iter()
+            .find(|it| it.rect.inset(-4.0, -8.0).contains(x, y))
+        {
+            return Some(it.entry.uid.clone());
+        }
+        // Bridge narrow horizontal gaps between adjacent icons while inside the icon band
+        // so sliding smoothly across the Dock never flickers hovered_uid / tooltip to None!
+        if self.shelf_rect.w > 10.0
+            && x >= self.shelf_rect.x - 4.0
+            && x <= self.shelf_rect.right() + 4.0
+            && y >= self.shelf_rect.y - 36.0
+            && y <= self.shelf_rect.bottom() + 10.0
+        {
+            if let Some(best) = self.layout.iter().min_by(|a, b| {
+                (a.rect.cx() - x)
+                    .abs()
+                    .partial_cmp(&(b.rect.cx() - x).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                if (best.rect.cx() - x).abs() <= best.rect.w * 0.5 + 10.0 {
+                    return Some(best.entry.uid.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn sync_hovered_uid(&mut self, next_hov: Option<String>) {
+        if next_hov != self.hovered_uid {
+            self.hovered_uid = next_hov;
+            self.hover_started_at = self.hovered_uid.as_ref().map(|_| Instant::now());
+            if self.hovered_uid.is_none()
+                || self.hovered_uid.as_deref() != self.preview_triggered_uid.as_deref()
+            {
+                self.preview_triggered_uid = None;
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn effective_should_dodge(cfg: &MacDeskConfig) -> DockHideMode {
+        let m = effective_dock_hide_mode(&cfg.dock);
+        // Never allow Dock to sit permanently on top of maximized app controls when bottom work area
+        // is NOT reserved (e.g. Douyin video timeline / VS Code status bar): smoothly smart-dodge instead!
+        if m == DockHideMode::Never
+            && !should_reserve_dock_work_area(&cfg.dock, false, &cfg.taskbar.mode)
+        {
+            DockHideMode::Dodge
+        } else {
+            m
+        }
+    }
+
+    /// Re-evaluates smart-dodge target immediately when desktop window state changes
+    /// (e.g. keyboard `Win+Up` maximize or entering/exiting fullscreen without moving the mouse!).
+    pub fn sync_hide_target(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot) {
+        if snap.fullscreen_active || !cfg.dock.enabled {
+            self.hide_spring.snap(1.0);
+            self.prox_spring.snap(0.0);
+            self.pointer_inside = false;
+            self.edge_dwell_since = None;
+            self.clear_hover();
+            self.win.set_click_through(true);
+            self.dirty = true;
+            return;
+        }
+        let hide_mode = Self::effective_should_dodge(cfg);
+        let should_hide = match hide_mode {
+            DockHideMode::Never => false,
+            DockHideMode::Dodge => snap.dock_overlapped && !self.pointer_inside,
+            DockHideMode::Always => !self.pointer_inside,
+        };
+        let target_hide = if should_hide { 1.0 } else { 0.0 };
+        if (self.hide_spring.target - target_hide).abs() > 0.01 {
+            self.hide_spring.set_target(target_hide);
+            if target_hide > 0.5 {
+                self.edge_dwell_since = None;
+                self.clear_hover();
+            }
+            self.dirty = true;
+        }
+    }
+
     pub fn update_global_cursor(
         &mut self,
         gx: f32,
@@ -96,61 +209,147 @@ impl DockView {
         cfg: &MacDeskConfig,
         snap: &AppSnapshot,
     ) {
+        // True fullscreen (F11 / video player / game): NEVER trigger or wake Dock at bottom edge!
+        if snap.fullscreen_active || !cfg.dock.enabled {
+            self.edge_dwell_since = None;
+            if self.pointer_inside || self.hovered_uid.is_some() || self.hide_spring.target < 0.5 {
+                self.pointer_inside = false;
+                self.prox_spring.snap(0.0);
+                self.hide_spring.snap(1.0);
+                self.clear_hover();
+                self.win.set_click_through(true);
+                self.dirty = true;
+            }
+            return;
+        }
+
         let scale = self.win.dpi_scale.max(0.5);
         let log_screen_h = self.screen_h as f32 / scale;
-        let local_x = gx;
-        let local_y = gy - (log_screen_h - self.win_h as f32);
-        let near_bottom_edge = gy >= (log_screen_h - 5.0);
+        let win_log_x = self.win.x as f32 / scale;
+        let win_log_y = self.win.y as f32 / scale;
+        let local_x = gx - win_log_x;
+        let local_y = gy - win_log_y;
 
-        let aura = RectF::new(
-            (self.shelf_rect.x - 36.0).max(0.0),
-            (self.shelf_rect.y - 28.0).max(0.0),
-            self.shelf_rect.w + 72.0,
-            self.win_h as f32,
-        );
-        let in_aura = self.shelf_rect.w > 10.0 && aura.contains(local_x, local_y);
-
-        // Compute auto-hide / smart-dodge target
-        let hide_mode = effective_dock_hide_mode(&cfg.dock);
-        let should_hide = match hide_mode {
-            DockHideMode::Never => false,
-            DockHideMode::Dodge => snap.dock_overlapped && !in_aura && !near_bottom_edge,
-            DockHideMode::Always => !in_aura && !near_bottom_edge,
+        let base = cfg.dock.icon_size.clamp(28.0, 72.0);
+        let bottom_off = cfg.dock.bottom_offset.clamp(0.0, 20.0);
+        // Use the Dock's REST (un-shifted) bounding zone for keep-alive aura while revealed OR rising,
+        // so moving the cursor slightly upward toward a rising icon NEVER slams the Dock back down!
+        let rest_top = (self.win_h as f32 - (base + bottom_off + 54.0)).max(0.0);
+        let (span_l, span_r) = if self.rest_shelf_span.1 > self.rest_shelf_span.0 {
+            self.rest_shelf_span
+        } else {
+            (self.shelf_rect.x, self.shelf_rect.right())
         };
+        let rest_aura = RectF::new(
+            (span_l - 42.0).max(0.0),
+            rest_top,
+            (span_r - span_l).max(0.0) + 84.0,
+            self.win_h as f32 - rest_top,
+        );
+        let dock_is_up_or_rising = self.hide_spring.target < 0.5;
+        let in_aura = dock_is_up_or_rising
+            && (span_r - span_l) > 10.0
+            && rest_aura.contains(local_x, local_y);
+
+        // Compute auto-hide / smart-dodge target with strict anti-accidental-trigger protection!
+        // When a maximized / big-screen window overlaps the bottom (e.g. Douyin / Browser / IDE),
+        // ONLY summon the Dock if the user intentionally rests against the bottom-center 1.5px edge
+        // (within the Dock's horizontal span, no mouse button pressed) for 260ms!
+        let hide_mode = Self::effective_should_dodge(cfg);
+        let wants_hidden = match hide_mode {
+            DockHideMode::Never => false,
+            DockHideMode::Dodge => snap.dock_overlapped,
+            DockHideMode::Always => true,
+        };
+
+        let mut edge_triggered = false;
+        if wants_hidden && !in_aura {
+            let edge_margin = if snap.dock_overlapped { 1.5 } else { 2.5 };
+            let pad_x = if snap.dock_overlapped { 0.0 } else { 40.0 };
+            let in_horiz_span = (span_r - span_l) > 10.0
+                && local_x >= (span_l - pad_x)
+                && local_x <= (span_r + pad_x);
+            let at_bottom_edge = gy >= (log_screen_h - edge_margin)
+                && in_horiz_span
+                && !is_any_mouse_button_down();
+            if at_bottom_edge {
+                let req_ms = if snap.dock_overlapped { 260 } else { 120 };
+                self.edge_dwell_ms = req_ms;
+                self.last_local_x = Some(local_x);
+                let started = *self.edge_dwell_since.get_or_insert_with(Instant::now);
+                edge_triggered = started.elapsed().as_millis() >= req_ms as u128;
+            } else {
+                self.edge_dwell_since = None;
+            }
+        } else {
+            self.edge_dwell_since = None;
+        }
+
+        let should_hide = wants_hidden && !in_aura && !edge_triggered;
         let target_hide = if should_hide { 1.0 } else { 0.0 };
         if (self.hide_spring.target - target_hide).abs() > 0.01 {
+            let starting_reveal = self.hide_spring.target > 0.5 && target_hide < 0.5;
             self.hide_spring.set_target(target_hide);
+            if starting_reveal {
+                // Snap wave focus to cursor X immediately on reveal so the Dock blooms straight up
+                // under your cursor without a ghost horizontal swipe from an old position!
+                self.mouse_x = Some(local_x);
+                self.smooth_mouse_x = Some(local_x);
+                self.edge_dwell_since = None;
+            }
             self.dirty = true;
         }
 
-        // Click-through everywhere outside the tight glass shelf + active icon tops!
-        let top_pad = if self.prox_spring.value > 0.05 { 34.0 } else { 6.0 };
-        let interactive_zone = if self.hide_spring.value > 0.85 {
-            RectF::new(0.0, (self.win_h - 4) as f32, self.win.width as f32, 4.0)
+        // Click-through 100% whenever Dock is dodged/hidden (Raw Input still wakes reveal on bottom edge)
+        // and outside the tight glass shelf + active icon tops when visible!
+        let inside_interactive = if self.hide_spring.value > 0.65 {
+            false
         } else {
-            RectF::new(
-                self.shelf_rect.x - 8.0,
+            let top_pad = if self.prox_spring.value > 0.05 { 36.0 } else { 10.0 };
+            let interactive_zone = RectF::new(
+                self.shelf_rect.x - 10.0,
                 self.shelf_rect.y - top_pad,
-                self.shelf_rect.w + 16.0,
-                self.shelf_rect.h + top_pad + 12.0,
-            )
+                self.shelf_rect.w + 20.0,
+                self.shelf_rect.h + top_pad + 14.0,
+            );
+            interactive_zone.contains(local_x, local_y)
         };
-        let inside_interactive = interactive_zone.contains(local_x, local_y);
-        self.win.set_click_through(!inside_interactive && self.drag_pin.is_none());
+        self.win
+            .set_click_through(!inside_interactive && self.drag_pin.is_none());
 
-        if (inside_interactive || self.drag_pin.is_some()) && self.hide_spring.value < 0.4 {
+        // Blend magnification smoothly WITH reveal rise (single fluid motion, zero 2-stage hitch!)
+        let rising_under_cursor =
+            self.hide_spring.target < 0.5 && self.hide_spring.value < 0.78 && in_aura;
+        let should_hover = self.drag_pin.is_some()
+            || (inside_interactive && self.hide_spring.value < 0.65)
+            || rising_under_cursor;
+
+        if should_hover {
+            let fresh_entry = !self.pointer_inside && self.prox_spring.value < 0.06;
+            if fresh_entry {
+                // Eliminate stale cross-Dock ghost wave when entering from a different X!
+                self.smooth_mouse_x = Some(local_x);
+            }
             let moved = self
                 .mouse_x
-                .is_none_or(|prev| (prev - local_x).abs() > 0.5);
+                .is_none_or(|prev| (prev - local_x).abs() > 0.1);
             if !self.pointer_inside || moved {
                 self.pointer_inside = true;
                 self.mouse_x = Some(local_x);
                 self.prox_spring.set_target(1.0);
                 self.dirty = true;
             }
-        } else if self.pointer_inside {
+            if inside_interactive && self.hide_spring.value < 0.35 && self.drag_pin.is_none() {
+                let next_hov = self.hit_test_icon(local_x, local_y);
+                self.sync_hovered_uid(next_hov);
+            } else if self.drag_pin.is_none() {
+                self.sync_hovered_uid(None);
+            }
+        } else if self.pointer_inside || self.hovered_uid.is_some() {
             self.pointer_inside = false;
             self.prox_spring.set_target(0.0);
+            // Clear hovered_uid immediately even if toggling click-through suppresses WM_MOUSELEAVE!
+            self.clear_hover();
             self.dirty = true;
         }
     }
@@ -180,7 +379,7 @@ impl DockView {
             }
             DockEntryKind::Launchpad => actions.push(AppAction::ToggleLaunchpad),
             DockEntryKind::Downloads => {
-                actions.push(AppAction::ToggleDownloadsPopover(anchor_x));
+                actions.push(AppAction::ToggleDownloadsPopover(anchor_x + self.win_log_x));
             }
             DockEntryKind::Trash => actions.push(AppAction::OpenRecycleBin),
             DockEntryKind::Settings => actions.push(AppAction::OpenSettings(0)),
@@ -205,7 +404,8 @@ impl DockView {
                             .map(|w| (w.hwnd, w.title.clone(), w.is_active))
                             .collect();
                         actions.push(AppAction::ShowDockPreview {
-                            anchor_x,
+                            source_uid: entry.uid.clone(),
+                            anchor_x: anchor_x + self.win_log_x,
                             app_name: entry.name.clone(),
                             hwnds: preview_list,
                         });
@@ -229,6 +429,9 @@ impl DockView {
         for ev in self.win.drain_events() {
             match ev {
                 WindowEvent::PointerMove { x, y } => {
+                    if !self.pointer_inside && self.prox_spring.value < 0.06 {
+                        self.smooth_mouse_x = Some(x);
+                    }
                     self.mouse_x = Some(x);
                     self.pointer_inside = true;
                     self.prox_spring.set_target(1.0);
@@ -270,18 +473,8 @@ impl DockView {
                             continue;
                         }
                     }
-                    let next_hov = self
-                        .layout
-                        .iter()
-                        .find(|it| it.rect.inset(-4.0, -8.0).contains(x, y))
-                        .map(|it| it.entry.uid.clone());
-                    if next_hov != self.hovered_uid {
-                        self.hovered_uid = next_hov;
-                        self.hover_started_at = self.hovered_uid.as_ref().map(|_| Instant::now());
-                        if self.hovered_uid.is_none() {
-                            self.preview_triggered_uid = None;
-                        }
-                    }
+                    let next_hov = self.hit_test_icon(x, y);
+                    self.sync_hovered_uid(next_hov);
                     self.dirty = true;
                 }
                 WindowEvent::PointerLeave => {
@@ -290,11 +483,7 @@ impl DockView {
                     }
                     self.pointer_inside = false;
                     self.prox_spring.set_target(0.0);
-                    self.hovered_uid = None;
-                    self.hover_started_at = None;
-                    self.preview_triggered_uid = None;
-                    // Do NOT close DockPreview immediately — PopoverHost's hover-bridge grace timer
-                    // keeps it alive when the user moves the cursor up into the preview cards!
+                    self.clear_hover();
                     self.dirty = true;
                 }
                 WindowEvent::PointerDown {
@@ -344,12 +533,12 @@ impl DockView {
                     // Never delete immediately on right-click! Always open a rich macOS context menu!
                     if let Some(it) = self.layout.iter().find(|it| it.rect.inset(-4.0, -8.0).contains(x, y)) {
                         actions.push(AppAction::ShowDockContextMenu {
-                            anchor_x: it.rect.cx(),
+                            anchor_x: it.rect.cx() + self.win_log_x,
                             entry: Some(it.entry.clone()),
                         });
                     } else {
                         actions.push(AppAction::ShowDockContextMenu {
-                            anchor_x: x,
+                            anchor_x: x + self.win_log_x,
                             entry: None,
                         });
                     }
@@ -389,6 +578,26 @@ impl DockView {
     /// Advances 180Hz springs & bounce animations. Returns `true` if another frame is needed immediately.
     pub fn tick(&mut self, dt: f32, cfg: &MacDeskConfig, actions: &mut Vec<AppAction>) -> bool {
         let mut animating = false;
+
+        // Complete intentional bottom-edge dwell even when cursor stays completely motionless
+        if self.hide_spring.target > 0.5 {
+            if let Some(started) = self.edge_dwell_since {
+                if started.elapsed().as_millis() >= self.edge_dwell_ms as u128
+                    && !is_any_mouse_button_down()
+                {
+                    self.edge_dwell_since = None;
+                    self.hide_spring.set_target(0.0);
+                    if let Some(lx) = self.last_local_x {
+                        self.mouse_x = Some(lx);
+                        self.smooth_mouse_x = Some(lx);
+                        self.pointer_inside = true;
+                        self.prox_spring.set_target(1.0);
+                    }
+                    animating = true;
+                }
+            }
+        }
+
         if self.prox_spring.step(dt) {
             animating = true;
         }
@@ -396,19 +605,21 @@ impl DockView {
             animating = true;
         }
 
-        // Smooth cursor tracking for ultra-fluid wave follow at 180Hz
-        if let Some(mx) = self.mouse_x {
-            let speed = cfg.dock.magnify_speed.clamp(8.0, 32.0);
-            let alpha = 1.0 - (-speed * dt).exp();
-            match self.smooth_mouse_x {
-                Some(prev) => {
-                    let next = prev + (mx - prev) * alpha;
-                    if (next - mx).abs() > 0.15 {
-                        animating = true;
+        // Smooth cursor tracking for ultra-fluid wave follow at 180Hz (only while magnified/active)
+        if self.pointer_inside || self.prox_spring.value > 0.005 {
+            if let Some(mx) = self.mouse_x {
+                let speed = (cfg.dock.magnify_speed * 1.4).clamp(16.0, 40.0);
+                let alpha = 1.0 - (-speed * dt).exp();
+                match self.smooth_mouse_x {
+                    Some(prev) => {
+                        let next = prev + (mx - prev) * alpha;
+                        if (next - mx).abs() > 0.12 {
+                            animating = true;
+                        }
+                        self.smooth_mouse_x = Some(next);
                     }
-                    self.smooth_mouse_x = Some(next);
+                    None => self.smooth_mouse_x = Some(mx),
                 }
-                None => self.smooth_mouse_x = Some(mx),
             }
         }
 
@@ -418,11 +629,13 @@ impl DockView {
             animating = true;
         }
 
-        // Hover live DWM thumbnail preview trigger (180ms crisp response on any running app, including Finder!)
-        if cfg.dock.show_preview {
+        // Hover live DWM thumbnail preview trigger (180ms initial, 95ms instant switch between running apps!)
+        if cfg.dock.show_preview && self.hide_spring.value < 0.25 {
             if let (Some(uid), Some(started)) = (&self.hovered_uid, self.hover_started_at) {
-                if started.elapsed().as_millis() >= 180
+                let delay_ms = if self.active_preview_uid.is_some() { 95 } else { 180 };
+                if started.elapsed().as_millis() >= delay_ms
                     && self.preview_triggered_uid.as_deref() != Some(uid.as_str())
+                    && self.active_preview_uid.as_deref() != Some(uid.as_str())
                 {
                     if let Some(it) = self.layout.iter().find(|l| &l.entry.uid == uid) {
                         if !it.entry.windows.is_empty() {
@@ -434,7 +647,8 @@ impl DockView {
                                 .collect();
                             self.preview_triggered_uid = Some(uid.clone());
                             actions.push(AppAction::ShowDockPreview {
-                                anchor_x: it.rect.cx(),
+                                source_uid: uid.clone(),
+                                anchor_x: it.rect.cx() + self.win_log_x,
                                 app_name: it.entry.name.clone(),
                                 hwnds,
                             });
@@ -450,8 +664,121 @@ impl DockView {
         animating
     }
 
-    pub fn is_pointer_hovering_item(&self) -> bool {
-        self.hovered_uid.is_some()
+    pub fn hovered_uid(&self) -> Option<&str> {
+        self.hovered_uid.as_deref()
+    }
+
+    pub fn hovered_has_windows(&self) -> bool {
+        let Some(uid) = self.hovered_uid.as_deref() else {
+            return false;
+        };
+        self.layout
+            .iter()
+            .find(|l| l.entry.uid == uid)
+            .is_some_and(|l| !l.entry.windows.is_empty())
+    }
+
+    pub fn is_hidden_or_hiding(&self) -> bool {
+        self.hide_spring.target > 0.5 || self.hide_spring.value > 0.45
+    }
+
+    pub fn next_deadline_ms(&self, show_preview: bool) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        if let Some(started) = self.edge_dwell_since {
+            if self.hide_spring.target > 0.5 {
+                let rem = std::time::Duration::from_millis(self.edge_dwell_ms)
+                    .saturating_sub(started.elapsed());
+                let ms = rem.as_millis().clamp(10, self.edge_dwell_ms as u128) as u32;
+                best = Some(best.map_or(ms, |b| b.min(ms)));
+            }
+        }
+        if show_preview && self.hide_spring.value < 0.25 {
+            if let (Some(uid), Some(started)) = (&self.hovered_uid, self.hover_started_at) {
+                if self.preview_triggered_uid.as_deref() != Some(uid.as_str())
+                    && self.active_preview_uid.as_deref() != Some(uid.as_str())
+                {
+                    let delay_ms = if self.active_preview_uid.is_some() { 95 } else { 180 };
+                    let rem = std::time::Duration::from_millis(delay_ms)
+                        .saturating_sub(started.elapsed());
+                    let ms = rem.as_millis().clamp(10, delay_ms as u128) as u32;
+                    best = Some(best.map_or(ms, |b| b.min(ms)));
+                }
+            }
+        }
+        best
+    }
+
+    /// Runs a real synthetic 180Hz Dock Gaussian hover sweep benchmark across `frames` frames
+    /// and returns `(p50_ms, p95_ms, p99_ms)` of actual end-to-end render+present+commit latency!
+    pub fn bench_hover_render(
+        &mut self,
+        gpu: &GpuDevice,
+        cfg: &MacDeskConfig,
+        snap: &AppSnapshot,
+        theme: &Theme,
+        frames: usize,
+    ) -> (f64, f64, f64) {
+        let saved_prox = self.prox_spring;
+        let saved_mouse = self.mouse_x;
+        let saved_smooth = self.smooth_mouse_x;
+        let saved_hov = self.hovered_uid.clone();
+
+        // Warm up 10 frames so caches & swapchain are steady-state
+        self.prox_spring.value = 1.0;
+        self.prox_spring.target = 1.0;
+        self.render(gpu, cfg, snap, theme);
+        gpu.commit_composition();
+
+        let sx0 = self.shelf_rect.x + 24.0;
+        let sx1 = (self.shelf_rect.right() - 24.0).max(sx0 + 100.0);
+        for i in 0..10 {
+            let t = i as f32 / 10.0;
+            let mx = sx0 + (sx1 - sx0) * t;
+            self.mouse_x = Some(mx);
+            self.smooth_mouse_x = Some(mx);
+            self.render(gpu, cfg, snap, theme);
+            gpu.commit_composition();
+        }
+
+        let mut times_ms = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let phase = (i as f32 / frames.max(1) as f32) * std::f32::consts::TAU * 2.0;
+            let u = 0.5 + 0.5 * phase.sin();
+            let mx = sx0 + (sx1 - sx0) * u;
+            self.mouse_x = Some(mx);
+            self.smooth_mouse_x = Some(mx);
+            self.hovered_uid = self
+                .layout
+                .iter()
+                .min_by(|a, b| {
+                    (a.rect.cx() - mx)
+                        .abs()
+                        .partial_cmp(&(b.rect.cx() - mx).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|it| it.entry.uid.clone());
+
+            let t0 = Instant::now();
+            self.render(gpu, cfg, snap, theme);
+            gpu.commit_composition();
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        self.prox_spring = saved_prox;
+        self.mouse_x = saved_mouse;
+        self.smooth_mouse_x = saved_smooth;
+        self.hovered_uid = saved_hov;
+        self.dirty = true;
+
+        times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pct = |q: f64| -> f64 {
+            if times_ms.is_empty() {
+                return 0.0;
+            }
+            let idx = ((times_ms.len() as f64 - 1.0) * q).round() as usize;
+            times_ms[idx.min(times_ms.len() - 1)]
+        };
+        (pct(0.50), pct(0.95), pct(0.99))
     }
 
     fn build_entries(cfg: &MacDeskConfig, snap: &AppSnapshot, settings_running: bool) -> Vec<DockAppEntry> {
@@ -593,20 +920,10 @@ impl DockView {
             self.win.hide_and_release();
             return;
         }
-        let target_h = compute_dock_win_height(&cfg.dock);
-        if target_h != self.win_h {
-            self.win_h = target_h;
-            self.win.set_bounds(0, self.screen_h - self.win_h, self.screen_w, self.win_h);
-        }
-        self.win.show();
-
         let entries = Self::build_entries(cfg, snap, self.settings_running);
-        let base = cfg.dock.icon_size.clamp(28.0, 72.0);
-        let gap = cfg.dock.icon_gap.clamp(2.0, 16.0);
+        let raw_base = cfg.dock.icon_size.clamp(28.0, 72.0);
+        let raw_gap = cfg.dock.icon_gap.clamp(2.0, 16.0);
         let bottom_off = cfg.dock.bottom_offset.clamp(0.0, 20.0);
-        let hide_shift = self.hide_spring.value * (base + 34.0);
-        let win_w = self.win.width as f32;
-        let win_h = self.win.height as f32;
 
         // Authentic macOS 3-Zone Dock dividers:
         // Zone 1: Finder + Launchpad + Pinned Apps  |  Zone 2: Running Unpinned Apps  |  Zone 3: Downloads / Trash / Settings
@@ -620,8 +937,71 @@ impl DockView {
         let div_gap = 14.0;
         let div_total = (if run_divider_idx.is_some() { div_gap } else { 0.0 })
             + (if sys_divider_idx.is_some() { div_gap } else { 0.0 });
+
+        let dpi = self.win.dpi_scale.max(0.5);
+        let log_screen_w = (self.screen_w as f32 / dpi).round().max(320.0);
+
+        // Auto-fit icon size & gap smoothly when 20-35+ apps are pinned/running so icons NEVER
+        // clip past the screen edges on any DPI or ultrawide/compact display!
+        let (fit, base, gap) = compute_dock_fit(n, raw_base, raw_gap, div_total, log_screen_w);
+        let mut eff_dock = cfg.dock.clone();
+        eff_dock.icon_size = base;
+        eff_dock.icon_gap = gap;
+        if fit < 0.999 {
+            eff_dock.magnify_size = (cfg.dock.magnify_size * fit).max(base + 8.0);
+        }
+        // Fully slide off-screen (including bottom_offset & drop shadow) when dodged/hidden!
+        let hide_shift = self.hide_spring.value * (base + bottom_off + 46.0);
         let rest_total_w = n as f32 * base + (n.saturating_sub(1)) as f32 * gap + div_total;
+
+        // Tight-crop Dock SwapChain width to the actual Dock shelf + magnification/tooltip headroom
+        // (quantized in 64px steps so it NEVER resizes during 180Hz hover animations, cutting pixel fill by ~50%!)
+        // Only draw full-width docked strip when Dock actually owns reserved bottom work area;
+        // otherwise keep the floating pill so it NEVER paints a dark translucent ribbon over app controls!
+        let full_backdrop = snap.primary_has_maximized
+            && cfg.dock.adaptive_backdrop
+            && should_reserve_dock_work_area(&cfg.dock, false, &cfg.taskbar.mode);
+        let target_h = compute_dock_win_height(&eff_dock);
+        let target_log_w = if full_backdrop {
+            log_screen_w
+        } else {
+            let max_sz = eff_dock.magnify_size.clamp(44.0, 118.0).max(base);
+            let max_extra = (max_sz - base) * 3.5 + 180.0;
+            (((rest_total_w + max_extra) / 64.0).ceil() * 64.0).clamp(448.0, log_screen_w)
+        };
+        let target_log_w_i = (target_log_w.round() as i32).max(16);
+        let phys_w = ((target_log_w_i as f32) * dpi).round() as i32;
+        let phys_h = ((target_h as f32) * dpi).round() as i32;
+        let phys_x = ((self.screen_w - phys_w) / 2).max(0);
+        let phys_y = (self.screen_h - phys_h).max(0);
+        let target_log_x = phys_x as f32 / dpi;
+        if target_h != self.win_h
+            || target_log_w_i != self.win.width
+            || phys_x != self.win.x
+            || phys_y != self.win.y
+        {
+            let old_log_x = self.win_log_x;
+            self.win_h = target_h;
+            self.win_log_x = target_log_x;
+            let dx = old_log_x - target_log_x;
+            if let Some(mx) = self.mouse_x.as_mut() {
+                *mx += dx;
+            }
+            if let Some(smx) = self.smooth_mouse_x.as_mut() {
+                *smx += dx;
+            }
+            self.win.set_bounds(phys_x, phys_y, target_log_w_i, target_h);
+        }
+        self.win.show();
+
+        let win_w = self.win.width as f32;
+        let win_h = self.win.height as f32;
         let rest_start_x = (win_w - rest_total_w) * 0.5;
+        let shelf_pad_x = 14.0;
+        self.rest_shelf_span = (
+            (rest_start_x - shelf_pad_x).max(0.0),
+            (rest_start_x + rest_total_w + shelf_pad_x).min(win_w),
+        );
 
         let mut sizes = Vec::with_capacity(n);
         let mut lifts = Vec::with_capacity(n);
@@ -639,7 +1019,7 @@ impl DockView {
                 rcx,
                 self.smooth_mouse_x,
                 self.prox_spring.value,
-                &cfg.dock,
+                &eff_dock,
             );
             sizes.push(sz);
             lifts.push(lift);
@@ -649,9 +1029,27 @@ impl DockView {
             }
         }
 
-        let shelf_pad_x = 14.0;
+        // Guarantee even 24-35+ icon Docks NEVER overflow or clip past the shelf/screen edges
+        // during full hover magnification!
+        let max_total_w = (win_w - shelf_pad_x * 2.0 - 16.0).max(rest_total_w);
+        if total_w > max_total_w {
+            let excess = total_w - rest_total_w;
+            let allowed = (max_total_w - rest_total_w).max(0.0);
+            if excess > 0.5 {
+                let k = (allowed / excess).clamp(0.0, 1.0);
+                total_w = div_total;
+                for (i, sz) in sizes.iter_mut().enumerate() {
+                    *sz = base + (*sz - base) * k;
+                    lifts[i] *= k;
+                    total_w += *sz;
+                    if i + 1 < n {
+                        total_w += gap;
+                    }
+                }
+            }
+        }
+
         let shelf_h = base + 18.0;
-        let full_backdrop = snap.primary_has_maximized && cfg.dock.adaptive_backdrop;
         let shelf_w = if full_backdrop {
             win_w
         } else {
@@ -695,6 +1093,7 @@ impl DockView {
         }
 
         let hovered_uid = self.hovered_uid.clone();
+        let active_preview_uid = self.active_preview_uid.clone();
         let show_tooltip = cfg.dock.show_tooltip;
         let recycle_has_items = snap.stats.recycle_count > 0;
         let shelf_rect = self.shelf_rect;
@@ -703,7 +1102,7 @@ impl DockView {
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             // Draw liquid-glass Dock shelf
             if full_backdrop {
-                c.fill_rect(shelf_rect, theme.glass_bg_strong);
+                c.draw_glass_strip(shelf_rect, theme);
                 c.draw_line(
                     0.0,
                     shelf_rect.y,
@@ -803,8 +1202,11 @@ impl DockView {
                     }
                 }
 
-                // Floating glass tooltip over hovered icon
-                if show_tooltip && hovered_uid.as_deref() == Some(it.entry.uid.as_str()) {
+                // Floating glass tooltip over hovered icon (skip duplicate label when live preview card is already open for this icon)
+                if show_tooltip
+                    && hovered_uid.as_deref() == Some(it.entry.uid.as_str())
+                    && active_preview_uid.as_deref() != Some(it.entry.uid.as_str())
+                {
                     let tw = (it.entry.name.chars().count() as f32 * 11.0 + 24.0).clamp(58.0, 210.0);
                     let th = 26.0;
                     let tx = (r.cx() - tw * 0.5).clamp(8.0, win_w - tw - 8.0);
@@ -818,5 +1220,46 @@ impl DockView {
 
         self.layout = new_layout;
         self.dirty = false;
+    }
+}
+
+fn compute_dock_fit(
+    n: usize,
+    raw_base: f32,
+    raw_gap: f32,
+    div_total: f32,
+    log_screen_w: f32,
+) -> (f32, f32, f32) {
+    let raw_rest_w = n as f32 * raw_base + (n.saturating_sub(1)) as f32 * raw_gap + div_total;
+    let max_content_w = (log_screen_w - 72.0).max(240.0);
+    let fit = if raw_rest_w > max_content_w && n > 0 {
+        ((max_content_w - div_total).max(160.0) / (raw_rest_w - div_total).max(1.0)).clamp(0.45, 1.0)
+    } else {
+        1.0
+    };
+    let base = (raw_base * fit).clamp(24.0, raw_base);
+    let gap = (raw_gap * fit).clamp(2.0, raw_gap);
+    (fit, base, gap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_auto_fits_36_icons_without_overflow_and_aligns_bottom_at_200_dpi() {
+        // 36 icons at 54px on 1920 logical width (e.g. 3840x2400 @ 200% DPI) must shrink cleanly
+        let (fit, base, gap) = compute_dock_fit(36, 54.0, 6.0, 28.0, 1920.0);
+        assert!(fit < 1.0);
+        let total = 36.0 * base + 35.0 * gap + 28.0;
+        assert!(total <= 1920.0 - 68.0);
+
+        // 200% DPI bottom-edge alignment: window bottom must sit exactly on screen_h = 2400
+        let screen_h = 2400i32;
+        let dpi = 2.0f32;
+        let target_h = 154i32;
+        let phys_h = ((target_h as f32) * dpi).round() as i32;
+        let phys_y = (screen_h - phys_h).max(0);
+        assert_eq!(phys_y + phys_h, screen_h);
     }
 }

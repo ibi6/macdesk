@@ -1,28 +1,95 @@
 use macdesk_core::state::MediaState;
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSessionManager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs,
 };
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
     VK_MEDIA_PREV_TRACK,
 };
 
-pub fn query_media_state() -> MediaState {
-    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
-        return MediaState::default();
-    };
-    let Ok(mgr) = op.join() else {
-        return MediaState::default();
-    };
-    let Ok(session) = mgr.GetCurrentSession() else {
-        return MediaState::default();
-    };
+/// Persistent WinRT SMTC watcher: obtains `SessionManager` ONCE and binds OS event callbacks
+/// (`CurrentSessionChanged` / `PlaybackInfoChanged` / `MediaPropertiesChanged`) to signal `wake_event`
+/// — ZERO periodic `RequestAsync().join()` polling!
+pub struct MediaWatcher {
+    mgr: GlobalSystemMediaTransportControlsSessionManager,
+    bound_app_id: String,
+    wake_raw: isize,
+    _session_guard: Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession>,
+}
 
-    let app_name = session
-        .SourceAppUserModelId()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+unsafe impl Send for MediaWatcher {}
+
+impl MediaWatcher {
+    pub fn new(wake_event: HANDLE) -> Option<Self> {
+        let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .ok()?
+            .join()
+            .ok()?;
+        let wake_raw = wake_event.0 as isize;
+        let _ = mgr.CurrentSessionChanged(&TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSessionManager,
+            CurrentSessionChangedEventArgs,
+        >::new(move |_, _| {
+            unsafe {
+                let _ = SetEvent(HANDLE(wake_raw as *mut _));
+            }
+            Ok(())
+        }));
+        Some(Self {
+            mgr,
+            bound_app_id: String::new(),
+            wake_raw,
+            _session_guard: None,
+        })
+    }
+
+    pub fn read_state(&mut self) -> MediaState {
+        let Ok(session) = self.mgr.GetCurrentSession() else {
+            self.bound_app_id.clear();
+            self._session_guard = None;
+            return MediaState::default();
+        };
+        let app_name = session
+            .SourceAppUserModelId()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if app_name != self.bound_app_id || self._session_guard.is_none() {
+            let w1 = self.wake_raw;
+            let _ = session.PlaybackInfoChanged(&TypedEventHandler::<
+                windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+                PlaybackInfoChangedEventArgs,
+            >::new(move |_, _| {
+                unsafe {
+                    let _ = SetEvent(HANDLE(w1 as *mut _));
+                }
+                Ok(())
+            }));
+            let w2 = self.wake_raw;
+            let _ = session.MediaPropertiesChanged(&TypedEventHandler::<
+                windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+                MediaPropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                unsafe {
+                    let _ = SetEvent(HANDLE(w2 as *mut _));
+                }
+                Ok(())
+            }));
+            self.bound_app_id = app_name.clone();
+            self._session_guard = Some(session.clone());
+        }
+        read_session_state(&session, app_name)
+    }
+}
+
+fn read_session_state(
+    session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+    app_name: String,
+) -> MediaState {
     let playing = session
         .GetPlaybackInfo()
         .and_then(|p| p.PlaybackStatus())
@@ -60,6 +127,23 @@ pub fn query_media_state() -> MediaState {
         pos_sec,
         dur_sec,
     }
+}
+
+pub fn query_media_state() -> MediaState {
+    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
+        return MediaState::default();
+    };
+    let Ok(mgr) = op.join() else {
+        return MediaState::default();
+    };
+    let Ok(session) = mgr.GetCurrentSession() else {
+        return MediaState::default();
+    };
+    let app_name = session
+        .SourceAppUserModelId()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    read_session_state(&session, app_name)
 }
 
 pub fn media_control(action: &str) {

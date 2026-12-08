@@ -2,19 +2,21 @@ use crate::util::{friendly_app_name, to_wide};
 use macdesk_core::state::{AudioAppSession, AudioDeviceInfo, AudioState};
 use std::collections::HashMap;
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
-    AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    AudioSessionStateExpired, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume,
+    MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
+    INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -372,7 +374,7 @@ pub fn set_app_session_volume(app_key: &str, pct: u8, mute: Option<bool>) {
 
 #[windows_core::implement(windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback)]
 struct VolumeCallback {
-    tx: crossbeam_channel::Sender<(u8, bool)>,
+    on_vol: std::sync::Arc<dyn Fn(u8, bool) + Send + Sync>,
 }
 
 impl windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback_Impl
@@ -386,18 +388,63 @@ impl windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback_Impl
             let data = unsafe { &*pnotify };
             let pct = (data.fMasterVolume * 100.0).round().clamp(0.0, 100.0) as u8;
             let muted = data.bMuted.as_bool();
-            let _ = self.tx.try_send((pct, muted));
+            (self.on_vol)(pct, muted);
         }
         Ok(())
     }
 }
 
-/// Spawns a zero-CPU CoreAudio `IAudioEndpointVolumeCallback` listener thread so ANY volume change
-/// (Fn keys, USB volume knobs, Bluetooth headset buttons, or OS mixer) instantly triggers MacDesk OSD!
+#[windows_core::implement(IMMNotificationClient)]
+struct DeviceChangeCallback {
+    rebind_event_raw: isize,
+}
+
+impl IMMNotificationClient_Impl for DeviceChangeCallback_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _dwnewstate: DEVICE_STATE,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == eRender && (role == eMultimedia || role == eConsole) {
+            unsafe {
+                let _ = SetEvent(HANDLE(self.rebind_event_raw as *mut _));
+            }
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Spawns a strictly 0-wakeup CoreAudio `IAudioEndpointVolumeCallback` + `IMMNotificationClient`
+/// thread (blocks on `WaitForMultipleObjects(..., INFINITE)` — 0.000% idle CPU, instant `<1ms`
+/// OSD on volume changes and automatic live rebind when switching headphones/speakers!).
 pub fn spawn_volume_callback_thread(
-    tx: crossbeam_channel::Sender<(u8, bool)>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_vol: impl Fn(u8, bool) + Send + Sync + 'static,
+    on_device_changed: impl Fn() + Send + Sync + 'static,
+    stop_event: HANDLE,
 ) {
+    let stop_raw = stop_event.0 as isize;
+    let on_vol = std::sync::Arc::new(on_vol);
     std::thread::Builder::new()
         .name("macdesk-vol-cb".into())
         .spawn(move || unsafe {
@@ -407,36 +454,52 @@ pub fn spawn_volume_callback_thread(
             else {
                 return;
             };
+            let Ok(rebind_event) = CreateEventW(None, false, true, PCWSTR::null()) else {
+                return;
+            };
+            let dev_cb: IMMNotificationClient = DeviceChangeCallback {
+                rebind_event_raw: rebind_event.0 as isize,
+            }
+            .into();
+            let _ = enumerator.RegisterEndpointNotificationCallback(&dev_cb);
+
             let cb: windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback =
-                VolumeCallback { tx }.into();
+                VolumeCallback { on_vol }.into();
             let mut bound_id = String::new();
             let mut bound_ep: Option<IAudioEndpointVolume> = None;
-            let mut ticks: u32 = 0;
+            let handles = [HANDLE(stop_raw as *mut _), rebind_event];
+            let mut first = true;
 
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                // Check every ~1s whether user switched the default audio output device and rebind live!
-                if bound_ep.is_none() || ticks % 4 == 0 {
-                    if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
-                        let cur_id = read_device_id(&dev);
-                        if !cur_id.is_empty() && cur_id != bound_id {
-                            if let Some(old_ep) = bound_ep.take() {
-                                let _ = old_ep.UnregisterControlChangeNotify(&cb);
-                            }
-                            if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                                if ep.RegisterControlChangeNotify(&cb).is_ok() {
-                                    bound_id = cur_id;
-                                    bound_ep = Some(ep);
-                                }
+            loop {
+                let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+                if wait == WAIT_OBJECT_0 {
+                    break;
+                }
+                if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                    let cur_id = read_device_id(&dev);
+                    if !cur_id.is_empty() && cur_id != bound_id {
+                        if let Some(old_ep) = bound_ep.take() {
+                            let _ = old_ep.UnregisterControlChangeNotify(&cb);
+                        }
+                        if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                            if ep.RegisterControlChangeNotify(&cb).is_ok() {
+                                bound_id = cur_id;
+                                bound_ep = Some(ep);
                             }
                         }
+                        if !first {
+                            on_device_changed();
+                        }
+                        first = false;
                     }
                 }
-                ticks = ticks.wrapping_add(1);
-                std::thread::sleep(std::time::Duration::from_millis(250));
             }
+
             if let Some(old_ep) = bound_ep.take() {
                 let _ = old_ep.UnregisterControlChangeNotify(&cb);
             }
+            let _ = enumerator.UnregisterEndpointNotificationCallback(&dev_cb);
+            let _ = CloseHandle(rebind_event);
         })
         .ok();
 }

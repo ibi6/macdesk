@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AiQuotaWindow {
@@ -99,6 +100,173 @@ fn parse_pct(v: Option<&serde_json::Value>) -> Option<f64> {
     Some(n.clamp(0.0, 100.0))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+fn stamp_of(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        path: path.to_path_buf(),
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+/// Stateful incremental AI quota collector with `(path, mtime, len)` gating and `refresh_sec` respect.
+/// Achieves ZERO disk reads and ZERO JSON parses when local AI session files haven't changed!
+#[derive(Default)]
+pub struct AiQuotaCollector {
+    last_check: Option<Instant>,
+    last_cfg_key: String,
+    claude_stamp: Option<FileStamp>,
+    claude_cached: Option<AiProviderQuota>,
+    codex_stamp: Option<FileStamp>,
+    codex_cached: Option<AiProviderQuota>,
+    agy_stamp: Option<FileStamp>,
+    agy_cached: Option<AiProviderQuota>,
+    omp_present: Option<bool>,
+    omp_cached: Option<AiProviderQuota>,
+    last_snapshot: Option<AiQuotaSnapshot>,
+}
+
+impl AiQuotaCollector {
+    pub fn collect_if_due(
+        &mut self,
+        cfg: &AiQuotaConfig,
+        force: bool,
+    ) -> Option<AiQuotaSnapshot> {
+        if !cfg.enabled && !force {
+            return None;
+        }
+        let min_interval = std::time::Duration::from_secs(cfg.refresh_sec.clamp(10, 600) as u64);
+        let cfg_key = format!(
+            "{}|{}|{}|{}|{}",
+            cfg.source, cfg.status_file, cfg.codex_root, cfg.show_used_pct, cfg.low_threshold
+        );
+        let cfg_changed = cfg_key != self.last_cfg_key;
+        if !force
+            && !cfg_changed
+            && self
+                .last_check
+                .is_some_and(|t| t.elapsed() < min_interval)
+        {
+            return None;
+        }
+        self.last_check = Some(Instant::now());
+        self.last_cfg_key = cfg_key;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut any_changed = cfg_changed || self.last_snapshot.is_none() || force;
+
+        // 1. Claude Code (mtime+len gated!)
+        if cfg.source == "auto" || cfg.source == "claude-code" {
+            let cur_stamp = first_existing_claude_path(cfg).and_then(|p| stamp_of(&p));
+            if force || cfg_changed || cur_stamp != self.claude_stamp {
+                self.claude_stamp = cur_stamp;
+                self.claude_cached = read_claude_source(cfg, now_ms);
+                any_changed = true;
+            }
+        } else if self.claude_cached.take().is_some() {
+            self.claude_stamp = None;
+            any_changed = true;
+        }
+
+        // 2. Codex CLI (only reads 256KB tail when newest rollout file actually changed!)
+        if cfg.source == "auto" || cfg.source == "codex" {
+            let newest_stamp = find_newest_codex_file(cfg).and_then(|p| stamp_of(&p));
+            if force || cfg_changed || newest_stamp != self.codex_stamp {
+                self.codex_stamp = newest_stamp;
+                self.codex_cached = read_codex_source(cfg, now_ms);
+                any_changed = true;
+            }
+        } else if self.codex_cached.take().is_some() {
+            self.codex_stamp = None;
+            any_changed = true;
+        }
+
+        // 3. Antigravity & OMP (mtime+len gated!)
+        if cfg.source == "auto" {
+            let agy_stamp = dirs::home_dir()
+                .map(|h| h.join(".gemini").join("antigravity-cli").join("history.jsonl"))
+                .and_then(|p| stamp_of(&p));
+            if force || cfg_changed || agy_stamp != self.agy_stamp {
+                self.agy_stamp = agy_stamp;
+                self.agy_cached = read_antigravity_source();
+                any_changed = true;
+            }
+            let omp_exists = dirs::home_dir().is_some_and(|h| h.join(".omp").exists());
+            if force || self.omp_present != Some(omp_exists) {
+                self.omp_present = Some(omp_exists);
+                self.omp_cached = if omp_exists { read_omp_source() } else { None };
+                any_changed = true;
+            }
+        } else {
+            if self.agy_cached.take().is_some() {
+                self.agy_stamp = None;
+                any_changed = true;
+            }
+            if self.omp_cached.take().is_some() {
+                self.omp_present = None;
+                any_changed = true;
+            }
+        }
+
+        if !any_changed {
+            return None;
+        }
+
+        let mut providers = Vec::with_capacity(4);
+        if let Some(p) = &self.claude_cached {
+            providers.push(p.clone());
+        }
+        if let Some(p) = &self.codex_cached {
+            providers.push(p.clone());
+        }
+        if let Some(p) = &self.agy_cached {
+            providers.push(p.clone());
+        }
+        if let Some(p) = &self.omp_cached {
+            providers.push(p.clone());
+        }
+        let snap = build_ai_quota_snapshot(cfg, providers, now_ms);
+        self.last_snapshot = Some(snap.clone());
+        Some(snap)
+    }
+}
+
+fn first_existing_claude_path(cfg: &AiQuotaConfig) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let claude_dir = home.join(".claude");
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
+    if !cfg.status_file.trim().is_empty() {
+        candidates.push(PathBuf::from(cfg.status_file.trim()));
+    }
+    candidates.push(claude_dir.join("macdesk-statusline.json"));
+    candidates.push(claude_dir.join("macdesk-status.json"));
+    candidates.push(claude_dir.join("statusline.json"));
+    candidates.push(claude_dir.join("status.json"));
+    if let Some(roaming) = dirs::config_dir() {
+        candidates.push(roaming.join("macdesk").join("claude-status.json"));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn find_newest_codex_file(cfg: &AiQuotaConfig) -> Option<PathBuf> {
+    let root = if !cfg.codex_root.trim().is_empty() {
+        PathBuf::from(cfg.codex_root.trim())
+    } else {
+        dirs::home_dir()?.join(".codex").join("sessions")
+    };
+    if !root.exists() {
+        return None;
+    }
+    find_recent_codex_files(&root, 1).into_iter().next()
+}
+
 /// Auto-discovers and reads ALL real local AI tools installed on this PC:
 /// 1) Claude Code (`~/.claude/macdesk-statusline.json`, `status.json`, `projects/*/*.jsonl`)
 /// 2) Codex CLI (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` tail reader)
@@ -128,6 +296,15 @@ pub fn collect_local_ai_quota(cfg: &AiQuotaConfig) -> AiQuotaSnapshot {
             providers.push(p);
         }
     }
+
+    build_ai_quota_snapshot(cfg, providers, now_ms)
+}
+
+fn build_ai_quota_snapshot(
+    cfg: &AiQuotaConfig,
+    providers: Vec<AiProviderQuota>,
+    now_ms: i64,
+) -> AiQuotaSnapshot {
 
     let has_data = !providers.is_empty();
     let mut is_low = false;

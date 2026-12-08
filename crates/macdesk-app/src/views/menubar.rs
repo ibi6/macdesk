@@ -26,7 +26,7 @@ pub struct MenuBarView {
 
 impl MenuBarView {
     pub fn new(screen_w: i32) -> anyhow::Result<Self> {
-        let win = ComposedWindow::new(
+        let mut win = ComposedWindow::new(
             "MacDesk MenuBar",
             WindowSpec {
                 x: 0,
@@ -39,6 +39,11 @@ impl MenuBarView {
                 desktop_layer: false,
             },
         )?;
+        let dpi = win.dpi_scale.max(0.5);
+        let log_w = ((screen_w as f32 / dpi).round() as i32).max(320);
+        if log_w != win.width {
+            win.set_bounds(0, 0, log_w, 32);
+        }
         Ok(Self {
             win,
             hits: Vec::new(),
@@ -51,15 +56,21 @@ impl MenuBarView {
     }
 
     pub fn update_click_through(&mut self, cursor_x: f32, cursor_y: f32) {
-        if !self.is_split {
+        let click_through = if !self.is_split {
             // Even in full bar mode, click-through whenever cursor is below the 32px top strip
-            self.win.set_click_through(cursor_y > 32.0);
-            return;
+            cursor_y > 32.0
+        } else {
+            // In split-wing mode, pass ALL clicks outside the two compact wings directly through to apps/Island!
+            let in_wing = self.left_wing_rect.contains(cursor_x, cursor_y)
+                || self.right_wing_rect.contains(cursor_x, cursor_y);
+            !in_wing
+        };
+        self.win.set_click_through(click_through);
+        if click_through && self.hover_idx.is_some() {
+            // Clear stuck pill highlight immediately when WS_EX_TRANSPARENT suppresses WM_MOUSELEAVE
+            self.hover_idx = None;
+            self.dirty = true;
         }
-        // In split-wing mode, pass ALL clicks outside the two compact wings directly through to apps/Island!
-        let in_wing = self.left_wing_rect.contains(cursor_x, cursor_y)
-            || self.right_wing_rect.contains(cursor_x, cursor_y);
-        self.win.set_click_through(!in_wing);
     }
 
     pub fn is_over_wing(&self, cursor_x: f32, cursor_y: f32) -> bool {
@@ -109,6 +120,9 @@ impl MenuBarView {
                     } else {
                         actions.push(AppAction::OpenSettings(0));
                     }
+                }
+                WindowEvent::SettingChanged => {
+                    actions.push(AppAction::OsSettingChanged);
                 }
                 _ => {}
             }
@@ -214,13 +228,9 @@ impl MenuBarView {
             };
             right_blocks.push((50.0, txt, c, AppAction::ToggleControlCenter(0.0)));
         }
-        // Tray, Notifications, Control Center, Clock
-        let tray_label = if snap.tray_items.is_empty() {
-            "托盘".into()
-        } else {
-            format!("托盘·{}", snap.tray_items.len())
-        };
-        right_blocks.push((56.0, tray_label, None, AppAction::ToggleTrayPopover(0.0)));
+        // Tray (on-demand enumeration when clicked — zero background explorer.exe injection!),
+        // Notifications, Control Center, Clock
+        right_blocks.push((44.0, "托盘".into(), None, AppAction::ToggleTrayPopover(0.0)));
         let notif_label = if snap.notifications.is_empty() {
             "通知".into()
         } else {
@@ -250,7 +260,7 @@ impl MenuBarView {
                 c.draw_liquid_glass(right_wing, 15.0, theme, false);
             } else {
                 let full = RectF::new(0.0, 0.0, w, 32.0);
-                c.fill_rect(full, theme.glass_bg_strong);
+                c.draw_glass_strip(full, theme);
                 c.draw_line(0.0, 31.5, w, 31.5, theme.glass_divider, 0.8);
             }
 

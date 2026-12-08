@@ -101,6 +101,14 @@ pub fn friendly_app_name(exe_path: &str, title: &str) -> String {
         .unwrap_or("");
     let low = stem.to_ascii_lowercase();
     match low.as_str() {
+        "applicationframehost" | "wwahost" | "shellexperiencehost" => {
+            let cleaned = title.trim();
+            if !cleaned.is_empty() {
+                cleaned.to_string()
+            } else {
+                "系统应用".into()
+            }
+        }
         "explorer" => "文件资源管理器".into(),
         "msedge" => "Microsoft Edge".into(),
         "chrome" => "Google Chrome".into(),
@@ -253,5 +261,33 @@ pub fn pwstr_to_string(p: PWSTR) -> String {
             len += 1;
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uwp_application_frame_host_uses_window_title() {
+        assert_eq!(
+            friendly_app_name("C:\\Windows\\System32\\ApplicationFrameHost.exe", "设置"),
+            "设置"
+        );
+        assert_eq!(
+            friendly_app_name("C:\\Windows\\System32\\ApplicationFrameHost.exe", "  计算器  "),
+            "计算器"
+        );
+        assert_eq!(
+            friendly_app_name("C:\\Windows\\System32\\ApplicationFrameHost.exe", ""),
+            "系统应用"
+        );
+    }
+
+    #[test]
+    fn common_app_friendly_names() {
+        assert_eq!(friendly_app_name("C:\\WeChat\\WeChat.exe", ""), "微信");
+        assert_eq!(friendly_app_name("C:\\Weixin\\Weixin.exe", ""), "微信");
+        assert_eq!(friendly_app_name("C:\\QQ\\QQ.exe", ""), "QQ");
     }
 }

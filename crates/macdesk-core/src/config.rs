@@ -9,6 +9,7 @@ pub struct MacDeskConfig {
     pub version: u32,
     pub first_run: bool,
     pub theme: String,       // auto | light | dark
+    pub glass_style: String, // frosted | liquid
     pub brand_style: String, // clean | classic
     pub launch_at_login: bool,
     pub dock: DockConfig,
@@ -40,6 +41,7 @@ impl Default for MacDeskConfig {
             version: 2,
             first_run: true,
             theme: "auto".into(),
+            glass_style: "frosted".into(),
             brand_style: "clean".into(),
             launch_at_login: false,
             dock: DockConfig::default(),
@@ -721,9 +723,243 @@ impl Default for HotCornersConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
+pub struct HotkeyBinding {
+    pub enabled: bool,
+    pub combo: String,
+}
+
+impl Default for HotkeyBinding {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            combo: String::new(),
+        }
+    }
+}
+
+impl HotkeyBinding {
+    pub fn new(enabled: bool, combo: &str) -> Self {
+        Self {
+            enabled,
+            combo: combo.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedHotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub vk: u16,
+}
+
+/// Parses a human-readable hotkey combo string like `"Alt+Space"`, `"Ctrl+Shift+C"`, `"Alt+`"`,
+/// or `"F9"` into Win32 modifier flags + virtual key code.
+pub fn parse_hotkey_combo(combo: &str) -> Option<ParsedHotkey> {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut vk: Option<u16> = None;
+
+    for raw in combo.split('+') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" => alt = true,
+            "shift" => shift = true,
+            key => {
+                let code = key_name_to_vk(key)?;
+                vk = Some(code);
+            }
+        }
+    }
+    let vk = vk?;
+    let is_fn = (0x70..=0x7B).contains(&vk);
+    if !ctrl && !alt && !shift && !is_fn {
+        return None;
+    }
+    Some(ParsedHotkey {
+        ctrl,
+        alt,
+        shift,
+        vk,
+    })
+}
+
+/// Formats Win32 modifier flags + virtual key code into a clean normalized combo string
+/// (e.g. `"Ctrl+Shift+C"`, `"Alt+Space"`, `"Alt+`"`). Returns `None` for bare modifier keys
+/// or unsafe bare typing keys.
+pub fn format_hotkey_combo(ctrl: bool, alt: bool, shift: bool, vk: u16) -> Option<String> {
+    if matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C
+    ) {
+        return None;
+    }
+    let key_name = vk_to_key_name(vk)?;
+    let is_fn = (0x70..=0x7B).contains(&vk);
+    if !ctrl && !alt && !shift && !is_fn {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.push(key_name);
+    Some(parts.join("+"))
+}
+
+fn key_name_to_vk(key_low: &str) -> Option<u16> {
+    if key_low.len() == 1 {
+        let b = key_low.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            return Some((b - b'a' + b'A') as u16);
+        }
+        if b.is_ascii_digit() {
+            return Some(b as u16);
+        }
+    }
+    match key_low {
+        "space" => Some(0x20),
+        "`" | "backquote" | "grave" | "~" => Some(0xC0),
+        "tab" => Some(0x09),
+        "enter" | "return" => Some(0x0D),
+        "left" => Some(0x25),
+        "up" => Some(0x26),
+        "right" => Some(0x27),
+        "down" => Some(0x28),
+        "insert" | "ins" => Some(0x2D),
+        "delete" | "del" => Some(0x2E),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "-" | "minus" => Some(0xBD),
+        "=" | "equal" => Some(0xBB),
+        "[" => Some(0xDB),
+        "]" => Some(0xDD),
+        "\\" => Some(0xDC),
+        ";" => Some(0xBA),
+        "'" => Some(0xDE),
+        "," => Some(0xBC),
+        "." => Some(0xBE),
+        "/" => Some(0xBF),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        _ => None,
+    }
+}
+
+fn vk_to_key_name(vk: u16) -> Option<&'static str> {
+    match vk {
+        0x41 => Some("A"),
+        0x42 => Some("B"),
+        0x43 => Some("C"),
+        0x44 => Some("D"),
+        0x45 => Some("E"),
+        0x46 => Some("F"),
+        0x47 => Some("G"),
+        0x48 => Some("H"),
+        0x49 => Some("I"),
+        0x4A => Some("J"),
+        0x4B => Some("K"),
+        0x4C => Some("L"),
+        0x4D => Some("M"),
+        0x4E => Some("N"),
+        0x4F => Some("O"),
+        0x50 => Some("P"),
+        0x51 => Some("Q"),
+        0x52 => Some("R"),
+        0x53 => Some("S"),
+        0x54 => Some("T"),
+        0x55 => Some("U"),
+        0x56 => Some("V"),
+        0x57 => Some("W"),
+        0x58 => Some("X"),
+        0x59 => Some("Y"),
+        0x5A => Some("Z"),
+        0x30 => Some("0"),
+        0x31 => Some("1"),
+        0x32 => Some("2"),
+        0x33 => Some("3"),
+        0x34 => Some("4"),
+        0x35 => Some("5"),
+        0x36 => Some("6"),
+        0x37 => Some("7"),
+        0x38 => Some("8"),
+        0x39 => Some("9"),
+        0x20 => Some("Space"),
+        0xC0 => Some("`"),
+        0x09 => Some("Tab"),
+        0x0D => Some("Enter"),
+        0x25 => Some("Left"),
+        0x26 => Some("Up"),
+        0x27 => Some("Right"),
+        0x28 => Some("Down"),
+        0x2D => Some("Insert"),
+        0x2E => Some("Delete"),
+        0x24 => Some("Home"),
+        0x23 => Some("End"),
+        0x21 => Some("PageUp"),
+        0x22 => Some("PageDown"),
+        0xBD => Some("-"),
+        0xBB => Some("="),
+        0xDB => Some("["),
+        0xDD => Some("]"),
+        0xDC => Some("\\"),
+        0xBA => Some(";"),
+        0xDE => Some("'"),
+        0xBC => Some(","),
+        0xBE => Some("."),
+        0xBF => Some("/"),
+        0x70 => Some("F1"),
+        0x71 => Some("F2"),
+        0x72 => Some("F3"),
+        0x73 => Some("F4"),
+        0x74 => Some("F5"),
+        0x75 => Some("F6"),
+        0x76 => Some("F7"),
+        0x77 => Some("F8"),
+        0x78 => Some("F9"),
+        0x79 => Some("F10"),
+        0x7A => Some("F11"),
+        0x7B => Some("F12"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct KeysConfig {
     pub win_key_action: String, // none | powermenu | launchpad
     pub intercept_win_a: bool,
+    pub global_enabled: bool,
+    pub launchpad: HotkeyBinding,
+    pub switcher: HotkeyBinding,
+    pub stage_wall: HotkeyBinding,
+    pub color_picker: HotkeyBinding,
+    pub toggle_taskbar: HotkeyBinding,
+    pub window_snap_enabled: bool,
 }
 
 impl Default for KeysConfig {
@@ -731,6 +967,13 @@ impl Default for KeysConfig {
         Self {
             win_key_action: "powermenu".into(),
             intercept_win_a: true,
+            global_enabled: true,
+            launchpad: HotkeyBinding::new(true, "Alt+F1"),
+            switcher: HotkeyBinding::new(true, "Alt+`"),
+            stage_wall: HotkeyBinding::new(true, "Alt+Space"),
+            color_picker: HotkeyBinding::new(true, "Alt+Shift+C"),
+            toggle_taskbar: HotkeyBinding::new(true, "Alt+T"),
+            window_snap_enabled: true,
         }
     }
 }
@@ -936,5 +1179,29 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_combo_parser_and_formatter_roundtrip() {
+        let p = parse_hotkey_combo("Alt+Space").expect("Alt+Space");
+        assert!(p.alt && !p.ctrl && !p.shift && p.vk == 0x20);
+        assert_eq!(
+            format_hotkey_combo(p.ctrl, p.alt, p.shift, p.vk).as_deref(),
+            Some("Alt+Space")
+        );
+
+        let p2 = parse_hotkey_combo("Ctrl + Shift + C").expect("Ctrl+Shift+C");
+        assert!(p2.ctrl && p2.shift && !p2.alt && p2.vk == b'C' as u16);
+        assert_eq!(
+            format_hotkey_combo(p2.ctrl, p2.alt, p2.shift, p2.vk).as_deref(),
+            Some("Ctrl+Shift+C")
+        );
+
+        assert!(parse_hotkey_combo("C").is_none());
+        assert!(format_hotkey_combo(false, false, false, b'A' as u16).is_none());
+        assert_eq!(
+            format_hotkey_combo(false, false, false, 0x78).as_deref(),
+            Some("F9")
+        );
     }
 }

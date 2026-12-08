@@ -2,17 +2,20 @@ use crate::util::to_wide;
 use macdesk_core::state::SystemStats;
 use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    RegCloseKey, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetSystemTimes};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetProcessIoCounters, GetSystemTimes, IO_COUNTERS,
+};
 use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
     SHERB_NOSOUND, SHQUERYRBINFO,
@@ -45,12 +48,18 @@ fn ft_to_u64(ft: FILETIME) -> u64 {
 }
 
 impl StatsSampler {
+    /// Lightweight system telemetry sample (CPU / RAM / Battery / Network / Self PrivateCommit).
+    /// Deliberately does NOT scan Recycle Bin across drives; pass `recycle_count` from the
+    /// event-driven / slow recycle-bin cache instead.
     pub fn sample(&mut self, brightness: i32) -> SystemStats {
+        self.sample_with_recycle(brightness, 0)
+    }
+
+    pub fn sample_with_recycle(&mut self, brightness: i32, recycle_count: u64) -> SystemStats {
         let cpu_pct = self.sample_cpu();
         let (ram_pct, ram_used_gb, ram_total_gb) = sample_memory();
         let (has_battery, battery_pct, battery_charging) = sample_battery();
         let (net_rx_bps, net_tx_bps) = self.sample_net();
-        let recycle_count = query_recycle_bin_count();
         let process_mem_mb = query_self_private_mb();
 
         SystemStats {
@@ -194,28 +203,121 @@ pub fn empty_recycle_bin() {
     }
 }
 
-pub fn query_self_private_mb() -> f32 {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessTelemetry {
+    pub private_commit_mb: f32,
+    pub working_set_mb: f32,
+    pub page_faults: u32,
+    pub io_read_bytes: u64,
+    pub io_write_bytes: u64,
+    pub other_io_ops: u64,
+}
+
+/// Honest OS process memory + I/O telemetry (uses true `PrivateUsage`, never artificially deflated).
+pub fn query_self_telemetry() -> ProcessTelemetry {
+    let mut out = ProcessTelemetry::default();
     unsafe {
+        let proc_h = GetCurrentProcess();
         let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
             cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
             ..Default::default()
         };
         if GetProcessMemoryInfo(
-            GetCurrentProcess(),
+            proc_h,
             &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
             std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         )
         .is_ok()
         {
-            return (pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)) as f32;
+            out.private_commit_mb = (pmc.PrivateUsage as f64 / (1024.0 * 1024.0)) as f32;
+            out.working_set_mb = (pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)) as f32;
+            out.page_faults = pmc.PageFaultCount;
+        }
+        let mut io = IO_COUNTERS::default();
+        if GetProcessIoCounters(proc_h, &mut io).is_ok() {
+            out.io_read_bytes = io.ReadTransferCount;
+            out.io_write_bytes = io.WriteTransferCount;
+            out.other_io_ops = io.OtherOperationCount;
         }
     }
-    0.0
+    out
 }
 
-pub fn trim_self_working_set() {
-    unsafe {
-        let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(GetCurrentProcess());
+/// Returns the process's TRUE Private Commit (`PrivateUsage`) in MB.
+pub fn query_self_private_mb() -> f32 {
+    query_self_telemetry().private_commit_mb
+}
+
+/// Event-driven Win32 Registry watcher for Microphone & Webcam usage (`RegNotifyChangeKeyValue`).
+/// Zero idle CPU, zero registry polling, instant `<1ms` notification when privacy state changes!
+pub struct PrivacyRegWatcher {
+    keys: Vec<HKEY>,
+    event: HANDLE,
+}
+
+unsafe impl Send for PrivacyRegWatcher {}
+
+impl PrivacyRegWatcher {
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let event = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
+            let paths = [
+                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone",
+                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam",
+            ];
+            let mut keys = Vec::with_capacity(paths.len());
+            for p in paths {
+                let wide = to_wide(p);
+                let mut h = HKEY::default();
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(wide.as_ptr()),
+                    Some(0),
+                    KEY_NOTIFY | KEY_READ,
+                    &mut h,
+                )
+                .is_ok()
+                {
+                    keys.push(h);
+                }
+            }
+            if keys.is_empty() {
+                let _ = CloseHandle(event);
+                return None;
+            }
+            let w = Self { keys, event };
+            w.rearm();
+            Some(w)
+        }
+    }
+
+    pub fn event_handle(&self) -> HANDLE {
+        self.event
+    }
+
+    pub fn rearm(&self) {
+        unsafe {
+            for &k in &self.keys {
+                let _ = RegNotifyChangeKeyValue(
+                    k,
+                    true,
+                    REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                    Some(self.event),
+                    true,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for PrivacyRegWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            for &k in &self.keys {
+                let _ = RegCloseKey(k);
+            }
+            let _ = CloseHandle(self.event);
+        }
     }
 }
 

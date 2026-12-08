@@ -1,4 +1,3 @@
-use macdesk_core::stage_model::TileMode;
 use macdesk_core::state::{DockAppEntry, TrayAppItem};
 use macdesk_win32::windows::SnapLayout;
 
@@ -19,7 +18,12 @@ pub enum AppAction {
     ToggleSwitcher,
     ToggleStageWall,
     StartColorPicker,
-    ShowDockPreview { anchor_x: f32, app_name: String, hwnds: Vec<(isize, String, bool)> },
+    ShowDockPreview {
+        source_uid: String,
+        anchor_x: f32,
+        app_name: String,
+        hwnds: Vec<(isize, String, bool)>,
+    },
     ShowDockContextMenu { anchor_x: f32, entry: Option<DockAppEntry> },
     ClosePopovers,
 
@@ -76,6 +80,7 @@ pub enum AppAction {
     // System tweaks & shortcuts
     ToggleDarkMode,
     SetThemeMode(String),
+    ToggleGlassStyle,
     ToggleNightShift,
     SetNightShiftWarmth(u8),
     ToggleKeepAwake,
@@ -87,7 +92,6 @@ pub enum AppAction {
     SnapWindow(SnapLayout),
     PinActiveTop,
     PowerAction(&'static str),
-    TileStageWindows { mode: TileMode, hwnds: Vec<isize> },
     StageSendReply { hwnd: isize, text: String, restore_hwnd: Option<isize> },
 
     // Island features
@@ -113,6 +117,7 @@ pub enum AppAction {
     ToggleDebugLogging,
 
     // Config & lifecycle
+    OsSettingChanged,
     SaveConfig,
     RestoreWindowsDefaults,
     RefreshAll,

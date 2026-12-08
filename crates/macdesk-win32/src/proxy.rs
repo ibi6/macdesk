@@ -1,12 +1,38 @@
 use crate::util::to_wide;
 use crate::winhttp::http_get_text;
 use macdesk_core::state::ProxyStatus;
+use parking_lot::Mutex;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
+
+struct ProxyDiscoverCache {
+    discovered_at: Instant,
+    candidates: Vec<(String, String)>,
+}
+
+static PROXY_CACHE: OnceLock<Mutex<Option<ProxyDiscoverCache>>> = OnceLock::new();
+
+fn cached_clash_controllers() -> Vec<(String, String)> {
+    let lock = PROXY_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock();
+    if let Some(c) = guard.as_ref() {
+        if c.discovered_at.elapsed() < Duration::from_secs(120) {
+            return c.candidates.clone();
+        }
+    }
+    let mut found = Vec::new();
+    discover_clash_controllers(&mut found);
+    *guard = Some(ProxyDiscoverCache {
+        discovered_at: Instant::now(),
+        candidates: found.clone(),
+    });
+    found
+}
 
 /// Discovers Clash / FlClash / Clash Verge / Mihomo local controller API OR Windows System Proxy
 /// and measures real latency in milliseconds without blocking the UI thread.
@@ -19,7 +45,7 @@ pub fn probe_proxy_status(custom_controller: &str, custom_secret: &str) -> Proxy
             custom_secret.trim().to_string(),
         ));
     }
-    discover_clash_controllers(&mut candidates);
+    candidates.extend(cached_clash_controllers());
     for port in [9090, 9097, 19090] {
         candidates.push((format!("http://127.0.0.1:{port}"), String::new()));
     }

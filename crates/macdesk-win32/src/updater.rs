@@ -115,13 +115,37 @@ pub fn check_github_update(current_version: &str, mirror_prefix: &str) -> Update
         },
         Err(e) => {
             last_err = e.to_string();
-            // Fallback via mirror on releases/latest JSON header
-            let web_url = apply_mirror(&format!("{GITHUB_URL}/releases/latest"), mirror_prefix);
-            if let Ok(body) = http_get_with_headers(&web_url, "Accept: application/json\r\n", 9_000) {
-                if let Ok(rel) = serde_json::from_str::<GhRelease>(&body) {
-                    if !rel.tag_name.is_empty() {
-                        parsed_rel = Some(rel);
-                        last_err.clear();
+            // Fallback 1: direct github.com/releases/latest JSON (exempt from api.github.com 60/hr IP rate limit -> fixes HTTP 403!)
+            // Fallback 2: mirrored URL when direct access is blocked
+            let direct_web = format!("{GITHUB_URL}/releases/latest");
+            let mut candidates = vec![direct_web.clone()];
+            let mirrored = apply_mirror(&direct_web, mirror_prefix);
+            if mirrored != direct_web {
+                candidates.push(mirrored);
+            }
+            for url in candidates {
+                if let Ok(body) = http_get_with_headers(&url, "Accept: application/json\r\n", 9_000) {
+                    if let Ok(mut rel) = serde_json::from_str::<GhRelease>(&body) {
+                        if !rel.tag_name.is_empty() {
+                            if rel.assets.is_empty() {
+                                let clean = rel.tag_name.trim().trim_start_matches(['v', 'V']);
+                                let fname = format!("MacDesk-{clean}-x64-Portable.zip");
+                                rel.assets.push(GhAsset {
+                                    name: fname.clone(),
+                                    size: 0,
+                                    browser_download_url: format!(
+                                        "{GITHUB_URL}/releases/download/{}/{fname}",
+                                        rel.tag_name.trim()
+                                    ),
+                                });
+                            }
+                            if rel.html_url.is_empty() {
+                                rel.html_url = format!("{GITHUB_URL}/releases/tag/{}", rel.tag_name.trim());
+                            }
+                            parsed_rel = Some(rel);
+                            last_err.clear();
+                            break;
+                        }
                     }
                 }
             }

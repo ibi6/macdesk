@@ -44,6 +44,8 @@ pub struct DynamicIslandView {
     hits: Vec<Hit>,
     tab_hits: Vec<(RectF, String)>,
     hover_pos: Option<(f32, f32)>,
+    cached_compact_w: f32,
+    slot_dirty: bool,
     pub dirty: bool,
 }
 
@@ -56,7 +58,7 @@ impl DynamicIslandView {
         let mut win = ComposedWindow::new(
             "MacDesk Dynamic Island",
             WindowSpec {
-                x: (screen_w - Self::WIN_W) / 2,
+                x: 0,
                 y: 2,
                 width: Self::WIN_W,
                 height: Self::WIN_H_COMPACT,
@@ -66,6 +68,14 @@ impl DynamicIslandView {
                 desktop_layer: false,
             },
         )?;
+        let dpi = win.dpi_scale.max(0.5);
+        let phys_w = (Self::WIN_W as f32 * dpi).round() as i32;
+        win.set_bounds(
+            ((screen_w - phys_w) / 2).max(0),
+            (2.0 * dpi).round() as i32,
+            Self::WIN_W,
+            Self::WIN_H_COMPACT,
+        );
         // Start click-through outside the compact pill so top of apps is NEVER blocked!
         win.set_click_through(true);
         Ok(Self {
@@ -85,8 +95,31 @@ impl DynamicIslandView {
             hits: Vec::new(),
             tab_hits: Vec::new(),
             hover_pos: None,
+            cached_compact_w: 148.0,
+            slot_dirty: true,
             dirty: true,
         })
+    }
+
+    pub fn mark_state_dirty(&mut self) {
+        self.slot_dirty = true;
+        self.dirty = true;
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        if let Some(ref osd) = self.osd_banner {
+            let rem = osd.expires_at.saturating_duration_since(Instant::now());
+            let ms = rem.as_millis().min(5000) as u32;
+            best = Some(best.map_or(ms, |b| b.min(ms)));
+        }
+        if self.timer_running {
+            let rem = std::time::Duration::from_secs(1)
+                .saturating_sub(self.last_timer_tick.elapsed());
+            let ms = rem.as_millis().clamp(20, 1000) as u32;
+            best = Some(best.map_or(ms, |b| b.min(ms)));
+        }
+        best
     }
 
     pub fn trigger_osd(&mut self, label: &str, pct: u8, muted: bool) {
@@ -96,6 +129,7 @@ impl DynamicIslandView {
             muted,
             expires_at: Instant::now() + std::time::Duration::from_millis(1750),
         });
+        self.slot_dirty = true;
         self.dirty = true;
     }
 
@@ -107,6 +141,12 @@ impl DynamicIslandView {
         let ly = gy - win_ly;
         let inside = self.pill_rect.inset(-4.0, -2.0).contains(lx, ly);
         self.win.set_click_through(!inside);
+        if !inside && self.hover_pos.is_some() {
+            self.hover_pos = None;
+            if self.expanded {
+                self.dirty = true;
+            }
+        }
     }
 
     pub fn contains_screen_point(&self, gx_phys: i32, gy_phys: i32) -> bool {
@@ -121,11 +161,16 @@ impl DynamicIslandView {
             match ev {
                 WindowEvent::PointerMove { x, y } => {
                     self.hover_pos = Some((x, y));
-                    self.dirty = true;
+                    // Compact pill has no hover highlight — skip needless 180Hz repaints unless expanded!
+                    if self.expanded {
+                        self.dirty = true;
+                    }
                 }
                 WindowEvent::PointerLeave => {
                     self.hover_pos = None;
-                    self.dirty = true;
+                    if self.expanded {
+                        self.dirty = true;
+                    }
                 }
                 WindowEvent::PointerDown {
                     x,
@@ -202,6 +247,7 @@ impl DynamicIslandView {
         if let Some(ref osd) = self.osd_banner {
             if Instant::now() >= osd.expires_at {
                 self.osd_banner = None;
+                self.slot_dirty = true;
                 self.dirty = true;
             }
         }
@@ -212,17 +258,24 @@ impl DynamicIslandView {
             } else {
                 self.timer_running = false;
             }
+            self.slot_dirty = true;
             self.dirty = true;
         }
 
-        let st = self.runtime_state(cfg, snap);
-        let slot = resolve_compact_slot(&cfg.island, &st);
+        // Zero-allocation fast path when idle & state unchanged!
+        if self.slot_dirty {
+            self.slot_dirty = false;
+            let st = self.runtime_state(cfg, snap);
+            let slot = resolve_compact_slot(&cfg.island, &st);
+            self.cached_compact_w = slot.width;
+        }
+
         let (target_w, target_h) = if self.expanded {
             (436.0, 206.0)
         } else if self.osd_banner.is_some() {
             (256.0, 36.0)
         } else {
-            (slot.width, 30.0)
+            (self.cached_compact_w, 30.0)
         };
 
         self.w_spring.set_target(target_w);
@@ -250,20 +303,22 @@ impl DynamicIslandView {
             self.win.hide_and_release();
             return;
         }
-        let target_y = match cfg.island.placement.as_str() {
-            "below" => 34,
-            "notch" => 0,
-            _ => 2,
+        let dpi = self.win.dpi_scale.max(0.5);
+        let target_y_log = match cfg.island.placement.as_str() {
+            "below" => 34.0,
+            "notch" => 0.0,
+            _ => 2.0,
         };
+        let target_y = (target_y_log * dpi).round() as i32;
         let need_tall = self.expanded || self.h_spring.value > 38.0;
         let target_win_h = if need_tall {
             Self::WIN_H_EXPANDED
         } else {
             Self::WIN_H_COMPACT
         };
-        let phys_w = (Self::WIN_W as f32 * self.win.dpi_scale).round() as i32;
+        let phys_w = (Self::WIN_W as f32 * dpi).round() as i32;
         self.win.set_bounds(
-            (self.screen_w - phys_w) / 2,
+            ((self.screen_w - phys_w) / 2).max(0),
             target_y,
             Self::WIN_W,
             target_win_h,

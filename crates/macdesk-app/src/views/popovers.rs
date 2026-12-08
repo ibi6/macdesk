@@ -32,6 +32,7 @@ pub enum ActivePopover {
         entry: Option<DockAppEntry>,
     },
     DockPreview {
+        source_uid: String,
         anchor_x: f32,
         app_name: String,
         hwnds: Vec<(isize, String, bool)>,
@@ -207,31 +208,111 @@ impl PopoverHost {
             && gy_phys <= self.win.y + ph
     }
 
-    /// Hover-bridge manager for DockPreview: keeps the multi-window preview rock-solid open while
-    /// the user moves their mouse from the Dock icon up into any browser window card, and dismisses
-    /// smoothly 340ms after leaving both the Dock and the preview card deck!
-    pub fn update_dock_preview_hover(&mut self, gx: f32, gy: f32, dock_hovering_item: bool) {
-        if !matches!(self.active, ActivePopover::DockPreview { .. }) {
-            return;
+    pub fn dock_preview_source_uid(&self) -> Option<&str> {
+        match &self.active {
+            ActivePopover::DockPreview { source_uid, .. } => Some(source_uid.as_str()),
+            _ => None,
         }
+    }
+
+    /// Hover-bridge manager for DockPreview:
+    /// - Keeps preview open while cursor is on the preview card itself, on its owner Dock icon,
+    ///   or moving up through the narrow vertical bridge directly above the owner icon.
+    /// - Immediately dismisses when hovering a different non-window Dock icon (e.g. Settings/Trash).
+    /// - Arms a crisp 180ms auto-dismiss once the cursor leaves both the Dock and preview card,
+    ///   which `tick()` fires reliably even if the mouse stops moving completely!
+    pub fn update_dock_preview_hover(
+        &mut self,
+        gx: f32,
+        gy: f32,
+        hovered_uid: Option<&str>,
+        hovered_has_windows: bool,
+        dock_hidden: bool,
+    ) {
+        let (source_uid, anchor_x) = match &self.active {
+            ActivePopover::DockPreview {
+                source_uid,
+                anchor_x,
+                ..
+            } => (source_uid.as_str(), *anchor_x),
+            _ => return,
+        };
         let scale = self.win.dpi_scale.max(0.5);
         let px = self.win.x as f32 / scale;
         let py = self.win.y as f32 / scale;
         let pw = self.win.width as f32;
         let ph = self.win.height as f32;
-        let in_preview_or_bridge =
-            gx >= px - 16.0 && gx <= px + pw + 16.0 && gy >= py - 10.0 && gy <= py + ph + 96.0;
 
-        if in_preview_or_bridge || dock_hovering_item {
+        // 1. Inside the preview window itself -> stay rock-solid open
+        let in_preview_card =
+            gx >= px - 8.0 && gx <= px + pw + 8.0 && gy >= py - 6.0 && gy <= py + ph + 8.0;
+        if in_preview_card {
             self.dock_preview_hide_at = None;
-        } else {
-            let now = Instant::now();
-            match self.dock_preview_hide_at {
-                None => self.dock_preview_hide_at = Some(now + Duration::from_millis(340)),
-                Some(deadline) if now >= deadline => self.close(),
-                _ => {}
+            return;
+        }
+
+        // 2. If Dock itself is hiding/hidden and pointer is outside the preview -> close immediately
+        if dock_hidden {
+            self.close();
+            return;
+        }
+
+        // 3. Still hovering the exact owner Dock icon -> keep open
+        if hovered_uid == Some(source_uid) {
+            self.dock_preview_hide_at = None;
+            return;
+        }
+
+        // 4. Moved onto a DIFFERENT Dock icon
+        if hovered_uid.is_some() {
+            if !hovered_has_windows {
+                // Non-running app / Settings / Trash / Downloads / Launchpad -> dismiss stale preview immediately!
+                self.close();
+            } else {
+                // Another running app -> brief grace while DockView switches to its preview
+                let now = Instant::now();
+                self.dock_preview_hide_at
+                    .get_or_insert(now + Duration::from_millis(160));
+            }
+            return;
+        }
+
+        // 5. Narrow vertical travel corridor directly between the owner icon and preview card bottom
+        let in_vertical_bridge =
+            (gx - anchor_x).abs() <= 46.0 && gy >= py + ph - 4.0 && gy <= py + ph + 44.0;
+        if in_vertical_bridge {
+            self.dock_preview_hide_at = None;
+            return;
+        }
+
+        // 6. Left both Dock and preview -> crisp 180ms auto-dismiss (completed by `tick()` even when stationary)
+        let now = Instant::now();
+        match self.dock_preview_hide_at {
+            None => self.dock_preview_hide_at = Some(now + Duration::from_millis(180)),
+            Some(deadline) if now >= deadline => self.close(),
+            _ => {}
+        }
+    }
+
+    /// Fires pending popover timers (such as DockPreview auto-dismiss) even when mouse is motionless!
+    pub fn tick(&mut self) {
+        if matches!(self.active, ActivePopover::DockPreview { .. }) {
+            if let Some(deadline) = self.dock_preview_hide_at {
+                if Instant::now() >= deadline {
+                    self.close();
+                }
             }
         }
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<u32> {
+        if matches!(self.active, ActivePopover::DockPreview { .. }) {
+            if let Some(deadline) = self.dock_preview_hide_at {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                return Some(rem.as_millis().clamp(10, 500) as u32);
+            }
+        }
+        None
     }
 
     pub fn handle_events(&mut self, snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
@@ -742,6 +823,16 @@ impl PopoverHost {
                     action: AppAction::RestoreRecommendedPins,
                 });
                 rows.push(CtxRow::Item {
+                    label: if cfg.glass_style == "liquid" {
+                        "材质：切换为经典磨砂".into()
+                    } else {
+                        "材质：切换为液态玻璃".into()
+                    },
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::ToggleGlassStyle,
+                });
+                rows.push(CtxRow::Item {
                     label: "程序坞偏好设置...".into(),
                     danger: false,
                     active_dot: false,
@@ -802,6 +893,22 @@ impl PopoverHost {
             _ => Vec::new(),
         };
 
+        let scale = self.win.dpi_scale.max(0.5);
+        let log_screen_w = self.screen_w as f32 / scale;
+        let top_y = (36.0 * scale).round() as i32;
+        let anchor_px = |anchor_log_x: f32, log_w: i32| -> i32 {
+            compute_popover_anchor_px(self.screen_w, scale, anchor_log_x, log_w)
+        };
+        let center_px = |log_w: i32| -> i32 {
+            let pw = (log_w as f32 * scale).round() as i32;
+            ((self.screen_w - pw) / 2).max(0)
+        };
+        let bottom_py = |log_h: i32, gap_log: f32| -> i32 {
+            let ph = (log_h as f32 * scale).round() as i32;
+            let gap_phys = (gap_log * scale).round() as i32;
+            (self.screen_h - ph - gap_phys).max(top_y)
+        };
+
         let (w, h, px, py) = match &self.active {
             ActivePopover::None => return,
             ActivePopover::ControlCenter { anchor_x } => {
@@ -811,54 +918,48 @@ impl PopoverHost {
                 let mixer_extra = if sess_count > 0 { 28 + sess_count * 32 } else { 0 };
                 let h = 382 + dev_extra + mixer_extra;
                 let w = 356;
-                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
-                (w, h, x, 38)
+                (w, h, anchor_px(*anchor_x, w), top_y)
             }
             ActivePopover::Calendar { anchor_x } => {
                 let w = 312;
                 let h = 354;
-                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
-                (w, h, x, 38)
+                (w, h, anchor_px(*anchor_x, w), top_y)
             }
             ActivePopover::Notifications { anchor_x } => {
                 let w = 344;
                 let h = 388;
-                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
-                (w, h, x, 38)
+                (w, h, anchor_px(*anchor_x, w), top_y)
             }
             ActivePopover::Tray { anchor_x } => {
                 let is_grid = cfg.tray.view_mode == "grid";
                 let w = if is_grid { 336 } else { 324 };
                 let h = if is_grid { 356 } else { 386 };
-                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
-                (w, h, x, 38)
+                (w, h, anchor_px(*anchor_x, w), top_y)
             }
             ActivePopover::AiQuota { anchor_x } => {
                 let rows = snap.ai_quota.providers.len().clamp(1, 5) as i32;
                 let w = 384;
                 let h = (rows * 68 + 68).max(180);
-                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
-                (w, h, x, 38)
+                (w, h, anchor_px(*anchor_x, w), top_y)
             }
             ActivePopover::Downloads { anchor_x } => {
                 let w = 316;
                 let h = 344;
                 let ax = if *anchor_x <= 1.0 {
-                    self.screen_w as f32 * 0.72
+                    log_screen_w * 0.72
                 } else {
                     *anchor_x
                 };
-                let x = (ax as i32 - w / 2).clamp(10, self.screen_w - w - 10);
-                (w, h, x, self.screen_h - h - 94)
+                (w, h, anchor_px(ax, w), bottom_py(h, 90.0))
             }
             ActivePopover::PowerMenu { centered } => {
                 let w = 368;
                 let h = 258;
                 if *centered {
                     // Hug snugly right above the Dock shelf (centered horizontally above the Dock!)
-                    (w, h, (self.screen_w - w) / 2, self.screen_h - h - 86)
+                    (w, h, center_px(w), bottom_py(h, 86.0))
                 } else {
-                    (w, h, 12, 38)
+                    (w, h, (12.0 * scale).round() as i32, top_y)
                 }
             }
             ActivePopover::DockContextMenu { anchor_x, .. } => {
@@ -872,15 +973,14 @@ impl PopoverHost {
                 }
                 let w = 236;
                 let h = (content_h.ceil() as i32).clamp(90, 420);
-                let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
-                (w, h, x, self.screen_h - h - 84)
+                (w, h, anchor_px(*anchor_x, w), bottom_py(h, 84.0))
             }
             ActivePopover::DockPreview { anchor_x, hwnds, .. } => {
                 let count = hwnds.len().clamp(1, 5) as i32;
-                let w = (count * 224 + 28).min(self.screen_w - 24);
+                let max_log_w = (log_screen_w.round() as i32 - 24).max(240);
+                let w = (count * 224 + 28).min(max_log_w);
                 let h = 192;
-                let x = (*anchor_x as i32 - w / 2).clamp(12, self.screen_w - w - 12);
-                (w, h, x, self.screen_h - h - 82)
+                (w, h, anchor_px(*anchor_x, w), bottom_py(h, 84.0))
             }
         };
 
@@ -908,8 +1008,7 @@ impl PopoverHost {
         let notif_scroll = self.notif_scroll;
         let confirm_power = self.confirm_power;
         let username = self.username.clone();
-        let screen_w = self.screen_w as f32;
-        let dpi = self.win.dpi_scale;
+        let dpi = scale;
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             let panel = RectF::new(6.0, 6.0, w as f32 - 12.0, h as f32 - 12.0);
@@ -1872,7 +1971,7 @@ impl PopoverHost {
                         );
                         hits.push(Hit {
                             rect: nb,
-                            action: AppAction::ToggleNotifications(screen_w - 220.0),
+                            action: AppAction::ToggleNotifications(log_screen_w - 220.0),
                         });
                     } else {
                         let badge = RectF::new(inner.right() - 70.0, inner.y + 7.0, 70.0, 22.0);
@@ -2284,4 +2383,36 @@ fn draw_tray_icon(
         Color::rgba(1.0, 1.0, 1.0, 0.98),
         TextAlign::Center,
     );
+}
+
+fn compute_popover_anchor_px(screen_w: i32, scale: f32, anchor_log_x: f32, log_w: i32) -> i32 {
+    let scale = scale.max(0.5);
+    let margin = (10.0 * scale).round() as i32;
+    let pw = (log_w as f32 * scale).round() as i32;
+    let ax_phys = (anchor_log_x * scale).round() as i32;
+    let max_x = (screen_w - pw - margin).max(margin);
+    (ax_phys - pw / 2).clamp(margin, max_x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_dpi_4k_and_ultrawide_5120_popovers_align_to_anchor() {
+        // Issue #1: 3840x2400 @ 200% DPI (logical width = 1920), ControlCenter button near right edge
+        let px_4k = compute_popover_anchor_px(3840, 2.0, 1860.0, 356);
+        let pw_4k = (356.0f32 * 2.0).round() as i32;
+        assert_eq!(px_4k + pw_4k, 3840 - 20);
+
+        // Issue #2: 5120x1440 @ 150% DPI (logical width = 3413), ControlCenter button near right edge
+        let px_uw = compute_popover_anchor_px(5120, 1.5, 3340.0, 356);
+        let pw_uw = (356.0f32 * 1.5).round() as i32;
+        assert_eq!(px_uw + pw_uw, 5120 - 15);
+
+        // Issue #2: Dock right-click menu on icon at logical X = 2100 on 5120x1440 @ 150% DPI
+        let ctx_x = compute_popover_anchor_px(5120, 1.5, 2100.0, 236);
+        let ctx_pw = (236.0f32 * 1.5).round() as i32;
+        assert_eq!(ctx_x + ctx_pw / 2, (2100.0 * 1.5) as i32);
+    }
 }

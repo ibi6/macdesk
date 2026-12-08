@@ -2,7 +2,9 @@ use crate::canvas::GlassCanvas;
 use crate::device::GpuDevice;
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -10,22 +12,74 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1LinearGradientBrush,
+    ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
 };
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RID_INPUT,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_INPUT: u32 = 0x00FF;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const RI_MOUSE_ANY_DOWN: u16 = 0x0001 | 0x0004 | 0x0010; // LBUTTON | RBUTTON | MBUTTON down
+
+static RAW_MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
+static RAW_MOUSE_CLICKED: AtomicBool = AtomicBool::new(false);
+
+/// Registers a zero-polling Win32 Raw Input mouse sink (`RIDEV_INPUTSINK`) on `hwnd`.
+/// When the mouse is stationary, Windows delivers ZERO messages so the main loop sleeps at 0 Hz;
+/// the instant the user moves or clicks anywhere on screen, `WM_INPUT` wakes the loop in `<50us`!
+pub fn register_raw_mouse_sink(hwnd: HWND) -> bool {
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+        usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    };
+    unsafe {
+        RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+    }
+}
+
+/// Atomically drains raw-mouse activity flags set by `WM_INPUT`.
+/// Returns `(had_mouse_event, had_button_down)`.
+pub fn take_raw_mouse_flags() -> (bool, bool) {
+    let moved = RAW_MOUSE_MOVED.swap(false, Ordering::AcqRel);
+    let clicked = RAW_MOUSE_CLICKED.swap(false, Ordering::AcqRel);
+    (moved, clicked)
+}
+
+/// Disables legacy/TSF IME attachment on a non-text shell window (`ImmAssociateContext(hwnd, 0)`).
+/// Prevents 3rd-party IMEs from attaching to MenuBar/Dock/Island/Widgets while preserving full
+/// Chinese/IME input inside Spotlight, StageWall quick-reply, and Settings text fields!
+fn disable_ime_for_hwnd(hwnd: HWND) {
+    type FnImmAssociateContext = unsafe extern "system" fn(HWND, isize) -> isize;
+    unsafe {
+        let dll: Vec<u16> = "imm32.dll\0".encode_utf16().collect();
+        if let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) {
+            if let Some(p) = GetProcAddress(hmod, PCSTR(b"ImmAssociateContext\0".as_ptr())) {
+                let func: FnImmAssociateContext = std::mem::transmute(p);
+                let _ = func(hwnd, 0);
+            }
+        }
+    }
+}
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
@@ -35,7 +89,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
     SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DROPFILES,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -66,6 +120,7 @@ pub enum WindowEvent {
     CaptureLost,
     CloseRequested,
     TrayClick { right: bool },
+    SettingChanged,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -247,10 +302,13 @@ unsafe extern "system" fn wnd_proc(
                     });
                     return LRESULT(0);
                 }
-                WM_KEYDOWN => {
-                    push(WindowEvent::KeyDown {
-                        vk: (wparam.0 & 0xFFFF) as u16,
-                    });
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    let vk = (wparam.0 & 0xFFFF) as u16;
+                    // Let Alt+F4 pass natively to close window if desired
+                    if msg == WM_SYSKEYDOWN && vk == 0x73 {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
+                    push(WindowEvent::KeyDown { vk });
                     return LRESULT(0);
                 }
                 WM_CHAR => {
@@ -293,6 +351,29 @@ unsafe extern "system" fn wnd_proc(
                     push(WindowEvent::CloseRequested);
                     return LRESULT(0);
                 }
+                WM_INPUT => {
+                    RAW_MOUSE_MOVED.store(true, Ordering::Release);
+                    let mut raw = RAWINPUT::default();
+                    let mut sz = std::mem::size_of::<RAWINPUT>() as u32;
+                    let hdr_sz = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+                    let got = GetRawInputData(
+                        HRAWINPUT(lparam.0 as *mut _),
+                        RID_INPUT,
+                        Some(&mut raw as *mut RAWINPUT as *mut _),
+                        &mut sz,
+                        hdr_sz,
+                    );
+                    if got != u32::MAX && raw.header.dwType == 0 {
+                        let flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
+                        if (flags & RI_MOUSE_ANY_DOWN) != 0 {
+                            RAW_MOUSE_CLICKED.store(true, Ordering::Release);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                WM_SETTINGCHANGE => {
+                    push(WindowEvent::SettingChanged);
+                }
                 WM_APP_TRAY => {
                     let sub = (lparam.0 & 0xFFFF) as u32;
                     if sub == WM_RBUTTONUP {
@@ -315,6 +396,9 @@ struct SwapChainState {
     _dcomp_visual: IDCompositionVisual,
     d2d_ctx: ID2D1DeviceContext,
     solid_brush: ID2D1SolidColorBrush,
+    grad_cache: RefCell<HashMap<(u32, u32), ID2D1LinearGradientBrush>>,
+    noise_brush: RefCell<Option<ID2D1BitmapBrush1>>,
+    wall_brush: RefCell<Option<(u64, ID2D1BitmapBrush1, f32, f32)>>,
     _target_bmp: ID2D1Bitmap1,
     phys_w: u32,
     phys_h: u32,
@@ -389,6 +473,9 @@ impl ComposedWindow {
             // CRITICAL on Win10/11: initialize layered alpha to 255 so WS_EX_LAYERED + WS_EX_NOREDIRECTIONBITMAP
             // renders at full DirectComposition per-pixel alpha while supporting cross-process WS_EX_TRANSPARENT click-through!
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            if spec.no_activate {
+                disable_ime_for_hwnd(hwnd);
+            }
             if spec.accept_drops {
                 DragAcceptFiles(hwnd, true);
             }
@@ -515,6 +602,9 @@ impl ComposedWindow {
                             _dcomp_visual: sc._dcomp_visual,
                             d2d_ctx: sc.d2d_ctx,
                             solid_brush: sc.solid_brush,
+                            grad_cache: sc.grad_cache,
+                            noise_brush: sc.noise_brush,
+                            wall_brush: sc.wall_brush,
                             _target_bmp: new_bmp,
                             phys_w,
                             phys_h,
@@ -709,6 +799,9 @@ impl ComposedWindow {
                 _dcomp_visual: dcomp_visual,
                 d2d_ctx,
                 solid_brush,
+                grad_cache: RefCell::new(HashMap::with_capacity(24)),
+                noise_brush: RefCell::new(None),
+                wall_brush: RefCell::new(None),
                 _target_bmp: target_bmp,
                 phys_w,
                 phys_h,
@@ -727,12 +820,20 @@ impl ComposedWindow {
         }
         self.ensure_swapchain(gpu)?;
         let sc = self.swap.as_ref().ok_or_else(|| anyhow!("missing swapchain"))?;
+        let scale = self.dpi_scale.max(0.5);
+        let win_log_x = self.x as f32 / scale;
+        let win_log_y = self.y as f32 / scale;
         unsafe {
             sc.d2d_ctx.BeginDraw();
             let mut canvas = GlassCanvas::new(
                 gpu,
                 &sc.d2d_ctx,
                 &sc.solid_brush,
+                &sc.grad_cache,
+                &sc.noise_brush,
+                &sc.wall_brush,
+                win_log_x,
+                win_log_y,
                 self.width as f32,
                 self.height as f32,
             );

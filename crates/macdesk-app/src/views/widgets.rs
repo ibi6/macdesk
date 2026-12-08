@@ -21,6 +21,8 @@ pub enum WidgetHit {
 /// in-place Edit Mode (reorder ↑↓, resize 1x1↔2x1, delete ×), interactive Todo checkboxes & Media controls.
 pub struct WidgetsView {
     pub win: ComposedWindow,
+    screen_w: i32,
+    screen_h: i32,
     pub editing: bool,
     hovered: bool,
     hover_pos: Option<(f32, f32)>,
@@ -34,14 +36,12 @@ pub struct WidgetsView {
 impl WidgetsView {
     const W: i32 = 344;
 
-    pub fn new(screen_w: i32, cfg: &MacDeskConfig) -> anyhow::Result<Self> {
-        let x = cfg.widgets.x.unwrap_or(screen_w - Self::W - 22);
-        let y = cfg.widgets.y.unwrap_or(52);
-        let win = ComposedWindow::new(
+    pub fn new(screen_w: i32, screen_h: i32, cfg: &MacDeskConfig) -> anyhow::Result<Self> {
+        let mut win = ComposedWindow::new(
             "MacDesk Widgets",
             WindowSpec {
-                x,
-                y,
+                x: 0,
+                y: 52,
                 width: Self::W,
                 height: 460,
                 topmost: false,
@@ -50,8 +50,20 @@ impl WidgetsView {
                 desktop_layer: true,
             },
         )?;
+        let dpi = win.dpi_scale.max(0.5);
+        let phys_w = (Self::W as f32 * dpi).round() as i32;
+        let def_x = (screen_w - phys_w - (22.0 * dpi).round() as i32).max(8);
+        let def_y = (46.0 * dpi).round() as i32;
+        let max_x = (screen_w - phys_w - 4).max(4);
+        let min_y = (36.0 * dpi).round() as i32;
+        let max_y = (screen_h - (140.0 * dpi).round() as i32).max(min_y);
+        let x = cfg.widgets.x.unwrap_or(def_x).clamp(4, max_x);
+        let y = cfg.widgets.y.unwrap_or(def_y).clamp(min_y, max_y);
+        win.set_bounds(x, y, Self::W, 460);
         Ok(Self {
             win,
+            screen_w,
+            screen_h,
             editing: false,
             hovered: false,
             hover_pos: None,
@@ -61,6 +73,14 @@ impl WidgetsView {
             cur_h: 460,
             dirty: true,
         })
+    }
+
+    pub fn default_pos(&self) -> (i32, i32) {
+        let dpi = self.win.dpi_scale.max(0.5);
+        let phys_w = (Self::W as f32 * dpi).round() as i32;
+        let x = (self.screen_w - phys_w - (22.0 * dpi).round() as i32).max(8);
+        let y = (46.0 * dpi).round() as i32;
+        (x, y)
     }
 
     pub fn handle_events(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
@@ -77,15 +97,17 @@ impl WidgetsView {
                         let (mon, _) = macdesk_win32::windows::get_primary_monitor_rects();
                         let scale = self.win.dpi_scale.max(0.5);
                         let phys_w = (Self::W as f32 * scale).round() as i32;
+                        let top_min = mon.top + (36.0 * scale).round() as i32;
                         let max_x = (mon.right - phys_w - 4).max(mon.left + 4);
-                        let max_y = (mon.bottom - 140).max(mon.top + 38);
+                        let max_y = (mon.bottom - (140.0 * scale).round() as i32).max(top_min);
                         let nx = (gx - (self.drag_offset.0 * scale).round() as i32)
                             .clamp(mon.left + 4, max_x);
                         let ny = (gy - (self.drag_offset.1 * scale).round() as i32)
-                            .clamp(mon.top + 36, max_y);
+                            .clamp(top_min, max_y);
                         self.win.set_bounds(nx, ny, Self::W, self.cur_h);
                         cfg.widgets.x = Some(nx);
                         cfg.widgets.y = Some(ny);
+                        self.dirty = true;
                     }
                 }
                 WindowEvent::PointerLeave => {
@@ -188,11 +210,20 @@ impl WidgetsView {
         let items = &cfg.widgets.items;
         let (card_rects, total_h) = Self::compute_grid_rects(items);
         let new_h = total_h.round() as i32;
-        if (new_h - self.cur_h).abs() >= 2 {
+        let dpi = self.win.dpi_scale.max(0.5);
+        let phys_w = (Self::W as f32 * dpi).round() as i32;
+        let max_x = (self.screen_w - phys_w - 4).max(4);
+        let min_y = (36.0 * dpi).round() as i32;
+        let max_y = (self.screen_h - (140.0 * dpi).round() as i32).max(min_y);
+        let (def_x, def_y) = self.default_pos();
+        let clamped_x = cfg.widgets.x.unwrap_or(def_x).clamp(4, max_x);
+        let clamped_y = cfg.widgets.y.unwrap_or(def_y).clamp(min_y, max_y);
+        if (new_h - self.cur_h).abs() >= 2
+            || clamped_x != self.win.x
+            || clamped_y != self.win.y
+        {
             self.cur_h = new_h;
-            let x = cfg.widgets.x.unwrap_or(self.win.x);
-            let y = cfg.widgets.y.unwrap_or(self.win.y);
-            self.win.set_bounds(x, y, Self::W, self.cur_h);
+            self.win.set_bounds(clamped_x, clamped_y, Self::W, self.cur_h);
         }
 
         let was_visible = self.win.visible;
@@ -317,7 +348,6 @@ pub fn render_widget_card(
     match item.kind.as_str() {
         "clock" => {
             let hm = now.format("%H:%M").to_string();
-            let sec = now.format("%S").to_string();
             let wd = match now.weekday() {
                 chrono::Weekday::Mon => "星期一",
                 chrono::Weekday::Tue => "星期二",
@@ -327,6 +357,9 @@ pub fn render_widget_card(
                 chrono::Weekday::Sat => "星期六",
                 chrono::Weekday::Sun => "星期日",
             };
+            let lunar_sub = solar_to_lunar(now.date_naive())
+                .map(|l| format!("{} {}{}", now.format("%m月%d日"), l.month_name, l.short_label))
+                .unwrap_or_else(|| now.format("%Y年%m月%d日").to_string());
             c.draw_text(
                 wd,
                 RectF::new(card.x + 14.0, card.y + 14.0, card.w - 28.0, 18.0),
@@ -344,7 +377,7 @@ pub fn render_widget_card(
                 TextAlign::Left,
             );
             c.draw_text(
-                &format!("{}  :{sec}", now.format("%m月%d日")),
+                &lunar_sub,
                 RectF::new(card.x + 14.0, card.bottom() - 32.0, card.w - 28.0, 18.0),
                 11.5,
                 TextWeight::Medium,
