@@ -44,21 +44,26 @@ pub fn draw_mac_slider(
 ) {
     let p = (pct_0_100 / 100.0).clamp(0.0, 1.0);
     let track_h = 6.5;
+    let knob_r = 8.0;
     let track = RectF::new(rect.x, rect.cy() - track_h * 0.5, rect.w, track_h);
     canvas.fill_rounded_rect(track, track_h * 0.5, theme.slider_track);
-    let filled_w = (rect.w * p).max(track_h);
-    canvas.fill_rounded_rect(
-        RectF::new(track.x, track.y, filled_w.min(track.w), track_h),
-        track_h * 0.5,
-        fill_color,
-    );
-    let knob_x = rect.x + (rect.w - 15.0) * p + 7.5;
-    canvas.fill_circle(knob_x, rect.cy(), 8.0, Color::rgba(1.0, 1.0, 1.0, 0.99));
-    canvas.stroke_circle(knob_x, rect.cy(), 8.0, Color::rgba(0.0, 0.0, 0.0, 0.16), 1.0);
+    let knob_x = rect.x + knob_r + (rect.w - knob_r * 2.0).max(0.0) * p;
+    if p > 0.001 {
+        let filled_w = (knob_x - rect.x).clamp(track_h, rect.w);
+        canvas.fill_rounded_rect(
+            RectF::new(track.x, track.y, filled_w, track_h),
+            track_h * 0.5,
+            fill_color,
+        );
+    }
+    canvas.fill_circle(knob_x, rect.cy(), knob_r, Color::rgba(1.0, 1.0, 1.0, 0.99));
+    canvas.stroke_circle(knob_x, rect.cy(), knob_r, Color::rgba(0.0, 0.0, 0.0, 0.18), 1.0);
 }
 
 pub fn slider_value_from_x(rect: RectF, click_x: f32) -> u8 {
-    let t = ((click_x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+    let knob_r = 8.0;
+    let usable = (rect.w - knob_r * 2.0).max(1.0);
+    let t = ((click_x - (rect.x + knob_r)) / usable).clamp(0.0, 1.0);
     (t * 100.0).round() as u8
 }
 

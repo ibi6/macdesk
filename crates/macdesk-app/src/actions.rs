@@ -59,6 +59,8 @@ pub enum AppAction {
     CycleAppWindow { hwnds: Vec<isize>, delta: i32 },
     PinFileToDock(String),
     UnpinDockItem(String),
+    MoveDockPin { uid: String, to_index: usize },
+    RestoreRecommendedPins,
     ToggleDockAutoHide,
 
     // Media & Audio & Brightness

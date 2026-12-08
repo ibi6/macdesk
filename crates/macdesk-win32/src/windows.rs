@@ -36,15 +36,17 @@ use windows::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW,
-    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, ShowWindowAsync, SystemParametersInfoW, ASFW_ANY, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SMTO_ABORTIFHUNG,
-    SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, FindWindowW,
+    GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
+    SwitchToThisWindow, SystemParametersInfoW, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WM_CLOSE, WM_COMMAND, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,8 +197,15 @@ pub fn scan_desktop_windows(
                 return BOOL(1);
             }
 
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CHILD.0) != 0 {
+                return BOOL(1);
+            }
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+                return BOOL(1);
+            }
+            if (ex & WS_EX_NOACTIVATE.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
                 return BOOL(1);
             }
             if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
@@ -217,12 +226,33 @@ pub fn scan_desktop_windows(
                     | "Shell_SecondaryTrayWnd"
                     | "Windows.UI.Core.CoreWindow"
                     | "ApplicationFrameInputSinkWindow"
+                    | "IME"
+                    | "MSCTFIME UI"
+                    | "GDI+ Hook Window Class"
+                    | "EdgeUiInputTopWndClass"
+                    | "NativeHWNDHost"
+                    | "Windows.UI.Input.InputSite.WindowClass"
             ) {
                 return BOOL(1);
             }
 
             let title = get_window_title(hwnd);
             if title.is_empty() {
+                return BOOL(1);
+            }
+            let title_low = title.to_ascii_lowercase();
+            // Never list/focus internal hidden framework helper windows (e.g. Wails v3's `__wails_hidden_main_window` used by Arke!)
+            if title_low.starts_with("__wails_hidden")
+                || title_low.contains("wails_hidden")
+                || matches!(
+                    title.as_str(),
+                    "Default IME"
+                        | "MSCTFIME UI"
+                        | "Program Manager"
+                        | "Windows Input Experience"
+                        | "Microsoft Text Input Application"
+                )
+            {
                 return BOOL(1);
             }
 
@@ -242,7 +272,10 @@ pub fn scan_desktop_windows(
 
             if !minimized {
                 if let Some(r) = rect {
-                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                    // Filter out zero-size / tiny / offscreen hidden helper windows
+                    if r.width() < 48 || r.height() < 48 || r.right <= -10000 || r.bottom <= -10000 {
+                        return BOOL(1);
+                    }
                     let is_borderless_full = (style & WS_CAPTION.0) == 0
                         && r.left <= ctx.mon_rect.left + 2
                         && r.top <= ctx.mon_rect.top + 2
@@ -332,23 +365,114 @@ pub fn scan_desktop_windows(
     }
 }
 
-pub fn focus_window(hwnd_id: isize) {
+pub fn is_window_foreground(hwnd_id: isize) -> bool {
+    if hwnd_id == 0 {
+        return false;
+    }
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
-        if !IsWindow(Some(hwnd)).as_bool() {
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return true;
+        }
+        let popup = GetLastActivePopup(hwnd);
+        !popup.0.is_null() && fg == popup
+    }
+}
+
+/// Reliably restores and brings ANY desktop window to the very front & keyboard focus,
+/// even when triggered from a `WS_EX_NOACTIVATE` Dock/MenuBar surface on Windows 10/11!
+pub fn focus_window(hwnd_id: isize) {
+    unsafe {
+        let base_hwnd = hwnd_from_isize(hwnd_id);
+        if !IsWindow(Some(base_hwnd)).as_bool() {
             return;
         }
+        let popup = GetLastActivePopup(base_hwnd);
+        let hwnd = if !popup.0.is_null()
+            && IsWindow(Some(popup)).as_bool()
+            && IsWindowVisible(popup).as_bool()
+        {
+            popup
+        } else {
+            base_hwnd
+        };
+
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
+
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let fg = GetForegroundWindow();
-        let fg_tid = GetWindowThreadProcessId(fg, None);
         let cur_tid = GetCurrentThreadId();
-        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+        let att_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let att_tgt = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
-        if attached {
+
+        // Fallback 1: Native Windows taskbar API (`SwitchToThisWindow`) bypasses WS_EX_NOACTIVATE foreground lock
+        if GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        // Fallback 2: Zero-flash Z-order raise for stubborn Chromium/WebView2/elevated windows
+        if GetForegroundWindow() != hwnd {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let was_topmost = (ex & WS_EX_TOPMOST.0) != 0;
+            if !was_topmost {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        if att_tgt {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if att_fg {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
     }
@@ -673,6 +797,14 @@ pub fn register_appbar(hwnd_id: isize, top: bool, thickness: i32) {
     let (mon, _) = get_primary_monitor_rects();
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
+        // Remove any prior registration for this HWND first so thickness/edge updates ALWAYS succeed cleanly!
+        let mut rem = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            ..Default::default()
+        };
+        SHAppBarMessage(ABM_REMOVE, &mut rem);
+
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: hwnd,
@@ -705,6 +837,78 @@ pub fn register_appbar(hwnd_id: isize, top: bool, thickness: i32) {
     }
 }
 
+/// Refits any currently-maximized desktop windows that are still sitting underneath our top MenuBar
+/// or bottom Dock (e.g. apps maximized before MacDesk started, or custom-chrome WebView2/Electron windows).
+/// Uses non-blocking `ShowWindowAsync` so a slow/hung third-party app can NEVER stall MacDesk!
+pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>) {
+    let (_, wa) = get_primary_monitor_rects();
+    struct Ctx<'a> {
+        own: &'a HashSet<isize>,
+        self_pid: u32,
+        wa: ScreenRect,
+        targets: Vec<isize>,
+    }
+    unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            let hid = hwnd_to_isize(hwnd);
+            if ctx.own.contains(&hid)
+                || !IsWindowVisible(hwnd).as_bool()
+                || !IsZoomed(hwnd).as_bool()
+                || IsHungAppWindow(hwnd).as_bool()
+            {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            let mut ext = RECT::default();
+            let got = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut ext as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+                || GetWindowRect(hwnd, &mut ext).is_ok();
+            if got && (ext.top < ctx.wa.top - 4 || ext.bottom > ctx.wa.bottom + 4) {
+                ctx.targets.push(hid);
+            }
+            BOOL(1)
+        }
+    }
+    let mut ctx = Ctx {
+        own: own_hwnds,
+        self_pid: unsafe { GetCurrentProcessId() },
+        wa,
+        targets: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(proc), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    if ctx.targets.is_empty() {
+        return;
+    }
+    let targets = ctx.targets;
+    std::thread::spawn(move || unsafe {
+        for &hid in &targets {
+            let h = hwnd_from_isize(hid);
+            if IsWindow(Some(h)).as_bool() && IsZoomed(h).as_bool() {
+                let _ = ShowWindowAsync(h, SW_RESTORE);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        for &hid in &targets {
+            let h = hwnd_from_isize(hid);
+            if IsWindow(Some(h)).as_bool() {
+                let _ = ShowWindowAsync(h, SW_MAXIMIZE);
+            }
+        }
+    });
+}
+
 pub fn unregister_appbar(hwnd_id: isize) {
     unsafe {
         let mut abd = APPBARDATA {
@@ -713,6 +917,67 @@ pub fn unregister_appbar(hwnd_id: isize) {
             ..Default::default()
         };
         SHAppBarMessage(ABM_REMOVE, &mut abd);
+    }
+}
+
+/// Directly sets the primary monitor desktop work area via `SPI_SETWORKAREA` (with flags=0 so Win10
+/// Explorer's `Shell_TrayWnd` does NOT receive `WM_SETTINGCHANGE` and reset the work area back to 0!).
+/// All maximized windows (Win32, Chromium, Electron, Wails/WebView2 apps like Arke) query the updated
+/// kernel `rcWork` directly and stay cleanly between the top MenuBar and bottom Dock!
+/// Returns `true` if the work area actually changed.
+pub fn set_primary_work_area_insets(
+    top_px: i32,
+    bottom_px: i32,
+    preserve_native_taskbar_bottom: bool,
+) -> bool {
+    let (mon, cur_wa) = get_primary_monitor_rects();
+    let target_top = (mon.top + top_px.max(0)).min(mon.bottom - 200);
+    let target_bottom = if preserve_native_taskbar_bottom {
+        cur_wa.bottom.min(mon.bottom).max(target_top + 200)
+    } else {
+        (mon.bottom - bottom_px.max(0)).max(target_top + 200)
+    };
+    if cur_wa.left == mon.left
+        && cur_wa.right == mon.right
+        && cur_wa.top == target_top
+        && cur_wa.bottom == target_bottom
+    {
+        return false;
+    }
+    let mut rc = RECT {
+        left: mon.left,
+        top: target_top,
+        right: mon.right,
+        bottom: target_bottom,
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    }
+}
+
+/// Restores the primary monitor work area back to standard Windows defaults on exit / restore.
+pub fn restore_default_work_area(taskbar_auto_hide: bool) {
+    let (mon, _) = get_primary_monitor_rects();
+    let bottom_reserve = if taskbar_auto_hide { 0 } else { 40 };
+    let mut rc = RECT {
+        left: mon.left,
+        top: mon.top,
+        right: mon.right,
+        bottom: (mon.bottom - bottom_reserve).max(mon.top + 200),
+    };
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut _),
+            SPIF_SENDCHANGE,
+        );
     }
 }
 

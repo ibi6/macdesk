@@ -102,6 +102,9 @@ impl SettingsView {
 
     pub fn minimize(&mut self) {
         self.minimized = true;
+        if self.dragging_window || self.dragging_slider.is_some() {
+            self.win.release_capture();
+        }
         self.dragging_window = false;
         self.dragging_slider = None;
         self.win.hide_and_release();
@@ -112,6 +115,9 @@ impl SettingsView {
         self.open = false;
         self.minimized = false;
         self.needs_front = false;
+        if self.dragging_window || self.dragging_slider.is_some() {
+            self.win.release_capture();
+        }
         self.dragging_window = false;
         self.dragging_slider = None;
         self.win.hide_and_release();
@@ -123,6 +129,13 @@ impl SettingsView {
             match ev {
                 WindowEvent::CloseRequested | WindowEvent::KeyDown { vk: 0x1B } => {
                     self.close();
+                }
+                WindowEvent::CaptureLost => {
+                    if self.dragging_slider.is_some() {
+                        actions.push(AppAction::SaveConfig);
+                    }
+                    self.dragging_window = false;
+                    self.dragging_slider = None;
                 }
                 WindowEvent::Wheel { delta, .. } => {
                     let step = -(delta as f32 / 120.0) * 56.0;
@@ -160,6 +173,9 @@ impl SettingsView {
                     button: MouseButton::Left,
                     ..
                 } => {
+                    if self.dragging_window || self.dragging_slider.is_some() {
+                        self.win.release_capture();
+                    }
                     if self.dragging_slider.is_some() {
                         actions.push(AppAction::SaveConfig);
                     }
@@ -178,12 +194,13 @@ impl SettingsView {
                     if let Some(sh) = self
                         .sliders
                         .iter()
-                        .find(|s| s.rect.inset(-4.0, -6.0).contains(x, y))
+                        .find(|s| s.rect.inset(-8.0, -7.0).contains(x, y))
                     {
                         let key = sh.key;
                         let pct = slider_value_from_x(sh.rect, x) as f32 / 100.0;
                         let val = sh.min + (sh.max - sh.min) * pct;
                         self.dragging_slider = Some(key);
+                        self.win.set_capture();
                         Self::apply_slider(cfg, key, val, actions);
                         self.dirty = true;
                         continue;
@@ -230,6 +247,7 @@ impl SettingsView {
                     if y <= 54.0 {
                         self.dragging_window = true;
                         self.drag_offset = (x, y);
+                        self.win.set_capture();
                     }
                 }
                 _ => {}
@@ -260,12 +278,14 @@ impl SettingsView {
             }
             "desktopIcons" => actions.push(AppAction::ToggleDesktopIcons),
             "dock.enabled" => cfg.dock.enabled = !cfg.dock.enabled,
+            "dock.reserve" => cfg.dock.reserve = !cfg.dock.reserve,
             "dock.magnify" => cfg.dock.magnify = !cfg.dock.magnify,
             "dock.bounce" => cfg.dock.bounce = !cfg.dock.bounce,
             "dock.showPreview" => cfg.dock.show_preview = !cfg.dock.show_preview,
             "dock.showTooltip" => cfg.dock.show_tooltip = !cfg.dock.show_tooltip,
             "dock.adaptiveBackdrop" => cfg.dock.adaptive_backdrop = !cfg.dock.adaptive_backdrop,
             "menubar.enabled" => cfg.menubar.enabled = !cfg.menubar.enabled,
+            "menubar.reserve" => cfg.menubar.reserve = !cfg.menubar.reserve,
             "menubar.showDate" => cfg.menubar.show_date = !cfg.menubar.show_date,
             "menubar.showSeconds" => cfg.menubar.show_seconds = !cfg.menubar.show_seconds,
             "menubar.showStats" => cfg.menubar.show_stats = !cfg.menubar.show_stats,
@@ -657,15 +677,51 @@ impl SettingsView {
                     }
                 }
                 2 => {
-                    fb.add_toggle("启用程序坞 (Dock)", "底部 180Hz 原生 DirectComposition 波浪程序坞", cfg.dock.enabled, "dock.enabled");
+                    fb.add_toggle("启用程序坞 (Dock)", "底部 180Hz 原生波浪程序坞（三区隔离 + 支持直接拖拽排序）", cfg.dock.enabled, "dock.enabled");
+                    fb.add_toggle("预留底部工作区", "窗口最大化时自动停在程序坞上方，不遮挡底部状态栏", cfg.dock.reserve, "dock.reserve");
                     fb.add_choices("悬停放大效果", &cfg.dock.hover_style, "dock.hoverStyle", &[("高斯波浪", "wave"), ("轻弹", "pop"), ("微抬", "lift"), ("关闭", "none")]);
                     fb.add_choices("自动隐藏模式", &cfg.dock.hide_mode, "dock.hideMode", &[("常驻显示", "never"), ("智能避让", "dodge"), ("始终隐藏", "always")]);
                     fb.add_slider("基础图标大小", cfg.dock.icon_size, 32.0, 68.0, "px", "dock.iconSize");
                     fb.add_slider("放大峰值尺寸", cfg.dock.magnify_size, 56.0, 112.0, "px", "dock.magnifySize");
                     fb.add_toggle("悬停 DWM 实时缩略图", "悬停运行中应用图标时硬件合成实时预览窗口", cfg.dock.show_preview, "dock.showPreview");
+
+                    // Pinned Dock Apps Manager
+                    let py = fb.row_y + 2.0;
+                    let b_add = RectF::new(content.x, py, 146.0, 30.0);
+                    let b_rec = RectF::new(content.x + 156.0, py, 168.0, 30.0);
+                    draw_pill_button(c, b_add, "+ 固定本地应用...", true, hover_pos.is_some_and(|(x, y)| b_add.contains(x, y)), theme);
+                    draw_pill_button(c, b_rec, "自动补全推荐常用应用", false, hover_pos.is_some_and(|(x, y)| b_rec.contains(x, y)), theme);
+                    fb.hits.push((b_add, SettingHit::Action(AppAction::PickCustomAppForDock)));
+                    fb.hits.push((b_rec, SettingHit::Action(AppAction::RestoreRecommendedPins)));
+                    c.draw_text(
+                        &format!("已固定 {} 个常用应用（点击标签移除，程序坞上可直接左右拖拽排序）", cfg.pins.len()),
+                        RectF::new(content.x + 336.0, py + 6.0, content.w - 336.0, 18.0),
+                        10.5,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let mut cx = content.x;
+                    let mut cy = py + 38.0;
+                    for pin in cfg.pins.iter().take(12) {
+                        let lbl = format!("{}  ×", pin.name);
+                        let cw = (lbl.chars().count() as f32 * 9.5 + 22.0).clamp(64.0, 152.0);
+                        if cx + cw > content.right() {
+                            cx = content.x;
+                            cy += 29.0;
+                        }
+                        if cy + 24.0 > content.bottom() {
+                            break;
+                        }
+                        let r = RectF::new(cx, cy, cw, 24.0);
+                        draw_pill_button(c, r, &lbl, false, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
+                        fb.hits.push((r, SettingHit::Action(AppAction::UnpinDockItem(pin.id.clone()))));
+                        cx += cw + 6.0;
+                    }
                 }
                 3 => {
                     fb.add_toggle("启用顶部菜单栏", "分翼悬浮玻璃顶栏，最大化窗口时智能融合", cfg.menubar.enabled, "menubar.enabled");
+                    fb.add_toggle("预留顶部工作区 (防遮挡标题栏)", "窗口最大化时保留顶部 32px 安全区，确保应用关闭/最小化按钮始终可见", cfg.menubar.reserve, "menubar.reserve");
                     fb.add_toggle("显示日期与星期", "顶栏右侧时钟附带月日与周几", cfg.menubar.show_date, "menubar.showDate");
                     fb.add_toggle("显示秒数", "时钟精确刷新到秒", cfg.menubar.show_seconds, "menubar.showSeconds");
                     fb.add_toggle("显示 CPU / 内存占用", "实时展示硬件负载百分比", cfg.menubar.show_stats, "menubar.showStats");

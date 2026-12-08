@@ -12,8 +12,11 @@
 
 use std::env;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, SetWindowRgn};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Gdi::{
+    GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SetWindowRgn, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::Threading::{
     OpenEventW, OpenProcess, WaitForMultipleObjects, INFINITE, PROCESS_SYNCHRONIZE,
     SYNCHRONIZATION_SYNCHRONIZE,
@@ -21,7 +24,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, ShowWindow, SW_SHOW,
+    FindWindowExW, FindWindowW, ShowWindow, SystemParametersInfoW, SPIF_SENDCHANGE,
+    SPI_SETWORKAREA, SW_SHOW,
 };
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -72,6 +76,28 @@ fn restore_taskbar(restore_autohide: Option<bool>) {
                     let _ = ShowWindow(h, SW_SHOW);
                 }
             }
+        }
+
+        // Restore clean primary monitor work area so no top/bottom margin remains stuck
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let auto_hide = restore_autohide.unwrap_or(false);
+            let mut rc = RECT {
+                left: mi.rcMonitor.left,
+                top: mi.rcMonitor.top,
+                right: mi.rcMonitor.right,
+                bottom: mi.rcMonitor.bottom - if auto_hide { 0 } else { 40 },
+            };
+            let _ = SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some(&mut rc as *mut RECT as *mut _),
+                SPIF_SENDCHANGE,
+            );
         }
     }
 }

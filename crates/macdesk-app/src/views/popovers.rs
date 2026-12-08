@@ -84,6 +84,7 @@ pub struct PopoverHost {
     bri_slider: Option<RectF>,
     app_sliders: Vec<(RectF, String)>,
     dragging: Option<DragSlider>,
+    last_drag_val: Option<u8>,
     hover_pos: Option<(f32, f32)>,
     cal_month_offset: i32,
     tray_scroll: f32,
@@ -126,6 +127,7 @@ impl PopoverHost {
             bri_slider: None,
             app_sliders: Vec::new(),
             dragging: None,
+            last_drag_val: None,
             hover_pos: None,
             cal_month_offset: 0,
             tray_scroll: 0.0,
@@ -160,7 +162,11 @@ impl PopoverHost {
         self.tray_scroll = 0.0;
         self.notif_scroll = 0.0;
         self.confirm_power = None;
+        if self.dragging.is_some() {
+            self.win.release_capture();
+        }
         self.dragging = None;
+        self.last_drag_val = None;
         self.hover_pos = None;
         self.dock_preview_hide_at = None;
         self.opened_at = Some(Instant::now());
@@ -174,7 +180,11 @@ impl PopoverHost {
         self.opened_at = None;
         self.needs_focus = false;
         self.confirm_power = None;
+        if self.dragging.is_some() {
+            self.win.release_capture();
+        }
         self.dragging = None;
+        self.last_drag_val = None;
         self.dock_preview_hide_at = None;
         self.win.hide_and_release();
         self.dirty = false;
@@ -224,17 +234,22 @@ impl PopoverHost {
         }
     }
 
-    pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) {
+    pub fn handle_events(&mut self, snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
         for ev in self.win.drain_events() {
             match ev {
                 WindowEvent::Deactivated => {
                     if !matches!(self.active, ActivePopover::DockPreview { .. })
+                        && self.dragging.is_none()
                         && self
                             .opened_at
                             .is_none_or(|t| t.elapsed() >= Duration::from_millis(160))
                     {
                         self.close();
                     }
+                }
+                WindowEvent::CaptureLost => {
+                    self.dragging = None;
+                    self.last_drag_val = None;
                 }
                 WindowEvent::KeyDown { vk } => {
                     if vk == 0x1B {
@@ -250,9 +265,50 @@ impl PopoverHost {
                         }
                     }
                 }
-                WindowEvent::Wheel { delta, .. } => {
+                WindowEvent::Wheel { x, y, delta } => {
+                    let notches = (delta as f32 / 120.0).round() as i32;
                     let step = -(delta as f32 / 120.0) * 44.0;
-                    if matches!(self.active, ActivePopover::Tray { .. }) && self.tray_max_scroll > 0.0 {
+                    if matches!(self.active, ActivePopover::ControlCenter { .. }) && notches != 0 {
+                        if let Some(r) = self.vol_slider {
+                            if r.inset(-8.0, -14.0).contains(x, y) {
+                                let next = (snap.audio.volume as i32 + notches * 4).clamp(0, 100) as u8;
+                                actions.push(AppAction::SetMasterVolume(next));
+                                self.dirty = true;
+                                continue;
+                            }
+                        }
+                        if let Some(r) = self.bri_slider {
+                            if r.inset(-8.0, -14.0).contains(x, y) {
+                                let cur = if snap.stats.brightness >= 0 {
+                                    snap.stats.brightness
+                                } else {
+                                    75
+                                };
+                                let next = (cur + notches * 5).clamp(0, 100) as u8;
+                                actions.push(AppAction::SetBrightness(next));
+                                self.dirty = true;
+                                continue;
+                            }
+                        }
+                        if let Some((_, key)) = self
+                            .app_sliders
+                            .iter()
+                            .find(|(r, _)| r.inset(-8.0, -8.0).contains(x, y))
+                            .cloned()
+                        {
+                            let cur = snap
+                                .audio
+                                .sessions
+                                .iter()
+                                .find(|s| s.key == key)
+                                .map(|s| s.volume as i32)
+                                .unwrap_or(50);
+                            let next = (cur + notches * 5).clamp(0, 100) as u8;
+                            actions.push(AppAction::SetAppVolume { key, volume: next });
+                            self.dirty = true;
+                            continue;
+                        }
+                    } else if matches!(self.active, ActivePopover::Tray { .. }) && self.tray_max_scroll > 0.0 {
                         self.tray_scroll = (self.tray_scroll + step).clamp(0.0, self.tray_max_scroll);
                         self.dirty = true;
                     } else if matches!(self.active, ActivePopover::Notifications { .. })
@@ -269,20 +325,32 @@ impl PopoverHost {
                         match drag {
                             DragSlider::MasterVol => {
                                 if let Some(r) = self.vol_slider {
-                                    actions.push(AppAction::SetMasterVolume(slider_value_from_x(r, x)));
+                                    let v = slider_value_from_x(r, x);
+                                    if self.last_drag_val != Some(v) {
+                                        self.last_drag_val = Some(v);
+                                        actions.push(AppAction::SetMasterVolume(v));
+                                    }
                                 }
                             }
                             DragSlider::Brightness => {
                                 if let Some(r) = self.bri_slider {
-                                    actions.push(AppAction::SetBrightness(slider_value_from_x(r, x)));
+                                    let v = slider_value_from_x(r, x);
+                                    if self.last_drag_val != Some(v) {
+                                        self.last_drag_val = Some(v);
+                                        actions.push(AppAction::SetBrightness(v));
+                                    }
                                 }
                             }
                             DragSlider::AppVol(key) => {
                                 if let Some((r, _)) = self.app_sliders.iter().find(|(_, k)| k == key) {
-                                    actions.push(AppAction::SetAppVolume {
-                                        key: key.clone(),
-                                        volume: slider_value_from_x(*r, x),
-                                    });
+                                    let v = slider_value_from_x(*r, x);
+                                    if self.last_drag_val != Some(v) {
+                                        self.last_drag_val = Some(v);
+                                        actions.push(AppAction::SetAppVolume {
+                                            key: key.clone(),
+                                            volume: v,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -290,14 +358,20 @@ impl PopoverHost {
                     self.dirty = true;
                 }
                 WindowEvent::PointerLeave => {
-                    self.hover_pos = None;
-                    self.dirty = true;
+                    if self.dragging.is_none() {
+                        self.hover_pos = None;
+                        self.dirty = true;
+                    }
                 }
                 WindowEvent::PointerUp {
                     button: MouseButton::Left,
                     ..
                 } => {
+                    if self.dragging.is_some() {
+                        self.win.release_capture();
+                    }
                     self.dragging = None;
+                    self.last_drag_val = None;
                 }
                 WindowEvent::PointerDown {
                     x,
@@ -317,17 +391,23 @@ impl PopoverHost {
                     button: MouseButton::Left,
                 } => {
                     if let Some(r) = self.vol_slider {
-                        if r.inset(-4.0, -6.0).contains(x, y) {
+                        if r.inset(-8.0, -7.0).contains(x, y) {
+                            let v = slider_value_from_x(r, x);
                             self.dragging = Some(DragSlider::MasterVol);
-                            actions.push(AppAction::SetMasterVolume(slider_value_from_x(r, x)));
+                            self.last_drag_val = Some(v);
+                            self.win.set_capture();
+                            actions.push(AppAction::SetMasterVolume(v));
                             self.dirty = true;
                             continue;
                         }
                     }
                     if let Some(r) = self.bri_slider {
-                        if r.inset(-4.0, -6.0).contains(x, y) {
+                        if r.inset(-8.0, -7.0).contains(x, y) {
+                            let v = slider_value_from_x(r, x);
                             self.dragging = Some(DragSlider::Brightness);
-                            actions.push(AppAction::SetBrightness(slider_value_from_x(r, x)));
+                            self.last_drag_val = Some(v);
+                            self.win.set_capture();
+                            actions.push(AppAction::SetBrightness(v));
                             self.dirty = true;
                             continue;
                         }
@@ -335,14 +415,14 @@ impl PopoverHost {
                     if let Some((r, key)) = self
                         .app_sliders
                         .iter()
-                        .find(|(r, _)| r.inset(-4.0, -6.0).contains(x, y))
+                        .find(|(r, _)| r.inset(-8.0, -7.0).contains(x, y))
                         .cloned()
                     {
+                        let v = slider_value_from_x(r, x);
                         self.dragging = Some(DragSlider::AppVol(key.clone()));
-                        actions.push(AppAction::SetAppVolume {
-                            key,
-                            volume: slider_value_from_x(r, x),
-                        });
+                        self.last_drag_val = Some(v);
+                        self.win.set_capture();
+                        actions.push(AppAction::SetAppVolume { key, volume: v });
                         self.dirty = true;
                         continue;
                     }
@@ -399,6 +479,8 @@ impl PopoverHost {
                                 | AppAction::TrayClick { .. }
                                 | AppAction::UnpinDockItem(_)
                                 | AppAction::PinFileToDock(_)
+                                | AppAction::PickCustomAppForDock
+                                | AppAction::RestoreRecommendedPins
                                 | AppAction::MinimizeAllWindows(_)
                                 | AppAction::CloseAllWindows(_)
                                 | AppAction::ToggleDockAutoHide
@@ -411,10 +493,12 @@ impl PopoverHost {
                                 | AppAction::ToggleNotifications(_)
                                 | AppAction::ToggleDownloadsPopover(_)
                         );
-                        actions.push(act);
+                        // Close popover BEFORE emitting FocusWindow so hiding our topmost popover never steals focus back!
                         if should_close && !is_popover_switch {
                             self.close();
+                            actions.push(act);
                         } else {
+                            actions.push(act);
                             self.dirty = true;
                         }
                     }
@@ -646,6 +730,18 @@ impl PopoverHost {
                     action: AppAction::ToggleDockAutoHide,
                 });
                 rows.push(CtxRow::Item {
+                    label: "固定本地应用到程序坞...".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::PickCustomAppForDock,
+                });
+                rows.push(CtxRow::Item {
+                    label: "自动补全推荐常用应用".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::RestoreRecommendedPins,
+                });
+                rows.push(CtxRow::Item {
                     label: "程序坞偏好设置...".into(),
                     danger: false,
                     active_dot: false,
@@ -709,9 +805,12 @@ impl PopoverHost {
         let (w, h, px, py) = match &self.active {
             ActivePopover::None => return,
             ActivePopover::ControlCenter { anchor_x } => {
-                let extra = (snap.audio.sessions.len().min(3) as i32) * 34;
-                let h = 408 + extra;
-                let w = 348;
+                let dev_rows = if snap.audio.devices.len() > 2 { 2 } else { 1 };
+                let dev_extra = (dev_rows - 1) * 33;
+                let sess_count = snap.audio.sessions.len().min(4) as i32;
+                let mixer_extra = if sess_count > 0 { 28 + sess_count * 32 } else { 0 };
+                let h = 382 + dev_extra + mixer_extra;
+                let w = 356;
                 let x = (*anchor_x as i32 - w / 2).clamp(10, self.screen_w - w - 10);
                 (w, h, x, 38)
             }
@@ -962,9 +1061,18 @@ impl PopoverHost {
                         theme.text_muted,
                         TextAlign::Left,
                     );
-                    let mut dx = inner.x;
-                    for dev in snap.audio.devices.iter().take(2) {
-                        let r = RectF::new(dx, dy + 20.0, (inner.w - 8.0) * 0.5, 27.0);
+                    let dev_col_w = (inner.w - 8.0) * 0.5;
+                    let dev_count = snap.audio.devices.len().min(4);
+                    let dev_rows = if dev_count > 2 { 2 } else { 1 };
+                    for (idx, dev) in snap.audio.devices.iter().take(4).enumerate() {
+                        let col = idx % 2;
+                        let row = idx / 2;
+                        let r = RectF::new(
+                            inner.x + col as f32 * (dev_col_w + 8.0),
+                            dy + 20.0 + row as f32 * 33.0,
+                            dev_col_w,
+                            27.0,
+                        );
                         draw_pill_button(
                             c,
                             r,
@@ -977,9 +1085,8 @@ impl PopoverHost {
                             rect: r,
                             action: AppAction::SetAudioDevice(dev.id.clone()),
                         });
-                        dx += r.w + 8.0;
                     }
-                    let tby = dy + 54.0;
+                    let tby = dy + 20.0 + dev_rows as f32 * 33.0 + 4.0;
                     let modes = [
                         ("原生显示", "normal"),
                         ("自动隐藏", "autohide"),
@@ -1002,7 +1109,7 @@ impl PopoverHost {
                         });
                     }
 
-                    // Per-App Audio Mixer
+                    // Per-App Audio Mixer (click app name to mute, drag or scroll slider for live volume)
                     if !snap.audio.sessions.is_empty() {
                         let my = tby + 36.0;
                         c.draw_text(
@@ -1013,13 +1120,19 @@ impl PopoverHost {
                             theme.text_muted,
                             TextAlign::Left,
                         );
-                        for (idx, sess) in snap.audio.sessions.iter().take(3).enumerate() {
+                        for (idx, sess) in snap.audio.sessions.iter().take(4).enumerate() {
                             let sy = my + 20.0 + idx as f32 * 32.0;
-                            let m_btn = RectF::new(inner.x, sy, 88.0, 22.0);
+                            let m_btn = RectF::new(inner.x, sy, 84.0, 22.0);
+                            let m_hov = hover_pos.is_some_and(|(x, y)| m_btn.contains(x, y));
+                            if sess.muted {
+                                c.fill_rounded_rect(m_btn, 7.0, theme.danger.with_alpha(0.14));
+                            } else if m_hov {
+                                c.fill_rounded_rect(m_btn, 7.0, theme.surface_card_hover);
+                            }
                             c.draw_text_ex(
                                 &sess.name,
-                                m_btn,
-                                11.5,
+                                m_btn.inset(4.0, 0.0),
+                                11.3,
                                 TextWeight::Medium,
                                 if sess.muted { theme.danger } else { theme.text },
                                 TextAlign::Left,
@@ -1033,15 +1146,36 @@ impl PopoverHost {
                                     muted: !sess.muted,
                                 },
                             });
-                            let sr = RectF::new(inner.x + 94.0, sy, inner.w - 94.0, 22.0);
+                            let pct_w = 34.0;
+                            let sr = RectF::new(
+                                inner.x + 90.0,
+                                sy,
+                                inner.w - 90.0 - pct_w - 6.0,
+                                22.0,
+                            );
                             draw_mac_slider(
                                 c,
                                 sr,
-                                sess.volume as f32,
+                                if sess.muted { 0.0 } else { sess.volume as f32 },
                                 if sess.muted { theme.danger } else { theme.success },
                                 theme,
                             );
                             app_sliders.push((sr, sess.key.clone()));
+                            let pct_lbl = if sess.muted {
+                                "静音".to_string()
+                            } else {
+                                format!("{}%", sess.volume)
+                            };
+                            c.draw_text_ex(
+                                &pct_lbl,
+                                RectF::new(inner.right() - pct_w, sy, pct_w, 22.0),
+                                10.8,
+                                TextWeight::SemiBold,
+                                if sess.muted { theme.danger } else { theme.text_muted },
+                                TextAlign::Right,
+                                false,
+                                true,
+                            );
                         }
                     }
                 }
@@ -1272,7 +1406,7 @@ impl PopoverHost {
                                 TextAlign::Center,
                             );
                             hits.push(Hit {
-                                rect: x_btn.inset(-3.0, -3.0),
+                                rect: x_btn.inset(-6.0, -6.0),
                                 action: AppAction::NotifDismiss(n.id),
                             });
                         }

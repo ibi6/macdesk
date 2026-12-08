@@ -5,8 +5,9 @@ use windows::core::{GUID, HRESULT, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
-    eConsole, eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
+    AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+    ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
@@ -157,9 +158,14 @@ pub fn query_audio_state() -> AudioState {
             if let Ok(mgr) = default_dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
                 if let Ok(se) = mgr.GetSessionEnumerator() {
                     let count = se.GetCount().unwrap_or(0);
-                    let mut grouped: HashMap<String, AudioAppSession> = HashMap::new();
+                    let mut grouped: HashMap<String, (AudioAppSession, bool)> = HashMap::new();
                     for i in 0..count {
                         let Ok(ctrl) = se.GetSession(i) else { continue };
+                        let sess_state = ctrl.GetState().ok();
+                        if sess_state == Some(AudioSessionStateExpired) {
+                            continue;
+                        }
+                        let is_active = sess_state == Some(AudioSessionStateActive);
                         let Ok(ctrl2): windows::core::Result<IAudioSessionControl2> = ctrl.cast()
                         else {
                             continue;
@@ -196,21 +202,35 @@ pub fn query_audio_state() -> AudioState {
 
                         grouped
                             .entry(key.clone())
-                            .and_modify(|e| {
+                            .and_modify(|(e, prev_active)| {
+                                // Prefer active playing session's volume/mute over idle background sessions!
+                                if (is_active && !*prev_active) || peak > e.peak {
+                                    e.volume = vol;
+                                    e.muted = muted;
+                                    e.pid = pid;
+                                    *prev_active = is_active;
+                                }
                                 e.peak = e.peak.max(peak);
                             })
-                            .or_insert(AudioAppSession {
-                                key,
-                                pid,
-                                name,
-                                volume: vol,
-                                muted,
-                                peak,
-                            });
+                            .or_insert((
+                                AudioAppSession {
+                                    key,
+                                    pid,
+                                    name,
+                                    volume: vol,
+                                    muted,
+                                    peak,
+                                },
+                                is_active,
+                            ));
                     }
-                    let mut sessions: Vec<AudioAppSession> = grouped.into_values().collect();
-                    sessions.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-                    state.sessions = sessions;
+                    let mut sessions: Vec<(AudioAppSession, bool)> = grouped.into_values().collect();
+                    // Sort active playing apps first, then alphabetically for rock-steady slider order
+                    sessions.sort_by(|a, b| {
+                        b.1.cmp(&a.1)
+                            .then_with(|| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()))
+                    });
+                    state.sessions = sessions.into_iter().map(|(s, _)| s).collect();
                 }
             }
         }
@@ -296,7 +316,8 @@ pub fn set_default_audio_device(device_id: &str) -> bool {
         let wide = to_wide(device_id);
         let r1 = policy.set_default_endpoint(PCWSTR(wide.as_ptr()), eConsole.0);
         let r2 = policy.set_default_endpoint(PCWSTR(wide.as_ptr()), eMultimedia.0);
-        r1.is_ok() || r2.is_ok()
+        let r3 = policy.set_default_endpoint(PCWSTR(wide.as_ptr()), eCommunications.0);
+        r1.is_ok() || r2.is_ok() || r3.is_ok()
     }
 }
 
@@ -339,6 +360,9 @@ pub fn set_app_session_volume(app_key: &str, pct: u8, mute: Option<bool>) {
                         let _ = sv.SetMute(m, std::ptr::null());
                     } else {
                         let _ = sv.SetMasterVolume((pct.min(100) as f32) / 100.0, std::ptr::null());
+                        if pct > 0 {
+                            let _ = sv.SetMute(false, std::ptr::null());
+                        }
                     }
                 }
             }
@@ -383,21 +407,36 @@ pub fn spawn_volume_callback_thread(
             else {
                 return;
             };
-            let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-                return;
-            };
-            let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else {
-                return;
-            };
             let cb: windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback =
                 VolumeCallback { tx }.into();
-            if ep.RegisterControlChangeNotify(&cb).is_err() {
-                return;
-            }
+            let mut bound_id = String::new();
+            let mut bound_ep: Option<IAudioEndpointVolume> = None;
+            let mut ticks: u32 = 0;
+
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // Check every ~1s whether user switched the default audio output device and rebind live!
+                if bound_ep.is_none() || ticks % 4 == 0 {
+                    if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                        let cur_id = read_device_id(&dev);
+                        if !cur_id.is_empty() && cur_id != bound_id {
+                            if let Some(old_ep) = bound_ep.take() {
+                                let _ = old_ep.UnregisterControlChangeNotify(&cb);
+                            }
+                            if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                                if ep.RegisterControlChangeNotify(&cb).is_ok() {
+                                    bound_id = cur_id;
+                                    bound_ep = Some(ep);
+                                }
+                            }
+                        }
+                    }
+                }
+                ticks = ticks.wrapping_add(1);
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
-            let _ = ep.UnregisterControlChangeNotify(&cb);
+            if let Some(old_ep) = bound_ep.take() {
+                let _ = old_ep.UnregisterControlChangeNotify(&cb);
+            }
         })
         .ok();
 }

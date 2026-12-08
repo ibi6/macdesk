@@ -26,9 +26,9 @@ use macdesk_win32::windows::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct DismissedNotifs {
@@ -127,6 +127,9 @@ impl BackgroundRuntime {
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let stop = Arc::new(AtomicBool::new(false));
         let temp_tb_vis = Arc::new(AtomicBool::new(false));
+        let force_audio_refresh = Arc::new(AtomicBool::new(false));
+        let shared_brightness = Arc::new(AtomicI32::new(brightness::query_ddc_brightness()));
+        let bri_written_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let own_hwnds = Arc::new(Mutex::new(HashSet::new()));
         let dismissed_notifs = Arc::new(Mutex::new(DismissedNotifs::load()));
 
@@ -169,6 +172,9 @@ impl BackgroundRuntime {
         {
             let stop_c = stop.clone();
             let temp_tb_c = temp_tb_vis.clone();
+            let force_audio_c = force_audio_refresh.clone();
+            let shared_bri_c = shared_brightness.clone();
+            let bri_written_c = bri_written_at.clone();
             let ev_tx = event_tx.clone();
             let dismissed_c = dismissed_notifs.clone();
             let log_c = logger.clone();
@@ -179,10 +185,41 @@ impl BackgroundRuntime {
             std::thread::Builder::new()
                 .name("macdesk-cmd-worker".into())
                 .spawn(move || {
-                    let mut last_brightness = brightness::query_ddc_brightness();
                     while !stop_c.load(Ordering::Relaxed) {
-                        match cmd_rx.recv_timeout(Duration::from_millis(120)) {
-                            Ok(cmd) => match cmd {
+                        let first_cmd = match cmd_rx.recv_timeout(Duration::from_millis(120)) {
+                            Ok(c) => c,
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        };
+                        // Coalesce burst slider drag commands so rapid 180Hz drags NEVER build a queue backlog!
+                        let mut batch = Vec::with_capacity(8);
+                        let mut latest_vol: Option<u8> = None;
+                        let mut latest_bri: Option<u8> = None;
+                        let mut latest_app_vols: HashMap<String, u8> = HashMap::new();
+                        let mut classify = |c: WorkerCommand| match c {
+                            WorkerCommand::SetVolume(v) => latest_vol = Some(v),
+                            WorkerCommand::SetBrightness(b) => latest_bri = Some(b),
+                            WorkerCommand::SetAppVolume(k, v) => {
+                                latest_app_vols.insert(k, v);
+                            }
+                            other => batch.push(other),
+                        };
+                        classify(first_cmd);
+                        while let Ok(more) = cmd_rx.try_recv() {
+                            classify(more);
+                        }
+                        if let Some(v) = latest_vol {
+                            batch.push(WorkerCommand::SetVolume(v));
+                        }
+                        if let Some(b) = latest_bri {
+                            batch.push(WorkerCommand::SetBrightness(b));
+                        }
+                        for (k, v) in latest_app_vols {
+                            batch.push(WorkerCommand::SetAppVolume(k, v));
+                        }
+
+                        for cmd in batch {
+                            match cmd {
                                 WorkerCommand::ExtractIcon(path) => {
                                     if let Some(bmp) = extract_icon_bgra(&path, 96) {
                                         let _ = ev_tx.send(WorkerEvent::IconReady(path, Arc::new(bmp)));
@@ -247,6 +284,7 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::SetVolume(v) => {
                                     audio::set_master_volume(v);
+                                    force_audio_c.store(true, Ordering::Relaxed);
                                     let _ = ev_tx.send(WorkerEvent::VolumeOsd {
                                         volume: v,
                                         muted: v == 0,
@@ -255,25 +293,31 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::StepVolume(d) => {
                                     let (v, m) = audio::step_master_volume(d);
+                                    force_audio_c.store(true, Ordering::Relaxed);
                                     let _ = ev_tx.send(WorkerEvent::VolumeOsd { volume: v, muted: m });
                                     notify();
                                 }
                                 WorkerCommand::ToggleMute => {
                                     let (v, m) = audio::toggle_master_mute();
+                                    force_audio_c.store(true, Ordering::Relaxed);
                                     let _ = ev_tx.send(WorkerEvent::VolumeOsd { volume: v, muted: m });
                                     notify();
                                 }
                                 WorkerCommand::SetAudioDevice(id) => {
                                     audio::set_default_audio_device(&id);
+                                    force_audio_c.store(true, Ordering::Relaxed);
                                 }
                                 WorkerCommand::SetAppVolume(key, vol) => {
                                     audio::set_app_session_volume(&key, vol, None);
+                                    force_audio_c.store(true, Ordering::Relaxed);
                                 }
                                 WorkerCommand::SetAppMute(key, muted) => {
                                     audio::set_app_session_volume(&key, 0, Some(muted));
+                                    force_audio_c.store(true, Ordering::Relaxed);
                                 }
                                 WorkerCommand::SetBrightness(b) => {
-                                    last_brightness = b as i32;
+                                    shared_bri_c.store(b as i32, Ordering::Relaxed);
+                                    *bri_written_c.lock() = Some(Instant::now());
                                     let _ = brightness::set_ddc_brightness(b);
                                     let _ = ev_tx.send(WorkerEvent::BrightnessOsd { brightness: b });
                                     notify();
@@ -293,7 +337,7 @@ impl BackgroundRuntime {
                                 WorkerCommand::DismissNotif(id) => {
                                     let mut d = dismissed_c.lock();
                                     d.dismissed_ids.insert(id);
-                                    if d.dismissed_ids.len() > 512 {
+                                    if d.dismissed_ids.len() > 2048 {
                                         d.dismissed_ids.clear();
                                     }
                                     d.save();
@@ -303,7 +347,8 @@ impl BackgroundRuntime {
                                     if max_id > d.cleared_before_id {
                                         d.cleared_before_id = max_id;
                                     }
-                                    d.dismissed_ids.clear();
+                                    let cutoff = d.cleared_before_id;
+                                    d.dismissed_ids.retain(|&id| id > cutoff);
                                     d.save();
                                 }
                                 WorkerCommand::ClickTrayItem { item, right_click } => {
@@ -359,11 +404,9 @@ impl BackgroundRuntime {
                                     *cfg_shared.lock() = *c;
                                 }
                                 WorkerCommand::RefreshNow => {
-                                    let _ = last_brightness;
+                                    force_audio_c.store(true, Ordering::Relaxed);
                                 }
-                            },
-                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                            }
                         }
                     }
                 })
@@ -372,6 +415,9 @@ impl BackgroundRuntime {
             // Thread 2: Non-blocking system/window/media/audio/stats/notif/AI-quota poller
             let stop_p = stop.clone();
             let temp_tb_p = temp_tb_vis.clone();
+            let force_audio_p = force_audio_refresh.clone();
+            let shared_bri_p = shared_brightness.clone();
+            let bri_written_p = bri_written_at.clone();
             let ev_tx_p = event_tx.clone();
             let hwnds_p = own_hwnds.clone();
             let dismissed_p = dismissed_notifs.clone();
@@ -396,7 +442,7 @@ impl BackgroundRuntime {
                             &c.stage_wall.proxy_secret,
                         )
                     };
-                    let mut cached_brightness = brightness::query_ddc_brightness();
+                    let mut cached_brightness = shared_bri_p.load(Ordering::Relaxed);
                     let mut cached_audio = audio::query_audio_state();
                     let mut cached_media = media::query_media_state();
                     let mut cached_stats = stats_sampler.sample(cached_brightness);
@@ -445,9 +491,18 @@ impl BackgroundRuntime {
                             }
                         }
 
+                        let audio_dirty = force_audio_p.swap(false, Ordering::Relaxed);
+                        if audio_dirty {
+                            cached_audio = audio::query_audio_state();
+                        }
+                        cached_brightness = shared_bri_p.load(Ordering::Relaxed);
+                        cached_stats.brightness = cached_brightness;
+
                         if last_med.elapsed() >= Duration::from_millis(1200) {
                             last_med = Instant::now();
-                            cached_audio = audio::query_audio_state();
+                            if !audio_dirty {
+                                cached_audio = audio::query_audio_state();
+                            }
                             cached_media = media::query_media_state();
                             cached_stats = stats_sampler.sample(cached_brightness);
                             cached_privacy = check_privacy_in_use();
@@ -463,6 +518,17 @@ impl BackgroundRuntime {
 
                         if last_slow.elapsed() >= Duration::from_secs(4) {
                             last_slow = Instant::now();
+                            // Sync external/Fn-key brightness changes smoothly when user is not actively dragging
+                            let recent_write = bri_written_p
+                                .lock()
+                                .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                            if !recent_write {
+                                let hw_bri = brightness::query_ddc_brightness();
+                                if hw_bri >= 0 {
+                                    shared_bri_p.store(hw_bri, Ordering::Relaxed);
+                                    cached_stats.brightness = hw_bri;
+                                }
+                            }
                             let raw_notifs = read_windows_notifications(25);
                             {
                                 let d = dismissed_p.lock();
@@ -532,7 +598,13 @@ impl BackgroundRuntime {
                                     }
                                 }
                             }
-                            cached_brightness = brightness::query_ddc_brightness();
+                        }
+
+                        // Always filter cached_notifs against dismissed_p on EVERY snapshot tick so cleared
+                        // notifications NEVER bounce back during the 4-second slow poll interval!
+                        {
+                            let d = dismissed_p.lock();
+                            cached_notifs.retain(|n| d.is_visible(n.id));
                         }
 
                         // Refresh in-memory logs ONLY when logger revision actually incremented (0 disk I/O!)

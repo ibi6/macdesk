@@ -21,8 +21,11 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
@@ -60,6 +63,7 @@ pub enum WindowEvent {
     Char { ch: char },
     DroppedFiles(Vec<String>),
     Deactivated,
+    CaptureLost,
     CloseRequested,
     TrayClick { right: bool },
 }
@@ -281,6 +285,10 @@ unsafe extern "system" fn wnd_proc(
                         push(WindowEvent::Deactivated);
                     }
                 }
+                WM_CAPTURECHANGED => {
+                    push(WindowEvent::CaptureLost);
+                    return LRESULT(0);
+                }
                 WM_CLOSE => {
                     push(WindowEvent::CloseRequested);
                     return LRESULT(0);
@@ -414,6 +422,18 @@ impl ComposedWindow {
 
     pub fn hwnd_isize(&self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    pub fn set_capture(&self) {
+        unsafe {
+            let _ = SetCapture(self.hwnd);
+        }
+    }
+
+    pub fn release_capture(&self) {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
     }
 
     pub fn drain_events(&self) -> Vec<WindowEvent> {

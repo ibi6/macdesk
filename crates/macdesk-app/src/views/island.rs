@@ -608,10 +608,24 @@ impl DynamicIslandView {
                     let clr_btn = RectF::new(body.right() - 134.0, body.y, 50.0, 22.0);
                     let dnd_btn = RectF::new(body.right() - 78.0, body.y, 78.0, 22.0);
                     if !snap.notifications.is_empty() {
-                        draw_pill_button(c, clr_btn, "清空", false, false, &Theme::DARK);
-                        hits.push(Hit { rect: clr_btn, action: AppAction::NotifClearAll });
+                        draw_pill_button(
+                            c,
+                            clr_btn,
+                            "清空",
+                            false,
+                            hover_pos.is_some_and(|(x, y)| clr_btn.contains(x, y)),
+                            &Theme::DARK,
+                        );
+                        hits.push(Hit { rect: clr_btn.inset(-3.0, -3.0), action: AppAction::NotifClearAll });
                     }
-                    draw_pill_button(c, dnd_btn, if st.dnd { "勿扰已开" } else { "开启勿扰" }, st.dnd, false, &Theme::DARK);
+                    draw_pill_button(
+                        c,
+                        dnd_btn,
+                        if st.dnd { "勿扰已开" } else { "开启勿扰" },
+                        st.dnd,
+                        hover_pos.is_some_and(|(x, y)| dnd_btn.contains(x, y)),
+                        &Theme::DARK,
+                    );
                     hits.push(Hit { rect: dnd_btn, action: AppAction::ToggleDnd });
 
                     if snap.notifications.is_empty() {

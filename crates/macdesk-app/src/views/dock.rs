@@ -9,6 +9,7 @@ use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
+use macdesk_win32::windows::is_window_foreground;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -34,6 +35,7 @@ pub struct DockView {
     hover_started_at: Option<Instant>,
     preview_triggered_uid: Option<String>,
     bounce_times: HashMap<String, Instant>,
+    drag_pin: Option<(String, f32, bool)>,
     layout: Vec<LayoutEntry>,
     shelf_rect: RectF,
     pub settings_running: bool,
@@ -71,6 +73,7 @@ impl DockView {
             hover_started_at: None,
             preview_triggered_uid: None,
             bounce_times: HashMap::new(),
+            drag_pin: None,
             layout: Vec::new(),
             shelf_rect: RectF::default(),
             settings_running: false,
@@ -144,13 +147,122 @@ impl DockView {
         }
     }
 
+    fn activate_entry(&mut self, entry: &DockAppEntry, anchor_x: f32, actions: &mut Vec<AppAction>) {
+        self.bounce_times.insert(entry.uid.clone(), Instant::now());
+        self.dirty = true;
+        match entry.kind {
+            DockEntryKind::Finder => {
+                if entry.windows.is_empty() {
+                    actions.push(AppAction::OpenFinder);
+                } else {
+                    let fg_pos = entry
+                        .windows
+                        .iter()
+                        .position(|w| is_window_foreground(w.hwnd));
+                    actions.push(AppAction::ClosePopovers);
+                    match fg_pos {
+                        Some(_) if entry.windows.len() > 1 => {
+                            let hwnds: Vec<isize> = entry.windows.iter().map(|w| w.hwnd).collect();
+                            actions.push(AppAction::CycleAppWindow { hwnds, delta: 1 });
+                        }
+                        Some(_) => actions.push(AppAction::FocusWindow(entry.windows[0].hwnd)),
+                        None => actions.push(AppAction::FocusWindow(entry.windows[0].hwnd)),
+                    }
+                }
+            }
+            DockEntryKind::Launchpad => actions.push(AppAction::ToggleLaunchpad),
+            DockEntryKind::Downloads => {
+                actions.push(AppAction::ToggleDownloadsPopover(anchor_x));
+            }
+            DockEntryKind::Trash => actions.push(AppAction::OpenRecycleBin),
+            DockEntryKind::Settings => actions.push(AppAction::OpenSettings(0)),
+            DockEntryKind::App => {
+                if entry.windows.len() > 1 {
+                    let any_fg = entry.windows.iter().any(|w| is_window_foreground(w.hwnd));
+                    if !any_fg {
+                        // Clicking an inactive multi-window app immediately brings its most recent window to the very front!
+                        actions.push(AppAction::ClosePopovers);
+                        actions.push(AppAction::FocusWindow(entry.windows[0].hwnd));
+                    } else {
+                        // Already active -> cycle to the next window AND show the live preview deck so user can pick directly
+                        let hwnds_only: Vec<isize> =
+                            entry.windows.iter().map(|w| w.hwnd).collect();
+                        actions.push(AppAction::CycleAppWindow {
+                            hwnds: hwnds_only,
+                            delta: 1,
+                        });
+                        let preview_list = entry
+                            .windows
+                            .iter()
+                            .map(|w| (w.hwnd, w.title.clone(), w.is_active))
+                            .collect();
+                        actions.push(AppAction::ShowDockPreview {
+                            anchor_x,
+                            app_name: entry.name.clone(),
+                            hwnds: preview_list,
+                        });
+                    }
+                } else if let Some(w) = entry.windows.first() {
+                    if !w.minimized && is_window_foreground(w.hwnd) {
+                        actions.push(AppAction::MinimizeWindow(w.hwnd));
+                    } else {
+                        actions.push(AppAction::ClosePopovers);
+                        actions.push(AppAction::FocusWindow(w.hwnd));
+                    }
+                } else if !entry.exe_path.is_empty() {
+                    actions.push(AppAction::LaunchPath(entry.exe_path.clone()));
+                }
+            }
+        }
+    }
+
     pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) {
         for ev in self.win.drain_events() {
             match ev {
+                WindowEvent::CaptureLost => {
+                    self.drag_pin = None;
+                }
                 WindowEvent::PointerMove { x, y } => {
                     self.mouse_x = Some(x);
                     self.pointer_inside = true;
                     self.prox_spring.set_target(1.0);
+                    // Live drag-to-reorder for pinned apps directly on the Dock!
+                    if let Some((ref uid, start_x, ref mut moved)) = self.drag_pin {
+                        if !*moved && (x - start_x).abs() >= 14.0 {
+                            *moved = true;
+                        }
+                        if *moved {
+                            let pinned_slots: Vec<(usize, f32, &str)> = self
+                                .layout
+                                .iter()
+                                .filter(|it| it.entry.kind == DockEntryKind::App && it.entry.pinned)
+                                .enumerate()
+                                .map(|(idx, it)| (idx, it.rect.cx(), it.entry.uid.as_str()))
+                                .collect();
+                            if let Some((cur_idx, _, _)) =
+                                pinned_slots.iter().find(|(_, _, u)| *u == uid.as_str())
+                            {
+                                let target_idx = pinned_slots
+                                    .iter()
+                                    .min_by(|a, b| {
+                                        (a.1 - x)
+                                            .abs()
+                                            .partial_cmp(&(b.1 - x).abs())
+                                            .unwrap_or(std::cmp::Ordering::Equal)
+                                    })
+                                    .map(|(idx, _, _)| *idx)
+                                    .unwrap_or(*cur_idx);
+                                if target_idx != *cur_idx {
+                                    actions.push(AppAction::MoveDockPin {
+                                        uid: uid.clone(),
+                                        to_index: target_idx,
+                                    });
+                                }
+                            }
+                            self.dirty = true;
+                            continue;
+                        }
+                    }
                     let next_hov = self
                         .layout
                         .iter()
@@ -166,6 +278,9 @@ impl DockView {
                     self.dirty = true;
                 }
                 WindowEvent::PointerLeave => {
+                    if self.drag_pin.is_some() {
+                        continue;
+                    }
                     self.pointer_inside = false;
                     self.prox_spring.set_target(0.0);
                     self.hovered_uid = None;
@@ -180,48 +295,36 @@ impl DockView {
                     y,
                     button: MouseButton::Left,
                 } => {
-                    if let Some(it) = self.layout.iter().find(|it| it.rect.inset(-4.0, -8.0).contains(x, y)) {
-                        self.bounce_times.insert(it.entry.uid.clone(), Instant::now());
-                        self.dirty = true;
-                        match it.entry.kind {
-                            DockEntryKind::Finder => actions.push(AppAction::OpenFinder),
-                            DockEntryKind::Launchpad => actions.push(AppAction::ToggleLaunchpad),
-                            DockEntryKind::Downloads => {
-                                actions.push(AppAction::ToggleDownloadsPopover(it.rect.cx()));
-                            }
-                            DockEntryKind::Trash => actions.push(AppAction::OpenRecycleBin),
-                            DockEntryKind::Settings => actions.push(AppAction::OpenSettings(0)),
-                            DockEntryKind::App => {
-                                if it.entry.windows.len() > 1 {
-                                    // Multi-window app (e.g. 2+ browser windows): cycle to next window AND
-                                    // show the interactive live preview deck so the user can pick any window directly!
-                                    let hwnds_only: Vec<isize> =
-                                        it.entry.windows.iter().map(|w| w.hwnd).collect();
-                                    actions.push(AppAction::CycleAppWindow {
-                                        hwnds: hwnds_only,
-                                        delta: 1,
-                                    });
-                                    let preview_list = it
-                                        .entry
-                                        .windows
-                                        .iter()
-                                        .map(|w| (w.hwnd, w.title.clone(), w.is_active))
-                                        .collect();
-                                    actions.push(AppAction::ShowDockPreview {
-                                        anchor_x: it.rect.cx(),
-                                        app_name: it.entry.name.clone(),
-                                        hwnds: preview_list,
-                                    });
-                                } else if let Some(w) = it.entry.windows.first() {
-                                    if w.is_active && !w.minimized {
-                                        actions.push(AppAction::MinimizeWindow(w.hwnd));
-                                    } else {
-                                        actions.push(AppAction::FocusWindow(w.hwnd));
-                                    }
-                                } else if !it.entry.exe_path.is_empty() {
-                                    actions.push(AppAction::LaunchPath(it.entry.exe_path.clone()));
-                                }
-                            }
+                    if let Some((entry, cx)) = self
+                        .layout
+                        .iter()
+                        .find(|it| it.rect.inset(-4.0, -8.0).contains(x, y))
+                        .map(|it| (it.entry.clone(), it.rect.cx()))
+                    {
+                        if entry.kind == DockEntryKind::App && entry.pinned {
+                            // Allow drag-to-reorder for pinned apps; if not dragged, activates cleanly on mouse-up!
+                            self.drag_pin = Some((entry.uid.clone(), x, false));
+                            self.win.set_capture();
+                        } else {
+                            self.activate_entry(&entry, cx, actions);
+                        }
+                    }
+                }
+                WindowEvent::PointerUp {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    if let Some((uid, _, moved)) = self.drag_pin.take() {
+                        self.win.release_capture();
+                        if moved {
+                            actions.push(AppAction::SaveConfig);
+                        } else if let Some((entry, cx)) = self
+                            .layout
+                            .iter()
+                            .find(|it| it.entry.uid == uid)
+                            .map(|it| (it.entry.clone(), it.rect.cx()))
+                        {
+                            self.activate_entry(&entry, cx, actions);
                         }
                     }
                 }
@@ -486,20 +589,32 @@ impl DockView {
         let win_w = self.win.width as f32;
         let win_h = self.win.height as f32;
 
-        // First pass: rest center positions (with authentic macOS divider gap before right-side system icons)
+        // Authentic macOS 3-Zone Dock dividers:
+        // Zone 1: Finder + Launchpad + Pinned Apps  |  Zone 2: Running Unpinned Apps  |  Zone 3: Downloads / Trash / Settings
         let n = entries.len();
-        let divider_idx = entries
+        let run_divider_idx = entries
+            .iter()
+            .position(|e| e.kind == DockEntryKind::App && !e.pinned);
+        let sys_divider_idx = entries
             .iter()
             .position(|e| matches!(e.kind, DockEntryKind::Downloads | DockEntryKind::Trash | DockEntryKind::Settings));
-        let div_extra = if divider_idx.is_some() { 14.0 } else { 0.0 };
-        let rest_total_w = n as f32 * base + (n.saturating_sub(1)) as f32 * gap + div_extra;
+        let div_gap = 14.0;
+        let div_total = (if run_divider_idx.is_some() { div_gap } else { 0.0 })
+            + (if sys_divider_idx.is_some() { div_gap } else { 0.0 });
+        let rest_total_w = n as f32 * base + (n.saturating_sub(1)) as f32 * gap + div_total;
         let rest_start_x = (win_w - rest_total_w) * 0.5;
 
         let mut sizes = Vec::with_capacity(n);
         let mut lifts = Vec::with_capacity(n);
-        let mut total_w = div_extra;
+        let mut total_w = div_total;
         for (i, _) in entries.iter().enumerate() {
-            let extra_before = if divider_idx.is_some_and(|d| i >= d) { div_extra } else { 0.0 };
+            let mut extra_before = 0.0;
+            if run_divider_idx.is_some_and(|d| i >= d) {
+                extra_before += div_gap;
+            }
+            if sys_divider_idx.is_some_and(|d| i >= d) {
+                extra_before += div_gap;
+            }
             let rcx = rest_start_x + i as f32 * (base + gap) + extra_before + base * 0.5;
             let (sz, lift) = compute_item_magnification(
                 rcx,
@@ -530,12 +645,16 @@ impl DockView {
         let mut cur_x = (win_w - total_w) * 0.5;
         let base_bottom_y = shelf_y + shelf_h - 10.0;
         let mut new_layout = Vec::with_capacity(n);
-        let mut divider_x: Option<f32> = None;
+        let mut divider_xs: Vec<f32> = Vec::with_capacity(2);
 
         for (i, entry) in entries.into_iter().enumerate() {
-            if divider_idx == Some(i) {
-                divider_x = Some(cur_x + (div_extra - gap) * 0.5 + 1.0);
-                cur_x += div_extra;
+            if run_divider_idx == Some(i) {
+                divider_xs.push(cur_x + (div_gap - gap) * 0.5 + 1.0);
+                cur_x += div_gap;
+            }
+            if sys_divider_idx == Some(i) {
+                divider_xs.push(cur_x + (div_gap - gap) * 0.5 + 1.0);
+                cur_x += div_gap;
             }
             let sz = sizes[i];
             let lift = lifts[i];
@@ -578,12 +697,12 @@ impl DockView {
                 c.draw_liquid_glass(shelf_rect, shelf_radius, theme, false);
             }
 
-            // Authentic macOS vertical glass divider separating Apps from System Utilities (Downloads / Trash / Settings)
-            if let Some(dx) = divider_x {
+            // Authentic macOS 3-Zone vertical glass dividers (Pinned Apps | Running Apps | System Utilities)
+            for dx in &divider_xs {
                 c.draw_line(
-                    dx,
+                    *dx,
                     shelf_rect.y + 11.0,
-                    dx,
+                    *dx,
                     shelf_rect.bottom() - 11.0,
                     theme.glass_divider.with_alpha(if theme.dark { 0.36 } else { 0.24 }),
                     1.2,

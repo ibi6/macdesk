@@ -3,7 +3,7 @@
   <h1>MacDesk</h1>
   <p><strong>纯 Rust + DirectComposition 180Hz 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.3.0-007aff?style=flat-square" alt="Version v1.3.0" />
+    <img src="https://img.shields.io/badge/Version-v1.3.1-007aff?style=flat-square" alt="Version v1.3.1" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
     <img src="https://img.shields.io/badge/Binary-~1.6%20MB-34c759?style=flat-square" alt="Binary ~1.6 MB" />
@@ -42,9 +42,9 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + 原生 GPU 渲染管线（
 
 | 模块 | 简介 |
 | :--- | :--- |
-| **程序坞 (Dock)** | 180Hz 高斯波浪弹簧放大、纯 Rust 高清圆角图标规整、应用/系统区经典玻璃分隔线、多窗口角标与 DWM 实时缩略图预览（支持多浏览器窗口切换与滚轮轮换）、完整 macOS 右键上下文菜单（窗口切换/最小化/关闭/固定与移除/资源管理器定位）、拖拽固定与全屏游戏自动避让。 |
+| **程序坞 (Dock)** | 180Hz 高斯波浪弹簧放大、纯 Rust 高清圆角图标规整、标准 macOS 三区隔离（固定应用 \| 临时运行 \| 系统工具）、程序坞直接拖拽排序、全盘推荐应用一键补全、可靠跨进程前台置顶聚焦、多窗口角标与 DWM 实时缩略图预览、完整 macOS 右键上下文菜单与全屏游戏自动避让。 |
 | **灵动岛 (Dynamic Island)** | 分翼悬浮 / 顶栏下方 / 顶部刘海三种形态；内置 SMTC 媒体播放控制、番茄专注钟、文件暂存架（支持 OLE 拖出至微信/QQ/桌面）、通知角标与麦克风/摄像头隐私指示灯、音量/亮度 OSD 接管（同时彻底屏蔽 Win10 原生黑框 OSD）。 |
-| **顶部菜单栏与控制中心** | 分翼悬浮玻璃顶栏（窗口最大化时自适应贴合，透明区全穿透不遮挡标题栏）、实时 CPU/内存/网速/电量/代理延迟/AI 额度显示、控制中心矢量图标快捷磁贴、CoreAudio 主音量与独立应用混音器、DXVA2 显示器硬件亮度调节、护眼夜览与 Win10 任务栏彻底隐藏（含 0x0 裁剪防弹回）。 |
+| **顶部菜单栏与控制中心** | 分翼悬浮玻璃顶栏 + 顶/底安全工作区预留（最大化窗口完整露出标题栏与关闭按钮，退出/崩溃自动还原）、实时 CPU/内存/网速/电量/代理延迟/AI 额度显示、控制中心矢量图标快捷磁贴、CoreAudio 主音量与独立应用混音器（滚轮微调 + 百分比显示）、笔记本原生 `\\.\LCD` <1ms 硬件亮度 + 外接屏 DDC/CI、护眼夜览与 Win10 任务栏彻底隐藏。 |
 | **系统后台托盘** | 直接读取 Explorer 通知区与溢出区真实 `HICON` 图标（黑白双底精准 Alpha 抠图），自动过滤冗余系统图标；支持**列表 / 网格双视图**、滚轮翻页、**左键唤起窗口 + 右键呼出应用原生托盘菜单**。 |
 | **液态玻璃悬浮启动台** | `Alt + F1` 呼出悬停在程序坞正上方的深色液态玻璃面板，不遮黑全屏、底部程序坞完整可见；内置中英文/程序名实时搜索、`Enter` 首项启动、右侧 `+` 添加自定义应用、右键图标固定到程序坞与 `‹ 1 / N ›` 滚轮分页。 |
 | **Win 键极简电源菜单** | 单按 `Win` 键在程序坞正上方弹出极简电源卡片（锁屏 `L` / 睡眠 `S` / 重启与关机二次防误触确认 + 偏好设置 / 换壁纸 / 台前调度 / 显示桌面），原生 `Win+D / Win+E / Win+Shift+S` 等组合键 100% 透传不受影响。 |
@@ -59,7 +59,7 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + 原生 GPU 渲染管线（
 
 ### 直接下载便携版（推荐）
 
-前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.3.0-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
+前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.3.1-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
 
 1. 解压压缩包，双击运行 **`macdesk.exe`** 即可启动。
 2. 正常退出时自动完整恢复 Windows 原生任务栏与色温；若遇到异常退出，`macdesk-guard.exe` 会在毫秒内自动复原，也可随时双击同目录的 **`恢复Windows任务栏.bat`** 手动还原。
