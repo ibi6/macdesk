@@ -203,6 +203,15 @@ impl PopoverHost {
         self.dirty = false;
     }
 
+    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.win.refresh_dpi_scale();
+        self.screen_w = screen_w;
+        self.screen_h = screen_h;
+        if !self.active.is_none() {
+            self.dirty = true;
+        }
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.dragging.is_some()
     }
@@ -570,7 +579,9 @@ impl PopoverHost {
                                 | AppAction::ShowDesktop
                                 | AppAction::PowerAction(_)
                                 | AppAction::TrayClick { .. }
+                                | AppAction::OpenNativeTray
                                 | AppAction::UnpinDockItem(_)
+                                | AppAction::HideAppFromDock(_)
                                 | AppAction::PinFileToDock(_)
                                 | AppAction::PickCustomAppForDock
                                 | AppAction::RestoreRecommendedPins
@@ -677,6 +688,14 @@ impl PopoverHost {
                             active_dot: false,
                             action: AppAction::PinFileToDock(e.exe_path.clone()),
                         });
+                        if !e.exe_path.to_ascii_lowercase().ends_with("applicationframehost.exe") {
+                            rows.push(CtxRow::Item {
+                                label: "不在程序坞中显示此应用".into(),
+                                danger: false,
+                                active_dot: false,
+                                action: AppAction::HideAppFromDock(e.exe_path.clone()),
+                            });
+                        }
                     }
                     if !e.exe_path.is_empty() {
                         rows.push(CtxRow::Item {
@@ -1711,9 +1730,18 @@ impl PopoverHost {
                         TextAlign::Center,
                     );
 
+                    let native_btn = RectF::new(inner.right() - 168.0, inner.y, 44.0, 23.0);
                     let list_btn = RectF::new(inner.right() - 120.0, inner.y, 44.0, 23.0);
                     let grid_btn = RectF::new(inner.right() - 72.0, inner.y, 44.0, 23.0);
                     let ref_btn = RectF::new(inner.right() - 24.0, inner.y, 24.0, 23.0);
+                    draw_pill_button(
+                        c,
+                        native_btn,
+                        "原生",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| native_btn.contains(x, y)),
+                        theme,
+                    );
                     draw_pill_button(
                         c,
                         list_btn,
@@ -1738,6 +1766,10 @@ impl PopoverHost {
                         hover_pos.is_some_and(|(x, y)| ref_btn.contains(x, y)),
                         theme,
                     );
+                    hits.push(Hit {
+                        rect: native_btn,
+                        action: AppAction::OpenNativeTray,
+                    });
                     hits.push(Hit {
                         rect: list_btn,
                         action: AppAction::SetTrayViewMode("list".into()),

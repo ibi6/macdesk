@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SetWindowRgn,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    CreateRectRgn, GetDC, GetMonitorInfoW, MonitorFromPoint, RedrawWindow, ReleaseDC, SetWindowRgn,
+    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
 };
 use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
 use windows::Win32::System::Power::{
@@ -31,8 +31,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_D, VK_LBUTTON, VK_LWIN,
-    VK_MBUTTON, VK_RBUTTON,
+    keybd_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_B, VK_D, VK_LBUTTON,
+    VK_LWIN, VK_MBUTTON, VK_RBUTTON, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, SHQueryUserNotificationState, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW,
@@ -41,20 +41,22 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, DispatchMessageW, EnumWindows, FindWindowExW,
-    FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetMessageW,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    ShowWindowAsync, SwitchToThisWindow, SystemParametersInfoW, TranslateMessage, ASFW_ANY,
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOTOWNER,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG,
-    SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
-    WM_COMMAND, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST,
+    FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup,
+    GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow, SystemParametersInfoW,
+    TranslateMessage, ASFW_ANY, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG,
+    SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_SETTINGCHANGE, WS_CAPTION, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +322,34 @@ pub fn scan_desktop_windows(
             if (ex & WS_EX_NOACTIVATE.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
                 return BOOL(1);
             }
+            // Filter click-through HUD overlays (e.g., GamePP / RTSS / FPS monitors / desktop lyrics)
+            if (ex & WS_EX_LAYERED.0) != 0
+                && (ex & WS_EX_TRANSPARENT.0) != 0
+                && (ex & WS_EX_APPWINDOW.0) == 0
+            {
+                return BOOL(1);
+            }
+            // Filter completely invisible (alpha == 0) layered overlay host windows
+            if (ex & WS_EX_LAYERED.0) != 0 {
+                let mut alpha: u8 = 255;
+                let mut lwa_flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut lwa_flags))
+                    .is_ok()
+                    && (lwa_flags.0 & LWA_ALPHA.0) != 0
+                    && alpha == 0
+                {
+                    return BOOL(1);
+                }
+            }
+            // Filter borderless topmost desktop HUD widgets without caption or resize frame
+            // (GamePP hardware monitor bar, RTSS OSD, floating desktop balls/lyrics)
+            if (ex & WS_EX_TOPMOST.0) != 0
+                && (style & WS_CAPTION.0) == 0
+                && (style & WS_THICKFRAME.0) == 0
+                && (ex & WS_EX_APPWINDOW.0) == 0
+            {
+                return BOOL(1);
+            }
             if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
                 if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
                     return BOOL(1);
@@ -418,6 +448,12 @@ pub fn scan_desktop_windows(
             }
 
             let exe_path = query_exe_path(pid);
+            let is_borderless_or_topmost = (style & WS_CAPTION.0) == 0
+                || (ex & WS_EX_TOPMOST.0) != 0
+                || (ex & WS_EX_TRANSPARENT.0) != 0;
+            if is_known_hud_overlay_window(&exe_path, &cls, &title, is_borderless_or_topmost) {
+                return BOOL(1);
+            }
             let app_name = friendly_app_name(&exe_path, &title);
 
             ctx.windows.push(WindowInfo {
@@ -776,8 +812,30 @@ unsafe fn set_taskbar_hwnd_visible(hwnd: HWND, show: bool) {
             return;
         }
         if show {
-            let _ = SetWindowRgn(hwnd, None, false);
+            // bRedraw = true + SWP_FRAMECHANGED + RedrawWindow ensures Win11 XAML taskbar
+            // immediately repaints cleanly instead of staying invisible after restoring region!
+            let _ = SetWindowRgn(hwnd, None, true);
             let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_SHOWWINDOW
+                    | SWP_FRAMECHANGED,
+            );
+            let _ = RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
         } else {
             let rgn = CreateRectRgn(0, 0, 0, 0);
             if !rgn.is_invalid() {
@@ -837,6 +895,9 @@ pub fn ensure_taskbar_hidden() -> bool {
 }
 
 pub fn set_taskbar_mode(mode: &str) {
+    // CRITICAL on Win11: disable the SetWinEventHook taskbar-hide guard BEFORE showing
+    // Shell_TrayWnd so our own hook can NEVER race and re-clip/re-hide the restored taskbar!
+    crate::osd_suppress::set_taskbar_guard_hidden(mode == "hidden");
     unsafe {
         let cls = to_wide("Shell_TrayWnd");
         let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) else {
@@ -1061,7 +1122,7 @@ pub fn set_primary_work_area_insets(
         right: mon.right,
         bottom: target_bottom,
     };
-    unsafe {
+    let ok = unsafe {
         SystemParametersInfoW(
             SPI_SETWORKAREA,
             0,
@@ -1069,13 +1130,75 @@ pub fn set_primary_work_area_insets(
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
         .is_ok()
+    };
+    if ok {
+        notify_desktop_work_area_changed();
+    }
+    ok
+}
+
+/// Notifies ONLY the Windows desktop icon host (`Progman` / `SHELLDLL_DefView`) that the work area
+/// changed so desktop files naturally reflow below the top 32px MenuBar, WITHOUT broadcasting to
+/// `Shell_TrayWnd` (which would reset work area or cause a 300ms desktop-wide freeze!).
+pub fn notify_desktop_work_area_changed() {
+    unsafe {
+        let pm_cls = to_wide("Progman");
+        if let Ok(pm) = FindWindowW(PCWSTR(pm_cls.as_ptr()), PCWSTR::null()) {
+            if !pm.0.is_null() {
+                let _ = PostMessageW(
+                    Some(pm),
+                    WM_SETTINGCHANGE,
+                    WPARAM(SPI_SETWORKAREA.0 as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+        if let Some(dv) = find_desktop_defview() {
+            let _ = PostMessageW(
+                Some(dv),
+                WM_SETTINGCHANGE,
+                WPARAM(SPI_SETWORKAREA.0 as usize),
+                LPARAM(0),
+            );
+            let lv_cls = to_wide("SysListView32");
+            if let Ok(lv) = FindWindowExW(Some(dv), None, PCWSTR(lv_cls.as_ptr()), PCWSTR::null()) {
+                if !lv.0.is_null() {
+                    let _ = PostMessageW(
+                        Some(lv),
+                        WM_SETTINGCHANGE,
+                        WPARAM(SPI_SETWORKAREA.0 as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
     }
 }
 
 /// Restores the primary monitor work area back to standard Windows defaults on exit / restore.
 pub fn restore_default_work_area(taskbar_auto_hide: bool) {
     let (mon, _) = get_primary_monitor_rects();
-    let bottom_reserve = if taskbar_auto_hide { 0 } else { 40 };
+    let bottom_reserve = if taskbar_auto_hide {
+        0
+    } else {
+        // Measure the real physical Shell_TrayWnd height (DPI-aware for Win11 150%/200%/4K!)
+        unsafe {
+            let cls = to_wide("Shell_TrayWnd");
+            FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+                .ok()
+                .and_then(|h| {
+                    let mut tr = RECT::default();
+                    if !h.0.is_null() && GetWindowRect(h, &mut tr).is_ok() {
+                        let th = tr.bottom - tr.top;
+                        if (28..=140).contains(&th) && tr.bottom >= mon.bottom - 8 {
+                            return Some(th);
+                        }
+                    }
+                    None
+                })
+                .unwrap_or(48)
+        }
+    };
     let mut rc = RECT {
         left: mon.left,
         top: mon.top,
@@ -1090,6 +1213,82 @@ pub fn restore_default_work_area(taskbar_auto_hide: bool) {
             SPIF_SENDCHANGE,
         );
     }
+    notify_desktop_work_area_changed();
+}
+
+/// Opens the native Windows 10/11 system tray overflow menu (`Win+B` -> `Enter`), giving Win11
+/// XAML tray users 1-click access to any app's native system tray context menu when needed.
+pub fn open_native_system_tray() {
+    unsafe {
+        keybd_event(VK_LWIN.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(VK_B.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(VK_B.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_LWIN.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        keybd_event(VK_RETURN.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(VK_RETURN.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+/// Identifies known gaming/hardware-monitoring HUD overlay windows (such as GamePP / 游戏加加,
+/// RTSS / MSI Afterburner, NVIDIA Share Overlay, Overwolf, PresentMon) so they never pollute the Dock.
+pub fn is_known_hud_overlay_window(
+    exe_path: &str,
+    class_name: &str,
+    title: &str,
+    is_borderless_or_topmost: bool,
+) -> bool {
+    let stem = std::path::Path::new(exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let cls_low = class_name.to_ascii_lowercase();
+    let title_low = title.to_ascii_lowercase();
+
+    // GamePP (游戏加加) desktop hardware monitor / FPS HUD / overlay windows
+    let is_gamepp = stem.starts_with("gamepp")
+        || cls_low.contains("gamepp")
+        || title_low.contains("gamepp")
+        || (title.contains("游戏加加") && is_borderless_or_topmost);
+    if is_gamepp && (is_borderless_or_topmost || stem != "gamepp" && stem != "gamepp64") {
+        return true;
+    }
+    // Always suppress dedicated GamePP HUD/overlay/monitor helper executables
+    if matches!(
+        stem.as_str(),
+        "gamepphud"
+            | "gameppmonitor"
+            | "gameppoverlay"
+            | "gameppserver"
+            | "gameppservice"
+            | "gameppdesk"
+            | "gameppwidget"
+            | "rtss"
+            | "rtsshooksloader"
+            | "rtsshooksloader64"
+            | "nvidia share"
+            | "nvidia overlay"
+            | "nvdisplay.container"
+            | "presentmon"
+            | "fpsmonitor"
+            | "gamebar"
+            | "gamebarftserver"
+    ) {
+        return true;
+    }
+    // GamePP main process desktop monitoring HUD (often topmost or titled with FPS/监控/桌面监控)
+    if (stem == "gamepp" || stem == "gamepp64")
+        && (is_borderless_or_topmost
+            || title_low.contains("fps")
+            || title_low.contains("hud")
+            || title_low.contains("overlay")
+            || title.contains("监控")
+            || title.contains("悬浮"))
+    {
+        return true;
+    }
+    false
 }
 
 static DISPLAY_GAMMA_STATE: OnceLock<Mutex<(bool, u8, u8)>> = OnceLock::new();
@@ -1314,34 +1513,20 @@ pub fn snapshot_original_system_state() -> OriginalSystemSnapshot {
 }
 
 pub fn restore_original_system_state(orig: &OriginalSystemSnapshot) {
+    crate::osd_suppress::set_taskbar_guard_hidden(false);
     set_gamma_brightness(100);
     set_night_shift(false, 0);
     set_keep_awake(false);
     set_desktop_icons_visible(orig.desktop_icons_visible);
     set_os_dark_mode(orig.dark_mode);
-    if orig.taskbar_visible {
-        set_taskbar_mode(if orig.taskbar_auto_hide {
-            "autohide"
-        } else {
-            "normal"
-        });
-    }
-    // Restore clean work area to full monitor if needed
-    let (mon, _) = get_primary_monitor_rects();
-    unsafe {
-        let mut rc = RECT {
-            left: mon.left,
-            top: mon.top,
-            right: mon.right,
-            bottom: mon.bottom - 40,
-        };
-        let _ = SystemParametersInfoW(
-            SPI_SETWORKAREA,
-            0,
-            Some(&mut rc as *mut RECT as *mut _),
-            SPIF_SENDCHANGE,
-        );
-    }
+    // ALWAYS restore native Windows taskbar visible (never skip even if an earlier run had
+    // captured `orig.taskbar_visible == false` while taskbar was hidden!)
+    set_taskbar_mode(if orig.taskbar_auto_hide {
+        "autohide"
+    } else {
+        "normal"
+    });
+    restore_default_work_area(orig.taskbar_auto_hide);
 }
 
 pub fn get_cursor_pos() -> (i32, i32) {
@@ -1575,5 +1760,46 @@ pub fn send_reply_to_window(hwnd_id: isize, text: &str, restore_hwnd: Option<isi
     if let Some(back) = restore_hwnd {
         std::thread::sleep(std::time::Duration::from_millis(90));
         focus_window(back);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_overlay_filter_blocks_gamepp_and_rtss_without_blocking_normal_apps() {
+        // GamePP HUD & dedicated monitor helpers must be suppressed from Dock
+        assert!(is_known_hud_overlay_window(
+            r"C:\Program Files\GamePP\GamePP64.exe",
+            "GamePPOverlayWnd",
+            "游戏加加 桌面监控",
+            true,
+        ));
+        assert!(is_known_hud_overlay_window(
+            r"C:\Program Files\GamePP\GamePPHUD.exe",
+            "MainWnd",
+            "FPS",
+            false,
+        ));
+        assert!(is_known_hud_overlay_window(
+            r"C:\Program Files (x86)\RivaTuner Statistics Server\RTSS.exe",
+            "RTSSWnd",
+            "RivaTuner",
+            false,
+        ));
+        // Normal user apps must NEVER be suppressed
+        assert!(!is_known_hud_overlay_window(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "Chrome_WidgetWin_1",
+            "GitHub - Google Chrome",
+            false,
+        ));
+        assert!(!is_known_hud_overlay_window(
+            r"C:\Program Files\GamePP\GamePP64.exe",
+            "StandardFrame",
+            "游戏加加",
+            false,
+        ));
     }
 }

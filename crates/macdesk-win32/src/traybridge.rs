@@ -14,7 +14,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-    REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+    REG_BINARY, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, IDI_APPLICATION, SMTO_ABORTIFHUNG,
     SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION, WS_CHILD,
-    WS_EX_TOOLWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 const TB_BUTTONCOUNT: u32 = 0x0418;
@@ -494,6 +494,81 @@ unsafe fn reg_read_u32(hkey: HKEY, name: &str) -> Option<u32> {
     }
 }
 
+unsafe fn reg_has_nonempty_binary(hkey: HKEY, name: &str) -> bool {
+    let wname = to_wide(name);
+    let mut ty = REG_VALUE_TYPE(0);
+    let mut size = 0u32;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    ok && ty == REG_BINARY && size >= 16 && size <= 512 * 1024
+}
+
+/// Reads Win11's native cached `IconSnapshot` binary blob from
+/// `HKCU\Control Panel\NotifyIconSettings\<subkey>` so tray icons match native Explorer faithfully!
+pub fn read_win11_notify_icon_snapshot(subkey: &str) -> Option<Vec<u8>> {
+    if subkey.is_empty() || subkey.contains('\\') || subkey.contains('/') {
+        return None;
+    }
+    let full_key = to_wide(&format!("Control Panel\\NotifyIconSettings\\{subkey}"));
+    let val_name = to_wide("IconSnapshot");
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(full_key.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut ty = REG_VALUE_TYPE(0);
+        let mut size = 0u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut size),
+        )
+        .is_ok();
+        let res = if ok && ty == REG_BINARY && size >= 16 && size <= 512 * 1024 {
+            let mut buf = vec![0u8; size as usize];
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            )
+            .is_ok()
+            {
+                buf.truncate(size as usize);
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = RegCloseKey(hkey);
+        res
+    }
+}
+
 fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
     // 1. Snapshot all live running processes
     let mut pids = vec![0u32; 2048];
@@ -633,10 +708,12 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
                     continue;
                 }
 
+                let subkey_name = from_wide_slice(&name_buf[..name_len as usize]);
                 let raw_exe = reg_read_string(child, "ExecutablePath").unwrap_or_default();
                 let tip = reg_read_string(child, "InitialTooltip").unwrap_or_default();
                 let is_promoted = reg_read_u32(child, "IsPromoted").unwrap_or(0);
                 let uid = reg_read_u32(child, "UID").unwrap_or(idx);
+                let has_snapshot = reg_has_nonempty_binary(child, "IconSnapshot");
                 let _ = RegCloseKey(child);
 
                 if raw_exe.is_empty() {
@@ -650,9 +727,17 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
                 }
                 let norm = normalize_wake_app_stem(&stem);
 
+                // Prefer exact ExecutablePath match first; only fall back to stem match when
+                // InitialTooltip is present so stale registry records don't false-match services.
                 let matched = running_by_path
                     .get(&exp_low)
-                    .or_else(|| running_by_stem.get(norm))
+                    .or_else(|| {
+                        if !tip.is_empty() {
+                            running_by_stem.get(norm)
+                        } else {
+                            None
+                        }
+                    })
                     .cloned();
                 let Some((run_pid, real_exe)) = matched else {
                     continue;
@@ -672,7 +757,8 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
                     .map(str::trim)
                     .find(|l| !l.is_empty())
                     .unwrap_or("");
-                let title = if !first_line.is_empty() && first_line.chars().count() <= 22 {
+                // Preserve native Win11 tray tooltip name faithfully (up to 36 chars)
+                let title = if !first_line.is_empty() && first_line.chars().count() <= 36 {
                     first_line.to_string()
                 } else {
                     friendly_app_name(&real_exe, first_line)
@@ -685,6 +771,11 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
                     "后台运行".to_string()
                 };
                 let is_system = exe_stem_lower(&real_exe) == "securityhealthsystray";
+                let icon_key = if has_snapshot && !subkey_name.is_empty() {
+                    format!("win11-snap:{subkey_name}")
+                } else {
+                    real_exe.clone()
+                };
 
                 items.push(TrayAppItem {
                     id: format!("win11:{real_low}"),
@@ -697,8 +788,8 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
                     title: title.clone(),
                     status: status.clone(),
                     tooltip: if tip.is_empty() { title } else { tip },
-                    exe_path: real_exe.clone(),
-                    icon_key: real_exe,
+                    exe_path: real_exe,
+                    icon_key,
                     is_system,
                 });
             }
@@ -887,7 +978,7 @@ unsafe fn score_restorable_window(hwnd: HWND) -> i32 {
             return 0;
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+        if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)) != 0 {
             return 0;
         }
         if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
@@ -952,12 +1043,21 @@ unsafe fn score_restorable_window(hwnd: HWND) -> i32 {
 
         let has_title = !title.is_empty();
         let has_cap = (st & WS_CAPTION.0) == WS_CAPTION.0;
+        let has_sysmenu = (st & WS_SYSMENU.0) != 0;
+        let has_minbox = (st & WS_MINIMIZEBOX.0) != 0;
         if !has_title && !is_known_main_cls {
             return 0;
         }
 
         let visible = IsWindowVisible(hwnd).as_bool();
         let iconic = IsIconic(hwnd).as_bool();
+        // CRITICAL for Win11 Tray Wake: NEVER forcibly `SW_SHOW` an unknown hidden frameless
+        // internal helper/popup window that lacks WS_CAPTION + WS_SYSMENU (causes broken small
+        // windows without Minimize/Maximize/Close buttons!). Let `shell_open` re-open the app's
+        // real main window cleanly instead!
+        if !visible && !iconic && !is_known_main_cls && !(has_cap && has_sysmenu) {
+            return 0;
+        }
         let mut rc = RECT::default();
         let (rw, rh) = if GetWindowRect(hwnd, &mut rc).is_ok() {
             ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
@@ -966,7 +1066,7 @@ unsafe fn score_restorable_window(hwnd: HWND) -> i32 {
         };
 
         // Never wake a 0x0 or tiny hidden message/helper window (prevents ghost blank boxes!)
-        let large_enough = rw >= 200 && rh >= 150;
+        let large_enough = rw >= 260 && rh >= 180;
         if !visible && !iconic && !large_enough {
             return 0;
         }
@@ -981,11 +1081,13 @@ unsafe fn score_restorable_window(hwnd: HWND) -> i32 {
         if is_known_main_cls {
             score += 3_000;
         }
+        if has_cap && has_sysmenu && has_minbox {
+            score += 1_400;
+        } else if has_cap && has_sysmenu {
+            score += 600;
+        }
         if has_title {
             score += 800;
-        }
-        if has_cap {
-            score += 400;
         }
         if iconic {
             score += 200;

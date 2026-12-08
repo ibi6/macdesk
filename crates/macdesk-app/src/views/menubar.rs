@@ -55,6 +55,14 @@ impl MenuBarView {
         })
     }
 
+    pub fn update_screen_metrics(&mut self, screen_w: i32) {
+        self.win.refresh_dpi_scale();
+        let dpi = self.win.dpi_scale.max(0.5);
+        let log_w = ((screen_w as f32 / dpi).round() as i32).max(320);
+        self.win.set_bounds(0, 0, log_w, 32);
+        self.dirty = true;
+    }
+
     pub fn update_click_through(&mut self, cursor_x: f32, cursor_y: f32) {
         let click_through = if !self.is_split {
             // Even in full bar mode, click-through whenever cursor is below the 32px top strip
@@ -123,6 +131,9 @@ impl MenuBarView {
                 }
                 WindowEvent::SettingChanged => {
                     actions.push(AppAction::OsSettingChanged);
+                }
+                WindowEvent::DisplayChanged => {
+                    actions.push(AppAction::DisplayMetricsChanged);
                 }
                 _ => {}
             }

@@ -11,7 +11,8 @@ use macdesk_win32::apps::{list_recent_downloads, scan_app_catalog};
 use macdesk_win32::audio;
 use macdesk_win32::brightness;
 use macdesk_win32::icons::{
-    extract_icon_bgra, extract_tray_hicon_bgra, extract_window_icon_bgra, IconBitmap,
+    decode_icon_snapshot_bgra, extract_icon_bgra, extract_tray_hicon_bgra,
+    extract_window_icon_bgra, IconBitmap,
 };
 use macdesk_win32::media::{self, MediaWatcher};
 use macdesk_win32::net_stats::{
@@ -22,7 +23,9 @@ use macdesk_win32::notifications::{
 };
 use macdesk_win32::osd_suppress::{set_taskbar_guard_hidden, suppress_win10_native_osd};
 use macdesk_win32::proxy::probe_proxy_status;
-use macdesk_win32::traybridge::{click_tray_item, list_tray_items};
+use macdesk_win32::traybridge::{
+    click_tray_item, list_tray_items, read_win11_notify_icon_snapshot,
+};
 use macdesk_win32::updater::{check_github_update, download_release_asset};
 use macdesk_win32::util::{is_os_dark_mode, shell_open};
 use macdesk_win32::wallpapers::{
@@ -155,6 +158,7 @@ pub struct BackgroundRuntime {
     stop: Arc<AtomicBool>,
     stop_event_raw: isize,
     own_hwnds: Arc<Mutex<HashSet<isize>>>,
+    shared_dpi: Arc<Mutex<f32>>,
 }
 
 impl BackgroundRuntime {
@@ -179,6 +183,7 @@ impl BackgroundRuntime {
         let dismissed_notifs = Arc::new(Mutex::new(DismissedNotifs::load()));
         let seen_icons: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::with_capacity(64)));
         let cfg_shared = Arc::new(Mutex::new(initial_cfg.clone()));
+        let shared_dpi = Arc::new(Mutex::new(dpi_scale.max(0.5)));
         let backdrop_sig: Arc<Mutex<Option<(String, u64, u64, i32, i32)>>> = Arc::new(Mutex::new(None));
 
         // Create kernel event handles for zero-polling OS-event waits
@@ -245,6 +250,7 @@ impl BackgroundRuntime {
             let dismissed_c = dismissed_notifs.clone();
             let seen_c = seen_icons.clone();
             let cfg_c = cfg_shared.clone();
+            let dpi_c = shared_dpi.clone();
             let bsig_c = backdrop_sig.clone();
             let log_c = logger.clone();
             let notify = notify_ui;
@@ -323,7 +329,7 @@ impl BackgroundRuntime {
                                                     new_icons.push((
                                                         t.icon_key.clone(),
                                                         t.h_icon,
-                                                        t.is_system,
+                                                        t.hwnd,
                                                         t.exe_path.clone(),
                                                     ));
                                                 }
@@ -331,26 +337,35 @@ impl BackgroundRuntime {
                                         }
                                         let before = seen.len();
                                         seen.retain(|k| {
-                                            !k.starts_with("tray:") || active_keys.contains(k)
+                                            (!k.starts_with("tray:") && !k.starts_with("win11-snap:"))
+                                                || active_keys.contains(k)
                                         });
                                         if seen.len() < before {
                                             let _ = ev_tx
                                                 .send(WorkerEvent::PruneTrayIcons(active_keys));
                                         }
                                     }
-                                    for (key, h_icon, is_sys, exe_path) in new_icons {
-                                        let bmp_opt = extract_tray_hicon_bgra(h_icon, 48).or_else(
-                                            || {
-                                                if !is_sys && !exe_path.is_empty() {
+                                    for (key, h_icon, hwnd, exe_path) in new_icons {
+                                        let snap_bmp = key
+                                            .strip_prefix("win11-snap:")
+                                            .and_then(read_win11_notify_icon_snapshot)
+                                            .and_then(|bytes| decode_icon_snapshot_bgra(&bytes, 64));
+                                        let bmp_opt = extract_tray_hicon_bgra(h_icon, 48)
+                                            .or(snap_bmp)
+                                            .or_else(|| {
+                                                if !exe_path.is_empty() {
                                                     extract_icon_bgra(&exe_path, 64)
                                                 } else {
                                                     None
                                                 }
-                                            },
-                                        );
+                                            })
+                                            .or_else(|| extract_window_icon_bgra(hwnd, 64));
                                         if let Some(bmp) = bmp_opt {
                                             let _ = ev_tx
                                                 .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
+                                        } else {
+                                            // Allow retry on next tray open if transient failure occurred
+                                            seen_c.lock().remove(&key);
                                         }
                                     }
                                     let _ = ev_tx.send(WorkerEvent::TrayUpdated(items));
@@ -531,9 +546,10 @@ impl BackgroundRuntime {
                                     }
                                 }
                                 WorkerCommand::ExtractIconsBatch(paths) => {
+                                    let icon_px = if *dpi_c.lock() >= 1.75 { 144 } else { 112 };
                                     let mut sent = 0usize;
                                     for path in paths {
-                                        if let Some(bmp) = extract_icon_bgra(&path, 112) {
+                                        if let Some(bmp) = extract_icon_bgra(&path, icon_px) {
                                             let _ = ev_tx
                                                 .send(WorkerEvent::IconReady(path, Arc::new(bmp)));
                                             sent += 1;
@@ -816,6 +832,7 @@ impl BackgroundRuntime {
             let dismissed_h = dismissed_notifs.clone();
             let seen_h = seen_icons.clone();
             let cfg_h = cfg_shared.clone();
+            let dpi_h = shared_dpi.clone();
             let bsig_h = backdrop_sig.clone();
             let notify_h = notify_ui;
 
@@ -865,16 +882,19 @@ impl BackgroundRuntime {
                     }
 
                     // Stream pinned Dock icons in micro-batches so Dock looks alive immediately
+                    let init_icon_px = if *dpi_h.lock() >= 1.75 { 144 } else { 112 };
                     let mut pin_sent = 0usize;
                     for pin in &init_cfg.pins {
                         if !pin.path.is_empty() && seen_h.lock().insert(pin.path.clone()) {
-                            if let Some(bmp) = extract_icon_bgra(&pin.path, 112) {
+                            if let Some(bmp) = extract_icon_bgra(&pin.path, init_icon_px) {
                                 let _ = ev_tx_h
                                     .send(WorkerEvent::IconReady(pin.path.clone(), Arc::new(bmp)));
                                 pin_sent += 1;
                                 if pin_sent % 4 == 0 {
                                     notify_h();
                                 }
+                            } else {
+                                seen_h.lock().remove(&pin.path);
                             }
                         }
                     }
@@ -1089,7 +1109,8 @@ impl BackgroundRuntime {
                         if win_dirty && win_dirty_since.elapsed() >= Duration::from_millis(65) {
                             win_dirty = false;
                             let own = hwnds_h.lock().clone();
-                            let dpi_s = dpi_scale.max(0.5);
+                            let dpi_s = (*dpi_h.lock()).max(0.5);
+                            let icon_px = if dpi_s >= 1.75 { 144 } else { 112 };
                             let top_bar_h = if cfg.menubar.enabled && cfg.menubar.reserve {
                                 (32.0 * dpi_s).round() as i32
                             } else {
@@ -1103,27 +1124,31 @@ impl BackgroundRuntime {
                             // Lazily extract icons ONLY for newly-seen running windows
                             let mut new_icon_sent = false;
                             for w in &scan.windows {
-                                let key = if !w.exe_path.is_empty() {
-                                    w.exe_path.clone()
-                                } else {
+                                let is_uwp = w
+                                    .exe_path
+                                    .to_ascii_lowercase()
+                                    .ends_with("applicationframehost.exe");
+                                // Give each UWP app (Settings, Calculator, Photos, Store) its own
+                                // per-HWND icon key so they NEVER overwrite each other!
+                                let key = if is_uwp || w.exe_path.is_empty() {
                                     format!("hwnd:{}", w.hwnd)
+                                } else {
+                                    w.exe_path.clone()
                                 };
                                 if seen_h.lock().insert(key.clone()) {
-                                    let is_uwp = w
-                                        .exe_path
-                                        .to_ascii_lowercase()
-                                        .ends_with("applicationframehost.exe");
                                     let bmp_opt = if is_uwp || w.exe_path.is_empty() {
-                                        extract_window_icon_bgra(w.hwnd, 112)
-                                            .or_else(|| extract_icon_bgra(&w.exe_path, 112))
+                                        extract_window_icon_bgra(w.hwnd, icon_px as u32)
+                                            .or_else(|| extract_icon_bgra(&w.exe_path, icon_px))
                                     } else {
-                                        extract_icon_bgra(&w.exe_path, 112)
-                                            .or_else(|| extract_window_icon_bgra(w.hwnd, 112))
+                                        extract_icon_bgra(&w.exe_path, icon_px)
+                                            .or_else(|| extract_window_icon_bgra(w.hwnd, icon_px as u32))
                                     };
                                     if let Some(bmp) = bmp_opt {
                                         let _ = ev_tx_h
                                             .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
                                         new_icon_sent = true;
+                                    } else {
+                                        seen_h.lock().remove(&key);
                                     }
                                 }
                             }
@@ -1223,11 +1248,16 @@ impl BackgroundRuntime {
             stop,
             stop_event_raw,
             own_hwnds,
+            shared_dpi,
         }
     }
 
     pub fn register_own_hwnd(&self, hwnd: isize) {
         self.own_hwnds.lock().insert(hwnd);
+    }
+
+    pub fn set_dpi_scale(&self, dpi: f32) {
+        *self.shared_dpi.lock() = dpi.max(0.5);
     }
 
     pub fn send(&self, cmd: WorkerCommand) {

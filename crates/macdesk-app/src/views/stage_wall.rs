@@ -327,6 +327,15 @@ impl StageWallView {
         self.dirty = false;
     }
 
+    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.win.refresh_dpi_scale();
+        self.screen_w = screen_w;
+        self.screen_h = screen_h;
+        if self.open {
+            self.dirty = true;
+        }
+    }
+
     fn capture_clipboard_to_basket(&mut self) {
         if let Some(txt) = get_clipboard_text() {
             let trimmed = txt.trim();

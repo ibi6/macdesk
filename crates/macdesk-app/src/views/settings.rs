@@ -148,6 +148,24 @@ impl SettingsView {
         self.dirty = false;
     }
 
+    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.win.refresh_dpi_scale();
+        self.screen_w = screen_w;
+        self.screen_h = screen_h;
+        let dpi = self.win.dpi_scale.max(0.5);
+        let pw = (Self::W as f32 * dpi).round() as i32;
+        let ph = (Self::H as f32 * dpi).round() as i32;
+        self.win.set_bounds(
+            ((screen_w - pw) / 2).max(0),
+            ((screen_h - ph) / 2).max(0),
+            Self::W,
+            Self::H,
+        );
+        if self.open && !self.minimized {
+            self.dirty = true;
+        }
+    }
+
     pub fn handle_events(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
         for ev in self.win.drain_events() {
             match ev {
@@ -990,6 +1008,31 @@ impl SettingsView {
                         draw_pill_button(c, r, &lbl, false, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
                         fb.hits.push((r, SettingHit::Action(AppAction::UnpinDockItem(pin.id.clone()))));
                         cx += cw + 6.0;
+                    }
+                    // 7. Hidden / Ignored Dock Apps (e.g. GamePP / HUD overlays hidden via right-click)
+                    if !cfg.dock.hidden_apps.is_empty() && cy + 54.0 <= content.bottom() {
+                        let hy = cy + 30.0;
+                        c.draw_text(
+                            &format!("已屏蔽不在程序坞显示的应用（{} 个，点 × 恢复显示）", cfg.dock.hidden_apps.len()),
+                            RectF::new(content.x, hy, content.w, 16.0),
+                            10.3,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Left,
+                        );
+                        let mut hx = content.x;
+                        let hcy = hy + 19.0;
+                        for app in cfg.dock.hidden_apps.iter().take(6) {
+                            let lbl = format!("{app}  ×");
+                            let cw = (lbl.chars().count() as f32 * 8.5 + 20.0).clamp(58.0, 140.0);
+                            if hx + cw > content.right() {
+                                break;
+                            }
+                            let r = RectF::new(hx, hcy, cw, 22.0);
+                            draw_pill_button(c, r, &lbl, false, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
+                            fb.hits.push((r, SettingHit::Action(AppAction::UnhideAppFromDock(app.clone()))));
+                            hx += cw + 6.0;
+                        }
                     }
                 }
                 3 => {

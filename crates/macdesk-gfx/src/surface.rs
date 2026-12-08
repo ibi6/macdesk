@@ -37,6 +37,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_INPUT: u32 = 0x00FF;
 const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
+const WM_DPICHANGED: u32 = 0x02E0;
 const RI_MOUSE_ANY_DOWN: u16 = 0x0001 | 0x0004 | 0x0010; // LBUTTON | RBUTTON | MBUTTON down
 
 static RAW_MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
@@ -121,6 +123,7 @@ pub enum WindowEvent {
     CloseRequested,
     TrayClick { right: bool },
     SettingChanged,
+    DisplayChanged,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -374,6 +377,17 @@ unsafe extern "system" fn wnd_proc(
                 WM_SETTINGCHANGE => {
                     push(WindowEvent::SettingChanged);
                 }
+                WM_DISPLAYCHANGE => {
+                    push(WindowEvent::DisplayChanged);
+                }
+                WM_DPICHANGED => {
+                    let dpi = (wparam.0 & 0xFFFF) as u32;
+                    push(WindowEvent::DisplayChanged);
+                    if dpi >= 96 {
+                        sink.dpi_scale = dpi as f32 / 96.0;
+                    }
+                    return LRESULT(0);
+                }
                 WM_APP_TRAY => {
                     let sub = (lparam.0 & 0xFFFF) as u32;
                     if sub == WM_RBUTTONUP {
@@ -526,6 +540,39 @@ impl ComposedWindow {
     pub fn drain_events(&self) -> Vec<WindowEvent> {
         let mut q = self.events.lock();
         q.drain(..).collect()
+    }
+
+    /// Queries the window's live per-monitor DPI (e.g. after switching 4K scaling 150% <-> 200%
+    /// or returning from a fullscreen game) and updates HWND + Direct2D swapchain buffers cleanly.
+    pub fn refresh_dpi_scale(&mut self) -> bool {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let new_scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+        if (new_scale - self.dpi_scale).abs() <= 0.001 {
+            return false;
+        }
+        self.dpi_scale = new_scale;
+        unsafe {
+            if !self.sink_ptr.is_null() {
+                (*self.sink_ptr).dpi_scale = new_scale;
+            }
+        }
+        let pw = ((self.width as f32) * self.dpi_scale).round().max(16.0) as i32;
+        let ph = ((self.height as f32) * self.dpi_scale).round().max(16.0) as i32;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                self.x,
+                self.y,
+                pw,
+                ph,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
+            );
+        }
+        if self.swap.is_some() {
+            self.resize_swapchain_in_place(pw as u32, ph as u32);
+        }
+        true
     }
 
     pub fn set_bounds(&mut self, x: i32, y: i32, logical_w: i32, logical_h: i32) {

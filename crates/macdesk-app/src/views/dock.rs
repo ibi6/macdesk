@@ -10,7 +10,7 @@ use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
 use macdesk_win32::windows::{is_any_mouse_button_down, is_window_foreground};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 struct DragPinState {
@@ -110,6 +110,13 @@ impl DockView {
             settings_running: false,
             dirty: true,
         })
+    }
+
+    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.win.refresh_dpi_scale();
+        self.screen_w = screen_w;
+        self.screen_h = screen_h;
+        self.dirty = true;
     }
 
     fn clear_hover(&mut self) {
@@ -859,14 +866,36 @@ impl DockView {
         }
 
         if cfg.dock.show_running {
+            let hidden_set: HashSet<String> = cfg
+                .dock
+                .hidden_apps
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
             let mut by_exe: HashMap<String, (String, String, Vec<_>)> = HashMap::new();
             for w in &snap.windows {
                 let low = w.exe_path.to_ascii_lowercase();
                 if low.is_empty() || low.ends_with("explorer.exe") || matched_exes.contains(&low) {
                     continue;
                 }
+                let stem = std::path::Path::new(&low)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if hidden_set.contains(&low) || (!stem.is_empty() && hidden_set.contains(&stem)) {
+                    continue;
+                }
+                // Separate UWP / MSIX apps hosted inside ApplicationFrameHost.exe by app name
+                // so Settings, Calculator, Photos, Store each get their own Dock slot & icon!
+                let group_key = if low.ends_with("applicationframehost.exe") {
+                    format!("uwp:{}", w.app_name.to_ascii_lowercase())
+                } else {
+                    low
+                };
                 by_exe
-                    .entry(low)
+                    .entry(group_key)
                     .or_insert_with(|| (w.app_name.clone(), w.exe_path.clone(), Vec::new()))
                     .2
                     .push(w.clone());
@@ -886,12 +915,19 @@ impl DockView {
             });
             self.running_order.extend(newly_seen);
 
-            for low in &self.running_order {
-                if let Some((name, exe_path, wins)) = by_exe.remove(low) {
+            for key in &self.running_order {
+                if let Some((name, exe_path, wins)) = by_exe.remove(key) {
+                    let icon_key = if key.starts_with("uwp:") {
+                        wins.first()
+                            .map(|w| format!("hwnd:{}", w.hwnd))
+                            .unwrap_or_else(|| exe_path.clone())
+                    } else {
+                        exe_path.clone()
+                    };
                     entries.push(DockAppEntry {
-                        uid: format!("run:{low}"),
+                        uid: format!("run:{key}"),
                         name,
-                        icon_key: exe_path.clone(),
+                        icon_key,
                         exe_path,
                         pinned: false,
                         running: true,

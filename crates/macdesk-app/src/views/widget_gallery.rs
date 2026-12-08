@@ -183,6 +183,22 @@ impl WidgetGalleryView {
         self.dirty = false;
     }
 
+    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.win.refresh_dpi_scale();
+        let dpi = self.win.dpi_scale.max(0.5);
+        let pw = (Self::W as f32 * dpi).round() as i32;
+        let ph = (Self::H as f32 * dpi).round() as i32;
+        self.win.set_bounds(
+            ((screen_w - pw) / 2).max(0),
+            ((screen_h - ph) / 2).max(0),
+            Self::W,
+            Self::H,
+        );
+        if self.open {
+            self.dirty = true;
+        }
+    }
+
     pub fn contains_screen_point(&self, gx_phys: i32, gy_phys: i32) -> bool {
         if !self.open {
             return false;

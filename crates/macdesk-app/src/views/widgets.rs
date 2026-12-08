@@ -83,6 +83,15 @@ impl WidgetsView {
         (x, y)
     }
 
+    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.win.refresh_dpi_scale();
+        self.screen_w = screen_w;
+        self.screen_h = screen_h;
+        if self.win.visible {
+            self.dirty = true;
+        }
+    }
+
     pub fn handle_events(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
         for ev in self.win.drain_events() {
             match ev {

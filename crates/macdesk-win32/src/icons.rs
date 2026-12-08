@@ -9,6 +9,11 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
     SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     STGM,
@@ -18,9 +23,9 @@ use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIIGBF, SIIGBF_ICONONLY, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, GetClassLongPtrW, GetIconInfo, PrivateExtractIconsW,
-    SendMessageTimeoutW, DI_NORMAL, GCLP_HICON, HICON, ICONINFO, ICON_BIG, ICON_SMALL2,
-    SMTO_ABORTIFHUNG, WM_GETICON,
+    DestroyIcon, DrawIconEx, FindWindowExW, GetClassLongPtrW, GetIconInfo, PrivateExtractIconsW,
+    SendMessageTimeoutW, DI_NORMAL, GCLP_HICON, GCLP_HICONSM, HICON, ICONINFO, ICON_BIG,
+    ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -336,36 +341,111 @@ pub fn extract_window_icon_bgra(hwnd_id: isize, out_size: u32) -> Option<IconBit
     if hwnd_id == 0 {
         return None;
     }
+    let query_one = |target: windows::Win32::Foundation::HWND| -> usize {
+        unsafe {
+            let mut res = 0usize;
+            for kind in [ICON_BIG as usize, ICON_SMALL2 as usize, ICON_SMALL as usize] {
+                if SendMessageTimeoutW(
+                    target,
+                    WM_GETICON,
+                    WPARAM(kind),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    120,
+                    Some(&mut res),
+                )
+                .0 != 0
+                    && res != 0
+                {
+                    return res;
+                }
+            }
+            let cls_big = GetClassLongPtrW(target, GCLP_HICON);
+            if cls_big != 0 {
+                return cls_big;
+            }
+            GetClassLongPtrW(target, GCLP_HICONSM)
+        }
+    };
     unsafe {
         let hwnd = hwnd_from_isize(hwnd_id);
-        let mut res = 0usize;
-        let mut raw_icon = 0usize;
-        for kind in [ICON_BIG as usize, ICON_SMALL2 as usize] {
-            if SendMessageTimeoutW(
-                hwnd,
-                WM_GETICON,
-                WPARAM(kind),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                120,
-                Some(&mut res),
-            )
-            .0 != 0
-                && res != 0
-            {
-                raw_icon = res;
-                break;
-            }
-        }
+        let mut raw_icon = query_one(hwnd);
         if raw_icon == 0 {
-            raw_icon = GetClassLongPtrW(hwnd, GCLP_HICON);
+            // UWP / MSIX apps hosted in ApplicationFrameHost put their real icon on child CoreWindow
+            let core_cls = to_wide("Windows.UI.Core.CoreWindow");
+            if let Ok(child) =
+                FindWindowExW(Some(hwnd), None, PCWSTR(core_cls.as_ptr()), PCWSTR::null())
+            {
+                if !child.0.is_null() {
+                    raw_icon = query_one(child);
+                }
+            }
         }
         if raw_icon == 0 {
             return None;
         }
         let hicon = HICON(raw_icon as *mut _);
-        let raw = hicon_to_straight_bgra(hicon)?;
-        Some(normalize_and_premultiply(raw, out_size.clamp(64, 128)))
+        let dim = out_size.clamp(64, 160);
+        if let Some(raw) = hicon_to_straight_bgra(hicon) {
+            if raw.pixels.chunks_exact(4).any(|p| p[3] > 8) {
+                return Some(normalize_and_premultiply(raw, dim));
+            }
+        }
+        // Fallback: dual-pass DrawIconEx recovers legacy mask-based HICONs cleanly
+        extract_tray_hicon_bgra(raw_icon as isize, dim)
+    }
+}
+
+/// Decodes raw image bytes (PNG / ICO / BMP stored in Win11 `NotifyIconSettings\IconSnapshot`)
+/// into premultiplied BGRA32 via WIC so Win11 tray icons match native Explorer faithfully!
+pub fn decode_icon_snapshot_bgra(bytes: &[u8], out_dim: u32) -> Option<IconBitmap> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let dim = out_dim.clamp(24, 128);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut sw = 0u32;
+        let mut sh = 0u32;
+        frame.GetSize(&mut sw, &mut sh).ok()?;
+        if sw == 0 || sh == 0 || sw > 1024 || sh > 1024 {
+            return None;
+        }
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        let frame_src: IWICBitmapSource = frame.into();
+        scaler
+            .Initialize(&frame_src, dim, dim, WICBitmapInterpolationModeFant)
+            .ok()?;
+        let conv = factory.CreateFormatConverter().ok()?;
+        let scale_src: IWICBitmapSource = scaler.into();
+        conv.Initialize(
+            &scale_src,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let stride = dim * 4;
+        let mut pixels = vec![0u8; (stride * dim) as usize];
+        conv.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+        if !pixels.chunks_exact(4).any(|p| p[3] > 8) {
+            return None;
+        }
+        Some(IconBitmap {
+            width: dim,
+            height: dim,
+            pixels,
+        })
     }
 }
 
@@ -402,9 +482,11 @@ fn extract_indexed_icon_bgra(path: &str, icon_index: i32, out_dim: u32) -> Optio
 }
 
 fn extract_direct_shell_image(path: &str, out_dim: u32) -> Option<IconBitmap> {
-    if path.is_empty() {
+    let expanded = expand_env_vars(path.trim().trim_matches('"'));
+    if expanded.is_empty() {
         return None;
     }
+    let path = expanded.as_str();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let wide = to_wide(path);
@@ -422,12 +504,19 @@ fn extract_direct_shell_image(path: &str, out_dim: u32) -> Option<IconBitmap> {
                 let raw = hbitmap_to_straight_bgra(hbmp, true);
                 let _ = DeleteObject(hbmp.into());
                 if let Some(img) = raw {
-                    return Some(normalize_and_premultiply(img, out_dim));
+                    if img.pixels.chunks_exact(4).any(|p| p[3] > 8) {
+                        return Some(normalize_and_premultiply(img, out_dim));
+                    }
                 }
             }
         }
 
-        // Fallback: SHGetFileInfoW HICON (straight Argb)
+        // Fallback 1: PrivateExtractIconsW at 256px (succeeds on many Win11 / Store / resource EXEs!)
+        if let Some(bmp) = extract_indexed_icon_bgra(path, 0, out_dim) {
+            return Some(bmp);
+        }
+
+        // Fallback 2: SHGetFileInfoW HICON (with dual-pass DrawIconEx fallback for mask-based icons)
         let mut sfi = SHFILEINFOW::default();
         let res = SHGetFileInfoW(
             PCWSTR(wide.as_ptr()),
@@ -438,9 +527,22 @@ fn extract_direct_shell_image(path: &str, out_dim: u32) -> Option<IconBitmap> {
         );
         if res != 0 && !sfi.hIcon.is_invalid() {
             let raw = hicon_to_straight_bgra(sfi.hIcon);
+            let dual = if raw
+                .as_ref()
+                .is_none_or(|r| !r.pixels.chunks_exact(4).any(|p| p[3] > 8))
+            {
+                extract_tray_hicon_bgra(sfi.hIcon.0 as isize, out_dim)
+            } else {
+                None
+            };
             let _ = DestroyIcon(sfi.hIcon);
             if let Some(img) = raw {
-                return Some(normalize_and_premultiply(img, out_dim));
+                if img.pixels.chunks_exact(4).any(|p| p[3] > 8) {
+                    return Some(normalize_and_premultiply(img, out_dim));
+                }
+            }
+            if dual.is_some() {
+                return dual;
             }
         }
     }
@@ -451,7 +553,7 @@ pub fn extract_icon_bgra(path: &str, desired_size: i32) -> Option<IconBitmap> {
     if path.is_empty() {
         return None;
     }
-    let out_dim = desired_size.clamp(64, 128) as u32;
+    let out_dim = desired_size.clamp(64, 160) as u32;
 
     // For `.lnk` shortcuts, resolve the custom IconLocation or target `.exe` FIRST so we extract
     // crisp 256px native icons WITHOUT Windows' ugly shortcut-arrow overlay!

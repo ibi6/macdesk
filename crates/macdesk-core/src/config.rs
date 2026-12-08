@@ -150,6 +150,7 @@ pub struct DockConfig {
     pub show_trash: bool,
     pub show_settings: bool,
     pub custom_boxes: Vec<DockBoxConfig>,
+    pub hidden_apps: Vec<String>,
 }
 
 impl Default for DockConfig {
@@ -181,6 +182,7 @@ impl Default for DockConfig {
             show_trash: true,
             show_settings: true,
             custom_boxes: Vec::new(),
+            hidden_apps: Vec::new(),
         }
     }
 }

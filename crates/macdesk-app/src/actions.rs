@@ -31,6 +31,7 @@ pub enum AppAction {
     // Tray interaction
     TrayClick { item: TrayAppItem, right_click: bool },
     SetTrayViewMode(String),
+    OpenNativeTray,
 
     // Wallpaper & Launchpad Studio
     ApplyWallpaper(String),
@@ -68,6 +69,8 @@ pub enum AppAction {
     CycleAppWindow { hwnds: Vec<isize>, delta: i32 },
     PinFileToDock(String),
     UnpinDockItem(String),
+    HideAppFromDock(String),
+    UnhideAppFromDock(String),
     MoveDockPin { uid: String, to_index: usize },
     RestoreRecommendedPins,
     ToggleDockAutoHide,
@@ -123,6 +126,7 @@ pub enum AppAction {
 
     // Config & lifecycle
     OsSettingChanged,
+    DisplayMetricsChanged,
     SaveConfig,
     RestoreWindowsDefaults,
     RefreshAll,

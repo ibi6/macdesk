@@ -114,6 +114,15 @@ impl OverlayHost {
         self.dirty = false;
     }
 
+    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.win.refresh_dpi_scale();
+        self.screen_w = screen_w;
+        self.screen_h = screen_h;
+        if self.active != ActiveOverlay::None {
+            self.dirty = true;
+        }
+    }
+
     pub fn contains_screen_point(&self, gx_phys: i32, gy_phys: i32) -> bool {
         if self.active == ActiveOverlay::None {
             return false;

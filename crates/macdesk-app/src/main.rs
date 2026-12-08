@@ -30,7 +30,7 @@ use macdesk_win32::keyhook::{
     configure_hotkeys, set_hotkey_wake_target, spawn_keyboard_hook_thread, HotkeyEvent,
 };
 use macdesk_win32::net_stats::{query_self_telemetry, ProcessTelemetry};
-use macdesk_win32::osd_suppress::{suppress_win10_native_osd, CrashGuardHandle};
+use macdesk_win32::osd_suppress::{set_taskbar_guard_hidden, suppress_win10_native_osd, CrashGuardHandle};
 use macdesk_win32::traybridge::OwnTrayIcon;
 use macdesk_win32::util::{
     friendly_app_name, open_explorer, open_recycle_bin, shell_open, show_in_folder, to_wide,
@@ -38,12 +38,12 @@ use macdesk_win32::util::{
 use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
 use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, focus_window, get_cursor_pos, get_primary_monitor_rects,
-    is_any_mouse_button_down, is_window_foreground, minimize_window, power_action,
-    refit_maximized_windows_to_work_area, restore_default_work_area, restore_original_system_state,
-    set_desktop_icons_visible, set_gamma_brightness, set_keep_awake, set_night_shift,
-    set_primary_work_area_insets,
-    set_taskbar_mode, show_desktop, snap_foreground_window, snapshot_original_system_state,
-    toggle_pin_top, unregister_appbar, SnapLayout,
+    is_any_mouse_button_down, is_window_foreground, minimize_window, open_native_system_tray,
+    power_action, refit_maximized_windows_to_work_area, restore_default_work_area,
+    restore_original_system_state, set_desktop_icons_visible, set_gamma_brightness, set_keep_awake,
+    set_night_shift, set_primary_work_area_insets, set_taskbar_mode, show_desktop,
+    snap_foreground_window, snapshot_original_system_state, toggle_pin_top, unregister_appbar,
+    SnapLayout,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -150,8 +150,8 @@ fn run() -> anyhow::Result<()> {
         ),
     );
     let (mon_rect, _) = get_primary_monitor_rects();
-    let screen_w = mon_rect.width().max(1280);
-    let screen_h = mon_rect.height().max(720);
+    let mut screen_w = mon_rect.width().max(1280);
+    let mut screen_h = mon_rect.height().max(720);
 
     // 6. Create all DirectComposition views (Popovers/Overlays/Settings stay hidden = 0 VRAM until opened!)
     let mut menubar = MenuBarView::new(screen_w)?;
@@ -1037,8 +1037,14 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::SetTrayViewMode(mode) => {
                     cfg_store.data.tray.view_mode = mode;
-                    let _ = cfg_store.save();
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
                     popovers.dirty = true;
+                }
+                AppAction::OpenNativeTray => {
+                    std::thread::spawn(open_native_system_tray);
                 }
                 AppAction::ApplyWallpaper(path) => {
                     bg.send(WorkerCommand::ApplyWallpaper(path));
@@ -1286,9 +1292,57 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::UnpinDockItem(id) => {
                     cfg_store.data.pins.retain(|p| p.id != id);
-                    let _ = cfg_store.save();
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
                     dock.dirty = true;
-                    settings.dirty = true;
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::HideAppFromDock(exe_path) => {
+                    let key = Path::new(&exe_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| exe_path.trim().to_ascii_lowercase());
+                    if !key.is_empty()
+                        && !cfg_store
+                            .data
+                            .dock
+                            .hidden_apps
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&key))
+                    {
+                        cfg_store.data.dock.hidden_apps.push(key);
+                        bg.send(WorkerCommand::SaveConfigDisk {
+                            dir: cfg_store.data_dir().to_path_buf(),
+                            cfg: Box::new(cfg_store.data.clone()),
+                        });
+                        bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                        dock.dirty = true;
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
+                    }
+                }
+                AppAction::UnhideAppFromDock(app) => {
+                    cfg_store
+                        .data
+                        .dock
+                        .hidden_apps
+                        .retain(|x| !x.eq_ignore_ascii_case(&app));
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    dock.dirty = true;
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
                 }
                 AppAction::MoveDockPin { uid, to_index } => {
                     let pins = &mut cfg_store.data.pins;
@@ -1759,6 +1813,36 @@ fn run() -> anyhow::Result<()> {
                         bg.send(WorkerCommand::RefreshOsEnv);
                     }
                 }
+                AppAction::DisplayMetricsChanged => {
+                    // Live 4K / High-DPI / Resolution hot-reflow (e.g. switching 150% <-> 200%
+                    // DPI, hot-plugging a 4K display, or returning from a 1080p fullscreen game!)
+                    let (new_mon, _) = get_primary_monitor_rects();
+                    screen_w = new_mon.width().max(1280);
+                    screen_h = new_mon.height().max(720);
+                    menubar.update_screen_metrics(screen_w);
+                    let new_dpi = menubar.win.dpi_scale.max(0.5);
+                    gpu.set_screen_logical_size(
+                        screen_w as f32 / new_dpi,
+                        screen_h as f32 / new_dpi,
+                    );
+                    bg.set_dpi_scale(new_dpi);
+                    dock.update_screen_metrics(screen_w, screen_h);
+                    island.update_screen_metrics(screen_w);
+                    widgets.update_screen_metrics(screen_w, screen_h);
+                    popovers.update_screen_metrics(screen_w, screen_h);
+                    overlays.update_screen_metrics(screen_w, screen_h);
+                    stage_wall.update_screen_metrics(screen_w, screen_h);
+                    widget_gallery.update_screen_metrics(screen_w, screen_h);
+                    settings.update_screen_metrics(screen_w, screen_h);
+                    if !is_test_run {
+                        sync_appbars(&cfg_store.data, new_dpi, &own_hwnd_set, false);
+                    }
+                    bg.send(WorkerCommand::RefreshOsEnv);
+                    logger.info(
+                        "display",
+                        format!("显示器/DPI 热重排: {}x{} @ {:.0}%", screen_w, screen_h, new_dpi * 100.0),
+                    );
+                }
                 AppAction::SaveConfig => {
                     logger.debug("config", "保存配置并同步后台工作线程");
                     bg.send(WorkerCommand::SaveConfigDisk {
@@ -1826,6 +1910,8 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::RestoreWindowsDefaults => {
+                    // CRITICAL on Win11: disable taskbar-hide SetWinEventHook BEFORE showing Shell_TrayWnd!
+                    set_taskbar_guard_hidden(false);
                     temp_taskbar_visible = false;
                     bg.send(WorkerCommand::SetTempTaskbarVisible(false));
                     unregister_appbar(menubar.win.hwnd_isize());
@@ -1835,15 +1921,30 @@ fn run() -> anyhow::Result<()> {
                         restore_original_system_state(orig);
                     } else {
                         set_taskbar_mode("normal");
+                        restore_default_work_area(false);
                         set_gamma_brightness(100);
-        set_night_shift(false, 0);
+                        set_night_shift(false, 0);
                     }
                     cfg_store.data.taskbar.mode = "normal".into();
                     cfg_store.data.night_shift.enabled = false;
+                    last_appbar_sig = (
+                        cfg_store.data.menubar.enabled,
+                        cfg_store.data.menubar.reserve,
+                        cfg_store.data.dock.enabled,
+                        cfg_store.data.dock.reserve,
+                        cfg_store.data.dock.hide_mode.clone(),
+                        cfg_store.data.dock.icon_size.round() as i32,
+                        cfg_store.data.dock.bottom_offset.round() as i32,
+                        cfg_store.data.taskbar.mode.clone(),
+                    );
                     let _ = cfg_store.save();
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
-                    popovers.dirty = true;
-                    settings.dirty = true;
+                    if !popovers.active.is_none() {
+                        popovers.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
                 }
                 AppAction::RefreshAll => bg.send(WorkerCommand::RefreshNow),
                 AppAction::Quit => running = false,
@@ -2165,6 +2266,7 @@ fn run() -> anyhow::Result<()> {
     stage_wall.close();
     logger.info("shutdown", "MacDesk Native exiting cleanly");
     if !is_test_run {
+        set_taskbar_guard_hidden(false);
         unregister_appbar(menubar.win.hwnd_isize());
         unregister_appbar(dock.win.hwnd_isize());
         suppress_win10_native_osd(false);

@@ -101,6 +101,25 @@ impl DynamicIslandView {
         })
     }
 
+    pub fn update_screen_metrics(&mut self, screen_w: i32) {
+        self.win.refresh_dpi_scale();
+        self.screen_w = screen_w;
+        let dpi = self.win.dpi_scale.max(0.5);
+        let phys_w = (Self::WIN_W as f32 * dpi).round() as i32;
+        let target_h = if self.expanded || self.h_spring.value > 38.0 {
+            Self::WIN_H_EXPANDED
+        } else {
+            Self::WIN_H_COMPACT
+        };
+        self.win.set_bounds(
+            ((screen_w - phys_w) / 2).max(0),
+            (2.0 * dpi).round() as i32,
+            Self::WIN_W,
+            target_h,
+        );
+        self.dirty = true;
+    }
+
     pub fn mark_state_dirty(&mut self) {
         self.slot_dirty = true;
         self.dirty = true;
