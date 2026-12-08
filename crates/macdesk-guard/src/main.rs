@@ -41,6 +41,17 @@ fn restore_taskbar(restore_autohide: Option<bool>) {
                 let _ = SetWindowRgn(hwnd, None, true);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 if let Some(auto_hide) = restore_autohide {
+                    if auto_hide {
+                        // Two-step ABM_SETSTATE resync ensures Win10/11 Explorer re-locks auto-hide
+                        // after SetWindowRgn + SW_SHOW instead of staying stuck pinned on screen!
+                        let mut off = APPBARDATA {
+                            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                            hWnd: hwnd,
+                            lParam: LPARAM(0),
+                            ..Default::default()
+                        };
+                        SHAppBarMessage(ABM_SETSTATE, &mut off);
+                    }
                     let mut abd = APPBARDATA {
                         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
                         hWnd: hwnd,

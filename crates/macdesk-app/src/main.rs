@@ -38,12 +38,12 @@ use macdesk_win32::util::{
 use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
 use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, focus_window, get_cursor_pos, get_primary_monitor_rects,
-    is_any_mouse_button_down, is_window_foreground, minimize_window, open_native_system_tray,
-    power_action, refit_maximized_windows_to_work_area, restore_default_work_area,
-    restore_original_system_state, set_desktop_icons_visible, set_gamma_brightness, set_keep_awake,
-    set_night_shift, set_primary_work_area_insets, set_taskbar_mode, show_desktop,
-    snap_foreground_window, snapshot_original_system_state, toggle_pin_top, unregister_appbar,
-    SnapLayout,
+    get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
+    open_native_system_tray, power_action, refit_maximized_windows_to_work_area,
+    restore_default_work_area, restore_original_system_state, set_desktop_icons_visible,
+    set_gamma_brightness, set_keep_awake, set_night_shift, set_primary_work_area_insets,
+    set_taskbar_mode, set_taskbar_mode_explicit, show_desktop, snap_foreground_window,
+    snapshot_original_system_state, toggle_pin_top, unregister_appbar, SnapLayout,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1623,10 +1623,14 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::SetTaskbarMode(mode) => {
                     logger.debug("taskbar", format!("切换任务栏模式 -> {mode}"));
+                    let prev_mode = cfg_store.data.taskbar.mode.clone();
                     temp_taskbar_visible = false;
                     bg.send(WorkerCommand::SetTempTaskbarVisible(false));
                     cfg_store.data.taskbar.mode = mode.clone();
-                    set_taskbar_mode(&mode);
+                    // Only clear Windows OS auto-hide if the user explicitly switched AWAY from
+                    // MacDesk's "autohide" mode to "normal"; otherwise preserve OS auto-hide & resync Explorer!
+                    let explicit_disable_autohide = mode == "normal" && prev_mode == "autohide";
+                    set_taskbar_mode_explicit(&mode, explicit_disable_autohide);
                     if smoke_test_secs.is_none() {
                         sync_appbars(
                             &cfg_store.data,
@@ -1635,18 +1639,37 @@ fn run() -> anyhow::Result<()> {
                             true,
                         );
                     }
-                    let _ = cfg_store.save();
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
-                    popovers.dirty = true;
-                    settings.dirty = true;
+                    if !popovers.active.is_none() {
+                        popovers.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
                 }
                 AppAction::ToggleTaskbarTemp => {
                     temp_taskbar_visible = !temp_taskbar_visible;
-                    bg.send(WorkerCommand::SetTempTaskbarVisible(temp_taskbar_visible));
-                    if temp_taskbar_visible {
-                        set_taskbar_mode("normal");
+                    if cfg_store.data.taskbar.mode == "hidden" {
+                        bg.send(WorkerCommand::SetTempTaskbarVisible(temp_taskbar_visible));
+                        if temp_taskbar_visible {
+                            // Temporarily reveal taskbar while preserving OS auto-hide & Explorer sync!
+                            set_taskbar_mode_explicit("normal", false);
+                        } else {
+                            set_taskbar_mode("hidden");
+                        }
                     } else {
-                        set_taskbar_mode(&cfg_store.data.taskbar.mode);
+                        // In normal/autohide mode, hotkey temporarily hides or cleanly restores
+                        // the native taskbar WITHOUT ever disabling the user's Windows auto-hide!
+                        bg.send(WorkerCommand::SetTempTaskbarVisible(!temp_taskbar_visible));
+                        if temp_taskbar_visible {
+                            set_taskbar_mode("hidden");
+                        } else {
+                            set_taskbar_mode_explicit(&cfg_store.data.taskbar.mode, false);
+                        }
                     }
                 }
                 AppAction::ShowDesktop => show_desktop(),
@@ -1920,8 +1943,8 @@ fn run() -> anyhow::Result<()> {
                     if let Some(orig) = &cfg_store.data.original {
                         restore_original_system_state(orig);
                     } else {
-                        set_taskbar_mode("normal");
-                        restore_default_work_area(false);
+                        set_taskbar_mode_explicit("normal", false);
+                        restore_default_work_area(get_taskbar_auto_hide());
                         set_gamma_brightness(100);
                         set_night_shift(false, 0);
                     }
@@ -2273,20 +2296,25 @@ fn run() -> anyhow::Result<()> {
         set_keep_awake(false);
         set_gamma_brightness(100);
         set_night_shift(false, 0);
-        if cfg_store.data.taskbar.mode != "normal" {
+        if cfg_store.data.taskbar.mode != "normal" || temp_taskbar_visible {
             if let Some(orig) = &cfg_store.data.original {
-                set_taskbar_mode(if orig.taskbar_auto_hide {
-                    "autohide"
-                } else {
-                    "normal"
-                });
+                let explicit_disable =
+                    !orig.taskbar_auto_hide && cfg_store.data.taskbar.mode == "autohide";
+                set_taskbar_mode_explicit(
+                    if orig.taskbar_auto_hide {
+                        "autohide"
+                    } else {
+                        "normal"
+                    },
+                    explicit_disable,
+                );
                 restore_default_work_area(orig.taskbar_auto_hide);
             } else {
-                set_taskbar_mode("normal");
-                restore_default_work_area(false);
+                set_taskbar_mode_explicit("normal", false);
+                restore_default_work_area(get_taskbar_auto_hide());
             }
         } else {
-            restore_default_work_area(orig_autohide);
+            restore_default_work_area(get_taskbar_auto_hide());
         }
     }
     if let Some(ref mut g) = guard {

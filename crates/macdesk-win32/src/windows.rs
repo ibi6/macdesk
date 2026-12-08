@@ -7,7 +7,7 @@ use macdesk_core::dock_metrics::{evaluate_window_coverage, ScreenRect};
 use macdesk_core::state::WindowInfo;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -894,7 +894,99 @@ pub fn ensure_taskbar_hidden() -> bool {
     rehid
 }
 
+static TASKBAR_CLIPPED_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarAutoHideAction {
+    LeaveUnchanged,
+    EnableIfOff,
+    ResyncEnabled,
+    DisableIfOn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarTransitionPlan {
+    pub guard_hidden: bool,
+    pub hide_windows: bool,
+    pub restore_windows: bool,
+    pub autohide_action: TaskbarAutoHideAction,
+}
+
+/// Pure decision function for Windows taskbar mode transitions (Issue #8):
+/// 1) Never clears the user's Windows Settings auto-hide flag unless `explicit_disable_autohide` is true.
+/// 2) Never runs `SetWindowRgn` / `SW_SHOW` on a healthy native/auto-hide taskbar unless MacDesk
+///    actually hid it (`was_clipped_hidden`), avoiding Explorer state-machine desyncs.
+/// 3) Whenever visibility/region IS restored while OS auto-hide is active, resyncs Explorer via
+///    `ABM_SETSTATE(0) -> ABM_SETSTATE(ABS_AUTOHIDE)` so auto-retract keeps working without restarting explorer.exe.
+pub fn plan_taskbar_transition(
+    mode: &str,
+    was_clipped_hidden: bool,
+    os_autohide_now: bool,
+    explicit_disable_autohide: bool,
+) -> TaskbarTransitionPlan {
+    match mode {
+        "hidden" => TaskbarTransitionPlan {
+            guard_hidden: true,
+            hide_windows: true,
+            restore_windows: false,
+            autohide_action: TaskbarAutoHideAction::LeaveUnchanged,
+        },
+        "autohide" => {
+            let autohide_action = if was_clipped_hidden && os_autohide_now {
+                TaskbarAutoHideAction::ResyncEnabled
+            } else if !os_autohide_now {
+                TaskbarAutoHideAction::EnableIfOff
+            } else {
+                TaskbarAutoHideAction::LeaveUnchanged
+            };
+            TaskbarTransitionPlan {
+                guard_hidden: false,
+                hide_windows: false,
+                restore_windows: was_clipped_hidden,
+                autohide_action,
+            }
+        }
+        _ => {
+            let autohide_action = if explicit_disable_autohide {
+                if os_autohide_now {
+                    TaskbarAutoHideAction::DisableIfOn
+                } else {
+                    TaskbarAutoHideAction::LeaveUnchanged
+                }
+            } else if was_clipped_hidden && os_autohide_now {
+                TaskbarAutoHideAction::ResyncEnabled
+            } else {
+                TaskbarAutoHideAction::LeaveUnchanged
+            };
+            TaskbarTransitionPlan {
+                guard_hidden: false,
+                hide_windows: false,
+                restore_windows: was_clipped_hidden,
+                autohide_action,
+            }
+        }
+    }
+}
+
+unsafe fn set_explorer_autohide_state(hwnd: HWND, enabled: bool) {
+    unsafe {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            lParam: LPARAM(if enabled { ABS_AUTOHIDE as isize } else { 0 }),
+            ..Default::default()
+        };
+        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+}
+
 pub fn set_taskbar_mode(mode: &str) {
+    // Default caller semantics: preserve OS auto-hide unless explicitly clearing it via
+    // `set_taskbar_mode_explicit(mode, true)`.
+    set_taskbar_mode_explicit(mode, false);
+}
+
+pub fn set_taskbar_mode_explicit(mode: &str, explicit_disable_autohide: bool) {
     // CRITICAL on Win11: disable the SetWinEventHook taskbar-hide guard BEFORE showing
     // Shell_TrayWnd so our own hook can NEVER race and re-clip/re-hide the restored taskbar!
     crate::osd_suppress::set_taskbar_guard_hidden(mode == "hidden");
@@ -906,44 +998,50 @@ pub fn set_taskbar_mode(mode: &str) {
         if hwnd.0.is_null() {
             return;
         }
-        match mode {
-            "hidden" => {
-                // Pure zero-broadcast non-blocking hide:
-                // Avoid SHAppBarMessage(ABM_SETSTATE) here because it synchronously forces Explorer
-                // to broadcast WM_SETTINGCHANGE to EVERY window on the desktop (200-500ms global hitch!).
-                // Instead, 0x0 clip region + ShowWindowAsync(SW_HIDE) hides the taskbar in <0.2ms,
-                // while SPI_SETWORKAREA(flags=0) claims the full desktop work area with ZERO freeze!
-                set_taskbar_hwnd_visible(hwnd, false);
-                toggle_secondary_taskbars(false);
-                toggle_start_buttons(false);
+        let was_clipped_hidden =
+            TASKBAR_CLIPPED_HIDDEN.load(Ordering::Acquire) || !IsWindowVisible(hwnd).as_bool();
+        let os_autohide_now = get_taskbar_auto_hide();
+        let plan = plan_taskbar_transition(
+            mode,
+            was_clipped_hidden,
+            os_autohide_now,
+            explicit_disable_autohide,
+        );
+
+        if plan.hide_windows {
+            // Pure zero-broadcast non-blocking hide:
+            // Avoid SHAppBarMessage(ABM_SETSTATE) here because it synchronously forces Explorer
+            // to broadcast WM_SETTINGCHANGE to EVERY window on the desktop (200-500ms global hitch!).
+            // Instead, 0x0 clip region + ShowWindowAsync(SW_HIDE) hides the taskbar in <0.2ms,
+            // while SPI_SETWORKAREA(flags=0) claims the full desktop work area with ZERO freeze!
+            TASKBAR_CLIPPED_HIDDEN.store(true, Ordering::Release);
+            set_taskbar_hwnd_visible(hwnd, false);
+            toggle_secondary_taskbars(false);
+            toggle_start_buttons(false);
+            return;
+        }
+
+        if plan.restore_windows {
+            TASKBAR_CLIPPED_HIDDEN.store(false, Ordering::Release);
+            set_taskbar_hwnd_visible(hwnd, true);
+            toggle_secondary_taskbars(true);
+            toggle_start_buttons(true);
+        }
+
+        match plan.autohide_action {
+            TaskbarAutoHideAction::LeaveUnchanged => {}
+            TaskbarAutoHideAction::EnableIfOff => {
+                set_explorer_autohide_state(hwnd, true);
             }
-            "autohide" => {
-                set_taskbar_hwnd_visible(hwnd, true);
-                toggle_secondary_taskbars(true);
-                toggle_start_buttons(true);
-                if !get_taskbar_auto_hide() {
-                    let mut abd = APPBARDATA {
-                        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                        hWnd: hwnd,
-                        lParam: LPARAM(ABS_AUTOHIDE as isize),
-                        ..Default::default()
-                    };
-                    SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                }
+            TaskbarAutoHideAction::ResyncEnabled => {
+                // Re-lock Explorer's internal Win10/11 auto-hide state machine after restoring
+                // Shell_TrayWnd visibility/region so the taskbar auto-retracts cleanly without
+                // ever needing an explorer.exe restart!
+                set_explorer_autohide_state(hwnd, false);
+                set_explorer_autohide_state(hwnd, true);
             }
-            _ => {
-                set_taskbar_hwnd_visible(hwnd, true);
-                toggle_secondary_taskbars(true);
-                toggle_start_buttons(true);
-                if get_taskbar_auto_hide() {
-                    let mut abd = APPBARDATA {
-                        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                        hWnd: hwnd,
-                        lParam: LPARAM(0),
-                        ..Default::default()
-                    };
-                    SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                }
+            TaskbarAutoHideAction::DisableIfOn => {
+                set_explorer_autohide_state(hwnd, false);
             }
         }
     }
@@ -1519,13 +1617,16 @@ pub fn restore_original_system_state(orig: &OriginalSystemSnapshot) {
     set_keep_awake(false);
     set_desktop_icons_visible(orig.desktop_icons_visible);
     set_os_dark_mode(orig.dark_mode);
-    // ALWAYS restore native Windows taskbar visible (never skip even if an earlier run had
-    // captured `orig.taskbar_visible == false` while taskbar was hidden!)
-    set_taskbar_mode(if orig.taskbar_auto_hide {
-        "autohide"
-    } else {
-        "normal"
-    });
+    // ALWAYS restore native Windows taskbar visible while faithfully restoring the user's
+    // original OS auto-hide state (with Explorer auto-hide resync if enabled!).
+    set_taskbar_mode_explicit(
+        if orig.taskbar_auto_hide {
+            "autohide"
+        } else {
+            "normal"
+        },
+        !orig.taskbar_auto_hide,
+    );
     restore_default_work_area(orig.taskbar_auto_hide);
 }
 
@@ -1801,5 +1902,33 @@ mod tests {
             "游戏加加",
             false,
         ));
+    }
+
+    #[test]
+    fn taskbar_transition_preserves_os_autohide_and_resyncs_explorer() {
+        // 1. OS auto-hide ON + normal mode (preserving): NEVER clears ABS_AUTOHIDE and NEVER touches healthy window
+        let p = plan_taskbar_transition("normal", false, true, false);
+        assert!(!p.restore_windows);
+        assert_eq!(p.autohide_action, TaskbarAutoHideAction::LeaveUnchanged);
+
+        // 2. Restoring from MacDesk "hidden" -> "normal" while OS auto-hide ON: un-clips AND resyncs Explorer!
+        let p = plan_taskbar_transition("normal", true, true, false);
+        assert!(p.restore_windows);
+        assert_eq!(p.autohide_action, TaskbarAutoHideAction::ResyncEnabled);
+
+        // 3. Restoring from MacDesk "hidden" -> "autohide" while OS auto-hide already ON: resyncs Explorer!
+        let p = plan_taskbar_transition("autohide", true, true, false);
+        assert!(p.restore_windows);
+        assert_eq!(p.autohide_action, TaskbarAutoHideAction::ResyncEnabled);
+
+        // 4. Already-healthy OS auto-hide + switching to "autohide": no SetWindowRgn/SW_SHOW interference!
+        let p = plan_taskbar_transition("autohide", false, true, false);
+        assert!(!p.restore_windows);
+        assert_eq!(p.autohide_action, TaskbarAutoHideAction::LeaveUnchanged);
+
+        // 5. Explicit switch from MacDesk "autohide" -> "normal": disables ABS_AUTOHIDE cleanly
+        let p = plan_taskbar_transition("normal", false, true, true);
+        assert!(!p.restore_windows);
+        assert_eq!(p.autohide_action, TaskbarAutoHideAction::DisableIfOn);
     }
 }
