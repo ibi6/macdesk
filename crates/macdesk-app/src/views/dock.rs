@@ -9,9 +9,17 @@ use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
-use macdesk_win32::windows::is_window_foreground;
+use macdesk_win32::windows::{is_any_mouse_button_down, is_window_foreground};
 use std::collections::HashMap;
 use std::time::Instant;
+
+struct DragPinState {
+    uid: String,
+    entry: DockAppEntry,
+    anchor_x: f32,
+    start_x: f32,
+    moved: bool,
+}
 
 struct LayoutEntry {
     entry: DockAppEntry,
@@ -35,7 +43,7 @@ pub struct DockView {
     hover_started_at: Option<Instant>,
     preview_triggered_uid: Option<String>,
     bounce_times: HashMap<String, Instant>,
-    drag_pin: Option<(String, f32, bool)>,
+    drag_pin: Option<DragPinState>,
     layout: Vec<LayoutEntry>,
     shelf_rect: RectF,
     pub settings_running: bool,
@@ -128,9 +136,9 @@ impl DockView {
             )
         };
         let inside_interactive = interactive_zone.contains(local_x, local_y);
-        self.win.set_click_through(!inside_interactive);
+        self.win.set_click_through(!inside_interactive && self.drag_pin.is_none());
 
-        if inside_interactive && self.hide_spring.value < 0.4 {
+        if (inside_interactive || self.drag_pin.is_some()) && self.hide_spring.value < 0.4 {
             let moved = self
                 .mouse_x
                 .is_none_or(|prev| (prev - local_x).abs() > 0.5);
@@ -217,21 +225,20 @@ impl DockView {
     }
 
     pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) {
+        let mut saw_left_up = false;
         for ev in self.win.drain_events() {
             match ev {
-                WindowEvent::CaptureLost => {
-                    self.drag_pin = None;
-                }
                 WindowEvent::PointerMove { x, y } => {
                     self.mouse_x = Some(x);
                     self.pointer_inside = true;
                     self.prox_spring.set_target(1.0);
-                    // Live drag-to-reorder for pinned apps directly on the Dock!
-                    if let Some((ref uid, start_x, ref mut moved)) = self.drag_pin {
-                        if !*moved && (x - start_x).abs() >= 14.0 {
-                            *moved = true;
+                    // Live drag-to-reorder for pinned apps directly on the Dock (no SetCapture on WS_EX_NOACTIVATE!)
+                    if let Some(ref mut dp) = self.drag_pin {
+                        if !dp.moved && (x - dp.start_x).abs() >= 18.0 {
+                            dp.moved = true;
                         }
-                        if *moved {
+                        if dp.moved {
+                            let uid = dp.uid.clone();
                             let pinned_slots: Vec<(usize, f32, &str)> = self
                                 .layout
                                 .iter()
@@ -254,7 +261,7 @@ impl DockView {
                                     .unwrap_or(*cur_idx);
                                 if target_idx != *cur_idx {
                                     actions.push(AppAction::MoveDockPin {
-                                        uid: uid.clone(),
+                                        uid,
                                         to_index: target_idx,
                                     });
                                 }
@@ -302,9 +309,15 @@ impl DockView {
                         .map(|it| (it.entry.clone(), it.rect.cx()))
                     {
                         if entry.kind == DockEntryKind::App && entry.pinned {
-                            // Allow drag-to-reorder for pinned apps; if not dragged, activates cleanly on mouse-up!
-                            self.drag_pin = Some((entry.uid.clone(), x, false));
-                            self.win.set_capture();
+                            // Track potential drag-to-reorder WITHOUT calling SetCapture (which fails on WS_EX_NOACTIVATE!);
+                            // normal clicks always activate the captured entry snapshot cleanly on mouse-up!
+                            self.drag_pin = Some(DragPinState {
+                                uid: entry.uid.clone(),
+                                entry,
+                                anchor_x: cx,
+                                start_x: x,
+                                moved: false,
+                            });
                         } else {
                             self.activate_entry(&entry, cx, actions);
                         }
@@ -314,17 +327,12 @@ impl DockView {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    if let Some((uid, _, moved)) = self.drag_pin.take() {
-                        self.win.release_capture();
-                        if moved {
+                    saw_left_up = true;
+                    if let Some(dp) = self.drag_pin.take() {
+                        if dp.moved {
                             actions.push(AppAction::SaveConfig);
-                        } else if let Some((entry, cx)) = self
-                            .layout
-                            .iter()
-                            .find(|it| it.entry.uid == uid)
-                            .map(|it| (it.entry.clone(), it.rect.cx()))
-                        {
-                            self.activate_entry(&entry, cx, actions);
+                        } else {
+                            self.activate_entry(&dp.entry, dp.anchor_x, actions);
                         }
                     }
                 }
@@ -363,6 +371,17 @@ impl DockView {
                     }
                 }
                 _ => {}
+            }
+        }
+        // Fail-safe: if mouse button was released outside the Dock window while dragging a pinned icon,
+        // finalize cleanly so no click or drag is EVER lost or stuck!
+        if !saw_left_up && self.drag_pin.is_some() && !is_any_mouse_button_down() {
+            if let Some(dp) = self.drag_pin.take() {
+                if dp.moved {
+                    actions.push(AppAction::SaveConfig);
+                } else {
+                    self.activate_entry(&dp.entry, dp.anchor_x, actions);
+                }
             }
         }
     }

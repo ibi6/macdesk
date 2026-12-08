@@ -31,24 +31,52 @@ pub fn hwnd_to_isize(h: HWND) -> isize {
 }
 
 pub fn shell_open(target: &str, args: &str) {
-    unsafe {
+    let target = target.to_string();
+    let args = args.to_string();
+    // Always execute ShellExecuteW on a fresh STA COM thread so MTA worker threads (CoreAudio)
+    // NEVER cause `RPC_E_CHANGED_MODE` silent launch failures on `.lnk` shortcuts or `.exe` apps!
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        let com_inited =
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
         let verb = to_wide("open");
-        let file = to_wide(target);
-        let params = to_wide(args);
+        let file = to_wide(&target);
+        let params = to_wide(&args);
         let p_ptr = if args.is_empty() {
             PCWSTR::null()
         } else {
             PCWSTR(params.as_ptr())
         };
-        ShellExecuteW(
+        let work_dir_opt = Path::new(&target)
+            .parent()
+            .filter(|p| p.exists())
+            .map(|p| to_wide(&p.to_string_lossy()));
+        let dir_ptr = match &work_dir_opt {
+            Some(w) => PCWSTR(w.as_ptr()),
+            None => PCWSTR::null(),
+        };
+        let hinst = ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
             p_ptr,
-            PCWSTR::null(),
+            dir_ptr,
             SW_SHOWNORMAL,
         );
-    }
+        // Fallback: if ShellExecuteW returned <= 32 on a direct `.exe` path, spawn directly
+        if (hinst.0 as isize) <= 32 && target.to_ascii_lowercase().ends_with(".exe") {
+            let mut cmd = std::process::Command::new(&target);
+            if !args.is_empty() {
+                cmd.arg(&args);
+            }
+            let _ = cmd.spawn();
+        }
+        if com_inited {
+            CoUninitialize();
+        }
+    });
 }
 
 pub fn open_explorer(path: Option<&str>) {
