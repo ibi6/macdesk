@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -10,6 +11,12 @@ const {
   ABN_POSCHANGED,
   ABN_FULLSCREENAPP,
 } = require('../src/native');
+const {
+  effectiveDockHideMode,
+  shouldReserveDockWorkArea,
+  evaluateWindowCoverage,
+} = require('../src/dock-metrics');
+const configMod = require('../src/config');
 
 const WS_CAPTION = 0x00c00000;
 const WS_THICKFRAME = 0x00040000;
@@ -371,4 +378,146 @@ test('static regression guard: keepOnTop never resurrects hidden windows and mai
   assert.ok(mainSrc.includes('if (!fullscreenActive && lastBottomBarKey)'), 'Dock AppBar must remain registered during fullscreen');
   assert.ok(mainSrc.includes('if (fullscreenActive && (win === dockWin || win === menubarWin || win === islandWin)) return false;'),
     'showLayeredWindowCleanly must hard-refuse showing shell bars during fullscreen');
+});
+
+test('Smart Dock dodge & adaptive Split-Wing backdrop evaluate maximized and overlapping windows accurately', () => {
+  // 1) effectiveDockHideMode & shouldReserveDockWorkArea
+  assert.equal(effectiveDockHideMode({ hideMode: 'dodge', autoHide: false }), 'dodge');
+  assert.equal(effectiveDockHideMode({ hideMode: 'never', autoHide: false }), 'never');
+  assert.equal(effectiveDockHideMode({ hideMode: 'always', autoHide: true }), 'always');
+  assert.equal(effectiveDockHideMode({ autoHide: true }), 'always');
+  assert.equal(effectiveDockHideMode({ autoHide: false }), 'never');
+
+  assert.equal(shouldReserveDockWorkArea({
+    dockCfg: { enabled: true, hideMode: 'dodge', reserve: true },
+    taskbarVisible: false,
+    taskbarMode: 'hidden',
+  }), false, 'Smart dodge mode must NOT reserve bottom AppBar so maximized browsers fill to 1080px');
+  assert.equal(shouldReserveDockWorkArea({
+    dockCfg: { enabled: true, hideMode: 'always', reserve: true },
+    taskbarVisible: false,
+    taskbarMode: 'hidden',
+  }), false);
+  assert.equal(shouldReserveDockWorkArea({
+    dockCfg: { enabled: true, hideMode: 'never', reserve: true },
+    taskbarVisible: false,
+    taskbarMode: 'hidden',
+  }), true);
+
+  // 2) Maximized browser (Edge/Chrome) triggers BOTH adaptive top backdrop & Smart Dock dodge
+  assert.deepEqual(evaluateWindowCoverage({
+    rect: { left: -8, top: 28, right: 1928, bottom: 1088 },
+    isZoomed: true,
+    monRect: MON_1080P,
+    topBarH: 36,
+    dockShelfZoneH: 80,
+  }), { touchesTopMaximized: true, overlapsDock: true });
+
+  // 3) Borderless pseudo-maximized window flush below 36px MenuBar triggers BOTH
+  assert.deepEqual(evaluateWindowCoverage({
+    rect: { left: 0, top: 36, right: 1920, bottom: 1080 },
+    isZoomed: false,
+    monRect: MON_1080P,
+    topBarH: 36,
+    dockShelfZoneH: 80,
+  }), { touchesTopMaximized: true, overlapsDock: true });
+
+  // 4) Normal floating window above Dock -> neither maximized backdrop nor Dock dodge
+  assert.deepEqual(evaluateWindowCoverage({
+    rect: { left: 260, top: 120, right: 1460, bottom: 880 },
+    isZoomed: false,
+    monRect: MON_1080P,
+    topBarH: 36,
+    dockShelfZoneH: 80,
+    dockSpan: { left: 480, right: 1440 },
+  }), { touchesTopMaximized: false, overlapsDock: false });
+
+  // 5) Floating window dragged down into bottom Dock shelf -> Dock dodges, Split-Wing stays floating
+  assert.deepEqual(evaluateWindowCoverage({
+    rect: { left: 520, top: 240, right: 1320, bottom: 1055 },
+    isZoomed: false,
+    monRect: MON_1080P,
+    topBarH: 36,
+    dockShelfZoneH: 80,
+    dockSpan: { left: 480, right: 1440 },
+  }), { touchesTopMaximized: false, overlapsDock: true });
+
+  // 6) Floating window at far-left edge outside Dock horizontal span -> Dock stays visible
+  assert.deepEqual(evaluateWindowCoverage({
+    rect: { left: 20, top: 240, right: 440, bottom: 1055 },
+    isZoomed: false,
+    monRect: MON_1080P,
+    topBarH: 36,
+    dockShelfZoneH: 80,
+    dockSpan: { left: 480, right: 1440 },
+  }), { touchesTopMaximized: false, overlapsDock: false });
+
+  // 7) Tiny toast / helper window -> ignored
+  assert.deepEqual(evaluateWindowCoverage({
+    rect: { left: 860, top: 960, right: 980, bottom: 1040 },
+    isZoomed: false,
+    monRect: MON_1080P,
+    topBarH: 36,
+    dockShelfZoneH: 80,
+  }), { touchesTopMaximized: false, overlapsDock: false });
+});
+
+test('config migration preserves always-visible Dock with adaptive full-width backdrop while supporting dodge/always modes', () => {
+  assert.equal(configMod.DEFAULTS.dock.hideMode, 'never');
+  assert.equal(configMod.DEFAULTS.dock.reserve, true);
+  assert.equal(configMod.DEFAULTS.dock.adaptiveBackdrop, true);
+  assert.equal(configMod.DEFAULTS.menubar.adaptiveBackdrop, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'macdesk-smartdock-'));
+  try {
+    // Legacy v1.2.0 config with autoHide: false, reserve: true -> keeps Dock visible ('never') + adaptive full-width backdrop ON
+    fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify({
+      version: 2,
+      dock: { enabled: true, autoHide: false, reserve: true },
+    }), 'utf8');
+    const c1 = configMod.load(tmpDir);
+    assert.equal(c1.dock.hideMode, 'never');
+    assert.equal(c1.dock.autoHide, false);
+    assert.equal(c1.dock.adaptiveBackdrop, true);
+    assert.equal(c1.menubar.adaptiveBackdrop, true);
+
+    // Legacy config with autoHide: true -> migrates cleanly to hideMode: 'always'
+    fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify({
+      version: 2,
+      dock: { enabled: true, autoHide: true, reserve: false },
+    }), 'utf8');
+    const c2 = configMod.load(tmpDir);
+    assert.equal(c2.dock.hideMode, 'always');
+    assert.equal(c2.dock.autoHide, true);
+
+    // Explicit hideMode: 'dodge' -> preserved across reloads!
+    fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify({
+      version: 2,
+      dock: { enabled: true, hideMode: 'dodge', autoHide: false, reserve: true },
+    }), 'utf8');
+    const c3 = configMod.load(tmpDir);
+    assert.equal(c3.dock.hideMode, 'dodge');
+    assert.equal(c3.dock.autoHide, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Static UI wiring guard
+  const mbHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'shell', 'menubar.html'), 'utf8');
+  const mbJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'shell', 'menubar.js'), 'utf8');
+  const dockHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'shell', 'dock.html'), 'utf8');
+  const dockJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'shell', 'dock.js'), 'utf8');
+  const islHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'shell', 'island.html'), 'utf8');
+  const setHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'settings', 'settings.html'), 'utf8');
+  const setJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'settings', 'settings.js'), 'utf8');
+  assert.ok(mbHtml.includes('html.split-bar.split-max #menubar'), 'menubar.html must define adaptive maximized backdrop CSS');
+  assert.ok(mbJs.includes("classList.toggle('split-max'"), 'menubar.js must toggle split-max class');
+  assert.ok(dockHtml.includes('id="dock-backdrop"'), 'dock.html must define full-width adaptive backdrop element');
+  assert.ok(dockHtml.includes('html.dock-max #dock-backdrop'), 'dock.html must style adaptive full-width Dock backdrop');
+  assert.ok(dockJs.includes("classList.toggle('dock-max'"), 'dock.js must toggle dock-max class');
+  assert.ok(islHtml.includes('#island-shell.over-maximized'), 'island.html must soften compact shadow over maximized windows');
+  assert.ok(setHtml.includes('id="seg-dock-hidemode"'), 'settings.html must expose 3-way Dock hide mode selector');
+  assert.ok(setHtml.includes('id="chk-dock-adaptive"'), 'settings.html must expose adaptive full-width Dock backdrop toggle');
+  assert.ok(setHtml.includes('id="chk-mb-adaptive"'), 'settings.html must expose adaptive Split-Wing backdrop toggle');
+  assert.ok(setJs.includes("setConfig('dock.hideMode'"), 'settings.js must persist dock.hideMode');
 });

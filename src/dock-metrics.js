@@ -93,8 +93,70 @@ function pruneTtlMap(map, ttlMs, maxEntries, now = Date.now()) {
   return removed;
 }
 
+function effectiveDockHideMode(dockCfg) {
+  const c = dockCfg || {};
+  const hm = c.hideMode;
+  if (hm === 'never' || hm === 'dodge' || hm === 'always') return hm;
+  return c.autoHide ? 'always' : 'never';
+}
+
+function shouldReserveDockWorkArea({ dockCfg, taskbarVisible = false, taskbarMode = 'normal' } = {}) {
+  const c = dockCfg || {};
+  if (c.enabled === false) return false;
+  if (effectiveDockHideMode(c) !== 'never') return false;
+  return Boolean(c.reserve) && !taskbarVisible && taskbarMode === 'hidden';
+}
+
+/**
+ * Evaluate whether a visible normal window on the primary monitor:
+ *  - touchesTopMaximized: maximized or borderless-maximized touching the top MenuBar (triggers Split-Wing backdrop)
+ *  - overlapsDock: maximized or visually intruding into the bottom Dock shelf zone (triggers Smart Dock dodge)
+ */
+function evaluateWindowCoverage({
+  rect,
+  isZoomed = false,
+  monRect,
+  topBarH = 36,
+  dockShelfZoneH = 78,
+  dockSpan = null,
+} = {}) {
+  if (!rect || !monRect) return { touchesTopMaximized: false, overlapsDock: false };
+  const monW = Math.max(1, monRect.right - monRect.left);
+  const monH = Math.max(1, monRect.bottom - monRect.top);
+  // Compensate Win10/11 ~7px invisible DWM resize borders on raw GetWindowRect
+  const visL = rect.left + 7;
+  const visR = rect.right - 7;
+  const visT = isZoomed ? rect.top + 7 : rect.top;
+  const visB = rect.bottom - 7;
+  const visW = Math.max(0, visR - visL);
+  const visH = Math.max(0, visB - visT);
+  if (visW < 160 || visH < 100) return { touchesTopMaximized: false, overlapsDock: false };
+
+  const zoomed = Boolean(isZoomed);
+  const pseudoMax = visW >= monW * 0.78 && visH >= monH * 0.65 && visT <= monRect.top + topBarH + 6;
+  const touchesTopMaximized = zoomed || pseudoMax;
+
+  let overlapsDock = zoomed;
+  if (!overlapsDock) {
+    const dockTop = monRect.bottom - Math.max(24, Number(dockShelfZoneH) || 78);
+    if (visB > dockTop && visT < monRect.bottom) {
+      const spanL = (dockSpan && typeof dockSpan.left === 'number')
+        ? dockSpan.left
+        : (monRect.left + Math.round(monW * 0.18));
+      const spanR = (dockSpan && typeof dockSpan.right === 'number')
+        ? dockSpan.right
+        : (monRect.right - Math.round(monW * 0.18));
+      overlapsDock = visR > spanL && visL < spanR;
+    }
+  }
+  return { touchesTopMaximized, overlapsDock };
+}
+
 module.exports = {
   effectiveDockHoverStyle,
+  effectiveDockHideMode,
+  shouldReserveDockWorkArea,
+  evaluateWindowCoverage,
   computeDockWinHeight,
   computeMagnifyPadX,
   pruneTtlMap,

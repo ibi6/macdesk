@@ -45,6 +45,7 @@
   let lastReportedRectKey = '';
   let lastLayoutKey = '';
   let lastDockAlpha = '';
+  let lastDockMax = null;
   let tipX = null;
   let tipY = null;
   let tipScale = 0.9;
@@ -149,6 +150,13 @@
 
   function applyTheme(isDark) {
     document.documentElement.classList.toggle('dark', Boolean(isDark));
+  }
+
+  function applyDockMaximized(on) {
+    const want = Boolean(on);
+    if (want === lastDockMax) return;
+    lastDockMax = want;
+    document.documentElement.classList.toggle('dock-max', want);
   }
 
   // ---------- Build flattened list of Dock entries ----------
@@ -285,9 +293,11 @@
       dividers[k].restCenter = (rawDivPos[k] || 0) - half;
       dividers[k]._lastTx = 99999;
     }
+    const bottomOff = effectiveBottomOffset();
     document.documentElement.style.setProperty('--tray-h', `${Math.round(base + 19)}px`);
+    document.documentElement.style.setProperty('--reserve-h', `${Math.round(base + 21 + bottomOff)}px`);
     document.documentElement.style.setProperty('--dock-gap-half', `${(gap / 2).toFixed(1)}px`);
-    document.documentElement.style.setProperty('--dock-bottom', `${effectiveBottomOffset()}px`);
+    document.documentElement.style.setProperty('--dock-bottom', `${bottomOff}px`);
   }
 
   function computeExactMagPadX(base, maxSz, hs, restBarW) {
@@ -1087,6 +1097,7 @@
       if (!cfg.autoHide && dockVisible) bar.classList.remove('hidden');
     }
     if (payload.themeDark !== undefined) applyTheme(payload.themeDark);
+    if (payload.fullWidthBackdrop !== undefined) applyDockMaximized(payload.fullWidthBackdrop);
     state = {
       pinned: payload.pinned || [],
       running: payload.running || [],
@@ -1101,6 +1112,9 @@
   }
 
   window.macdesk.onDockUpdate(applyPayload);
+  if (typeof window.macdesk.onDockMaximized === 'function') {
+    window.macdesk.onDockMaximized(applyDockMaximized);
+  }
 
   window.macdesk.onDockVisibility((visible) => {
     dockVisible = Boolean(visible);

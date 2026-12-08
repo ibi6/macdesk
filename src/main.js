@@ -92,6 +92,9 @@ const perfGuard = createPerfGuard({
   onSlowPhase: (info) => {
     logger.throttled(`slow-phase:${info.phase}`, 5000, 'warn', 'perf', 'slow main phase', info);
   },
+  onOsPressure: (info) => {
+    logger.throttled('os-page-fault', 15000, 'debug', 'perf', 'os memory-pressure page-in', info);
+  },
 });
 
 const modalDialog = {
@@ -270,6 +273,8 @@ let cachedPrimaryMonInfoAt = 0;
 let prevBatSnapshot = null;
 let prevNetOnline = null;
 let dockAutoShown = true;
+let dockDodgedByWindow = false;
+let primaryHasMaximized = false;
 let dockHideTimer = null;
 let dockMenuOpen = false;
 let dockMenuOpenAt = 0;
@@ -543,7 +548,7 @@ function recoverFromRendererCrash() {
   if (!menubarWin || menubarWin.isDestroyed()) createMenuBar();
   setTimeout(() => {
     layoutShellWindows();
-    if (dockWin && !dockWin.isDestroyed() && cfg && cfg.dock.enabled && !cfg.dock.autoHide) {
+    if (dockWin && !dockWin.isDestroyed() && cfg && cfg.dock.enabled && !isDockAutoHidingNow()) {
       dockAutoShown = true;
       try { dockWin.webContents.send('dock:visibility', true); } catch (e) {}
     }
@@ -606,7 +611,7 @@ function rendererWatchdog() {
     if (ok) {
       rendererMissed = 0;
       // Self-heal missing dockHitRect if Dock is visible and responsive (e.g. after transient reload/display switch)
-      if (!fullscreenActive && cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide
+      if (!fullscreenActive && cfg && cfg.dock && cfg.dock.enabled && !isDockAutoHidingNow()
         && dockReady && dockWin && !dockWin.isDestroyed() && dockWin.isVisible() && !dockHitRect) {
         try { dockWin.webContents.send('dock:visibility', true); } catch (e) {}
         pushDockUpdate(true);
@@ -958,10 +963,22 @@ function invalidateDisplayCache() {
 
 function primaryDisplay() {
   const now = Date.now();
-  if (cachedPrimaryDisp && now - cachedPrimaryDispAt < 2500) return cachedPrimaryDisp;
+  if (cachedPrimaryDisp && now - cachedPrimaryDispAt < 15000) return cachedPrimaryDisp;
   cachedPrimaryDisp = screen.getPrimaryDisplay();
   cachedPrimaryDispAt = now;
   return cachedPrimaryDisp;
+}
+
+function getCursorDip(dispObj) {
+  const b = dispObj && dispObj.bounds;
+  const sf = (dispObj && dispObj.scaleFactor) || 1;
+  if (b && b.x === 0 && b.y === 0 && typeof native.getCursorPos === 'function') {
+    const raw = native.getCursorPos();
+    if (raw) {
+      return { x: Math.round(raw.x / sf), y: Math.round(raw.y / sf) };
+    }
+  }
+  return screen.getCursorScreenPoint();
 }
 
 function getIslandConfig() {
@@ -1050,6 +1067,164 @@ function effectiveTaskbarVisible() {
   return taskbarPeeked || cfg.taskbar.mode === 'normal';
 }
 
+function effectiveDockHideMode() {
+  return dockMetrics.effectiveDockHideMode(cfg && cfg.dock);
+}
+
+function isDockAutoHidingNow() {
+  const mode = effectiveDockHideMode();
+  if (mode === 'always') return true;
+  if (mode === 'dodge') return Boolean(dockDodgedByWindow);
+  return false;
+}
+
+function isDockVisuallyShownNow() {
+  if (!cfg || !cfg.dock || !cfg.dock.enabled || fullscreenActive || stageWallOpen) return false;
+  return !isDockAutoHidingNow() || dockAutoShown;
+}
+
+let lastDockBackdropSent = null;
+function isAdaptiveMaximizedTopBar() {
+  return Boolean(primaryHasMaximized && isSplitMenuBar() && (!cfg || !cfg.menubar || cfg.menubar.adaptiveBackdrop !== false));
+}
+
+function isAdaptiveMaximizedDock() {
+  return Boolean(
+    primaryHasMaximized
+    && cfg && cfg.dock && cfg.dock.enabled
+    && effectiveDockHideMode() === 'never'
+    && cfg.dock.reserve
+    && cfg.dock.adaptiveBackdrop !== false
+    && !effectiveTaskbarVisible()
+    && cfg.taskbar && cfg.taskbar.mode === 'hidden'
+  );
+}
+
+function pushDockBackdropState(force = false) {
+  if (!dockWin || dockWin.isDestroyed()) return;
+  const next = isAdaptiveMaximizedDock();
+  if (!force && next === lastDockBackdropSent) return;
+  lastDockBackdropSent = next;
+  try { dockWin.webContents.send('dock:maximized', next); } catch (e) {}
+}
+
+function applyPrimaryWindowCoverage(nextMax, nextOverlapsDock) {
+  const wantMax = Boolean(nextMax);
+  const wantOverlap = Boolean(nextOverlapsDock);
+  const maxChanged = wantMax !== primaryHasMaximized;
+  const overlapChanged = wantOverlap !== dockDodgedByWindow;
+  primaryHasMaximized = wantMax;
+  dockDodgedByWindow = wantOverlap;
+
+  if (maxChanged && !fullscreenActive && !stageWallOpen) {
+    if (isSplitMenuBar()) {
+      pushMenuBarUpdate(false);
+      pushIslandUpdate(false);
+    }
+    pushDockBackdropState(false);
+  }
+
+  if (overlapChanged && cfg && cfg.dock && cfg.dock.enabled && effectiveDockHideMode() === 'dodge'
+    && !fullscreenActive && !stageWallOpen && dockWin && !dockWin.isDestroyed()) {
+    if (wantOverlap) {
+      const dlOpen = downloadsWin && !downloadsWin.isDestroyed() && downloadsWin.isVisible();
+      const pvOpen = dockPreviewWin && !dockPreviewWin.isDestroyed() && dockPreviewWin.isVisible();
+      if (!dockMouseInside && !dockMenuOpen && !dockPreviewHovered && !dlOpen && !pvOpen) {
+        clearTimeout(dockHideTimer);
+        dockHideTimer = null;
+        dockAutoShown = false;
+        dockInAura = false;
+        if (!dockIgnoringMouse) {
+          dockIgnoringMouse = true;
+          try { dockWin.setIgnoreMouseEvents(true); } catch (e) {}
+        }
+        try {
+          dockWin.webContents.send('dock:cursor', { inside: false, aura: false, prox: 0 });
+          dockWin.webContents.send('dock:visibility', false);
+        } catch (e) {}
+      }
+    } else {
+      clearTimeout(dockHideTimer);
+      dockHideTimer = null;
+      if (!dockAutoShown) {
+        dockAutoShown = true;
+        try { dockWin.webContents.send('dock:visibility', true); } catch (e) {}
+        pushDockUpdate(true);
+      }
+    }
+  }
+}
+
+function syncForegroundMaximizedState(hwnd, cls, monInfo) {
+  if (!cfg || fullscreenActive || stageWallOpen) return;
+  const needTopMax = isSplitMenuBar() && (!cfg.menubar || cfg.menubar.adaptiveBackdrop !== false);
+  const needDockBackdrop = Boolean(
+    cfg.dock && cfg.dock.enabled
+    && effectiveDockHideMode() === 'never'
+    && cfg.dock.reserve
+    && cfg.dock.adaptiveBackdrop !== false
+    && !effectiveTaskbarVisible()
+    && cfg.taskbar && cfg.taskbar.mode === 'hidden'
+  );
+  const needMax = needTopMax || needDockBackdrop;
+  const needDodge = Boolean(cfg.dock && cfg.dock.enabled && effectiveDockHideMode() === 'dodge');
+  if (!needMax && !needDodge) {
+    if (primaryHasMaximized || dockDodgedByWindow) applyPrimaryWindowCoverage(false, false);
+    else pushDockBackdropState(false);
+    return;
+  }
+  if (!hwnd || !native.fn.IsWindow(hwnd) || !native.fn.IsWindowVisible(hwnd) || native.fn.IsIconic(hwnd)
+    || cls === 'WorkerW' || cls === 'Progman' || cls === 'Shell_TrayWnd' || cls === 'Shell_SecondaryTrayWnd') {
+    applyPrimaryWindowCoverage(false, false);
+    return;
+  }
+  const mi = monInfo || native.getPrimaryMonitorInfo();
+  if (!mi || !mi.monitor || !native.isWindowOnPrimaryMonitor(hwnd, mi)) {
+    applyPrimaryWindowCoverage(false, false);
+    return;
+  }
+  // Pure 1-syscall in-kernel check on the active foreground window ONLY (0 EnumWindows, 0 DWM ALPC, 0 background/cloaked false triggers!)
+  let isZoomed = false;
+  try { isZoomed = Boolean(native.fn.IsZoomed(hwnd)); } catch (e) {}
+  if (isZoomed) {
+    applyPrimaryWindowCoverage(needMax, needDodge);
+    return;
+  }
+  if (!needDodge) {
+    applyPrimaryWindowCoverage(false, false);
+    return;
+  }
+  const rc = native.windowRect(hwnd);
+  if (!rc) {
+    applyPrimaryWindowCoverage(false, false);
+    return;
+  }
+  const disp = primaryDisplay();
+  const sf = disp.scaleFactor || 1;
+  const topBarPhysH = Math.round((isSplitMenuBar() ? 36 : 28) * sf);
+  const bottomOff = Math.max(0, Math.min(20, Number((cfg.dock && cfg.dock.bottomOffset) ?? 6)));
+  const dockShelfPhysH = Math.round(((cfg.dock && cfg.dock.iconSize ? cfg.dock.iconSize : 50) + 24 + bottomOff) * sf);
+  const wb = cachedDockBounds;
+  const dockSpan = (dockHitRect && wb)
+    ? { left: Math.round((wb.x + dockHitRect.left) * sf), right: Math.round((wb.x + dockHitRect.right) * sf) }
+    : null;
+  const cov = dockMetrics.evaluateWindowCoverage({
+    rect: rc,
+    isZoomed: false,
+    monRect: mi.monitor,
+    topBarH: topBarPhysH,
+    dockShelfZoneH: dockShelfPhysH,
+    dockSpan,
+  });
+  applyPrimaryWindowCoverage(needMax ? cov.touchesTopMaximized : false, cov.overlapsDock);
+}
+
+function refreshPrimaryWindowCoverage(monInfo) {
+  const targetHwnd = lastNonSelfHwnd || 0;
+  const targetCls = targetHwnd ? native.getClass(targetHwnd) : '';
+  syncForegroundMaximizedState(targetHwnd, targetCls, monInfo);
+}
+
 function currentDockWinHeight() {
   return dockMetrics.computeDockWinHeight(cfg && cfg.dock);
 }
@@ -1093,12 +1268,13 @@ async function verifyDockVisible(forceNudge = false) {
   if (cfg.taskbar && cfg.taskbar.mode === 'hidden' && !taskbarPeeked && native.isTaskbarVisible()) {
     native.setTaskbarVisible(false);
   }
-  const needsHeal = !dockWin.isVisible() || native.isIconic(hwnd) || native.isWindowBuried(hwnd);
+  const needsHeal = !dockWin.isVisible() || native.isIconic(hwnd) || await native.isWindowBuriedAsync(hwnd);
+  if (fullscreenActive || fsGen !== fullscreenGeneration || !dockWin || dockWin.isDestroyed()) return;
   if (needsHeal) {
     if (fullscreenActive || fsGen !== fullscreenGeneration) return;
     showLayeredWindowCleanly(dockWin, 'pop-up-menu', 'dock');
     native.setExactBounds(hwnd, targetDockPhys.x, targetDockPhys.y, targetDockPhys.w, targetDockPhys.h);
-    if (!cfg.dock.autoHide) {
+    if (!isDockAutoHidingNow()) {
       dockAutoShown = true;
       try { dockWin.webContents.send('dock:visibility', true); } catch (e) {}
     }
@@ -1106,7 +1282,7 @@ async function verifyDockVisible(forceNudge = false) {
     nudgeDockSurface();
     return;
   }
-  if (!cfg.dock.autoHide) {
+  if (!isDockAutoHidingNow()) {
     let blankSurface = false;
     try {
       const wb = dockWin.getBounds();
@@ -1267,7 +1443,11 @@ function layoutShellWindows() {
         if (dockReady) {
           const shownNow = showLayeredWindowCleanly(dockWin, 'pop-up-menu', 'dock');
 
-          const shouldReserve = cfg.dock.reserve && !cfg.dock.autoHide && !tbVisible && cfg.taskbar.mode === 'hidden';
+          const shouldReserve = dockMetrics.shouldReserveDockWorkArea({
+            dockCfg: cfg.dock,
+            taskbarVisible: tbVisible,
+            taskbarMode: cfg.taskbar.mode,
+          });
           if (shouldReserve) {
             const bottomOff = Math.max(0, Math.min(20, Number(cfg.dock.bottomOffset ?? 6)));
             const reserveH = Math.round(((cfg.dock.iconSize || 50) + 21 + bottomOff) * sf);
@@ -1332,12 +1512,19 @@ function layoutShellWindows() {
             }
           }, 460);
 
-          if (!cfg.dock.autoHide) {
+          if (!isDockAutoHidingNow()) {
             clearTimeout(dockHideTimer);
             dockHideTimer = null;
             dockAutoShown = true;
             try { dockWin.webContents.send('dock:visibility', true); } catch (e) {}
+          } else if (!dockAutoShown) {
+            if (!dockIgnoringMouse) {
+              dockIgnoringMouse = true;
+              try { dockWin.setIgnoreMouseEvents(true); } catch (e) {}
+            }
+            try { dockWin.webContents.send('dock:visibility', false); } catch (e) {}
           }
+          pushDockBackdropState(true);
         }
       } else {
         targetDockPhys = null;
@@ -1474,6 +1661,7 @@ function islandStatePayload(includeExpanded = true) {
   const impDot = importantDotTracker.getState(ic, notifDnd);
   const base = {
     placement: islandPlacement(),
+    hasMaximized: isAdaptiveMaximizedTopBar(),
     themeDark: isDark(),
     islandCfg: ic,
     visibleTabs: islandModel.getVisibleTabs(ic).filter((t) => t.id !== 'ai'),
@@ -1532,7 +1720,7 @@ function pushIslandUpdate(force = false) {
     : null;
   const hash = full
     ? JSON.stringify([
-      1, islandCfgVersion, p.placement, p.themeDark, p.desktopIcons, mediaDigest(p.media), p.privacy,
+      1, islandCfgVersion, p.placement, p.hasMaximized ? 1 : 0, p.themeDark, p.desktopIcons, mediaDigest(p.media), p.privacy,
       p.timer, p.keepAwake, p.nightShift, p.notifDnd, p.notifUnread, p.notifSyncEnabled,
       p.importantDot, aiSig,
       p.notifs.map((n) => n.id), p.note.length,
@@ -1541,7 +1729,7 @@ function pushIslandUpdate(force = false) {
       p.shelf.map((f) => [f.path, f.thumb ? 1 : 0]),
     ])
     : JSON.stringify([
-      0, islandCfgVersion, p.placement, p.themeDark, mediaDigest(p.media), p.privacy,
+      0, islandCfgVersion, p.placement, p.hasMaximized ? 1 : 0, p.themeDark, mediaDigest(p.media), p.privacy,
       p.timer.running ? p.timer : [0, p.timer.mode],
       p.keepAwake, p.notifDnd, p.notifUnread, p.importantDot, aiSig, p.shelfCount, p.note.slice(0, 24),
       p.audio && [p.audio.volume, p.audio.muted, rx >= 262144 ? Math.round(rx / 16384) : 0],
@@ -1964,10 +2152,12 @@ function showOsdPayload(payload) {
   const ic = cfg && cfg.island;
   if (isIslandEffectivelyEnabled() && ic && ic.takeoverOsd !== false && !fullscreenActive && islandWin && !islandWin.isDestroyed() && islandWin.isVisible()) {
     const ih = native.hwndOf(islandWin);
-    if (native.isWindowBuried(ih)) {
-      islandWin.setAlwaysOnTop(true, 'screen-saver');
-      native.keepOnTop(ih);
-    }
+    native.isWindowBuriedAsync(ih).then((buried) => {
+      if (buried && !fullscreenActive && islandWin && !islandWin.isDestroyed() && islandWin.isVisible()) {
+        islandWin.setAlwaysOnTop(true, 'screen-saver');
+        native.keepOnTop(ih);
+      }
+    }).catch(() => {});
     islandWin.webContents.send('island:activity', payload);
     return;
   }
@@ -1986,7 +2176,7 @@ function showOsdPayload(payload) {
     ? Math.min(b.y + b.height, wa.y + wa.height)
     : (b.y + b.height);
   const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
-  const dockClear = (!fullscreenActive && cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide)
+  const dockClear = isDockVisuallyShownNow()
     ? ((cfg.dock.iconSize || 50) + 46 + bottomOff)
     : 56;
   const y = Math.max(b.y + 44, Math.round(bottomBase - dockClear - h));
@@ -2870,9 +3060,12 @@ function createDock() {
     dockReady = true;
     layoutShellWindows();
     if (dockWin && !dockWin.isDestroyed()) {
-      if (!cfg.dock.autoHide) {
+      if (!isDockAutoHidingNow()) {
         dockAutoShown = true;
         try { dockWin.webContents.send('dock:visibility', true); } catch (e) {}
+      } else {
+        dockAutoShown = false;
+        try { dockWin.webContents.send('dock:visibility', false); } catch (e) {}
       }
       if (Date.now() - lastDockStateServedAt > 150) pushDockUpdate(true);
       scheduleDockBootCheck();
@@ -3592,7 +3785,7 @@ function prewarmLaunchpadWallSlice() {
     const x = Math.round(b.x + (b.width - w) / 2);
     const bottomBase = effectiveTaskbarVisible() ? Math.min(b.y + b.height, wa.y + wa.height) : (b.y + b.height);
     const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
-    const dockReserve = (cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide) ? ((cfg.dock.iconSize || 50) + 28 + bottomOff) : 18;
+    const dockReserve = isDockVisuallyShownNow() ? ((cfg.dock.iconSize || 50) + 28 + bottomOff) : 18;
     const y = Math.max(b.y + 40, Math.round(bottomBase - dockReserve - panelH - pad - 10));
     computeLaunchpadWallSliceAsync(wpPath, b.width, b.height, (x + pad) - b.x, (y + pad) - b.y, panelW, panelH).catch(() => {});
   } catch (e) {}
@@ -3621,7 +3814,7 @@ function toggleLaunchpad() {
   const x = Math.round(b.x + (b.width - w) / 2);
   const bottomBase = effectiveTaskbarVisible() ? Math.min(b.y + b.height, wa.y + wa.height) : (b.y + b.height);
   const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
-  const dockReserve = (cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide) ? ((cfg.dock.iconSize || 50) + 28 + bottomOff) : 18;
+  const dockReserve = isDockVisuallyShownNow() ? ((cfg.dock.iconSize || 50) + 28 + bottomOff) : 18;
   const y = Math.max(b.y + 40, Math.round(bottomBase - dockReserve - panelH - pad - 10));
   const panelX = (x + pad) - b.x;
   const panelY = (y + pad) - b.y;
@@ -3887,7 +4080,7 @@ function togglePowerMenu() {
   const w = 332, h = 377;
   const bottomBase = effectiveTaskbarVisible() ? Math.min(b.y + b.height, wa.y + wa.height) : (b.y + b.height);
   const bottomOff = Math.max(0, Math.min(20, Number((cfg && cfg.dock && cfg.dock.bottomOffset) ?? 6)));
-  const dockClear = (cfg && cfg.dock && cfg.dock.enabled && !cfg.dock.autoHide)
+  const dockClear = isDockVisuallyShownNow()
     ? ((cfg.dock.iconSize || 50) + 28 + bottomOff)
     : 16;
   const x = Math.round(b.x + (b.width - w) / 2);
@@ -4165,6 +4358,7 @@ function buildDockPayload(prefetchedWins = null) {
   return {
     cfg: cfg.dock,
     themeDark: isDark(),
+    fullWidthBackdrop: isAdaptiveMaximizedDock(),
     pinned,
     running,
     finderRunning: finderWins.length > 0,
@@ -4181,7 +4375,7 @@ let dockUpdateQueued = false;
 let dockUpdateQueuedForce = false;
 function pushDockUpdate(force = false) {
   if (!dockWin || dockWin.isDestroyed()) return;
-  if (!force && (!cfg || !cfg.dock.enabled || !dockWin.isVisible() || (cfg.dock.autoHide && !dockAutoShown))) return;
+  if (!force && (!cfg || !cfg.dock.enabled || !dockWin.isVisible() || (isDockAutoHidingNow() && !dockAutoShown))) return;
   if (dockUpdateInFlight) {
     dockUpdateQueued = true;
     if (force) dockUpdateQueuedForce = true;
@@ -4191,7 +4385,7 @@ function pushDockUpdate(force = false) {
   const exclude = selfPids();
   native.listAppWindowsAsync(exclude).then((wins) => {
     if (!dockWin || dockWin.isDestroyed()) return;
-    if (!force && (!cfg || !cfg.dock.enabled || !dockWin.isVisible() || (cfg.dock.autoHide && !dockAutoShown))) return;
+    if (!force && (!cfg || !cfg.dock.enabled || !dockWin.isVisible() || (isDockAutoHidingNow() && !dockAutoShown))) return;
     perfGuard.runPhase('pushDockUpdate', () => {
       const payload = buildDockPayload(wins);
       const winSig = (arr) => (arr || []).map((w) => [w.hwnd, w.minimized ? 1 : 0, (w.title || '').slice(0, 40)]);
@@ -4203,6 +4397,7 @@ function pushDockUpdate(force = false) {
         a: payload.activeHwnd,
         c: payload.cfg,
         d: payload.themeDark,
+        m: payload.fullWidthBackdrop ? 1 : 0,
       });
       if (force || hash !== lastDockPayloadHash) {
         lastDockPayloadHash = hash;
@@ -4228,6 +4423,7 @@ function pushMenuBarUpdate(force = false) {
     cfg: cfg.menubar,
     brandStyle: cfg.brandStyle || 'clean',
     splitBar: isSplitMenuBar(),
+    hasMaximized: isAdaptiveMaximizedTopBar(),
     themeDark: isDark(),
     activeApp: lastActiveAppName,
     stats: sys.getSystemStats(),
@@ -4310,8 +4506,8 @@ function startDockCursorLoop() {
     const now = Date.now();
     try {
       perfGuard.runPhase('cursorLoop', () => {
-      const pt = screen.getCursorScreenPoint();
       const dispObj = primaryDisplay();
+      const pt = getCursorDip(dispObj);
       const disp = dispObj.bounds;
       const wa = dispObj.workArea;
       const prevX = prevPtX;
@@ -4333,8 +4529,9 @@ function startDockCursorLoop() {
         if (nearBottom) inActiveZone = true;
         if (nearBottom && stillCount < 10) fast = true;
 
-        // 1) Auto-hide edge reveal / hide (uses actual bottomBase so it works in BOTH normal & hidden taskbar modes!)
-        if (cfg.dock.autoHide) {
+        // 1) Auto-hide / Smart-Dodge edge reveal & hide (works in BOTH normal & hidden taskbar modes!)
+        const dockHidingNow = isDockAutoHidingNow();
+        if (dockHidingNow) {
           const tbVisible = effectiveTaskbarVisible();
           const edgeY = tbVisible ? Math.min(disp.y + disp.height, wa.y + wa.height) : (disp.y + disp.height);
           const inX = pt.x >= disp.x + 40 && pt.x <= disp.x + disp.width - 40;
@@ -4355,7 +4552,7 @@ function startDockCursorLoop() {
               if (!dockHideTimer) {
                 dockHideTimer = setTimeout(() => {
                   dockHideTimer = null;
-                  if (!cfg || !cfg.dock.autoHide || dockMenuOpen || dockPreviewHovered || dockMouseInside) return;
+                  if (!cfg || !isDockAutoHidingNow() || dockMenuOpen || dockPreviewHovered || dockMouseInside) return;
                   const dlStillOpen = downloadsWin && !downloadsWin.isDestroyed() && downloadsWin.isVisible();
                   const pvStillOpen = dockPreviewWin && !dockPreviewWin.isDestroyed() && dockPreviewWin.isVisible();
                   if (dlStillOpen || pvStillOpen) return;
@@ -4382,7 +4579,8 @@ function startDockCursorLoop() {
         // 2) Tight, exact pill hit-test (never swallows clicks above/beside Dock + buried Z-order self-heal!)
         const localX = pt.x - wb.x;
         const localY = pt.y - wb.y;
-        const hr = dockHitRect || (!cfg.dock.autoHide || dockAutoShown
+        const dockVisibleNow = !dockHidingNow || dockAutoShown;
+        const hr = dockHitRect || (dockVisibleNow
           ? {
             left: Math.round(wb.width * 0.2),
             right: Math.round(wb.width * 0.8),
@@ -4400,7 +4598,7 @@ function startDockCursorLoop() {
         const topEdge = hr
           ? (dockMouseInside ? Math.min(hr.top, hr.magTop) - (usesMag ? 6 : 4) : hr.top - 4)
           : 0;
-        const hit = Boolean(hr) && (!cfg.dock.autoHide || dockAutoShown)
+        const hit = Boolean(hr) && dockVisibleNow
           && localX >= hr.left - padX && localX <= hr.right + padX
           && localY >= topEdge && localY <= hr.bottom + 8;
 
@@ -4426,7 +4624,7 @@ function startDockCursorLoop() {
         } else {
           // Soft Proximity Aura (+72px above, +64px sides) ONLY in wave/pop magnification modes!
           let prox = 0;
-          if (usesMag && hr && (!cfg.dock.autoHide || dockAutoShown) && localY <= hr.bottom + 14) {
+          if (usesMag && hr && dockVisibleNow && localY <= hr.bottom + 14) {
             const dy = Math.max(0, topEdge - localY);
             const dx = localX < hr.left - padX
               ? (hr.left - padX - localX)
@@ -4563,7 +4761,17 @@ function startLoops() {
       appBarHint: appBarFullscreenHint,
       ...(meta ? { exe: meta.exeName || '', cls: meta.cls || '', isZoomed: Boolean(meta.isZoomed), rect: meta.rect } : {}),
     });
+    if (!want) {
+      // Refresh maximized/dock-overlap state BEFORE re-showing shell bars so exiting F11 onto a maximized browser never flashes Dock!
+      refreshPrimaryWindowCoverage(currentPrimaryMonitorRects());
+      if (isDockAutoHidingNow()) dockAutoShown = false;
+    }
     layoutShellWindows();
+    if (!want) {
+      pushMenuBarUpdate(false);
+      pushIslandUpdate(false);
+      pushDockBackdropState(true);
+    }
     if (liveWall) {
       const pauseFs = !cfg || !cfg.liveWallpaper || cfg.liveWallpaper.pauseOnFullscreen !== false;
       liveWall.setPauseReason('fullscreen', want && pauseFs);
@@ -4692,6 +4900,7 @@ function startLoops() {
       if (lastFgHwnd && lastFgCls !== 'WorkerW' && lastFgCls !== 'Progman') {
         resolveFullscreenState(rawHwnd, monInfo, '');
       }
+      if (!fullscreenActive) syncForegroundMaximizedState(lastFgHwnd, lastFgCls, monInfo);
       syncLiveWallpaperMaximizedPause(lastFgHwnd, lastFgCls, monInfo);
       return;
     }
@@ -4725,6 +4934,7 @@ function startLoops() {
     // Evaluate fullscreen FIRST before any taskbar hide or Z-order touch so a hidden Dock is NEVER resurrected!
     const fgExe = fg.path ? path.basename(fg.path).toLowerCase() : '';
     const isFs = resolveFullscreenState(fg.hwnd, monInfo, fgExe);
+    if (!isFs && !fullscreenActive) syncForegroundMaximizedState(fg.hwnd, fg.cls, monInfo);
     syncLiveWallpaperMaximizedPause(fg.hwnd, fg.cls, monInfo);
 
     // Edge-triggered hidden taskbar re-hide with 1.5s cooldown so Explorer's async visibility transition NEVER loops!
@@ -4759,12 +4969,16 @@ function startLoops() {
     });
   }, 280);
 
-  // Refresh Dock running apps + icons (1500ms) & self-heal visibility/Z-order (3000ms)
-  const selfHealShellBar = (win, targetPhys, level, isDock = false) => {
+  // Async visibility/Z-order self-heal (zero synchronous DWM ALPC on main thread!)
+  let dockHealInFlight = false;
+  const selfHealShellBarAsync = async (win, targetPhys, level, isDock = false, healGen = fullscreenGeneration) => {
     if (!win || win.isDestroyed() || !targetPhys) return;
     if (isDock && dockNudging) return;
     const hwnd = native.hwndOf(win);
-    const buried = !win.isVisible() || native.isWindowBuried(hwnd);
+    const buried = !win.isVisible() || await native.isWindowBuriedAsync(hwnd);
+    if (healGen !== fullscreenGeneration || systemPaused || fullscreenActive || stageWallOpen) return;
+    if (!win || win.isDestroyed() || !targetPhys) return;
+    if (isDock && dockNudging) return;
     if (buried) {
       const kind = isDock ? 'dock' : (win === islandWin ? 'island' : '');
       showLayeredWindowCleanly(win, level, kind);
@@ -4773,7 +4987,7 @@ function startLoops() {
         // Always re-raise Dynamic Island right after MenuBar so MenuBar NEVER jumps above Island!
         native.keepOnTop(native.hwndOf(islandWin));
       }
-      if (isDock && cfg && !cfg.dock.autoHide) {
+      if (isDock && cfg && !isDockAutoHidingNow()) {
         dockAutoShown = true;
         try { win.webContents.send('dock:visibility', true); } catch (e) {}
         if (!dockMouseInside) nudgeDockSurface();
@@ -4791,17 +5005,21 @@ function startLoops() {
   };
 
   // Refresh Dock running apps + icons (3000ms; foreground switches already update instantaneously!)
-  // & self-heal visibility/Z-order (6000ms, skipped during active hover to eliminate DWM Z-order walks!)
+  // & self-heal visibility/Z-order (6000ms, fully async + skipped during active hover!)
   let dockHealTick = 0;
   setInterval(() => {
     if (systemPaused || fullscreenActive || stageWallOpen) return;
     dockHealTick++;
     pushDockUpdate(false);
-    if (dockHealTick % 2 === 0 && !dockMouseInside && !islandMouseInside) {
+    if (dockHealTick % 2 === 0 && !dockMouseInside && !islandMouseInside && !dockHealInFlight) {
       perfGuard.runPhase('dockHealLoop', () => {
-        if (cfg && cfg.menubar.enabled && menubarReady) selfHealShellBar(menubarWin, targetMenuBarPhys, 'pop-up-menu', false);
-        if (cfg && cfg.dock.enabled && dockReady) selfHealShellBar(dockWin, targetDockPhys, 'pop-up-menu', true);
-        if (isIslandEffectivelyEnabled()) selfHealShellBar(islandWin, targetIslandPhys, 'screen-saver', false);
+        dockHealInFlight = true;
+        const healGen = fullscreenGeneration;
+        const tasks = [];
+        if (cfg && cfg.menubar.enabled && menubarReady) tasks.push(selfHealShellBarAsync(menubarWin, targetMenuBarPhys, 'pop-up-menu', false, healGen));
+        if (cfg && cfg.dock.enabled && dockReady) tasks.push(selfHealShellBarAsync(dockWin, targetDockPhys, 'pop-up-menu', true, healGen));
+        if (isIslandEffectivelyEnabled()) tasks.push(selfHealShellBarAsync(islandWin, targetIslandPhys, 'screen-saver', false, healGen));
+        Promise.all(tasks).catch(() => {}).finally(() => { dockHealInFlight = false; });
       });
     }
   }, 3000);
@@ -5231,7 +5449,54 @@ function showDockContextMenu({ kind, raw }) {
           broadcast('config:update', cfg);
         },
       },
-      { label: cfg.dock.autoHide ? '关闭自动隐藏程序坞' : '开启自动隐藏程序坞', click: () => { config.set('dock.autoHide', !cfg.dock.autoHide); layoutShellWindows(); pushDockUpdate(true); broadcast('config:update', cfg); } },
+      {
+        label: '程序坞显示方式',
+        submenu: [
+          {
+            label: '常驻显示（推荐 · 最大化自动全宽贴合）',
+            type: 'radio',
+            checked: effectiveDockHideMode() === 'never',
+            click: () => {
+              config.set('dock.hideMode', 'never');
+              config.set('dock.autoHide', false);
+              dockDodgedByWindow = false;
+              refreshPrimaryWindowCoverage(native.getPrimaryMonitorInfo());
+              layoutShellWindows();
+              pushDockUpdate(true);
+              pushDockBackdropState(true);
+              broadcast('config:update', cfg);
+            },
+          },
+          {
+            label: '智能避让（桌面常驻 · 窗口最大化自动隐藏）',
+            type: 'radio',
+            checked: effectiveDockHideMode() === 'dodge',
+            click: () => {
+              config.set('dock.hideMode', 'dodge');
+              config.set('dock.autoHide', false);
+              refreshPrimaryWindowCoverage(native.getPrimaryMonitorInfo());
+              layoutShellWindows();
+              pushDockUpdate(true);
+              pushDockBackdropState(true);
+              broadcast('config:update', cfg);
+            },
+          },
+          {
+            label: '始终自动隐藏',
+            type: 'radio',
+            checked: effectiveDockHideMode() === 'always',
+            click: () => {
+              config.set('dock.hideMode', 'always');
+              config.set('dock.autoHide', true);
+              dockAutoShown = false;
+              layoutShellWindows();
+              pushDockUpdate(true);
+              pushDockBackdropState(true);
+              broadcast('config:update', cfg);
+            },
+          },
+        ],
+      },
       { label: '切换深色 / 浅色模式', click: () => executeCommand('toggle-dark') },
     );
   } else if (raw) {
@@ -5646,7 +5911,7 @@ function setupIpc() {
   installIpcTelemetry();
   ipcMain.handle('config:get', () => cfg);
   const LAYOUT_KEYS = new Set([
-    'dock.enabled', 'dock.autoHide', 'dock.reserve', 'dock.iconSize', 'dock.bottomOffset',
+    'dock.enabled', 'dock.hideMode', 'dock.autoHide', 'dock.reserve', 'dock.iconSize', 'dock.bottomOffset',
     'dock.magnify', 'dock.magnifySize', 'dock.hoverStyle',
     'menubar.enabled', 'menubar.reserve', 'menubar.blur',
     'island', 'island.enabled', 'island.placement', 'island.style', 'island.collapseWhenAllOff', 'island.modules',
@@ -5654,6 +5919,29 @@ function setupIpc() {
   ]);
   ipcMain.handle('config:set', (_e, key, value) => {
     config.set(key, value);
+    if (key === 'dock.hideMode') {
+      config.set('dock.autoHide', value === 'always');
+      if (value === 'always') {
+        dockAutoShown = false;
+      } else if (value === 'never') {
+        dockDodgedByWindow = false;
+        dockAutoShown = true;
+      }
+      refreshPrimaryWindowCoverage(native.getPrimaryMonitorInfo());
+      pushDockBackdropState(true);
+    } else if (key === 'dock.autoHide') {
+      config.set('dock.hideMode', value ? 'always' : 'never');
+      if (value) dockAutoShown = false;
+      else { dockDodgedByWindow = false; dockAutoShown = true; }
+      refreshPrimaryWindowCoverage(native.getPrimaryMonitorInfo());
+      pushDockBackdropState(true);
+    } else if (key === 'dock.adaptiveBackdrop' || key === 'dock.reserve' || key === 'taskbar.mode') {
+      refreshPrimaryWindowCoverage(native.getPrimaryMonitorInfo());
+      pushDockBackdropState(true);
+    } else if (key === 'menubar.adaptiveBackdrop') {
+      refreshPrimaryWindowCoverage(native.getPrimaryMonitorInfo());
+      pushIslandUpdate(true);
+    }
     if (key === 'brandStyle') {
       const curLogo = (cfg.menubar && cfg.menubar.logoStyle) || 'macdesk';
       if (value === 'classic' && curLogo !== 'custom') config.set('menubar.logoStyle', 'classic');
@@ -5787,29 +6075,37 @@ function setupIpc() {
     taskbarPeeked = false;
     if (name === 'immersive') {
       config.set('dock.enabled', true);
+      config.set('dock.hideMode', 'never');
       config.set('dock.autoHide', false);
       config.set('dock.reserve', true);
+      config.set('dock.adaptiveBackdrop', true);
       config.set('dock.magnify', true);
       config.set('dock.hoverStyle', 'wave');
       config.set('menubar.enabled', true);
       config.set('menubar.blur', true);
       config.set('menubar.reserve', true);
+      config.set('menubar.adaptiveBackdrop', true);
       config.set('taskbar.mode', 'hidden');
       sys.applyTaskbarMode('hidden');
       native.setDesktopIcons(false);
     } else if (name === 'balanced') {
       config.set('dock.enabled', true);
+      config.set('dock.hideMode', 'never');
       config.set('dock.autoHide', false);
       config.set('dock.reserve', false);
+      config.set('dock.adaptiveBackdrop', true);
       config.set('dock.magnify', true);
       config.set('dock.hoverStyle', 'wave');
       config.set('menubar.enabled', true);
       config.set('menubar.blur', true);
       config.set('menubar.reserve', true);
+      config.set('menubar.adaptiveBackdrop', true);
       config.set('taskbar.mode', 'normal');
       sys.applyTaskbarMode('normal');
       native.setDesktopIcons(true);
     }
+    refreshPrimaryWindowCoverage(native.getPrimaryMonitorInfo());
+    pushDockBackdropState(true);
     layoutShellWindows();
     pushDockUpdate(true);
     pushMenuBarUpdate();
@@ -7590,7 +7886,18 @@ app.whenReady().then(async () => {
     hwAccel: process.argv.includes('--hw-accel'),
     display: bootDisp ? `${bootDisp.bounds.width}x${bootDisp.bounds.height}@${bootDisp.scaleFactor}` : 'unknown',
     taskbar: cfg.taskbar && cfg.taskbar.mode,
-    dock: { enabled: cfg.dock && cfg.dock.enabled, reserve: cfg.dock && cfg.dock.reserve, autoHide: cfg.dock && cfg.dock.autoHide },
+    dock: {
+      enabled: cfg.dock && cfg.dock.enabled,
+      hideMode: effectiveDockHideMode(),
+      reserve: cfg.dock && cfg.dock.reserve,
+      adaptiveBackdrop: !cfg.dock || cfg.dock.adaptiveBackdrop !== false,
+      autoHide: cfg.dock && cfg.dock.autoHide,
+    },
+    menubar: {
+      enabled: cfg.menubar && cfg.menubar.enabled,
+      reserve: cfg.menubar && cfg.menubar.reserve,
+      adaptiveBackdrop: !cfg.menubar || cfg.menubar.adaptiveBackdrop !== false,
+    },
     island: { enabled: isIslandEffectivelyEnabled(), placement: islandPlacement() },
     osdReplace: Boolean(!cfg.osd || cfg.osd.replaceNative !== false),
     winKey: cfg.keys && cfg.keys.winKeyAction,

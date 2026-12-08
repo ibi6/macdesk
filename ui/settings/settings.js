@@ -687,8 +687,43 @@
   bindToggle('chk-dock-bounce', 'dock.bounce');
   bindToggle('chk-dock-preview', 'dock.showPreview');
   bindToggle('chk-dock-tooltip', 'dock.showTooltip');
-  bindToggle('chk-dock-autohide', 'dock.autoHide');
-  bindToggle('chk-dock-reserve', 'dock.reserve');
+  const chkDockReserve = document.getElementById('chk-dock-reserve');
+  bindToggle('chk-dock-adaptive', 'dock.adaptiveBackdrop');
+  const segDockHideMode = document.getElementById('seg-dock-hidemode');
+  const syncDockReserveRow = (mode, reserveOn = (chkDockReserve ? chkDockReserve.checked : true)) => {
+    const row = document.getElementById('row-dock-reserve');
+    const rowAd = document.getElementById('row-dock-adaptive');
+    const desc = document.getElementById('desc-dock-reserve');
+    const isNever = mode === 'never';
+    if (row) row.style.opacity = isNever ? '1' : '0.48';
+    if (rowAd) rowAd.style.opacity = (isNever && reserveOn) ? '1' : '0.48';
+    if (desc) {
+      desc.textContent = isNever
+        ? '常驻显示时预留底部工作区，防止最大化窗口底部被 Dock 遮挡'
+        : (mode === 'dodge'
+          ? '「智能避让」无需预留底部工作区，最大化浏览器等应用将自动铺满至屏幕底边'
+          : '「始终隐藏」模式下不预留工作区，鼠标碰到底边自动唤出');
+    }
+  };
+  if (chkDockReserve) {
+    chkDockReserve.addEventListener('change', async () => {
+      await window.macdesk.setConfig('dock.reserve', chkDockReserve.checked);
+      const activeBtn = segDockHideMode && segDockHideMode.querySelector('button.active');
+      syncDockReserveRow((activeBtn && activeBtn.dataset.val) || 'never', chkDockReserve.checked);
+    });
+  }
+  if (segDockHideMode) {
+    segDockHideMode.querySelectorAll('button').forEach((b) => {
+      b.onclick = async () => {
+        const v = b.dataset.val;
+        await window.macdesk.setConfig('dock.hideMode', v);
+        segDockHideMode.querySelectorAll('button').forEach((n) => n.classList.toggle('active', n.dataset.val === v));
+        syncDockReserveRow(v);
+        const names = { never: '常驻显示（最大化自动全宽贴合）', dodge: '智能避让（窗口最大化自动隐藏）', always: '始终自动隐藏' };
+        toast(`程序坞已切为「${names[v] || v}」`);
+      };
+    });
+  }
   bindToggle('chk-dock-plate', 'dock.plate');
   bindToggle('chk-dock-running', 'dock.showRunning');
   bindToggle('chk-dock-settings', 'dock.showSettings');
@@ -801,6 +836,7 @@
   bindToggle('chk-mb-enabled', 'menubar.enabled');
   bindToggle('chk-mb-blur', 'menubar.blur');
   bindToggle('chk-mb-reserve', 'menubar.reserve');
+  bindToggle('chk-mb-adaptive', 'menubar.adaptiveBackdrop');
   bindToggle('chk-mb-stats', 'menubar.showStats');
   bindToggle('chk-mb-net', 'menubar.showNetSpeed');
   bindToggle('chk-mb-battery', 'menubar.showBattery');
@@ -2844,8 +2880,16 @@
     document.getElementById('chk-dock-bounce').checked = cfg.dock.bounce !== false;
     document.getElementById('chk-dock-preview').checked = cfg.dock.showPreview !== false;
     document.getElementById('chk-dock-tooltip').checked = cfg.dock.showTooltip !== false;
-    document.getElementById('chk-dock-autohide').checked = Boolean(cfg.dock.autoHide);
+    const dockHideMode = (cfg.dock.hideMode === 'dodge' || cfg.dock.hideMode === 'never' || cfg.dock.hideMode === 'always')
+      ? cfg.dock.hideMode
+      : (cfg.dock.autoHide ? 'always' : 'never');
+    if (segDockHideMode) {
+      segDockHideMode.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.val === dockHideMode));
+    }
     document.getElementById('chk-dock-reserve').checked = Boolean(cfg.dock.reserve);
+    const chkDockAdaptive = document.getElementById('chk-dock-adaptive');
+    if (chkDockAdaptive) chkDockAdaptive.checked = cfg.dock.adaptiveBackdrop !== false;
+    syncDockReserveRow(dockHideMode, Boolean(cfg.dock.reserve));
     document.getElementById('chk-dock-plate').checked = Boolean(cfg.dock.plate);
     document.getElementById('chk-dock-running').checked = Boolean(cfg.dock.showRunning);
     document.getElementById('chk-dock-settings').checked = cfg.dock.showSettings !== false;
@@ -2878,6 +2922,8 @@
     document.getElementById('chk-mb-enabled').checked = Boolean(cfg.menubar.enabled);
     document.getElementById('chk-mb-blur').checked = Boolean(cfg.menubar.blur);
     document.getElementById('chk-mb-reserve').checked = Boolean(cfg.menubar.reserve);
+    const chkMbAdaptive = document.getElementById('chk-mb-adaptive');
+    if (chkMbAdaptive) chkMbAdaptive.checked = cfg.menubar.adaptiveBackdrop !== false;
     document.getElementById('chk-mb-stats').checked = cfg.menubar.showStats !== false;
     document.getElementById('chk-mb-net').checked = cfg.menubar.showNetSpeed !== false;
     document.getElementById('chk-mb-battery').checked = Boolean(cfg.menubar.showBattery);

@@ -363,4 +363,69 @@ test('non-blocking DWM/Dock/Notification/Drag guards prevent main-thread stalls'
   // 6) notifications.js runs SQLite snapshot queries off-thread in readSnapshotAsync
   assert.ok(notifSrc.includes('async function querySnapshotFileAsync('), 'notifications.js must define querySnapshotFileAsync');
   assert.ok(notifSrc.includes('await querySnapshotFileAsync(snapBase, limit)'), 'readSnapshotAsync must await off-thread SQLite query');
+
+  // 7) Async burial check + pure in-kernel cursor polling eliminate dockHealLoop & cursorLoop stalls
+  assert.equal(typeof native.isWindowBuriedAsync, 'function');
+  assert.equal(typeof native.getCursorPos, 'function');
+  assert.equal(await native.isWindowBuriedAsync(0), false);
+  const pt = native.getCursorPos();
+  assert.ok(pt === null || (typeof pt.x === 'number' && typeof pt.y === 'number'),
+    'getCursorPos must return numeric {x, y} or null on locked/secure desktop');
+  assert.ok(mainSrc.includes('await native.isWindowBuriedAsync(hwnd)'), 'dockHealLoop must use async isWindowBuriedAsync');
+  assert.ok(mainSrc.includes('const pt = getCursorDip(dispObj);'), 'cursorLoop must read cursor via pure in-kernel getCursorDip');
+  assert.ok(nativeSrc.includes('const wouldBury = isDesk || (pex & WS_EX_TOPMOST) === 0;'),
+    'isWindowBuried must skip DWM isCloaked on sibling topmost windows');
+});
+
+test('perfGuard classifies low-CPU high-page-fault OS swap-in separately from genuine JS stalls', () => {
+  let mono = 10000;
+  let wall = 1700000010000;
+  let cpu = { user: 100000, system: 20000 };
+  let pf = 2000;
+  const stalls = [];
+  const osPressures = [];
+  const guard = createPerfGuard({
+    nowMono: () => mono,
+    nowWall: () => wall,
+    cpuUsage: () => ({ ...cpu }),
+    resourceUsage: () => ({ majorPageFault: pf }),
+    intervalMs: 2000,
+    stallThresholdMs: 650,
+    slowPhaseMs: 250,
+    onStall: (info) => stalls.push(info),
+    onOsPressure: (info) => osPressures.push(info),
+  });
+
+  // 1) External 91%-RAM hard page-fault burst: blockedMs=819, cpuMs=0, pfDelta=504, no slow phase -> os-page-fault
+  mono += 2819;
+  wall += 2819;
+  pf += 504;
+  const rOs = guard.onHeartbeat({ paused: false, fullscreenActive: false, wins: 4 });
+  assert.equal(rOs.stalled, false);
+  assert.equal(rOs.suppressed, 'os-page-fault');
+  assert.equal(stalls.length, 0);
+  assert.equal(osPressures.length, 1);
+
+  // 2) Same pfDelta but preceded by a genuine slow JS phase -> MUST still fire WARN onStall!
+  guard.runPhase('dockHealLoop', () => { mono += 280; wall += 280; });
+  mono += 2520; // total gap 2800 -> blockedMs 800
+  wall += 2520;
+  pf += 510;
+  const rSlow = guard.onHeartbeat({ paused: false, fullscreenActive: false, wins: 4 });
+  assert.equal(rSlow.stalled, true);
+  assert.equal(stalls.length, 1);
+
+  // 3) Advance past slow phase recency window, then trigger high-CPU genuine JS stall -> MUST fire onStall!
+  mono += 6000;
+  wall += 6000;
+  guard.onHeartbeat({ paused: false, fullscreenActive: false, wins: 4 }); // flush
+  stalls.length = 0;
+  mono += 2900; // blockedMs 900
+  wall += 2900;
+  cpu = { user: 220000, system: 40000 }; // +140ms CPU
+  pf += 520;
+  const rCpu = guard.onHeartbeat({ paused: false, fullscreenActive: false, wins: 4 });
+  assert.equal(rCpu.stalled, true);
+  assert.equal(stalls.length, 1);
+  guard.stop();
 });

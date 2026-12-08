@@ -1094,12 +1094,29 @@
               <label class="mac-switch"><input type="checkbox" id="chk-dock-tooltip" /><span class="slider"></span></label>
             </div>
             <div class="row">
-              <div class="row-info"><strong>自动隐藏与显示程序坞</strong><span>平时自动收起以释放屏幕空间，鼠标移至屏幕底边自动滑出</span></div>
-              <label class="mac-switch"><input type="checkbox" id="chk-dock-autohide" /><span class="slider"></span></label>
+              <div class="row-info">
+                <strong>程序坞显示与避让方式</strong>
+                <span>默认「常驻显示」配合下方「最大化全宽贴合」：不隐藏、不遮挡网页、无壁纸露边；也可切换「智能避让」最大化时自动隐藏</span>
+              </div>
+              <div class="segmented" id="seg-dock-hidemode">
+                <button data-val="never">常驻显示</button>
+                <button data-val="dodge">智能避让</button>
+                <button data-val="always">始终隐藏</button>
+              </div>
             </div>
-            <div class="row">
-              <div class="row-info"><strong>为程序坞预留底部工作区</strong><span>关闭自动隐藏时，防止最大化窗口底部被 Dock 遮挡</span></div>
+            <div class="row" id="row-dock-reserve">
+              <div class="row-info">
+                <strong>为程序坞预留底部工作区</strong>
+                <span id="desc-dock-reserve">常驻显示时预留底部工作区，防止最大化窗口底部被 Dock 遮挡</span>
+              </div>
               <label class="mac-switch"><input type="checkbox" id="chk-dock-reserve" /><span class="slider"></span></label>
+            </div>
+            <div class="row" id="row-dock-adaptive">
+              <div class="row-info">
+                <strong>最大化时底栏无缝全宽贴合</strong>
+                <span>桌面保持居中圆角悬浮胶囊；窗口最大化时平滑展开为全宽毛玻璃底栏，彻底消除底部左右壁纸露边与硬黑线</span>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="chk-dock-adaptive" /><span class="slider"></span></label>
             </div>
             <div class="row">
               <div class="row-info"><strong>统一圆角图标底托 (Squircle)</strong><span>为形态各异的 Windows 图标加上 macOS 风格圆角玻璃底板</span></div>
@@ -1199,6 +1216,10 @@
             <div class="row">
               <div class="row-info"><strong>为菜单栏预留顶部工作区 (AppBar)</strong><span>让最大化窗口自动停在菜单栏下方，不遮挡标题栏按钮</span></div>
               <label class="mac-switch"><input type="checkbox" id="chk-mb-reserve" /><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><strong>分翼顶栏最大化时无缝贴合</strong><span>桌面保持透明分翼悬浮胶囊；窗口最大化时自动淡入毛玻璃底板并收轻灵动岛阴影，消除顶部壁纸割裂感</span></div>
+              <label class="mac-switch"><input type="checkbox" id="chk-mb-adaptive" /><span class="slider"></span></label>
             </div>
             <div class="row">
               <div class="row-info"><strong>显示实时 CPU / 内存占用</strong><span>在右上角简洁显示硬件负载，点击可打开任务管理器</span></div>

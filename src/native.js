@@ -1,6 +1,7 @@
 'use strict';
 // Win32 bindings via koffi. All Win32 BOOL types use int32 (exact 4-byte Win32 ABI).
 const koffi = require('koffi');
+const { evaluateWindowCoverage } = require('./dock-metrics');
 
 const user32 = koffi.load('user32.dll');
 const gdi32 = koffi.load('gdi32.dll');
@@ -62,6 +63,7 @@ const fn = {
   SetWindowPos: user32.func('int32 __stdcall SetWindowPos(intptr hwnd, intptr after, int32 x, int32 y, int32 cx, int32 cy, uint32 flags)'),
   GetWindowRect: user32.func('int32 __stdcall GetWindowRect(intptr hwnd, _Out_ MD_RECT *rc)'),
   GetWindowPlacement: user32.func('int32 __stdcall GetWindowPlacement(intptr hwnd, void *lpwndpl)'),
+  GetCursorPos: user32.func('int32 __stdcall GetCursorPos(void *pt)'),
   MonitorFromPoint: user32.func('intptr __stdcall MonitorFromPoint(MD_POINT pt, uint32 flags)'),
   MonitorFromWindow: user32.func('intptr __stdcall MonitorFromWindow(intptr hwnd, uint32 flags)'),
   GetMonitorInfoW: user32.func('int32 __stdcall GetMonitorInfoW(intptr hMon, _Inout_ MD_MONITORINFO *lpmi)'),
@@ -141,6 +143,16 @@ const pathBuf = Buffer.alloc(2048);
 const pathSzBuf = Buffer.alloc(4);
 const qunsAsyncBuf = Buffer.alloc(4);
 const batteryAsyncBuf = Buffer.alloc(12);
+const cursorPtBuf = Buffer.alloc(8);
+
+function getCursorPos() {
+  try {
+    if (!fn.GetCursorPos(cursorPtBuf)) return null;
+    return { x: cursorPtBuf.readInt32LE(0), y: cursorPtBuf.readInt32LE(4) };
+  } catch (e) {
+    return null;
+  }
+}
 
 // Persistent single EnumWindows trampoline (eliminates per-call native callback alloc/free churn!)
 let activeEnumSink = null;
@@ -1239,6 +1251,58 @@ function findFullscreenWindowOnPrimary(excludePids, monInfo, opts = {}) {
 }
 
 /**
+ * Pure in-kernel primary-monitor window coverage scan (0 synchronous DWM ALPC calls!):
+ * Detects whether any visible, non-minimized app window in front of the desktop is maximized
+ * (for adaptive Split-Wing MenuBar backdrop) or overlaps the bottom Dock shelf (for Smart Dock dodge).
+ */
+function inspectPrimaryWindowCoverage(excludePids, monInfo, opts = {}) {
+  const mi = monInfo || getPrimaryMonitorInfo();
+  const monRect = mi && mi.monitor;
+  if (!monRect) return { hasMaximized: false, overlapsDock: false };
+  const topBarH = Number(opts.topBarH) || 36;
+  const dockShelfZoneH = Number(opts.dockShelfZoneH) || 78;
+  const dockSpan = opts.dockSpan || null;
+
+  let hasMaximized = false;
+  let overlapsDock = false;
+  const hwnds = collectTopLevelHwnds();
+  for (let i = 0; i < hwnds.length; i++) {
+    const hwnd = hwnds[i];
+    try {
+      if (!fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd)) continue;
+      const cls = getClass(hwnd);
+      // Stop walking once we reach Desktop (WorkerW / Progman): Win+D pushes windows behind Desktop!
+      if (cls === 'WorkerW' || cls === 'Progman') break;
+      if (IGNORED_CLASSES.has(cls) || FULLSCREEN_IGNORED_CLASSES.has(cls)) continue;
+
+      const pid = getPid(hwnd);
+      if (!pid || pid === process.pid || (excludePids && excludePids.has(pid))) continue;
+
+      const exStyle = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+      if ((exStyle & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) !== 0) continue;
+      if (hwndCloakCache.get(hwnd) === true) continue;
+      if (!isWindowOnPrimaryMonitor(hwnd, mi)) continue;
+
+      const rc = windowRect(hwnd);
+      if (!rc) continue;
+      const isZoomed = Boolean(fn.IsZoomed(hwnd));
+      const res = evaluateWindowCoverage({
+        rect: rc,
+        isZoomed,
+        monRect,
+        topBarH,
+        dockShelfZoneH,
+        dockSpan,
+      });
+      if (res.touchesTopMaximized) hasMaximized = true;
+      if (res.overlapsDock) overlapsDock = true;
+      if (hasMaximized && overlapsDock) break;
+    } catch (e) {}
+  }
+  return { hasMaximized, overlapsDock };
+}
+
+/**
  * Accurate fullscreen detection that catches F11/video/game/Electron/CEF fullscreen, never false-triggers on
  * normal maximized windows, and never hides Dock on screen-recording overlays.
  */
@@ -1341,6 +1405,45 @@ function isTopMost(hwnd) {
  * Returns true if a shell bar (Dock / MenuBar / Island) lost WS_EX_TOPMOST or got pushed
  * behind WorkerW / Progman / any normal non-topmost app window (e.g. after Win+D or UAC).
  */
+function collectBurialCandidates(hwnd) {
+  if (!hwnd || !fn.IsWindow(hwnd)) return { immediate: false, candidates: [] };
+  if (!fn.IsWindowVisible(hwnd) || fn.IsIconic(hwnd)) return { immediate: true, candidates: [] };
+  const ex = Number(fn.GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+  if ((ex & WS_EX_TOPMOST) === 0) return { immediate: true, candidates: [] };
+  const candidates = [];
+  let prev = fn.GetWindow(hwnd, 3); // GW_HWNDPREV: walk up Z-order toward front
+  let steps = 0;
+  let visibleSeen = 0;
+  // Allow up to 256 total HWNDs (Win10 often has 40+ hidden IME/system HWNDs at top of Z-order!)
+  while (prev && steps < 256 && visibleSeen < 32) {
+    steps++;
+    if (fn.IsWindowVisible(prev)) {
+      const pex = Number(fn.GetWindowLongPtrW(prev, GWL_EXSTYLE));
+      // Skip click-through / layered HUD overlays BEFORE DWM isCloaked() / getClass() IPC
+      // so screen recording & OSD overlays never waste DWM RPCs or trigger Z-order fights!
+      const isOverlay = (pex & WS_EX_TRANSPARENT) !== 0
+        || ((pex & WS_EX_LAYERED) !== 0 && ((pex & WS_EX_TOOLWINDOW) !== 0 || (pex & WS_EX_NOACTIVATE) !== 0));
+      if (!isOverlay) {
+        // Check fast in-kernel rect + class BEFORE cross-process DwmGetWindowAttribute(DWMWA_CLOAKED) ALPC!
+        const cls = getClass(prev);
+        const isDesk = cls === 'WorkerW' || cls === 'Progman';
+        const rc = isDesk ? null : windowRect(prev);
+        const substantial = isDesk || Boolean(rc && (rc.right - rc.left) > 4 && (rc.bottom - rc.top) > 4);
+        if (substantial) {
+          visibleSeen++;
+          // Only non-topmost or desktop windows above a topmost bar can actually bury it:
+          // skips 100% of DWM ALPC calls for sibling topmost bars/popups!
+          if (isDesk || (pex & WS_EX_TOPMOST) === 0) {
+            candidates.push(prev);
+          }
+        }
+      }
+    }
+    prev = fn.GetWindow(prev, 3);
+  }
+  return { immediate: false, candidates };
+}
+
 function isWindowBuried(hwnd) {
   if (!hwnd || !fn.IsWindow(hwnd)) return false;
   try {
@@ -1350,29 +1453,45 @@ function isWindowBuried(hwnd) {
     let prev = fn.GetWindow(hwnd, 3); // GW_HWNDPREV: walk up Z-order toward front
     let steps = 0;
     let visibleSeen = 0;
-    // Allow up to 256 total HWNDs (Win10 often has 40+ hidden IME/system HWNDs at top of Z-order!)
     while (prev && steps < 256 && visibleSeen < 32) {
       steps++;
       if (fn.IsWindowVisible(prev)) {
         const pex = Number(fn.GetWindowLongPtrW(prev, GWL_EXSTYLE));
-        // Skip click-through / layered HUD overlays BEFORE DWM isCloaked() / getClass() IPC
-        // so screen recording & OSD overlays never waste DWM RPCs or trigger Z-order fights!
         const isOverlay = (pex & WS_EX_TRANSPARENT) !== 0
           || ((pex & WS_EX_LAYERED) !== 0 && ((pex & WS_EX_TOOLWINDOW) !== 0 || (pex & WS_EX_NOACTIVATE) !== 0));
         if (!isOverlay) {
-          // Check fast in-kernel rect + class BEFORE cross-process DwmGetWindowAttribute(DWMWA_CLOAKED) ALPC!
           const cls = getClass(prev);
           const isDesk = cls === 'WorkerW' || cls === 'Progman';
           const rc = isDesk ? null : windowRect(prev);
           const substantial = isDesk || Boolean(rc && (rc.right - rc.left) > 4 && (rc.bottom - rc.top) > 4);
-          if (substantial && !isCloaked(prev)) {
-            if (isDesk) return true;
-            visibleSeen++;
-            if ((pex & WS_EX_TOPMOST) === 0) return true;
+          if (substantial) {
+            const wouldBury = isDesk || (pex & WS_EX_TOPMOST) === 0;
+            if (!wouldBury) {
+              visibleSeen++;
+            } else if (!isCloaked(prev)) {
+              return true;
+            }
           }
         }
       }
       prev = fn.GetWindow(prev, 3);
+    }
+  } catch (e) {}
+  return false;
+}
+
+/**
+ * Non-blocking burial check for periodic dockHealLoop: pure in-kernel walk in 99.99% of ticks
+ * (0 DWM calls!), and off-thread isCloakedAsync() whenever a non-topmost/desktop candidate appears.
+ */
+async function isWindowBuriedAsync(hwnd) {
+  if (!hwnd || !fn.IsWindow(hwnd)) return false;
+  try {
+    const { immediate, candidates } = collectBurialCandidates(hwnd);
+    if (immediate) return true;
+    for (let i = 0; i < candidates.length; i++) {
+      const cloaked = await isCloakedAsync(candidates[i], 250);
+      if (!cloaked) return true;
     }
   } catch (e) {}
   return false;
@@ -2201,11 +2320,11 @@ module.exports = {
   getTaskbarAutoHide, getTaskbarAutoHideAsync, setTaskbarAutoHide, setTaskbarVisible, isTaskbarVisible, hasTaskbarWindow, taskbarRect,
   desktopIconsVisible, setDesktopIcons, broadcastSetting, setWallpaper, getWallpaper, setBlur, setDarkTitleBar,
   getBatteryStatus, refreshBatteryStatusAsync, getPrimaryMonitorInfo, isRectSmallerThanMonitor, evaluateFullscreenState,
-  inspectFullscreenCandidate, findFullscreenWindowOnPrimary, isWindowFullscreen, isWindowOnPrimaryMonitor,
+  inspectFullscreenCandidate, findFullscreenWindowOnPrimary, isWindowFullscreen, isWindowOnPrimaryMonitor, inspectPrimaryWindowCoverage,
   APPBAR_CALLBACK_MSG, ABN_POSCHANGED, ABN_FULLSCREENAPP,
   getNativePopupMenuRect, getNativePopupMenus, pollMouseButtons,
   handoffForegroundToTrayOwner, dismissNativeMenus, listVisiblePidWindows, flushNativeOps,
-  recycleBinCount, recycleBinCountAsync, emptyRecycleBin, sleep, hwndOf, setExactBounds, keepOnTop, isIconic, isTopMost, isWindowBuried, sendToBottom,
+  recycleBinCount, recycleBinCountAsync, emptyRecycleBin, sleep, hwndOf, setExactBounds, keepOnTop, isIconic, isTopMost, isWindowBuried, isWindowBuriedAsync, getCursorPos, sendToBottom,
   snapWindow, tileWindows, captureWindowPlacement, placeWindowBehind, dockWindowsInStage, restoreWindowPlacements, invalidateStageDock, getStageDockEpoch, toggleWindowPinTop, sampleScreenColor, applyNightShift, setSoftBrightness, getSoftBrightness,
   restoreGammaRamp, getClipboardSeq, trimProcessMemory, pruneNativeCaches, queryUserNotificationState,
   buildDwmThumbPropsBuffer, fitThumbRect, enableNonOccludingLayered, syncDwmThumbnailsAsync, clearDwmThumbnails, clearAllDwmThumbnails,

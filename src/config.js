@@ -24,8 +24,10 @@ const DEFAULTS = {
     showPreview: true,
     showTooltip: true,
     opacity: 76,
+    hideMode: 'never', // never (常驻显示) | dodge (智能避让：桌面常驻，最大化/遮挡时自动隐藏) | always (始终自动隐藏)
     autoHide: false,
     reserve: true,
+    adaptiveBackdrop: true, // 常驻预留模式下，主屏有最大化窗口时平滑展开为全宽毛玻璃底栏消除壁纸露边
     showRunning: true,
     plate: false,
     showDownloads: true,
@@ -38,6 +40,7 @@ const DEFAULTS = {
     customLogoMono: false,
     blur: true,
     reserve: true,
+    adaptiveBackdrop: true,
     showDate: true,
     showWeek: true,
     showSeconds: false,
@@ -240,6 +243,15 @@ function load(overrideUserDataDir = '') {
   if (parsed && !data.winMenuMigrated && data.keys && data.keys.winKeyAction === 'launchpad') {
     data.keys.winKeyAction = 'powermenu';
     data.winMenuMigrated = true;
+  }
+  // Migrate legacy dock.autoHide into explicit dock.hideMode without unexpectedly hiding a visible Dock
+  if (parsed && data.dock) {
+    const rawDock = (parsed.dock && typeof parsed.dock === 'object') ? parsed.dock : {};
+    if (!rawDock.hideMode) {
+      data.dock.hideMode = rawDock.autoHide ? 'always' : 'never';
+    }
+    if (data.dock.hideMode === 'always') data.dock.autoHide = true;
+    else if (data.dock.hideMode === 'dodge' || data.dock.hideMode === 'never') data.dock.autoHide = false;
   }
   // Dedicated write-once original.json survives config resets/corruption so "Restore Windows Defaults" always works
   try {

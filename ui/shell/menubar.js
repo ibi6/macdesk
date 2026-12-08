@@ -234,7 +234,7 @@
   const batBoltEl = document.getElementById('bat-bolt');
   let lastRxTxt = '', lastTxTxt = '', lastCpuTxt = '', lastMemTxt = '', lastAppTxt = '';
   let lastOnline = null, lastBatKey = '', lastTrayKey = '', lastNotifKey = '', lastTimerKey = '', lastAiQuotaKey = '', lastProxyKey = '', lastStageVisKey = '';
-  let lastSplitBar = null, lastKeepAwake = null;
+  let lastSplitBar = null, lastHasMaximized = null, lastKeepAwake = null;
 
   function renderProxyPill(px, show) {
     curProxyState = px || null;
@@ -351,6 +351,13 @@
       if (nextSplit !== lastSplitBar) {
         lastSplitBar = nextSplit;
         document.documentElement.classList.toggle('split-bar', nextSplit);
+      }
+    }
+    if (s.hasMaximized !== undefined || s.splitBar !== undefined) {
+      const nextMax = Boolean(lastSplitBar && s.hasMaximized);
+      if (nextMax !== lastHasMaximized) {
+        lastHasMaximized = nextMax;
+        document.documentElement.classList.toggle('split-max', nextMax);
       }
     }
     if (s.themeDark !== undefined) applyTheme(s.themeDark, cfg.blur && !s.splitBar);

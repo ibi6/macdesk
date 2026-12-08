@@ -36,8 +36,12 @@ function createPerfGuard(opts = {}) {
   const modalGraceMs = Math.max(100, Number(opts.modalGraceMs) || 900);
   const clockJumpDiffMs = Math.max(250, Number(opts.clockJumpDiffMs) || 900);
   const watchdogOvershootMs = Math.max(250, Number(opts.watchdogOvershootMs) || 900);
+  const osPageFaultThreshold = Math.max(100, Number(opts.osPageFaultThreshold) || 400);
+  const osLowCpuMs = Math.max(0, opts.osLowCpuMs !== undefined ? Number(opts.osLowCpuMs) : 25);
+  const osMaxBlockedMs = Math.max(stallThresholdMs, Number(opts.osMaxBlockedMs) || 1500);
   const onStall = typeof opts.onStall === 'function' ? opts.onStall : () => {};
   const onSlowPhase = typeof opts.onSlowPhase === 'function' ? opts.onSlowPhase : () => {};
+  const onOsPressure = typeof opts.onOsPressure === 'function' ? opts.onOsPressure : () => {};
 
   let lastTickMono = nowMono();
   let lastTickWall = nowWall();
@@ -255,6 +259,15 @@ function createPerfGuard(opts = {}) {
       fullscreenActive: Boolean(ctx.fullscreenActive),
       wins: Number(ctx.wins) || 0,
     };
+
+    // External OS memory-pressure page-in (e.g. >90% system RAM working-set trim & hard page-fault burst):
+    // MacDesk spent near-zero CPU and ran no slow phase, so classify as OS page-fault pressure rather than a JS stall WARN.
+    const hasRecentSlow = lastSlowAtMono > 0 && (curMono - lastSlowAtMono) <= Math.max(intervalMs * 2, 5000);
+    if (blockedMs < osMaxBlockedMs && cpuMs <= osLowCpuMs && pfDelta >= osPageFaultThreshold && !hasRecentSlow) {
+      try { onOsPressure(payload); } catch (e) {}
+      return { stalled: false, suppressed: 'os-page-fault', ...payload };
+    }
+
     try { onStall(payload); } catch (e) {}
     return { stalled: true, suppressed: '', ...payload };
   }

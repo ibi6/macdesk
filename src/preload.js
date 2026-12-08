@@ -237,6 +237,7 @@ contextBridge.exposeInMainWorld('macdesk', {
   onDockUpdate: (cb) => on('dock:update', cb),
   onDockCursor: (cb) => on('dock:cursor', cb),
   onDockVisibility: (cb) => on('dock:visibility', cb),
+  onDockMaximized: (cb) => on('dock:maximized', cb),
   onDockPreviewShow: (cb) => on('dockPreview:show', cb),
   onDockPreviewThumbs: (cb) => on('dockPreview:thumbs', cb),
   onDockPreviewClosed: (cb) => on('dockPreview:closed', cb),

@@ -8,6 +8,7 @@
   <style>
     :root {
       --tray-h: 68px;
+      --reserve-h: 77px;
       --dock-alpha: 0.76;
       --dock-bottom: 6px;
       --dock-gap-half: 4px;
@@ -64,7 +65,40 @@
       z-index: 0;
       pointer-events: none;
       transform-origin: 50% 100%;
-      transition: border-color 0.16s ease;
+      transition: border-color 0.16s ease, opacity 0.16s ease;
+    }
+
+    /* Adaptive Full-Width Maximized Dock Bar:
+       On Desktop / floating windows: completely hidden so the centered rounded macOS Dock floats over wallpaper.
+       When the active foreground window is maximized: inner capsule dissolves (opacity: 0 -> ZERO double boxes!)
+       and ONE clean translucent macOS frosted glass bar spans edge-to-edge (+1px covers Win10 maximized black edge). */
+    #dock-backdrop {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: calc(var(--reserve-h) + 1px);
+      pointer-events: none;
+      z-index: 0;
+      opacity: 0;
+      background: linear-gradient(180deg, rgba(248, 250, 255, 0.80) 0%, rgba(238, 242, 250, 0.86) 100%);
+      border-top: 0.5px solid rgba(0, 0, 0, 0.10);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+      transition: opacity 0.16s ease;
+    }
+    html.dark #dock-backdrop {
+      background: linear-gradient(180deg, rgba(30, 32, 42, 0.82) 0%, rgba(20, 22, 30, 0.88) 100%);
+      border-top: 0.5px solid rgba(255, 255, 255, 0.11);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    html.dock-max #dock-backdrop {
+      opacity: 1;
+    }
+    html.dock-max #dock-bar {
+      z-index: 1;
+    }
+    html.dock-max #dock-shelf {
+      opacity: 0 !important;
     }
 
     #dock-bar.mode-wave #dock-shelf,
@@ -314,6 +348,7 @@
 <body>
   <div id="dock-tooltip"></div>
   <div id="dock-stage">
+    <div id="dock-backdrop"></div>
     <div id="dock-bar">
       <div id="dock-shelf"></div>
       <div id="dock-items"></div>
