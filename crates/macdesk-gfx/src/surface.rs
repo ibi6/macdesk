@@ -45,6 +45,10 @@ const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
 const WM_IME_COMPOSITION: u32 = 0x010F;
 const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_DEVICECHANGE: u32 = 0x0219;
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 const WM_IME_SETCONTEXT: u32 = 0x0281;
 const WM_IME_NOTIFY: u32 = 0x0282;
 const WM_IME_CHAR: u32 = 0x0286;
@@ -378,6 +382,7 @@ pub enum WindowEvent {
     SessionLocked(bool),
     PowerResume,
     PowerStatusChanged,
+    DevicesChanged,
     EndSession,
 }
 
@@ -765,6 +770,14 @@ unsafe extern "system" fn wnd_proc(
                         push(WindowEvent::PowerResume);
                     } else if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
                         push(WindowEvent::PowerStatusChanged);
+                    }
+                }
+                WM_DEVICECHANGE => {
+                    if wparam.0 == DBT_DEVNODES_CHANGED
+                        || wparam.0 == DBT_DEVICEARRIVAL
+                        || wparam.0 == DBT_DEVICEREMOVECOMPLETE
+                    {
+                        push(WindowEvent::DevicesChanged);
                     }
                 }
                 WM_INPUT => {

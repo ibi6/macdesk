@@ -18,7 +18,9 @@ windows-core.workspace = true
 windows = { workspace = true, features = [
     "Media_Control",
     "Foundation",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

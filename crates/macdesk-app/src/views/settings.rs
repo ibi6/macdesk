@@ -445,6 +445,12 @@ impl SettingsView {
             "menubar.showSeconds" => cfg.menubar.show_seconds = !cfg.menubar.show_seconds,
             "menubar.showStats" => cfg.menubar.show_stats = !cfg.menubar.show_stats,
             "menubar.showNetSpeed" => cfg.menubar.show_net_speed = !cfg.menubar.show_net_speed,
+            "menubar.showPeripheralBattery" => {
+                cfg.menubar.show_peripheral_battery = !cfg.menubar.show_peripheral_battery;
+            }
+            "menubar.lowBatteryAlert" => {
+                cfg.menubar.low_battery_alert = !cfg.menubar.low_battery_alert;
+            }
             "island.enabled" => cfg.island.enabled = !cfg.island.enabled,
             "island.takeoverOsd" => cfg.island.takeover_osd = !cfg.island.takeover_osd,
             "widgets.enabled" => cfg.widgets.enabled = !cfg.widgets.enabled,
@@ -1263,10 +1269,26 @@ impl SettingsView {
                     fb.add_compact_choices("顶栏隐藏模式", &cfg.menubar.hide_mode, "menubar.hideMode", &[("常驻显示", "never"), ("最大化避让", "dodge"), ("自动隐藏", "always")]);
                     fb.add_compact_choices("顶栏左上角徽标", &cfg.menubar.logo_style, "menubar.logoStyle", &[("MacDesk 风格", "macdesk"), ("Windows 11", "win11")]);
                     fb.add_toggle("预留顶部工作区 (常驻防遮挡)", "仅「常驻显示」时保留顶部 32px；开启「最大化避让 / 自动隐藏」会自动释放全部高度", cfg.menubar.reserve, "menubar.reserve");
-                    fb.add_toggle("显示日期与星期", "顶栏右侧时钟附带月日与周几", cfg.menubar.show_date, "menubar.showDate");
-                    fb.add_toggle("显示秒数", "时钟精确刷新到秒", cfg.menubar.show_seconds, "menubar.showSeconds");
-                    fb.add_toggle("显示 CPU / 内存占用", "实时展示硬件负载百分比", cfg.menubar.show_stats, "menubar.showStats");
-                    fb.add_toggle("显示实时网速", "物理网卡下行速率监控", cfg.menubar.show_net_speed, "menubar.showNetSpeed");
+
+                    // 3 compact dual-toggle cards (saves 246px vertical space -> zero clipping inside 608px!)
+                    let dual_rows: &[(&str, bool, &'static str, &str, bool, &'static str)] = &[
+                        ("显示日期与星期", cfg.menubar.show_date, "menubar.showDate", "时钟显示秒数", cfg.menubar.show_seconds, "menubar.showSeconds"),
+                        ("显示 CPU / 内存", cfg.menubar.show_stats, "menubar.showStats", "显示实时网速", cfg.menubar.show_net_speed, "menubar.showNetSpeed"),
+                        ("显示无线外设电量", cfg.menubar.show_peripheral_battery, "menubar.showPeripheralBattery", "灵动岛低电量提醒", cfg.menubar.low_battery_alert, "menubar.lowBatteryAlert"),
+                    ];
+                    for &(l1, on1, k1, l2, on2, k2) in dual_rows {
+                        let sw_card = RectF::new(content.x, fb.row_y, content.w, 40.0);
+                        draw_settings_card(c, sw_card, 12.0, theme, 1.0);
+                        let seg_w = (sw_card.w - 28.0) * 0.5;
+                        for (i, (lbl, on, key)) in [(l1, on1, k1), (l2, on2, k2)].iter().enumerate() {
+                            let sx = sw_card.x + 14.0 + i as f32 * (seg_w + 8.0);
+                            c.draw_text(lbl, RectF::new(sx, sw_card.y, seg_w - 50.0, sw_card.h), 12.2, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                            let sw = RectF::new(sx + seg_w - 46.0, sw_card.cy() - 10.5, 38.0, 21.0);
+                            draw_mac_switch(c, sw, *on, theme);
+                            fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle(key)));
+                        }
+                        fb.row_y += 46.0;
+                    }
 
                     // Pinned Tray Icons summary card (Issue #12)
                     let pin_cnt = cfg.tray.pinned_apps.len();

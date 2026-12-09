@@ -3,7 +3,7 @@ use chrono::Local;
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::Spring;
 use macdesk_core::island_model::format_net_speed_short;
-use macdesk_core::state::{AppSnapshot, TrayAppItem};
+use macdesk_core::state::{AppSnapshot, PeripheralKind, TrayAppItem};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
@@ -347,6 +347,9 @@ impl MenuBarView {
                 WindowEvent::PowerStatusChanged => {
                     actions.push(AppAction::PowerStatusChanged);
                 }
+                WindowEvent::DevicesChanged => {
+                    actions.push(AppAction::DevicesChanged);
+                }
                 WindowEvent::EndSession => {
                     actions.push(AppAction::EndSession);
                 }
@@ -532,20 +535,76 @@ impl MenuBarView {
                 action: AppAction::OpenSettings(8),
             });
         }
-        if cfg.menubar.show_battery && snap.stats.has_battery {
-            let icon = if snap.stats.battery_charging { "⚡" } else { "" };
-            let txt = format!("{icon}{}%", snap.stats.battery_pct);
-            let c = if snap.stats.battery_pct <= 20 && !snap.stats.battery_charging {
-                Some(theme.danger)
+        if cfg.menubar.show_battery {
+            let conn_periph = if cfg.menubar.show_peripheral_battery {
+                snap.peripherals.iter().find(|p| p.connected)
             } else {
                 None
             };
-            right_blocks.push(RightBlock::Text {
-                w: 50.0,
-                label: txt,
-                accent: c,
-                action: AppAction::ToggleControlCenter(0.0),
-            });
+            let any_periph = cfg.menubar.show_peripheral_battery && !snap.peripherals.is_empty();
+            if snap.stats.has_battery {
+                let icon = if snap.stats.battery_charging { "⚡" } else { "" };
+                let (txt, w_bat, accent) = if let Some(p) = conn_periph {
+                    let s = format!("{icon}{}% 外{}%", snap.stats.battery_pct, p.percent);
+                    let w_s = (cjk_text_width(&s, 7.2, 11.2) + 16.0).clamp(78.0, 114.0);
+                    let col = if (snap.stats.battery_pct <= 20 && !snap.stats.battery_charging)
+                        || p.percent <= 15
+                    {
+                        Some(theme.danger)
+                    } else if p.percent <= 25 {
+                        Some(theme.warn)
+                    } else {
+                        None
+                    };
+                    (s, w_s, col)
+                } else {
+                    let s = format!("{icon}{}%", snap.stats.battery_pct);
+                    let col = if snap.stats.battery_pct <= 20 && !snap.stats.battery_charging {
+                        Some(theme.danger)
+                    } else {
+                        None
+                    };
+                    (s, 50.0, col)
+                };
+                right_blocks.push(RightBlock::Text {
+                    w: w_bat,
+                    label: txt,
+                    accent,
+                    action: AppAction::ToggleBatteryPopover(0.0),
+                });
+            } else if let Some(p) = conn_periph {
+                let kind_lbl = match p.kind {
+                    PeripheralKind::Mouse => "鼠标",
+                    PeripheralKind::Keyboard => "键盘",
+                    PeripheralKind::Headphones => "耳机",
+                    PeripheralKind::Speaker => "音箱",
+                    PeripheralKind::Gamepad => "手柄",
+                    PeripheralKind::Stylus => "触控笔",
+                    _ => "外设",
+                };
+                let s = format!("{kind_lbl} {}%", p.percent);
+                let w_s = (cjk_text_width(&s, 7.2, 11.2) + 16.0).clamp(62.0, 96.0);
+                let col = if p.percent <= 15 {
+                    Some(theme.danger)
+                } else if p.percent <= 25 {
+                    Some(theme.warn)
+                } else {
+                    Some(theme.success)
+                };
+                right_blocks.push(RightBlock::Text {
+                    w: w_s,
+                    label: s,
+                    accent: col,
+                    action: AppAction::ToggleBatteryPopover(0.0),
+                });
+            } else if any_periph {
+                right_blocks.push(RightBlock::Text {
+                    w: 44.0,
+                    label: "外设".into(),
+                    accent: None,
+                    action: AppAction::ToggleBatteryPopover(0.0),
+                });
+            }
         }
 
         // Compute remaining right-wing width budget before adding pinned tray icons so the
@@ -788,6 +847,7 @@ impl MenuBarView {
                             | AppAction::ToggleCalendar(ax)
                             | AppAction::ToggleNotifications(ax)
                             | AppAction::ToggleTrayPopover(ax)
+                            | AppAction::ToggleBatteryPopover(ax)
                             | AppAction::ToggleAiQuotaPopover(ax) => *ax = anchor,
                             _ => {}
                         }

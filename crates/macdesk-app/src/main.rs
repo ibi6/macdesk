@@ -439,6 +439,8 @@ fn run() -> anyhow::Result<()> {
     let mut bri_override_until: Option<Instant> = None;
     let mut last_os_env_refresh: Option<Instant> = None;
     let mut last_pinned_tray_sync = Instant::now();
+    let mut devices_refresh_due: Option<Instant> = None;
+    let mut alerted_low_battery: HashSet<String> = HashSet::new();
     let sync_pinned_gpu_keys = |gpu: &mut GpuDevice,
                                 cfg: &macdesk_core::config::MacDeskConfig,
                                 snap: &AppSnapshot| {
@@ -599,6 +601,9 @@ fn run() -> anyhow::Result<()> {
                             || next.ram_pct != snap.stats.ram_pct
                             || net_text_changed);
                     let cc_changed = next.brightness != snap.stats.brightness;
+                    let bat_changed = next.battery_pct != snap.stats.battery_pct
+                        || next.battery_charging != snap.stats.battery_charging
+                        || next.has_battery != snap.stats.has_battery;
                     let mem_changed = (next.process_mem_mb - snap.stats.process_mem_mb).abs() >= 0.5;
 
                     snap.stats = next;
@@ -611,7 +616,13 @@ fn run() -> anyhow::Result<()> {
                     if widgets_changed {
                         widgets.mark_kind_dirty("stats");
                     }
+                    if bat_changed && cfg_store.data.widgets.enabled {
+                        widgets.mark_kind_dirty("battery");
+                    }
                     if cc_changed && matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
+                        popovers.dirty = true;
+                    }
+                    if bat_changed && matches!(popovers.active, ActivePopover::Battery { .. }) {
                         popovers.dirty = true;
                     }
                     if stage_wall.open && (cpu_ram_bat_changed || net_text_changed) {
@@ -619,6 +630,43 @@ fn run() -> anyhow::Result<()> {
                     }
                     if settings.open && !settings.minimized && settings.active_tab == 8 && mem_changed {
                         settings.dirty = true;
+                    }
+                }
+                WorkerEvent::PeripheralsUpdated(devs) => {
+                    // Clear alert memory once a device disconnects or recharges above 25%
+                    let still_low_or_cool: HashSet<String> = devs
+                        .iter()
+                        .filter(|d| d.connected && d.percent <= 25 && !d.charging)
+                        .map(|d| d.id.clone())
+                        .collect();
+                    alerted_low_battery.retain(|id| still_low_or_cool.contains(id));
+
+                    if cfg_store.data.menubar.low_battery_alert
+                        && !is_test_run
+                        && !snap.fullscreen_active
+                        && !session_locked
+                    {
+                        if let Some(low_dev) = devs.iter().find(|d| {
+                            d.connected
+                                && !d.charging
+                                && d.percent <= 15
+                                && !alerted_low_battery.contains(&d.id)
+                        }) {
+                            alerted_low_battery.insert(low_dev.id.clone());
+                            island.trigger_low_battery_alert(&low_dev.name, low_dev.percent);
+                        }
+                    }
+
+                    snap.peripherals = devs;
+                    menubar.dirty = true;
+                    if cfg_store.data.widgets.enabled {
+                        widgets.mark_kind_dirty("battery");
+                    }
+                    if matches!(popovers.active, ActivePopover::Battery { .. }) {
+                        popovers.dirty = true;
+                    }
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
                     }
                 }
                 WorkerEvent::AudioUpdated(new_audio) => {
@@ -1393,6 +1441,18 @@ fn run() -> anyhow::Result<()> {
                     popovers.toggle(ActivePopover::Tray { anchor_x });
                     if matches!(popovers.active, ActivePopover::Tray { .. }) {
                         bg.send(WorkerCommand::LoadTray);
+                    }
+                }
+                AppAction::ToggleBatteryPopover(ax) => {
+                    let anchor_x = if ax <= 1.0 {
+                        let dpi_s = menubar.win.dpi_scale.max(0.5);
+                        (screen_w as f32 / dpi_s - 220.0).max(200.0)
+                    } else {
+                        ax
+                    };
+                    popovers.toggle(ActivePopover::Battery { anchor_x });
+                    if matches!(popovers.active, ActivePopover::Battery { .. }) {
+                        bg.send(WorkerCommand::RefreshPeripherals);
                     }
                 }
                 AppAction::ToggleAiQuotaPopover(ax) => {
@@ -2779,6 +2839,13 @@ fn run() -> anyhow::Result<()> {
                 AppAction::PowerStatusChanged => {
                     bg.send(WorkerCommand::RefreshNow);
                 }
+                AppAction::DevicesChanged => {
+                    // Debounce WM_DEVICECHANGE bursts (Bluetooth pairing fires 3-6 devnode events in 500ms!)
+                    devices_refresh_due = Some(Instant::now() + Duration::from_millis(1200));
+                }
+                AppAction::RefreshPeripherals => {
+                    bg.send(WorkerCommand::RefreshPeripherals);
+                }
                 AppAction::EndSession => {
                     logger.info("lifecycle", "收到 Windows 关机/注销通知 (WM_ENDSESSION)，立即恢复系统状态");
                     stage_wall.close();
@@ -3209,6 +3276,12 @@ fn run() -> anyhow::Result<()> {
             last_pinned_tray_sync = now;
             bg.send(WorkerCommand::LoadTray);
         }
+        if devices_refresh_due.is_some_and(|t| now >= t) {
+            devices_refresh_due = None;
+            if !is_test_run {
+                bg.send(WorkerCommand::RefreshPeripherals);
+            }
+        }
 
         // Automated 180Hz Dock Benchmark (--bench-dock)
         if bench_dock && !bench_done && boot_at.elapsed() >= Duration::from_millis(1200) {
@@ -3314,6 +3387,10 @@ fn run() -> anyhow::Result<()> {
                     }
                     if !cfg_store.data.tray.pinned_apps.is_empty() {
                         ms = ms.min(12_000);
+                    }
+                    if let Some(due) = devices_refresh_due {
+                        let rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
+                        ms = ms.min(rem.clamp(20, 2000));
                     }
                     if let Some(d) = island.next_deadline_ms() {
                         ms = ms.min(d);

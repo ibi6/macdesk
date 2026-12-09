@@ -78,6 +78,30 @@ pub struct AudioState {
     pub sessions: Vec<AudioAppSession>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeripheralKind {
+    #[default]
+    Device,
+    Laptop,
+    Mouse,
+    Keyboard,
+    Headphones,
+    Speaker,
+    Gamepad,
+    Stylus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PeripheralBattery {
+    pub id: String,
+    pub name: String,
+    pub kind: PeripheralKind,
+    pub percent: u8,
+    pub charging: bool,
+    pub connected: bool,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SystemStats {
     pub cpu_pct: u8,
@@ -262,6 +286,7 @@ pub struct AppSnapshot {
     pub audio: AudioState,
     pub media: MediaState,
     pub stats: SystemStats,
+    pub peripherals: Vec<PeripheralBattery>,
     pub notifications: Vec<NotificationItem>,
     pub tray_items: Vec<TrayAppItem>,
     pub ai_quota: AiQuotaSnapshot,

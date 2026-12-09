@@ -1,4 +1,5 @@
 use crate::actions::AppAction;
+use crate::views::widgets::{battery_level_color, draw_peripheral_glyph};
 use chrono::{Datelike, Local, NaiveDate};
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::ScreenRect;
@@ -24,6 +25,7 @@ pub enum ActivePopover {
     Calendar { anchor_x: f32 },
     Notifications { anchor_x: f32 },
     Tray { anchor_x: f32 },
+    Battery { anchor_x: f32 },
     AiQuota { anchor_x: f32 },
     Downloads { anchor_x: f32 },
     FolderBox {
@@ -251,6 +253,7 @@ impl PopoverHost {
                 | ActivePopover::Calendar { .. }
                 | ActivePopover::Notifications { .. }
                 | ActivePopover::Tray { .. }
+                | ActivePopover::Battery { .. }
                 | ActivePopover::AiQuota { .. }
                 | ActivePopover::PowerMenu { centered: false }
         )
@@ -1115,6 +1118,21 @@ impl PopoverHost {
                 let is_grid = cfg.tray.view_mode == "grid";
                 let w = if is_grid { 336 } else { 324 };
                 let h = if is_grid { 356 } else { 386 };
+                (w, h, anchor_px(*anchor_x, w), top_y)
+            }
+            ActivePopover::Battery { anchor_x } => {
+                let w = 342;
+                let base_h = if snap.stats.has_battery { 116 } else { 86 };
+                let conn_cnt = snap.peripherals.iter().filter(|p| p.connected).count() as i32;
+                let off_cnt = snap.peripherals.iter().filter(|p| !p.connected).count().min(3) as i32;
+                let periph_h = if conn_cnt == 0 && off_cnt == 0 {
+                    92
+                } else {
+                    let c_h = if conn_cnt > 0 { 22 + conn_cnt.min(5) * 56 } else { 0 };
+                    let o_h = if off_cnt > 0 { 24 + off_cnt * 40 } else { 0 };
+                    c_h + o_h
+                };
+                let h = (base_h + periph_h + 26).clamp(210, 468);
                 (w, h, anchor_px(*anchor_x, w), top_y)
             }
             ActivePopover::AiQuota { anchor_x } => {
@@ -2246,6 +2264,246 @@ impl PopoverHost {
                         TextAlign::Center,
                         false,
                         true,
+                    );
+                }
+                ActivePopover::Battery { .. } => {
+                    let inner = panel.inset(14.0, 14.0);
+                    c.draw_text(
+                        "电池与外设电量",
+                        RectF::new(inner.x, inner.y, 160.0, 24.0),
+                        14.5,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let ref_btn = RectF::new(inner.right() - 26.0, inner.y, 26.0, 23.0);
+                    draw_pill_button(
+                        c,
+                        ref_btn,
+                        "↻",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| ref_btn.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: ref_btn,
+                        action: AppAction::RefreshPeripherals,
+                    });
+
+                    let mut ry = inner.y + 32.0;
+                    // 1. Host Power / Laptop Battery card
+                    if snap.stats.has_battery {
+                        let card = RectF::new(inner.x, ry, inner.w, 60.0);
+                        c.fill_rounded_rect(card, 12.0, theme.surface_card);
+                        let col = battery_level_color(
+                            snap.stats.battery_pct,
+                            snap.stats.battery_charging,
+                            true,
+                            theme,
+                        );
+                        let icon_box = RectF::new(card.x + 10.0, card.cy() - 15.0, 30.0, 30.0);
+                        c.fill_rounded_rect(icon_box, 9.0, col.with_alpha(0.16));
+                        draw_peripheral_glyph(
+                            c,
+                            icon_box.cx(),
+                            icon_box.cy(),
+                            macdesk_core::state::PeripheralKind::Laptop,
+                            col,
+                        );
+                        let st_txt = if snap.stats.battery_charging {
+                            "本机电池 (正在充电)"
+                        } else {
+                            "本机电池 (电池供电)"
+                        };
+                        c.draw_text(
+                            st_txt,
+                            RectF::new(card.x + 48.0, card.y + 9.0, card.w - 110.0, 18.0),
+                            12.2,
+                            TextWeight::SemiBold,
+                            theme.text,
+                            TextAlign::Left,
+                        );
+                        c.draw_text(
+                            &format!("{}%", snap.stats.battery_pct),
+                            RectF::new(card.right() - 62.0, card.y + 8.0, 50.0, 20.0),
+                            13.5,
+                            TextWeight::Bold,
+                            col,
+                            TextAlign::Right,
+                        );
+                        let pb = RectF::new(card.x + 48.0, card.y + 38.0, card.w - 60.0, 6.0);
+                        c.fill_rounded_rect(pb, 3.0, theme.slider_track);
+                        c.fill_rounded_rect(
+                            RectF::new(
+                                pb.x,
+                                pb.y,
+                                pb.w * (snap.stats.battery_pct as f32 / 100.0).clamp(0.02, 1.0),
+                                pb.h,
+                            ),
+                            3.0,
+                            col,
+                        );
+                        ry += 68.0;
+                    } else {
+                        let ac = RectF::new(inner.x, ry, inner.w, 30.0);
+                        c.fill_rounded_rect(ac, 9.0, theme.surface_card);
+                        c.draw_text(
+                            "⚡ 本机电源：桌面交流电源供电",
+                            RectF::new(ac.x + 12.0, ac.y, ac.w - 24.0, ac.h),
+                            11.5,
+                            TextWeight::Medium,
+                            theme.text_muted,
+                            TextAlign::Left,
+                        );
+                        ry += 38.0;
+                    }
+
+                    // 2. Connected wireless peripherals
+                    let connected: Vec<_> =
+                        snap.peripherals.iter().filter(|p| p.connected).collect();
+                    let offline: Vec<_> =
+                        snap.peripherals.iter().filter(|p| !p.connected).collect();
+
+                    if connected.is_empty() && offline.is_empty() {
+                        let empty_r = RectF::new(inner.x, ry + 6.0, inner.w, 72.0);
+                        c.fill_rounded_rect(empty_r, 12.0, theme.surface_card);
+                        c.draw_text(
+                            "暂未检测到无线外设电量",
+                            RectF::new(empty_r.x + 12.0, empty_r.y + 14.0, empty_r.w - 24.0, 20.0),
+                            12.5,
+                            TextWeight::SemiBold,
+                            theme.text,
+                            TextAlign::Center,
+                        );
+                        c.draw_text_ex(
+                            "连接蓝牙鼠标、键盘、耳机或无线手柄后将自动显示",
+                            RectF::new(empty_r.x + 12.0, empty_r.y + 38.0, empty_r.w - 24.0, 20.0),
+                            10.6,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Center,
+                            false,
+                            true,
+                        );
+                    } else {
+                        if !connected.is_empty() {
+                            c.draw_text(
+                                &format!("已连接无线外设 ({})", connected.len()),
+                                RectF::new(inner.x + 2.0, ry, inner.w - 4.0, 16.0),
+                                10.5,
+                                TextWeight::SemiBold,
+                                theme.text_muted,
+                                TextAlign::Left,
+                            );
+                            ry += 20.0;
+                            for dev in connected.iter().take(5) {
+                                let card = RectF::new(inner.x, ry, inner.w, 50.0);
+                                c.fill_rounded_rect(card, 11.0, theme.surface_card);
+                                let col = battery_level_color(dev.percent, dev.charging, true, theme);
+                                let icon_box = RectF::new(card.x + 10.0, card.cy() - 14.0, 28.0, 28.0);
+                                c.fill_rounded_rect(icon_box, 8.0, col.with_alpha(0.16));
+                                draw_peripheral_glyph(c, icon_box.cx(), icon_box.cy(), dev.kind, col);
+                                c.draw_text_ex(
+                                    &dev.name,
+                                    RectF::new(card.x + 46.0, card.y + 7.0, card.w - 134.0, 18.0),
+                                    12.0,
+                                    TextWeight::SemiBold,
+                                    theme.text,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                                let badge_r = RectF::new(card.right() - 84.0, card.y + 8.0, 32.0, 16.0);
+                                c.fill_rounded_rect(badge_r, 5.0, theme.glass_hover);
+                                c.draw_text(
+                                    &dev.source,
+                                    badge_r,
+                                    9.5,
+                                    TextWeight::Medium,
+                                    theme.text_muted,
+                                    TextAlign::Center,
+                                );
+                                c.draw_text(
+                                    &format!("{}%", dev.percent),
+                                    RectF::new(card.right() - 48.0, card.y + 7.0, 38.0, 18.0),
+                                    12.5,
+                                    TextWeight::Bold,
+                                    col,
+                                    TextAlign::Right,
+                                );
+                                let pb = RectF::new(card.x + 46.0, card.y + 33.0, card.w - 56.0, 5.5);
+                                c.fill_rounded_rect(pb, 2.75, theme.slider_track);
+                                c.fill_rounded_rect(
+                                    RectF::new(
+                                        pb.x,
+                                        pb.y,
+                                        pb.w * (dev.percent as f32 / 100.0).clamp(0.02, 1.0),
+                                        pb.h,
+                                    ),
+                                    2.75,
+                                    col,
+                                );
+                                ry += 56.0;
+                            }
+                        }
+                        if !offline.is_empty() {
+                            c.draw_text(
+                                &format!("已配对 / 未连接（上次记录电量）"),
+                                RectF::new(inner.x + 2.0, ry + 2.0, inner.w - 4.0, 16.0),
+                                10.2,
+                                TextWeight::SemiBold,
+                                theme.text_tertiary,
+                                TextAlign::Left,
+                            );
+                            ry += 22.0;
+                            for dev in offline.iter().take(3) {
+                                let row = RectF::new(inner.x, ry, inner.w, 34.0);
+                                c.fill_rounded_rect(row, 9.0, theme.surface_card.with_alpha(0.65));
+                                draw_peripheral_glyph(
+                                    c,
+                                    row.x + 20.0,
+                                    row.cy(),
+                                    dev.kind,
+                                    theme.text_tertiary,
+                                );
+                                c.draw_text_ex(
+                                    &format!("{} ({})", dev.name, dev.source),
+                                    RectF::new(row.x + 36.0, row.y, row.w - 110.0, row.h),
+                                    11.2,
+                                    TextWeight::Medium,
+                                    theme.text_muted,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                                c.draw_text(
+                                    &format!("上次 {}%", dev.percent),
+                                    RectF::new(row.right() - 72.0, row.y, 62.0, row.h),
+                                    10.5,
+                                    TextWeight::Medium,
+                                    theme.text_tertiary,
+                                    TextAlign::Right,
+                                );
+                                ry += 40.0;
+                            }
+                        }
+                    }
+
+                    c.draw_line(
+                        inner.x,
+                        inner.bottom() - 19.0,
+                        inner.right(),
+                        inner.bottom() - 19.0,
+                        theme.glass_divider.with_alpha(0.45),
+                        0.7,
+                    );
+                    c.draw_text(
+                        "纯原生零冲突读取 | 低于 15% 灵动岛自动提醒",
+                        RectF::new(inner.x, inner.bottom() - 16.0, inner.w, 15.0),
+                        10.2,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Center,
                     );
                 }
                 ActivePopover::AiQuota { .. } => {

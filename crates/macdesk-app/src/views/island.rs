@@ -21,6 +21,7 @@ pub struct IslandOsdBanner {
     pub label: String,
     pub pct: u8,
     pub muted: bool,
+    pub is_warning: bool,
     pub expires_at: Instant,
 }
 
@@ -148,7 +149,20 @@ impl DynamicIslandView {
             label: label.to_string(),
             pct,
             muted,
+            is_warning: false,
             expires_at: Instant::now() + std::time::Duration::from_millis(1750),
+        });
+        self.slot_dirty = true;
+        self.dirty = true;
+    }
+
+    pub fn trigger_low_battery_alert(&mut self, device_name: &str, pct: u8) {
+        self.osd_banner = Some(IslandOsdBanner {
+            label: format!("低电量 {device_name}"),
+            pct: pct.min(100),
+            muted: false,
+            is_warning: true,
+            expires_at: Instant::now() + std::time::Duration::from_millis(3600),
         });
         self.slot_dirty = true;
         self.dirty = true;
@@ -312,8 +326,12 @@ impl DynamicIslandView {
 
         let (target_w, target_h) = if self.expanded {
             (436.0, 206.0)
-        } else if self.osd_banner.is_some() {
-            (256.0, 36.0)
+        } else if let Some(ref osd) = self.osd_banner {
+            if osd.is_warning {
+                (312.0, 38.0)
+            } else {
+                (256.0, 36.0)
+            }
         } else {
             (self.cached_compact_w, 30.0)
         };
@@ -409,17 +427,26 @@ impl DynamicIslandView {
 
             if !is_expanded {
                 if let Some(osd) = osd_opt {
-                    c.draw_text(
+                    let label_w = if osd.is_warning { 132.0 } else { 64.0 };
+                    c.draw_text_ex(
                         &osd.label,
-                        RectF::new(pill.x + 14.0, pill.y, 64.0, pill.h),
+                        RectF::new(pill.x + 14.0, pill.y, label_w, pill.h),
                         11.5,
                         TextWeight::SemiBold,
-                        white,
+                        if osd.is_warning { theme.danger } else { white },
                         TextAlign::Left,
+                        false,
+                        true,
                     );
-                    let bar = RectF::new(pill.x + 82.0, pill.cy() - 3.0, pill.w - 134.0, 6.0);
+                    let bar_x = pill.x + 18.0 + label_w;
+                    let bar_w = (pill.right() - 50.0 - bar_x).max(40.0);
+                    let bar = RectF::new(bar_x, pill.cy() - 3.0, bar_w, 6.0);
                     c.fill_rounded_rect(bar, 3.0, Color::rgba(1.0, 1.0, 1.0, 0.22));
-                    let fill_col = if osd.muted { theme.danger } else { theme.accent };
+                    let fill_col = if osd.muted || osd.is_warning {
+                        theme.danger
+                    } else {
+                        theme.accent
+                    };
                     c.fill_rounded_rect(
                         RectF::new(bar.x, bar.y, bar.w * (osd.pct as f32 / 100.0), bar.h),
                         3.0,
@@ -435,7 +462,7 @@ impl DynamicIslandView {
                         RectF::new(pill.right() - 46.0, pill.y, 36.0, pill.h),
                         11.0,
                         TextWeight::Bold,
-                        white,
+                        if osd.is_warning { theme.danger } else { white },
                         TextAlign::Right,
                     );
                 } else {

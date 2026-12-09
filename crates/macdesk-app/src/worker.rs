@@ -6,8 +6,8 @@ use macdesk_core::config::{
 use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
 use macdesk_core::state::{
-    AppCatalogItem, AudioState, MediaState, NotificationItem, ProxyStatus, SystemStats,
-    TrayAppItem, UpdateStatus, WallpaperItem, WeatherSnapshot,
+    AppCatalogItem, AudioState, MediaState, NotificationItem, PeripheralBattery, ProxyStatus,
+    SystemStats, TrayAppItem, UpdateStatus, WallpaperItem, WeatherSnapshot,
 };
 use macdesk_win32::ai_relay::{discover_local_relays, query_relay_quota};
 use macdesk_win32::apps::{
@@ -28,6 +28,7 @@ use macdesk_win32::notifications::{
     read_windows_notifications_if_changed, NotificationDirWatcher, WpnDbStamp,
 };
 use macdesk_win32::osd_suppress::{set_taskbar_guard_hidden, suppress_win10_native_osd};
+use macdesk_win32::peripherals::query_peripheral_batteries;
 use macdesk_win32::proxy::probe_proxy_status;
 use macdesk_win32::traybridge::{
     click_tray_item, list_tray_items, read_win11_notify_icon_snapshot,
@@ -181,6 +182,7 @@ pub enum WorkerCommand {
     RebuildBackdrop(u8),
     FetchWeather { key: String, city: String },
     RefreshRelays,
+    RefreshPeripherals,
     Shutdown,
 }
 
@@ -188,6 +190,7 @@ pub enum WorkerCommand {
 pub enum WorkerEvent {
     WindowsUpdated(Box<WindowScanResult>),
     StatsUpdated(SystemStats),
+    PeripheralsUpdated(Vec<PeripheralBattery>),
     AudioUpdated(Box<AudioState>),
     MediaUpdated(Box<MediaState>),
     PrivacyUpdated { mic: bool, cam: bool },
@@ -1033,6 +1036,11 @@ impl BackgroundRuntime {
                                         });
                                     }
                                 }
+                                WorkerCommand::RefreshPeripherals => {
+                                    let list = query_peripheral_batteries();
+                                    let _ = ev_tx.send(WorkerEvent::PeripheralsUpdated(list));
+                                    notify();
+                                }
                             }
                         }
                     }
@@ -1152,6 +1160,8 @@ impl BackgroundRuntime {
                     let mut notif_dirty_since = Instant::now();
                     let mut last_stats_at = Instant::now();
                     let mut last_proxy_at = Instant::now();
+                    let mut last_periph_at = Instant::now();
+                    let mut last_peripherals: Vec<PeripheralBattery> = Vec::new();
                     let mut last_relay_at: Option<Instant> = None;
                     let mut last_recycle_at = Instant::now();
                     let mut weather_fetched_at: HashMap<String, Instant> = HashMap::new();
@@ -1352,6 +1362,16 @@ impl BackgroundRuntime {
                             if cfg.ai_quota.enabled {
                                 if let Some(ai) = ai_collector.collect_if_due(&cfg.ai_quota, true) {
                                     let _ = ev_tx_h.send(WorkerEvent::AiQuotaUpdated(Box::new(ai)));
+                                    any_s3 = true;
+                                }
+                            }
+                            // Pure-MIT native Windows Bluetooth / BLE / XInput peripheral battery scan (~1.5ms, zero HID lock!)
+                            {
+                                last_periph_at = Instant::now();
+                                let devs = query_peripheral_batteries();
+                                if devs != last_peripherals {
+                                    last_peripherals = devs.clone();
+                                    let _ = ev_tx_h.send(WorkerEvent::PeripheralsUpdated(devs));
                                     any_s3 = true;
                                 }
                             }
@@ -1648,6 +1668,20 @@ impl BackgroundRuntime {
                                         notify_w();
                                     }
                                 });
+                            }
+                        }
+
+                        // 7. Gentle 30s peripheral battery sync (Bluetooth PnP cache + XInput; ~1.5ms, 0 disk I/O)
+                        if stage3_done
+                            && !is_fullscreen
+                            && last_periph_at.elapsed() >= Duration::from_secs(30)
+                        {
+                            last_periph_at = Instant::now();
+                            let devs = query_peripheral_batteries();
+                            if devs != last_peripherals {
+                                last_peripherals = devs.clone();
+                                let _ = ev_tx_h.send(WorkerEvent::PeripheralsUpdated(devs));
+                                notify_h();
                             }
                         }
                     }

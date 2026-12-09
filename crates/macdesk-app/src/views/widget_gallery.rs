@@ -101,6 +101,15 @@ const GALLERY: &[GalleryEntry] = &[
         default_subtitle: "",
         badge_color: Color::rgb_u8(50, 173, 230, 1.0),
     },
+    GalleryEntry {
+        kind: "battery",
+        name: "电池与外设",
+        desc: "macOS 四环风格：本机电池、蓝牙鼠标/键盘/耳机与无线手柄电量",
+        default_size: "wide",
+        default_title: "电池与外设",
+        default_subtitle: "",
+        badge_color: Color::rgb_u8(52, 199, 89, 1.0),
+    },
 ];
 
 #[derive(Clone)]
@@ -313,7 +322,7 @@ impl WidgetGalleryView {
             let root = RectF::new(8.0, 8.0, Self::W as f32 - 16.0, Self::H as f32 - 16.0);
             c.draw_liquid_glass(root, 22.0, theme, true);
 
-            // Sidebar (9 widget categories)
+            // Sidebar (10 widget categories — compact 39.5px pitch fits cleanly inside 452px height)
             let sb = RectF::new(root.x, root.y, 192.0, root.h);
             c.fill_rounded_rect(sb, 22.0, theme.surface_card);
             c.draw_line(sb.right(), root.y + 8.0, sb.right(), root.bottom() - 8.0, theme.glass_divider, 0.8);
@@ -324,7 +333,7 @@ impl WidgetGalleryView {
             c.draw_text("小组件库", RectF::new(sb.x + 40.0, sb.y + 10.0, 130.0, 22.0), 14.0, TextWeight::Bold, theme.text, TextAlign::Left);
 
             for (idx, g) in GALLERY.iter().enumerate() {
-                let row = RectF::new(sb.x + 10.0, sb.y + 46.0 + idx as f32 * 43.0, sb.w - 20.0, 36.0);
+                let row = RectF::new(sb.x + 10.0, sb.y + 44.0 + idx as f32 * 39.5, sb.w - 20.0, 34.0);
                 let active = idx == sel;
                 let hov = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
                 if active {

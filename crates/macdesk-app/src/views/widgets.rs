@@ -3,7 +3,7 @@ use chrono::{Datelike, Local, NaiveDate};
 use macdesk_core::config::{MacDeskConfig, WidgetItemConfig};
 use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::lunar::solar_to_lunar;
-use macdesk_core::state::AppSnapshot;
+use macdesk_core::state::{AppSnapshot, PeripheralBattery, PeripheralKind};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
@@ -539,6 +539,11 @@ impl WidgetsView {
                                     let scale = slot.win.dpi_scale.max(0.5);
                                     let ax = (slot.win.x as f32 / scale) + slot.win.width as f32 * 0.5;
                                     Some(AppAction::ToggleAiQuotaPopover(ax))
+                                }
+                                "battery" => {
+                                    let scale = slot.win.dpi_scale.max(0.5);
+                                    let ax = (slot.win.x as f32 / scale) + slot.win.width as f32 * 0.5;
+                                    Some(AppAction::ToggleBatteryPopover(ax))
                                 }
                                 _ => None,
                             };
@@ -1822,6 +1827,222 @@ pub fn render_widget_card(
                 false,
             );
         }
+        "battery" => {
+            let track = theme.slider_track;
+            let devices = collect_battery_ring_devices(snap);
+            let conn_cnt = devices.iter().filter(|d| d.connected).count();
+            c.draw_text(
+                "电池与外设",
+                RectF::new(card.x + 14.0, card.y + 11.0, 96.0, 18.0),
+                11.8,
+                TextWeight::SemiBold,
+                theme.text_muted,
+                TextAlign::Left,
+            );
+            if hover_pos.is_none() && conn_cnt > 0 {
+                c.draw_text(
+                    &format!("{conn_cnt} 台在线"),
+                    RectF::new(card.right() - 84.0, card.y + 11.0, 70.0, 18.0),
+                    10.5,
+                    TextWeight::SemiBold,
+                    theme.success,
+                    TextAlign::Right,
+                );
+            }
+
+            if devices.is_empty() {
+                // Sleek empty macOS placeholder rings
+                let ring_cy = card.y + if is_wide { 74.0 } else { 76.0 };
+                c.draw_arc_ring(card.cx(), ring_cy, 26.0, 5.0, 0.0, track, theme.success);
+                draw_peripheral_glyph(c, card.cx(), ring_cy, PeripheralKind::Headphones, theme.text_tertiary);
+                c.draw_text_ex(
+                    "暂无无线外设",
+                    RectF::new(card.x + 12.0, card.bottom() - 36.0, card.w - 24.0, 16.0),
+                    11.2,
+                    TextWeight::SemiBold,
+                    theme.text_muted,
+                    TextAlign::Center,
+                    false,
+                    true,
+                );
+                c.draw_text_ex(
+                    "连入蓝牙鼠标/键盘/耳机/手柄自动显示",
+                    RectF::new(card.x + 10.0, card.bottom() - 20.0, card.w - 20.0, 14.0),
+                    9.5,
+                    TextWeight::Normal,
+                    theme.text_tertiary,
+                    TextAlign::Center,
+                    false,
+                    true,
+                );
+            } else if is_wide {
+                // Authentic macOS 4-ring horizontal Batteries strip (2x1 & top of 2x2!)
+                let ring_cy = if is_large && card.h < 250.0 {
+                    card.y + 62.0
+                } else {
+                    card.y + 70.0
+                };
+                let ring_r = if is_large && card.h < 250.0 { 20.5 } else { 23.0 };
+                let pad_x = 16.0f32;
+                let step_x = (card.w - pad_x * 2.0) / 4.0;
+                for slot_i in 0..4usize {
+                    let cx = card.x + pad_x + step_x * (slot_i as f32 + 0.5);
+                    if let Some(dev) = devices.get(slot_i) {
+                        let col = battery_level_color(dev.percent, dev.charging, dev.connected, theme);
+                        let ratio = if dev.connected {
+                            (dev.percent as f32 / 100.0).clamp(0.03, 1.0)
+                        } else {
+                            (dev.percent as f32 / 100.0).clamp(0.03, 1.0)
+                        };
+                        c.draw_arc_ring(cx, ring_cy, ring_r, 4.8, ratio, track, col);
+                        let glyph_col = if dev.connected { theme.text } else { theme.text_tertiary };
+                        draw_peripheral_glyph(c, cx, ring_cy, dev.kind, glyph_col);
+                        if dev.charging {
+                            c.draw_text(
+                                "⚡",
+                                RectF::new(cx + ring_r - 12.0, ring_cy - ring_r - 2.0, 14.0, 14.0),
+                                9.5,
+                                TextWeight::Bold,
+                                theme.success,
+                                TextAlign::Center,
+                            );
+                        }
+                        c.draw_text(
+                            &format!("{}%", dev.percent),
+                            RectF::new(cx - 28.0, ring_cy + ring_r + 4.0, 56.0, 15.0),
+                            11.5,
+                            TextWeight::Bold,
+                            if dev.connected { theme.text } else { theme.text_muted },
+                            TextAlign::Center,
+                        );
+                        let sub = if dev.connected {
+                            dev.name.as_str()
+                        } else {
+                            "未连接"
+                        };
+                        c.draw_text_ex(
+                            sub,
+                            RectF::new(cx - step_x * 0.48, ring_cy + ring_r + 19.0, step_x * 0.96, 14.0),
+                            9.6,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Center,
+                            false,
+                            true,
+                        );
+                    } else {
+                        c.draw_arc_ring(cx, ring_cy, ring_r, 4.4, 0.0, track.with_alpha(0.55), track);
+                    }
+                }
+
+                if is_large {
+                    let list_y = ring_cy + ring_r + 40.0;
+                    c.draw_line(
+                        card.x + 14.0,
+                        list_y,
+                        card.right() - 14.0,
+                        list_y,
+                        theme.glass_divider,
+                        0.8,
+                    );
+                    let max_rows = (((card.bottom() - list_y - 12.0) / 30.0).floor() as usize).clamp(1, 5);
+                    let row_gap = ((card.bottom() - list_y - 12.0) / max_rows as f32).clamp(24.0, 38.0);
+                    for (idx, dev) in devices.iter().take(max_rows).enumerate() {
+                        let ry = list_y + 8.0 + idx as f32 * row_gap;
+                        let col = battery_level_color(dev.percent, dev.charging, dev.connected, theme);
+                        let tag = if dev.connected {
+                            dev.source.as_str()
+                        } else {
+                            "未连接"
+                        };
+                        c.draw_text_ex(
+                            &format!("{} ({tag})", dev.name),
+                            RectF::new(card.x + 14.0, ry, card.w - 92.0, 16.0),
+                            11.0,
+                            TextWeight::Medium,
+                            if dev.connected { theme.text } else { theme.text_muted },
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        c.draw_text(
+                            &format!("{}%", dev.percent),
+                            RectF::new(card.right() - 68.0, ry, 54.0, 16.0),
+                            11.0,
+                            TextWeight::Bold,
+                            col,
+                            TextAlign::Right,
+                        );
+                        let pb = RectF::new(
+                            card.x + 14.0,
+                            ry + (row_gap * 0.56).clamp(16.0, 22.0),
+                            card.w - 28.0,
+                            4.5,
+                        );
+                        c.fill_rounded_rect(pb, 2.25, track);
+                        c.fill_rounded_rect(
+                            RectF::new(pb.x, pb.y, pb.w * (dev.percent as f32 / 100.0).clamp(0.02, 1.0), pb.h),
+                            2.25,
+                            col,
+                        );
+                    }
+                }
+            } else if devices.len() == 1 {
+                // 1x1 Single Device Hero Ring
+                let dev = &devices[0];
+                let col = battery_level_color(dev.percent, dev.charging, dev.connected, theme);
+                let cy = card.y + 72.0;
+                c.draw_arc_ring(card.cx(), cy, 30.0, 5.8, (dev.percent as f32 / 100.0).clamp(0.03, 1.0), track, col);
+                draw_peripheral_glyph(c, card.cx(), cy - 6.0, dev.kind, if dev.connected { theme.text } else { theme.text_tertiary });
+                c.draw_text(
+                    &format!("{}%", dev.percent),
+                    RectF::new(card.x + 12.0, cy + 4.0, card.w - 24.0, 18.0),
+                    12.5,
+                    TextWeight::Bold,
+                    if dev.connected { theme.text } else { theme.text_muted },
+                    TextAlign::Center,
+                );
+                let footer = if dev.connected {
+                    dev.name.clone()
+                } else {
+                    format!("{} (未连接)", dev.name)
+                };
+                c.draw_text_ex(
+                    &footer,
+                    RectF::new(card.x + 10.0, card.bottom() - 28.0, card.w - 20.0, 16.0),
+                    10.5,
+                    TextWeight::Medium,
+                    theme.text_muted,
+                    TextAlign::Center,
+                    false,
+                    true,
+                );
+            } else {
+                // 1x1 Classic macOS 2x2 Four-Ring Compact Grid!
+                let gx0 = card.x + 42.0;
+                let gx1 = card.right() - 42.0;
+                let gy0 = card.y + 56.0;
+                let gy1 = card.y + 114.0;
+                let centers = [(gx0, gy0), (gx1, gy0), (gx0, gy1), (gx1, gy1)];
+                for (slot_i, &(cx, cy)) in centers.iter().enumerate() {
+                    if let Some(dev) = devices.get(slot_i) {
+                        let col = battery_level_color(dev.percent, dev.charging, dev.connected, theme);
+                        c.draw_arc_ring(cx, cy, 19.5, 4.2, (dev.percent as f32 / 100.0).clamp(0.03, 1.0), track, col);
+                        draw_peripheral_glyph(c, cx, cy - 3.0, dev.kind, if dev.connected { theme.text } else { theme.text_tertiary });
+                        c.draw_text(
+                            &format!("{}", dev.percent),
+                            RectF::new(cx - 16.0, cy + 5.0, 32.0, 12.0),
+                            8.8,
+                            TextWeight::Bold,
+                            if dev.connected { theme.text } else { theme.text_muted },
+                            TextAlign::Center,
+                        );
+                    } else {
+                        c.draw_arc_ring(cx, cy, 19.5, 3.8, 0.0, track.with_alpha(0.5), track);
+                    }
+                }
+            }
+        }
         _ => {
             // Live Weather Card (custom city + IP auto-location + click to switch city + drag anywhere!)
             let city_cfg = item.title.trim();
@@ -1965,6 +2186,97 @@ pub fn render_widget_card(
                     TextAlign::Left,
                 );
             }
+        }
+    }
+}
+
+/// Builds the unified ordered battery device list (Laptop internal battery + live connected
+/// wireless peripherals + fallback cached paired Bluetooth devices) for the macOS Battery widget.
+pub fn collect_battery_ring_devices(snap: &AppSnapshot) -> Vec<PeripheralBattery> {
+    let mut list = Vec::with_capacity(snap.peripherals.len() + 1);
+    if snap.stats.has_battery {
+        list.push(PeripheralBattery {
+            id: "system:laptop".into(),
+            name: "本机电池".into(),
+            kind: PeripheralKind::Laptop,
+            percent: snap.stats.battery_pct,
+            charging: snap.stats.battery_charging,
+            connected: true,
+            source: "本机".into(),
+        });
+    }
+    for dev in &snap.peripherals {
+        if dev.connected {
+            list.push(dev.clone());
+        }
+    }
+    for dev in &snap.peripherals {
+        if !dev.connected && list.len() < 4 {
+            list.push(dev.clone());
+        }
+    }
+    list
+}
+
+/// Maps battery level + charging + connection state to crisp Apple battery semantics.
+pub fn battery_level_color(pct: u8, charging: bool, connected: bool, theme: &Theme) -> Color {
+    if !connected {
+        return theme.text_tertiary.with_alpha(0.55);
+    }
+    if charging || pct > 30 {
+        theme.success
+    } else if pct > 15 {
+        theme.warn
+    } else {
+        theme.danger
+    }
+}
+
+/// Draws a crisp Direct2D vector SF-Symbol-style peripheral silhouette inside battery rings & cards.
+pub fn draw_peripheral_glyph(
+    c: &GlassCanvas<'_>,
+    cx: f32,
+    cy: f32,
+    kind: PeripheralKind,
+    col: Color,
+) {
+    match kind {
+        PeripheralKind::Laptop => {
+            c.stroke_rounded_rect(RectF::new(cx - 6.5, cy - 4.8, 13.0, 8.2), 1.6, col, 1.3);
+            c.draw_line(cx - 8.5, cy + 4.8, cx + 8.5, cy + 4.8, col, 1.5);
+        }
+        PeripheralKind::Mouse => {
+            c.stroke_rounded_rect(RectF::new(cx - 4.5, cy - 6.5, 9.0, 13.0), 4.5, col, 1.3);
+            c.draw_line(cx, cy - 3.8, cx, cy - 0.8, col, 1.4);
+        }
+        PeripheralKind::Keyboard => {
+            c.stroke_rounded_rect(RectF::new(cx - 7.5, cy - 4.5, 15.0, 9.0), 2.0, col, 1.3);
+            c.draw_line(cx - 4.5, cy - 1.2, cx + 4.5, cy - 1.2, col, 1.1);
+            c.draw_line(cx - 3.5, cy + 1.8, cx + 3.5, cy + 1.8, col, 1.2);
+        }
+        PeripheralKind::Headphones => {
+            c.draw_arc_ring(cx, cy + 1.0, 5.8, 1.4, 0.5, Color::rgba(0.0, 0.0, 0.0, 0.0), col);
+            c.fill_rounded_rect(RectF::new(cx - 7.2, cy - 0.5, 3.0, 6.2), 1.4, col);
+            c.fill_rounded_rect(RectF::new(cx + 4.2, cy - 0.5, 3.0, 6.2), 1.4, col);
+        }
+        PeripheralKind::Speaker => {
+            c.stroke_rounded_rect(RectF::new(cx - 4.6, cy - 6.6, 9.2, 13.2), 2.0, col, 1.3);
+            c.fill_circle(cx, cy - 3.0, 1.1, col);
+            c.draw_arc_ring(cx, cy + 2.2, 2.5, 1.2, 1.0, col, col);
+        }
+        PeripheralKind::Gamepad => {
+            c.stroke_rounded_rect(RectF::new(cx - 7.5, cy - 4.5, 15.0, 9.0), 4.2, col, 1.3);
+            c.fill_circle(cx - 3.4, cy, 1.3, col);
+            c.fill_circle(cx + 3.4, cy - 1.0, 1.0, col);
+            c.fill_circle(cx + 3.4, cy + 1.4, 1.0, col);
+        }
+        PeripheralKind::Stylus => {
+            c.draw_line(cx - 5.0, cy + 5.0, cx + 5.0, cy - 5.0, col, 1.8);
+            c.fill_circle(cx - 5.2, cy + 5.2, 1.1, col);
+        }
+        PeripheralKind::Device => {
+            c.stroke_rounded_rect(RectF::new(cx - 6.5, cy - 3.8, 12.0, 7.6), 1.8, col, 1.3);
+            c.fill_rounded_rect(RectF::new(cx + 5.6, cy - 1.7, 1.8, 3.4), 0.7, col);
         }
     }
 }

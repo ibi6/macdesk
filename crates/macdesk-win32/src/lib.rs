@@ -10,6 +10,7 @@ pub mod media;
 pub mod net_stats;
 pub mod notifications;
 pub mod osd_suppress;
+pub mod peripherals;
 pub mod proxy;
 pub mod traybridge;
 pub mod updater;
