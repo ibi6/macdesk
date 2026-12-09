@@ -4,14 +4,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, HANDLE, HWND, LPARAM, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn, HRGN};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetCurrentThreadId, ResetEvent, SetEvent,
+    PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW,
-    GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetWindowPos,
-    ShowWindowAsync, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, GA_ROOT, MSG,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WINEVENT_OUTOFCONTEXT,
+    GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    PostThreadMessageW, SetWindowPos, ShowWindowAsync, TranslateMessage, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_SHOW, GA_ROOT, MSG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, WINEVENT_OUTOFCONTEXT, WM_QUIT,
 };
 
 struct OsdState {
@@ -23,6 +31,7 @@ static OSD_STATE: OnceLock<Mutex<OsdState>> = OnceLock::new();
 static HIDE_OSD: AtomicBool = AtomicBool::new(false);
 static HIDE_TASKBAR: AtomicBool = AtomicBool::new(false);
 static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
 
 fn osd_state() -> &'static Mutex<OsdState> {
@@ -116,8 +125,11 @@ fn suppress_osd_hwnd(hwnd: HWND) {
 
         let first_clip = {
             let mut st = osd_state().lock();
-            if st.clipped_hwnds.len() > 32 {
-                st.clipped_hwnds.clear();
+            if st.clipped_hwnds.len() > 24 {
+                st.clipped_hwnds
+                    .retain(|&h| IsWindow(Some(hwnd_from_isize(h))).as_bool());
+                st.orig_pos
+                    .retain(|&h, _| IsWindow(Some(hwnd_from_isize(h))).as_bool());
             }
             st.clipped_hwnds.insert(hid)
         };
@@ -268,6 +280,8 @@ fn ensure_osd_hook_thread() {
     std::thread::Builder::new()
         .name("macdesk-osd-hook".into())
         .spawn(move || unsafe {
+            let tid = GetCurrentThreadId();
+            HOOK_THREAD_ID.store(tid, Ordering::Release);
             let hook = SetWinEventHook(
                 EVENT_OBJECT_CREATE,
                 EVENT_OBJECT_SHOW,
@@ -278,6 +292,7 @@ fn ensure_osd_hook_thread() {
                 WINEVENT_OUTOFCONTEXT,
             );
             if hook.is_invalid() {
+                HOOK_THREAD_ID.store(0, Ordering::Release);
                 HOOK_STARTED.store(false, Ordering::SeqCst);
                 return;
             }
@@ -287,9 +302,32 @@ fn ensure_osd_hook_thread() {
                 DispatchMessageW(&msg);
             }
             let _ = UnhookWinEvent(hook);
+            let _ = HOOK_THREAD_ID.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed);
             HOOK_STARTED.store(false, Ordering::SeqCst);
         })
         .ok();
+}
+
+/// Cleanly posts `WM_QUIT` to the Explorer OSD/Taskbar WinEvent hook thread on shutdown.
+pub fn stop_osd_hook_thread() {
+    let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    HOOK_STARTED.store(false, Ordering::SeqCst);
+}
+
+/// Re-binds the Explorer `SetWinEventHook` after `explorer.exe` crashes and restarts (`TaskbarCreated`).
+pub fn restart_osd_hook_for_explorer() {
+    stop_osd_hook_thread();
+    if HIDE_OSD.load(Ordering::Relaxed) || HIDE_TASKBAR.load(Ordering::Relaxed) {
+        ensure_osd_hook_thread();
+        if HIDE_OSD.load(Ordering::Relaxed) {
+            std::thread::spawn(scan_and_clip_all_native_osd);
+        }
+    }
 }
 
 /// Suppresses (0x0 region clip + offscreen park + Explorer SetWinEventHook) or cleanly restores
@@ -314,51 +352,125 @@ pub fn set_taskbar_guard_hidden(hide: bool) {
     }
 }
 
-/// Spawns `macdesk-guard.exe` attached to current PID with a named clean-exit event.
-/// If MacDesk crashes or is force-killed before signaling clean exit, the tiny guard restores Taskbar & Gamma immediately.
+/// Spawns `macdesk-guard.exe` with inherited parent-process & clean-exit/gamma handles
+/// (zero PID-reuse zombies, zero named-event startup races, and clean child reaping on exit!).
 pub struct CrashGuardHandle {
-    clean_event: Option<windows::Win32::Foundation::HANDLE>,
+    clean_event: Option<HANDLE>,
+    gamma_event: Option<HANDLE>,
+    dup_parent: Option<HANDLE>,
+    child: Option<std::process::Child>,
 }
 
 impl CrashGuardHandle {
     pub fn spawn(restore_autohide: bool) -> Self {
-        let pid = std::process::id();
-        let event_name = format!("Local\\MacDeskRS_CleanExit_{pid}");
-        let clean_event = unsafe {
-            use windows::Win32::System::Threading::CreateEventW;
-            let w = to_wide(&event_name);
-            CreateEventW(None, true, false, PCWSTR(w.as_ptr())).ok()
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: BOOL(1),
+        };
+        let clean_event = unsafe { CreateEventW(Some(&sa), true, false, PCWSTR::null()).ok() };
+        let gamma_event = unsafe { CreateEventW(Some(&sa), true, false, PCWSTR::null()).ok() };
+        let mut dup_proc = HANDLE::default();
+        let dup_parent = unsafe {
+            let cur = GetCurrentProcess();
+            if DuplicateHandle(
+                cur,
+                cur,
+                cur,
+                &mut dup_proc,
+                PROCESS_SYNCHRONIZE.0,
+                true,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )
+            .is_ok()
+                && !dup_proc.is_invalid()
+            {
+                Some(dup_proc)
+            } else {
+                None
+            }
         };
 
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let guard_exe = dir.join("macdesk-guard.exe");
-                if guard_exe.exists() {
-                    let _ = std::process::Command::new(guard_exe)
-                        .args([
-                            "--pid",
-                            &pid.to_string(),
-                            "--event",
-                            &event_name,
+        let mut child = None;
+        if let (Some(dp), Some(ev)) = (dup_parent, clean_event) {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let guard_exe = dir.join("macdesk-guard.exe");
+                    if guard_exe.exists() {
+                        let mut cmd = std::process::Command::new(guard_exe);
+                        cmd.args([
+                            "--proc-handle",
+                            &(dp.0 as usize).to_string(),
+                            "--event-handle",
+                            &(ev.0 as usize).to_string(),
                             "--restore-autohide",
                             if restore_autohide { "1" } else { "0" },
-                            "--restore-gamma",
-                        ])
-                        .spawn();
+                        ]);
+                        if let Some(gev) = gamma_event {
+                            cmd.args(["--gamma-handle", &(gev.0 as usize).to_string()]);
+                        }
+                        child = cmd.spawn().ok();
+                    }
                 }
             }
         }
 
-        Self { clean_event }
+        Self {
+            clean_event,
+            gamma_event,
+            dup_parent,
+            child,
+        }
+    }
+
+    /// Tells the guard whether display gamma has actually been modified by Night Shift / dimming,
+    /// so a crash never clobbers the user's ICC calibration when Night Shift wasn't active!
+    pub fn set_gamma_dirty(&self, dirty: bool) {
+        if let Some(gev) = self.gamma_event {
+            unsafe {
+                if dirty {
+                    let _ = SetEvent(gev);
+                } else {
+                    let _ = ResetEvent(gev);
+                }
+            }
+        }
     }
 
     pub fn signal_clean_exit(&mut self) {
         if let Some(ev) = self.clean_event.take() {
             unsafe {
-                use windows::Win32::Foundation::CloseHandle;
-                use windows::Win32::System::Threading::SetEvent;
                 let _ = SetEvent(ev);
+                // Reap guard quickly so macdesk-guard.exe is NEVER left lingering/locking the binary!
+                if let Some(mut ch) = self.child.take() {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
+                    let mut exited = false;
+                    while std::time::Instant::now() < deadline {
+                        if let Ok(Some(_)) = ch.try_wait() {
+                            exited = true;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(12));
+                    }
+                    if !exited {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    }
+                }
                 let _ = CloseHandle(ev);
+            }
+        } else if let Some(mut ch) = self.child.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        if let Some(gev) = self.gamma_event.take() {
+            unsafe {
+                let _ = CloseHandle(gev);
+            }
+        }
+        if let Some(dp) = self.dup_parent.take() {
+            unsafe {
+                let _ = CloseHandle(dp);
             }
         }
     }

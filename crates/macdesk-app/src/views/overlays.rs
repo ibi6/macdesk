@@ -1,10 +1,12 @@
 use crate::actions::AppAction;
-use macdesk_core::config::MacDeskConfig;
+use crate::views::widgets::{parse_todo_lines, serialize_todo_lines, TodoLine};
+use macdesk_core::config::{AiRelayConfig, MacDeskConfig, WidgetItemConfig};
 use macdesk_core::state::{AppCatalogItem, AppSnapshot};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
+use macdesk_gfx::widgets_ui::draw_pill_button;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,8 @@ pub enum ActiveOverlay {
     ColorPicker,
     Osd { label: String, pct: u8, muted: bool, expires_at: Instant },
     Notice { title: String, subtitle: String, expires_at: Instant },
+    WidgetEditor { widget_id: String, kind: String },
+    RelayEditor { relay_id: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +60,22 @@ enum OverlayHitKind {
         currently_in: bool,
     },
     MenuStartCreateCategory,
+    EditorFocusField(bool), // false = title/city, true = body/subtitle
+    EditorSetCityAndSave(String),
+    EditorSetDatePreset(String),
+    EditorClearBody,
+    EditorSave,
+    TodoToggleImportantInput,
+    TodoAddNow,
+    TodoToggleDone(usize),
+    TodoToggleImportant(usize),
+    TodoMove(usize, isize),
+    TodoDelete(usize),
+    TodoClearDone,
+    RelayFocusField(u8),
+    RelayApplyPreset(&'static str, &'static str),
+    RelayToggleMask,
+    RelaySave,
     Close,
 }
 
@@ -81,6 +101,20 @@ pub struct OverlayHost {
     cat_input_mode: CatInputMode,
     cat_input_buf: String,
     app_ctx_menu: Option<LaunchpadAppMenu>,
+    ed_title: String,
+    ed_body: String,
+    ed_focus_body: bool,
+    todo_items: Vec<TodoLine>,
+    todo_input: String,
+    todo_input_important: bool,
+    todo_scroll: usize,
+    relay_name: String,
+    relay_url: String,
+    relay_key: String,
+    relay_focus: u8, // 0 = name, 1 = base_url, 2 = api_key
+    relay_show_key: bool,
+    ime_preedit: String,
+    select_all: bool,
     page: usize,
     total_pages: usize,
     status_toast: Option<(String, Instant)>,
@@ -90,6 +124,9 @@ pub struct OverlayHost {
     hover_pos: Option<(f32, f32)>,
     last_hover_idx: Option<usize>,
     requested_icons: std::collections::HashSet<String>,
+    picker_last_pos: Option<(i32, i32)>,
+    picker_last_sample: Option<Instant>,
+    picker_grid: [(u8, u8, u8); 81],
     pub dirty: bool,
 }
 
@@ -124,6 +161,20 @@ impl OverlayHost {
             cat_input_mode: CatInputMode::None,
             cat_input_buf: String::new(),
             app_ctx_menu: None,
+            ed_title: String::new(),
+            ed_body: String::new(),
+            ed_focus_body: false,
+            todo_items: Vec::new(),
+            todo_input: String::new(),
+            todo_input_important: false,
+            todo_scroll: 0,
+            relay_name: String::new(),
+            relay_url: String::new(),
+            relay_key: String::new(),
+            relay_focus: 1,
+            relay_show_key: false,
+            ime_preedit: String::new(),
+            select_all: false,
             page: 0,
             total_pages: 1,
             status_toast: None,
@@ -133,11 +184,335 @@ impl OverlayHost {
             hover_pos: None,
             last_hover_idx: None,
             requested_icons: std::collections::HashSet::new(),
+            picker_last_pos: None,
+            picker_last_sample: None,
+            picker_grid: [(0, 0, 0); 81],
             dirty: false,
         })
     }
 
+    pub fn invalidate_requested_icons(&mut self, keys: &[String]) {
+        for k in keys {
+            self.requested_icons.remove(k);
+        }
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<u32> {
+        match &self.active {
+            ActiveOverlay::Osd { expires_at, .. } | ActiveOverlay::Notice { expires_at, .. } => {
+                let rem = expires_at.saturating_duration_since(Instant::now());
+                Some(rem.as_millis().clamp(16, 2000) as u32)
+            }
+            ActiveOverlay::ColorPicker => Some(16),
+            _ => None,
+        }
+    }
+
+    pub fn open_relay_editor(&mut self, existing: Option<&AiRelayConfig>) {
+        if let Some(r) = existing {
+            self.relay_name = r.name.clone();
+            self.relay_url = r.base_url.clone();
+            self.relay_key = r.api_key.clone();
+            self.relay_focus = 2;
+            self.relay_show_key = false;
+            self.open(ActiveOverlay::RelayEditor {
+                relay_id: Some(r.id.clone()),
+            });
+        } else {
+            self.relay_name = "我的中转站".into();
+            self.relay_url = "https://".into();
+            self.relay_key.clear();
+            self.relay_focus = 1;
+            self.relay_show_key = false;
+            self.open(ActiveOverlay::RelayEditor { relay_id: None });
+        }
+    }
+
+    fn save_relay_editor(&mut self, actions: &mut Vec<AppAction>) {
+        if let ActiveOverlay::RelayEditor { relay_id } = &self.active {
+            let base_url = self.relay_url.trim().to_string();
+            let api_key = self.relay_key.trim().to_string();
+            if base_url.len() <= 8 || api_key.is_empty() {
+                self.status_toast = Some((
+                    "请填写完整的中转站地址和 API Key".into(),
+                    Instant::now() + Duration::from_millis(2200),
+                ));
+                self.dirty = true;
+                return;
+            }
+            actions.push(AppAction::SaveRelayConfig {
+                id: relay_id.clone(),
+                name: self.relay_name.trim().to_string(),
+                base_url,
+                api_key,
+            });
+            self.close();
+        }
+    }
+
+    fn paste_into_relay_editor(&mut self) {
+        let Some(clip) = macdesk_win32::windows::get_clipboard_text() else {
+            return;
+        };
+        let clean: String = clip.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match self.relay_focus {
+            0 => {
+                let take_n = 32usize.saturating_sub(self.relay_name.chars().count());
+                self.relay_name.push_str(&trimmed.chars().take(take_n).collect::<String>());
+            }
+            1 => {
+                if self.relay_url == "https://" && (trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                    self.relay_url.clear();
+                }
+                let take_n = 160usize.saturating_sub(self.relay_url.chars().count());
+                self.relay_url.push_str(&trimmed.chars().take(take_n).collect::<String>());
+            }
+            _ => {
+                let take_n = 256usize.saturating_sub(self.relay_key.chars().count());
+                self.relay_key.push_str(&trimmed.chars().take(take_n).collect::<String>());
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn open_widget_editor(&mut self, item: &WidgetItemConfig) {
+        self.ed_title = item.title.clone();
+        self.ed_body = item.subtitle.clone();
+        if item.kind == "todo" {
+            self.todo_items = parse_todo_lines(&item.subtitle, item.checked_mask);
+            self.todo_input.clear();
+            self.todo_input_important = false;
+            self.todo_scroll = 0;
+        }
+        // Focus quick-add / body directly for notes & todo lists so users can type immediately;
+        // focus city/title for weather & countdown!
+        self.ed_focus_body = matches!(item.kind.as_str(), "note" | "todo");
+        self.open(ActiveOverlay::WidgetEditor {
+            widget_id: item.id.clone(),
+            kind: item.kind.clone(),
+        });
+    }
+
+    fn commit_todo_quick_add(&mut self) -> bool {
+        let t = self.todo_input.trim().to_string();
+        if t.is_empty() || self.todo_items.len() >= 24 {
+            return false;
+        }
+        self.todo_items.push(TodoLine {
+            text: t,
+            important: self.todo_input_important,
+            done: false,
+        });
+        self.todo_input.clear();
+        self.todo_input_important = false;
+        let max_vis = 6usize;
+        if self.todo_items.len() > max_vis {
+            self.todo_scroll = self.todo_items.len() - max_vis;
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn save_widget_editor(&mut self, actions: &mut Vec<AppAction>) {
+        if let ActiveOverlay::WidgetEditor { widget_id, kind } = self.active.clone() {
+            if kind == "todo" {
+                let _ = self.commit_todo_quick_add();
+                let title = if self.ed_title.trim().is_empty() {
+                    "今日待办".into()
+                } else {
+                    self.ed_title.trim().to_string()
+                };
+                let (subtitle, checked_mask) = serialize_todo_lines(&self.todo_items);
+                actions.push(AppAction::WidgetUpdateTodo {
+                    id: widget_id,
+                    title,
+                    subtitle,
+                    checked_mask,
+                });
+                self.close();
+                return;
+            }
+            let mut title = self.ed_title.trim().to_string();
+            let subtitle = self.ed_body.trim_end().to_string();
+            if kind == "weather" && title.is_empty() {
+                title = "自动定位".into();
+            }
+            actions.push(AppAction::WidgetUpdateContent {
+                id: widget_id,
+                title,
+                subtitle,
+            });
+            self.close();
+        }
+    }
+
+    fn paste_into_widget_editor(&mut self) {
+        let Some(clip) = macdesk_win32::windows::get_clipboard_text() else {
+            return;
+        };
+        let is_weather = matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "weather");
+        let is_todo = matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "todo");
+        if !self.ed_focus_body || is_weather {
+            let clean: String = clip
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(36usize.saturating_sub(self.ed_title.chars().count()))
+                .collect();
+            self.ed_title.push_str(&clean);
+        } else if is_todo {
+            let clean: String = clip
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64usize.saturating_sub(self.todo_input.chars().count()))
+                .collect();
+            self.todo_input.push_str(&clean);
+        } else {
+            let is_countdown = matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "countdown");
+            let max_chars: usize = if is_countdown { 16 } else { 320 };
+            let remain = max_chars.saturating_sub(self.ed_body.chars().count());
+            let clean: String = clip
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .chars()
+                .filter(|c| (!c.is_control()) || (!is_countdown && *c == '\n'))
+                .take(remain)
+                .collect();
+            self.ed_body.push_str(&clean);
+        }
+        self.dirty = true;
+    }
+
+    fn reset_ime_input_state(&mut self) {
+        self.win.finish_ime_composition();
+        self.ime_preedit.clear();
+        self.select_all = false;
+    }
+
+    fn clear_active_input_field(&mut self) {
+        if matches!(self.active, ActiveOverlay::Launchpad) {
+            if self.cat_input_mode != CatInputMode::None {
+                self.cat_input_buf.clear();
+            } else {
+                self.search_query.clear();
+                self.page = 0;
+            }
+        } else if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
+            if self.ed_focus_body && kind == "todo" {
+                self.todo_input.clear();
+            } else if self.ed_focus_body && kind != "weather" {
+                self.ed_body.clear();
+            } else {
+                self.ed_title.clear();
+            }
+        } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
+            match self.relay_focus {
+                0 => self.relay_name.clear(),
+                1 => self.relay_url.clear(),
+                _ => self.relay_key.clear(),
+            }
+        }
+    }
+
+    fn active_input_text(&self) -> Option<String> {
+        if matches!(self.active, ActiveOverlay::Launchpad) {
+            if self.cat_input_mode != CatInputMode::None {
+                Some(self.cat_input_buf.clone())
+            } else {
+                Some(self.search_query.clone())
+            }
+        } else if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
+            if self.ed_focus_body && kind == "todo" {
+                Some(self.todo_input.clone())
+            } else if self.ed_focus_body && kind != "weather" {
+                Some(self.ed_body.clone())
+            } else {
+                Some(self.ed_title.clone())
+            }
+        } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
+            Some(match self.relay_focus {
+                0 => self.relay_name.clone(),
+                1 => self.relay_url.clone(),
+                _ => self.relay_key.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn push_text_into_active_input(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.select_all {
+            self.clear_active_input_field();
+            self.select_all = false;
+        }
+        if matches!(self.active, ActiveOverlay::Launchpad) {
+            for ch in text.chars().filter(|c| !c.is_control()) {
+                if self.cat_input_mode != CatInputMode::None {
+                    if self.cat_input_buf.chars().count() < 12 {
+                        self.cat_input_buf.push(ch);
+                        self.dirty = true;
+                    }
+                } else if self.search_query.chars().count() < 32 {
+                    self.app_ctx_menu = None;
+                    self.search_query.push(ch);
+                    self.page = 0;
+                    self.dirty = true;
+                }
+            }
+        } else if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
+            let is_todo = kind == "todo";
+            let is_weather = kind == "weather";
+            let is_countdown = kind == "countdown";
+            let allow_nl = self.ed_focus_body && !is_todo && !is_weather && !is_countdown;
+            for ch in text.chars() {
+                if ch.is_control() && !(allow_nl && ch == '\n') {
+                    continue;
+                }
+                if self.ed_focus_body && is_todo {
+                    if self.todo_input.chars().count() < 64 {
+                        self.todo_input.push(ch);
+                        self.dirty = true;
+                    }
+                } else if self.ed_focus_body && !is_weather {
+                    let max_c = if is_countdown { 16 } else { 320 };
+                    if self.ed_body.chars().count() < max_c {
+                        self.ed_body.push(ch);
+                        self.dirty = true;
+                    }
+                } else if self.ed_title.chars().count() < 32 {
+                    self.ed_title.push(ch);
+                    self.dirty = true;
+                }
+            }
+        } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
+            for ch in text.chars().filter(|c| !c.is_control()) {
+                match self.relay_focus {
+                    0 if self.relay_name.chars().count() < 32 => {
+                        self.relay_name.push(ch);
+                        self.dirty = true;
+                    }
+                    1 if self.relay_url.chars().count() < 160 => {
+                        self.relay_url.push(ch);
+                        self.dirty = true;
+                    }
+                    2 if self.relay_key.chars().count() < 256 => {
+                        self.relay_key.push(ch);
+                        self.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub fn open(&mut self, next: ActiveOverlay) {
+        self.reset_ime_input_state();
         self.search_query.clear();
         self.cat_input_mode = CatInputMode::None;
         self.cat_input_buf.clear();
@@ -153,6 +528,8 @@ impl OverlayHost {
     }
 
     pub fn close(&mut self) {
+        self.ime_preedit.clear();
+        self.select_all = false;
         self.active = ActiveOverlay::None;
         self.opened_at = None;
         self.needs_front = false;
@@ -203,8 +580,18 @@ impl OverlayHost {
                 false
             }
             ActiveOverlay::ColorPicker => {
-                self.dirty = true;
-                true
+                let pos = macdesk_win32::windows::get_cursor_pos();
+                let due = self
+                    .picker_last_sample
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(16));
+                if self.picker_last_pos != Some(pos) && due {
+                    self.picker_last_pos = Some(pos);
+                    self.picker_last_sample = Some(Instant::now());
+                    self.picker_grid = macdesk_win32::windows::sample_screen_grid_9x9(pos.0, pos.1);
+                    self.dirty = true;
+                }
+                // Never spin 180Hz DwmFlush when cursor is stationary; next_deadline_ms paces to <=60Hz!
+                false
             }
             _ => false,
         }
@@ -298,7 +685,11 @@ impl OverlayHost {
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x08 } => {
-                    if matches!(self.active, ActiveOverlay::Launchpad) {
+                    if self.select_all {
+                        self.clear_active_input_field();
+                        self.select_all = false;
+                        self.dirty = true;
+                    } else if matches!(self.active, ActiveOverlay::Launchpad) {
                         if self.cat_input_mode != CatInputMode::None {
                             self.cat_input_buf.pop();
                             self.dirty = true;
@@ -306,6 +697,82 @@ impl OverlayHost {
                             self.search_query.pop();
                             self.page = 0;
                             self.dirty = true;
+                        }
+                    } else if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
+                        if self.ed_focus_body && kind == "todo" {
+                            self.todo_input.pop();
+                        } else if self.ed_focus_body && kind != "weather" {
+                            self.ed_body.pop();
+                        } else {
+                            self.ed_title.pop();
+                        }
+                        self.dirty = true;
+                    } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
+                        match self.relay_focus {
+                            0 => { self.relay_name.pop(); }
+                            1 => { self.relay_url.pop(); }
+                            _ => { self.relay_key.pop(); }
+                        }
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::KeyDown { vk: 0x2E } => {
+                    // Delete key clears selection when Ctrl+A is active
+                    if self.select_all {
+                        self.clear_active_input_field();
+                        self.select_all = false;
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::KeyDown { vk: 0x41 } => {
+                    // Ctrl+A selects all text in the active input box
+                    let (ctrl, _, _) = macdesk_win32::keyhook::current_modifier_state();
+                    if ctrl && self.active_input_text().is_some_and(|t| !t.is_empty()) {
+                        self.select_all = true;
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::KeyDown { vk: 0x43 } => {
+                    // Ctrl+C copies the active input field text
+                    let (ctrl, _, _) = macdesk_win32::keyhook::current_modifier_state();
+                    if ctrl {
+                        if let Some(txt) = self.active_input_text() {
+                            if !txt.is_empty() {
+                                actions.push(AppAction::CopyText(txt));
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyDown { vk: 0x09 } => {
+                    self.reset_ime_input_state();
+                    if let ActiveOverlay::WidgetEditor { kind, .. } = &self.active {
+                        if kind != "weather" {
+                            self.ed_focus_body = !self.ed_focus_body;
+                            self.dirty = true;
+                        }
+                    } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
+                        self.relay_focus = (self.relay_focus + 1) % 3;
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::KeyDown { vk: 0x56 } => {
+                    if matches!(self.active, ActiveOverlay::WidgetEditor { .. }) {
+                        let (ctrl, _, _) = macdesk_win32::keyhook::current_modifier_state();
+                        if ctrl {
+                            if self.select_all {
+                                self.clear_active_input_field();
+                                self.select_all = false;
+                            }
+                            self.paste_into_widget_editor();
+                        }
+                    } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
+                        let (ctrl, _, _) = macdesk_win32::keyhook::current_modifier_state();
+                        if ctrl {
+                            if self.select_all {
+                                self.clear_active_input_field();
+                                self.select_all = false;
+                            }
+                            self.paste_into_relay_editor();
                         }
                     }
                 }
@@ -319,6 +786,38 @@ impl OverlayHost {
                                 actions.push(AppAction::LaunchPath(first.path.clone()));
                                 self.close();
                             }
+                        }
+                    } else if let ActiveOverlay::WidgetEditor { kind, .. } = self.active.clone() {
+                        let (ctrl, _, _) = macdesk_win32::keyhook::current_modifier_state();
+                        if ctrl || kind == "weather" {
+                            self.save_widget_editor(actions);
+                        } else if kind == "todo" {
+                            if !self.ed_focus_body {
+                                self.ed_focus_body = true;
+                                self.dirty = true;
+                            } else if !self.commit_todo_quick_add() {
+                                self.save_widget_editor(actions);
+                            }
+                        } else if !self.ed_focus_body {
+                            self.ed_focus_body = true;
+                            self.dirty = true;
+                        } else if kind == "countdown" {
+                            self.save_widget_editor(actions);
+                        } else {
+                            if self.ed_body.lines().count() < 10
+                                && self.ed_body.chars().count() < 320
+                            {
+                                self.ed_body.push('\n');
+                                self.dirty = true;
+                            }
+                        }
+                    } else if matches!(self.active, ActiveOverlay::RelayEditor { .. }) {
+                        let (ctrl, _, _) = macdesk_win32::keyhook::current_modifier_state();
+                        if ctrl || self.relay_focus >= 2 {
+                            self.save_relay_editor(actions);
+                        } else {
+                            self.relay_focus += 1;
+                            self.dirty = true;
                         }
                     } else if let ActiveOverlay::Switcher { selected_idx } = self.active {
                         if let Some(w) = snap.windows.get(selected_idx) {
@@ -368,22 +867,37 @@ impl OverlayHost {
                             self.page -= 1;
                             self.dirty = true;
                         }
-                    }
-                }
-                WindowEvent::Char { ch } => {
-                    if matches!(self.active, ActiveOverlay::Launchpad) && !ch.is_control() {
-                        if self.cat_input_mode != CatInputMode::None {
-                            if self.cat_input_buf.chars().count() < 12 {
-                                self.cat_input_buf.push(ch);
-                                self.dirty = true;
-                            }
-                        } else if self.search_query.chars().count() < 32 {
-                            self.app_ctx_menu = None;
-                            self.search_query.push(ch);
-                            self.page = 0;
+                    } else if matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "todo") {
+                        let max_scroll = self.todo_items.len().saturating_sub(6);
+                        if delta < 0 && self.todo_scroll < max_scroll {
+                            self.todo_scroll += 1;
+                            self.dirty = true;
+                        } else if delta > 0 && self.todo_scroll > 0 {
+                            self.todo_scroll -= 1;
                             self.dirty = true;
                         }
                     }
+                }
+                WindowEvent::Char { ch } => {
+                    if !ch.is_control() {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        self.push_text_into_active_input(s);
+                    }
+                }
+                WindowEvent::ImePreedit(pre) => {
+                    if !pre.is_empty() && self.select_all {
+                        self.clear_active_input_field();
+                        self.select_all = false;
+                    }
+                    if self.ime_preedit != pre {
+                        self.ime_preedit = pre;
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::ImeCommit(committed) => {
+                    self.ime_preedit.clear();
+                    self.push_text_into_active_input(&committed);
                 }
                 WindowEvent::PointerMove { x, y } => {
                     self.hover_pos = Some((x, y));
@@ -538,6 +1052,103 @@ impl OverlayHost {
                                 self.cat_input_buf.clear();
                                 self.dirty = true;
                             }
+                            OverlayHitKind::EditorFocusField(body) => {
+                                if self.ed_focus_body != body {
+                                    self.reset_ime_input_state();
+                                    self.ed_focus_body = body;
+                                } else {
+                                    self.select_all = false;
+                                }
+                                self.dirty = true;
+                            }
+                            OverlayHitKind::EditorSetCityAndSave(city) => {
+                                self.ed_title = city;
+                                self.save_widget_editor(actions);
+                            }
+                            OverlayHitKind::EditorSetDatePreset(date_str) => {
+                                self.ed_body = date_str;
+                                self.ed_focus_body = true;
+                                self.dirty = true;
+                            }
+                            OverlayHitKind::EditorClearBody => {
+                                self.ed_body.clear();
+                                self.ed_focus_body = true;
+                                self.dirty = true;
+                            }
+                            OverlayHitKind::EditorSave => {
+                                self.save_widget_editor(actions);
+                            }
+                            OverlayHitKind::TodoToggleImportantInput => {
+                                self.todo_input_important = !self.todo_input_important;
+                                self.ed_focus_body = true;
+                                self.dirty = true;
+                            }
+                            OverlayHitKind::TodoAddNow => {
+                                let _ = self.commit_todo_quick_add();
+                                self.ed_focus_body = true;
+                                self.dirty = true;
+                            }
+                            OverlayHitKind::TodoToggleDone(idx) => {
+                                if let Some(it) = self.todo_items.get_mut(idx) {
+                                    it.done = !it.done;
+                                    self.dirty = true;
+                                }
+                            }
+                            OverlayHitKind::TodoToggleImportant(idx) => {
+                                if let Some(it) = self.todo_items.get_mut(idx) {
+                                    it.important = !it.important;
+                                    self.dirty = true;
+                                }
+                            }
+                            OverlayHitKind::TodoMove(idx, delta) => {
+                                if idx < self.todo_items.len() {
+                                    let target = (idx as isize + delta)
+                                        .clamp(0, self.todo_items.len().saturating_sub(1) as isize)
+                                        as usize;
+                                    if target != idx {
+                                        let item = self.todo_items.remove(idx);
+                                        self.todo_items.insert(target, item);
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                            OverlayHitKind::TodoDelete(idx) => {
+                                if idx < self.todo_items.len() {
+                                    self.todo_items.remove(idx);
+                                    let max_scroll = self.todo_items.len().saturating_sub(6);
+                                    self.todo_scroll = self.todo_scroll.min(max_scroll);
+                                    self.dirty = true;
+                                }
+                            }
+                            OverlayHitKind::TodoClearDone => {
+                                self.todo_items.retain(|t| !t.done);
+                                let max_scroll = self.todo_items.len().saturating_sub(6);
+                                self.todo_scroll = self.todo_scroll.min(max_scroll);
+                                self.dirty = true;
+                            }
+                            OverlayHitKind::RelayFocusField(f) => {
+                                let next = f.min(2);
+                                if self.relay_focus != next {
+                                    self.reset_ime_input_state();
+                                    self.relay_focus = next;
+                                } else {
+                                    self.select_all = false;
+                                }
+                                self.dirty = true;
+                            }
+                            OverlayHitKind::RelayApplyPreset(name, url) => {
+                                self.relay_name = name.into();
+                                self.relay_url = url.into();
+                                self.relay_focus = 2;
+                                self.dirty = true;
+                            }
+                            OverlayHitKind::RelayToggleMask => {
+                                self.relay_show_key = !self.relay_show_key;
+                                self.dirty = true;
+                            }
+                            OverlayHitKind::RelaySave => {
+                                self.save_relay_editor(actions);
+                            }
                             OverlayHitKind::Close => self.close(),
                         }
                     } else if matches!(self.active, ActiveOverlay::Switcher { .. }) {
@@ -581,6 +1192,11 @@ impl OverlayHost {
                             self.dirty = true;
                             continue;
                         }
+                    } else if matches!(
+                        self.active,
+                        ActiveOverlay::WidgetEditor { .. } | ActiveOverlay::RelayEditor { .. }
+                    ) {
+                        continue;
                     }
                     self.close();
                 }
@@ -655,6 +1271,24 @@ impl OverlayHost {
                 let py = self.screen_h - (168.0 * scale).round() as i32;
                 ((self.screen_w - pw) / 2, py.max(54), nw, nh)
             }
+            ActiveOverlay::WidgetEditor { kind, .. } => {
+                let (ew, eh) = match kind.as_str() {
+                    "weather" => (456, 316),
+                    "countdown" => (456, 296),
+                    "todo" => (492, 466),
+                    _ => (456, 372),
+                };
+                let pw = (ew as f32 * scale).round() as i32;
+                let ph = (eh as f32 * scale).round() as i32;
+                ((self.screen_w - pw) / 2, (self.screen_h - ph) / 2, ew, eh)
+            }
+            ActiveOverlay::RelayEditor { .. } => {
+                let ew = 476;
+                let eh = 382;
+                let pw = (ew as f32 * scale).round() as i32;
+                let ph = (eh as f32 * scale).round() as i32;
+                ((self.screen_w - pw) / 2, (self.screen_h - ph) / 2, ew, eh)
+            }
         };
 
         self.win.set_bounds(x, y, w, h);
@@ -713,7 +1347,22 @@ impl OverlayHost {
         let hover_pos = self.hover_pos;
         let cur_page = self.page;
         let total_pages = self.total_pages;
+        let ed_title = self.ed_title.clone();
+        let ed_body = self.ed_body.clone();
+        let ed_focus_body = self.ed_focus_body;
+        let todo_items = self.todo_items.clone();
+        let todo_input = self.todo_input.clone();
+        let todo_input_important = self.todo_input_important;
+        let todo_scroll = self.todo_scroll;
+        let relay_name = self.relay_name.clone();
+        let relay_url = self.relay_url.clone();
+        let relay_key = self.relay_key.clone();
+        let relay_focus = self.relay_focus;
+        let relay_show_key = self.relay_show_key;
+        let ime_preedit = self.ime_preedit.clone();
+        let select_all = self.select_all;
         let toast = self.status_toast.as_ref().map(|(s, _)| s.clone());
+        let mut ime_caret: Option<(f32, f32, f32)> = None;
         let mut hits = Vec::new();
         let mut right_hits = Vec::new();
         let mut cat_right_hits = Vec::new();
@@ -762,28 +1411,31 @@ impl OverlayHost {
                 c.stroke_circle(gx, gy, 4.6, muted, 1.4);
                 c.draw_line(gx + 3.4, gy + 3.4, gx + 6.4, gy + 6.4, muted, 1.5);
 
-                if search_display.is_empty() {
-                    c.draw_text_ex(
-                        "搜索应用（直接键入，Enter 启动）",
-                        RectF::new(sb.x + 31.0, sb.y, sb.w - 48.0, sb.h),
-                        12.0,
-                        TextWeight::Normal,
-                        muted,
-                        TextAlign::Left,
-                        false,
-                        true,
-                    );
-                } else {
-                    c.draw_text_ex(
-                        &format!("{search_display}|"),
-                        RectF::new(sb.x + 31.0, sb.y, sb.w - 60.0, sb.h),
-                        12.4,
-                        TextWeight::Medium,
-                        fg,
-                        TextAlign::Left,
-                        false,
-                        true,
-                    );
+                let lp_search_focused = cat_input_mode == CatInputMode::None;
+                let sb_txt_r = RectF::new(
+                    sb.x + 31.0,
+                    sb.y,
+                    sb.w - if search_display.is_empty() { 44.0 } else { 60.0 },
+                    sb.h,
+                );
+                if let Some(pos) = c.draw_editable_text(
+                    &search_display,
+                    if lp_search_focused { &ime_preedit } else { "" },
+                    "搜索应用（直接键入，Enter 启动）",
+                    sb_txt_r,
+                    12.2,
+                    if search_display.is_empty() { TextWeight::Normal } else { TextWeight::Medium },
+                    fg,
+                    muted,
+                    theme.accent,
+                    lp_search_focused,
+                    false,
+                    true,
+                    lp_search_focused && select_all,
+                ) {
+                    ime_caret = Some(pos);
+                }
+                if !search_display.is_empty() {
                     let clr_r = RectF::new(sb.right() - 25.0, sb.cy() - 9.0, 18.0, 18.0);
                     let hov_clr = hover_pos.is_some_and(|(hx, hy)| clr_r.contains(hx, hy));
                     c.fill_circle(
@@ -975,24 +1627,27 @@ impl OverlayHost {
                     let inp_r = RectF::new(tab_x, tabs_y, inp_w, tab_h);
                     c.fill_rounded_rect(inp_r, 13.0, theme.input_bg);
                     c.stroke_rounded_rect(inp_r, 13.0, theme.accent, 1.2);
-                    let prompt = if cat_input_buf.is_empty() {
-                        match cat_input_mode {
-                            CatInputMode::Renaming { .. } => "输入新名称...".to_string(),
-                            _ => "输入分类名...".to_string(),
-                        }
-                    } else {
-                        format!("{cat_input_buf}|")
+                    let cat_ph = match cat_input_mode {
+                        CatInputMode::Renaming { .. } => "输入新名称...",
+                        _ => "输入分类名...",
                     };
-                    c.draw_text_ex(
-                        &prompt,
-                        RectF::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 48.0, inp_r.h),
+                    if let Some(pos) = c.draw_editable_text(
+                        &cat_input_buf,
+                        &ime_preedit,
+                        cat_ph,
+                        RectF::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 50.0, inp_r.h),
                         11.2,
-                        if cat_input_buf.is_empty() { TextWeight::Normal } else { TextWeight::Medium },
-                        if cat_input_buf.is_empty() { muted } else { fg },
-                        TextAlign::Left,
+                        TextWeight::Medium,
+                        fg,
+                        muted,
+                        theme.accent,
+                        true,
                         false,
                         true,
-                    );
+                        select_all,
+                    ) {
+                        ime_caret = Some(pos);
+                    }
                     let ok_r = RectF::new(inp_r.right() - 40.0, inp_r.cy() - 9.0, 18.0, 18.0);
                     let no_r = RectF::new(inp_r.right() - 20.0, inp_r.cy() - 9.0, 18.0, 18.0);
                     c.fill_circle(ok_r.cx(), ok_r.cy(), 8.0, theme.success.with_alpha(0.88));
@@ -1402,7 +2057,12 @@ impl OverlayHost {
             }
             ActiveOverlay::ColorPicker => {
                 let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
-                let grid = macdesk_win32::windows::sample_screen_grid_9x9(gx, gy);
+                if self.picker_last_pos != Some((gx, gy)) {
+                    self.picker_last_pos = Some((gx, gy));
+                    self.picker_last_sample = Some(Instant::now());
+                    self.picker_grid = macdesk_win32::windows::sample_screen_grid_9x9(gx, gy);
+                }
+                let grid = self.picker_grid;
                 let center = grid[40];
                 let hex = format!("#{:02X}{:02X}{:02X}", center.0, center.1, center.2);
 
@@ -1483,8 +2143,650 @@ impl OverlayHost {
                     true,
                 );
             }
+            ActiveOverlay::WidgetEditor { kind, .. } => {
+                let panel = RectF::new(8.0, 8.0, w as f32 - 16.0, h as f32 - 16.0);
+                c.draw_liquid_glass(panel, 22.0, theme, true);
+
+                let fg = theme.text;
+                let muted = theme.text_muted;
+                let hdr_title = match kind.as_str() {
+                    "weather" => "设置天气城市",
+                    "todo" => "编辑待办清单",
+                    "countdown" => "编辑倒数日",
+                    _ => "编辑桌面备忘录",
+                };
+                c.draw_text(
+                    hdr_title,
+                    RectF::new(panel.x + 20.0, panel.y + 16.0, panel.w - 72.0, 26.0),
+                    16.5,
+                    TextWeight::Bold,
+                    fg,
+                    TextAlign::Left,
+                );
+                let cls_r = RectF::new(panel.right() - 42.0, panel.y + 16.0, 24.0, 24.0);
+                let hov_cls = hover_pos.is_some_and(|(hx, hy)| cls_r.contains(hx, hy));
+                c.fill_circle(
+                    cls_r.cx(),
+                    cls_r.cy(),
+                    12.0,
+                    if hov_cls { theme.danger } else { theme.surface_card },
+                );
+                c.draw_text(
+                    "×",
+                    cls_r,
+                    13.5,
+                    TextWeight::Medium,
+                    if hov_cls { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { muted },
+                    TextAlign::Center,
+                );
+                hits.push(Hit { rect: cls_r.inset(-3.0, -3.0), kind: OverlayHitKind::Close });
+
+                let inner_x = panel.x + 20.0;
+                let inner_w = panel.w - 40.0;
+
+                // Field 1: City / Title Input Box
+                let f1_label = match kind.as_str() {
+                    "weather" => "城市名称（支持中文、拼音或英文，输入后按 Enter 立即生效）",
+                    "todo" => "清单标题",
+                    "countdown" => "目标事件名称",
+                    _ => "便签标题",
+                };
+                c.draw_text(
+                    f1_label,
+                    RectF::new(inner_x, panel.y + 50.0, inner_w, 18.0),
+                    11.2,
+                    TextWeight::SemiBold,
+                    muted,
+                    TextAlign::Left,
+                );
+                let f1_box = RectF::new(inner_x, panel.y + 72.0, inner_w, 34.0);
+                let f1_focused = !ed_focus_body || kind == "weather";
+                c.fill_rounded_rect(f1_box, 10.0, theme.input_bg);
+                c.stroke_rounded_rect(
+                    f1_box,
+                    10.0,
+                    if f1_focused { theme.accent } else { theme.glass_divider },
+                    if f1_focused { 1.5 } else { 0.9 },
+                );
+                let f1_ph = if kind == "weather" {
+                    "例如：上海 / 深圳 / 杭州 / 自动定位"
+                } else {
+                    "点击输入标题..."
+                };
+                if let Some(pos) = c.draw_editable_text(
+                    &ed_title,
+                    if f1_focused { &ime_preedit } else { "" },
+                    f1_ph,
+                    f1_box.inset(12.0, 0.0),
+                    12.8,
+                    TextWeight::Medium,
+                    fg,
+                    muted,
+                    theme.accent,
+                    f1_focused,
+                    false,
+                    true,
+                    f1_focused && select_all,
+                ) {
+                    ime_caret = Some(pos);
+                }
+                hits.push(Hit {
+                    rect: f1_box,
+                    kind: OverlayHitKind::EditorFocusField(false),
+                });
+
+                if kind == "weather" {
+                    // Quick City Grid (12 one-click cities including Auto-Detect!)
+                    c.draw_text(
+                        "常用城市快捷切换（点击即刻更新天气）",
+                        RectF::new(inner_x, f1_box.bottom() + 14.0, inner_w, 18.0),
+                        11.2,
+                        TextWeight::SemiBold,
+                        muted,
+                        TextAlign::Left,
+                    );
+                    let cities = [
+                        "自动定位", "北京", "上海", "广州", "深圳", "杭州",
+                        "成都", "武汉", "西安", "南京", "苏州", "重庆",
+                    ];
+                    let cols = 4usize;
+                    let gap = 8.0f32;
+                    let bw = (inner_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                    let bh = 28.0f32;
+                    let gy0 = f1_box.bottom() + 38.0;
+                    for (i, city) in cities.iter().enumerate() {
+                        let r = i / cols;
+                        let col = i % cols;
+                        let cr = RectF::new(
+                            inner_x + col as f32 * (bw + gap),
+                            gy0 + r as f32 * (bh + gap),
+                            bw,
+                            bh,
+                        );
+                        let is_cur = ed_title.trim() == *city
+                            || (*city == "自动定位" && ed_title.trim().is_empty());
+                        let hov = hover_pos.is_some_and(|(hx, hy)| cr.contains(hx, hy));
+                        draw_pill_button(c, cr, city, is_cur, hov, theme);
+                        hits.push(Hit {
+                            rect: cr,
+                            kind: OverlayHitKind::EditorSetCityAndSave((*city).into()),
+                        });
+                    }
+                } else if kind == "countdown" {
+                    c.draw_text(
+                        "目标日期（格式 YYYY-MM-DD）",
+                        RectF::new(inner_x, f1_box.bottom() + 14.0, inner_w, 18.0),
+                        11.2,
+                        TextWeight::SemiBold,
+                        muted,
+                        TextAlign::Left,
+                    );
+                    let f2_box = RectF::new(inner_x, f1_box.bottom() + 36.0, inner_w, 34.0);
+                    c.fill_rounded_rect(f2_box, 10.0, theme.input_bg);
+                    c.stroke_rounded_rect(
+                        f2_box,
+                        10.0,
+                        if ed_focus_body { theme.accent } else { theme.glass_divider },
+                        if ed_focus_body { 1.5 } else { 0.9 },
+                    );
+                    if let Some(pos) = c.draw_editable_text(
+                        &ed_body,
+                        if ed_focus_body { &ime_preedit } else { "" },
+                        "2027-01-01",
+                        f2_box.inset(12.0, 0.0),
+                        12.8,
+                        TextWeight::Medium,
+                        fg,
+                        muted,
+                        theme.accent,
+                        ed_focus_body,
+                        false,
+                        true,
+                        ed_focus_body && select_all,
+                    ) {
+                        ime_caret = Some(pos);
+                    }
+                    hits.push(Hit {
+                        rect: f2_box,
+                        kind: OverlayHitKind::EditorFocusField(true),
+                    });
+
+                    let today = chrono::Local::now().date_naive();
+                    let presets = [
+                        ("+7 天", (today + chrono::Duration::days(7)).format("%Y-%m-%d").to_string()),
+                        ("+30 天", (today + chrono::Duration::days(30)).format("%Y-%m-%d").to_string()),
+                        ("+100 天", (today + chrono::Duration::days(100)).format("%Y-%m-%d").to_string()),
+                        ("明年元旦", format!("{}-01-01", chrono::Datelike::year(&today) + 1)),
+                    ];
+                    let pw = (inner_w - 24.0) / 4.0;
+                    let py = f2_box.bottom() + 14.0;
+                    for (i, (lbl, ds)) in presets.iter().enumerate() {
+                        let pr = RectF::new(inner_x + i as f32 * (pw + 8.0), py, pw, 26.0);
+                        let hov = hover_pos.is_some_and(|(hx, hy)| pr.contains(hx, hy));
+                        draw_pill_button(c, pr, lbl, ed_body.trim() == ds, hov, theme);
+                        hits.push(Hit {
+                            rect: pr,
+                            kind: OverlayHitKind::EditorSetDatePreset(ds.clone()),
+                        });
+                    }
+                } else if kind == "todo" {
+                    // Dedicated Interactive macOS Reminders Checklist Manager!
+                    let qy = f1_box.bottom() + 12.0;
+                    c.draw_text(
+                        "快速新增待办（输入后按 Enter 立即加入清单，支持重要标记与单条增删排序）",
+                        RectF::new(inner_x, qy, inner_w, 16.0),
+                        10.6,
+                        TextWeight::SemiBold,
+                        muted,
+                        TextAlign::Left,
+                    );
+                    let add_y = qy + 20.0;
+                    let imp_w = 54.0;
+                    let add_btn_w = 62.0;
+                    let inp_w = inner_w - imp_w - add_btn_w - 12.0;
+                    let inp_box = RectF::new(inner_x, add_y, inp_w, 34.0);
+                    c.fill_rounded_rect(inp_box, 10.0, theme.input_bg);
+                    c.stroke_rounded_rect(
+                        inp_box,
+                        10.0,
+                        if ed_focus_body { theme.accent } else { theme.glass_divider },
+                        if ed_focus_body { 1.5 } else { 0.9 },
+                    );
+                    if let Some(pos) = c.draw_editable_text(
+                        &todo_input,
+                        if ed_focus_body { &ime_preedit } else { "" },
+                        "输入新的待办事项...",
+                        inp_box.inset(12.0, 0.0),
+                        12.4,
+                        TextWeight::Medium,
+                        fg,
+                        muted,
+                        theme.accent,
+                        ed_focus_body,
+                        false,
+                        true,
+                        ed_focus_body && select_all,
+                    ) {
+                        ime_caret = Some(pos);
+                    }
+                    hits.push(Hit {
+                        rect: inp_box,
+                        kind: OverlayHitKind::EditorFocusField(true),
+                    });
+
+                    let imp_r = RectF::new(inp_box.right() + 6.0, add_y + 2.0, imp_w, 30.0);
+                    let hov_imp = hover_pos.is_some_and(|(hx, hy)| imp_r.contains(hx, hy));
+                    c.fill_rounded_rect(
+                        imp_r,
+                        10.0,
+                        if todo_input_important {
+                            theme.warn
+                        } else if hov_imp {
+                            theme.surface_card_hover
+                        } else {
+                            theme.surface_card
+                        },
+                    );
+                    c.draw_text(
+                        "! 重要",
+                        imp_r,
+                        10.8,
+                        TextWeight::SemiBold,
+                        if todo_input_important { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { muted },
+                        TextAlign::Center,
+                    );
+                    hits.push(Hit {
+                        rect: imp_r,
+                        kind: OverlayHitKind::TodoToggleImportantInput,
+                    });
+
+                    let add_r = RectF::new(imp_r.right() + 6.0, add_y + 2.0, add_btn_w, 30.0);
+                    let hov_add = hover_pos.is_some_and(|(hx, hy)| add_r.contains(hx, hy));
+                    draw_pill_button(c, add_r, "+ 添加", true, hov_add, theme);
+                    hits.push(Hit {
+                        rect: add_r,
+                        kind: OverlayHitKind::TodoAddNow,
+                    });
+
+                    // Interactive Checklist Items Viewport (6 visible rows, wheel scrollable up to 24 items!)
+                    let list_y = add_y + 44.0;
+                    let list_h = 208.0;
+                    let list_bg = RectF::new(inner_x, list_y, inner_w, list_h);
+                    c.fill_rounded_rect(list_bg, 12.0, theme.surface_card);
+                    c.stroke_rounded_rect(list_bg, 12.0, theme.glass_divider.with_alpha(0.5), 0.8);
+
+                    let done_cnt = todo_items.iter().filter(|t| t.done).count();
+                    if todo_items.is_empty() {
+                        c.draw_text(
+                            "清单还是空的\n在上方输入任务后按 Enter 即可逐条添加",
+                            list_bg,
+                            12.0,
+                            TextWeight::Normal,
+                            muted,
+                            TextAlign::Center,
+                        );
+                    } else {
+                        let max_vis = 6usize;
+                        let start = todo_scroll.min(todo_items.len().saturating_sub(max_vis));
+                        let row_h = 32.0f32;
+                        for (vis_i, it) in todo_items.iter().enumerate().skip(start).take(max_vis) {
+                            let idx = vis_i;
+                            let ry = list_y + 7.0 + (vis_i - start) as f32 * (row_h + 1.5);
+                            let row = RectF::new(inner_x + 8.0, ry, inner_w - 16.0, row_h);
+                            let row_hov = hover_pos.is_some_and(|(hx, hy)| row.contains(hx, hy));
+                            if row_hov {
+                                c.fill_rounded_rect(row, 8.0, theme.surface_card_hover);
+                            }
+
+                            // Checkbox toggle
+                            let chk_r = RectF::new(row.x + 4.0, row.cy() - 9.0, 18.0, 18.0);
+                            c.fill_circle(
+                                chk_r.cx(),
+                                chk_r.cy(),
+                                7.5,
+                                if it.done { theme.success } else { theme.input_bg },
+                            );
+                            if !it.done {
+                                c.stroke_rounded_rect(
+                                    RectF::new(chk_r.cx() - 7.5, chk_r.cy() - 7.5, 15.0, 15.0),
+                                    7.5,
+                                    if it.important { theme.warn } else { muted.with_alpha(0.6) },
+                                    1.2,
+                                );
+                            } else {
+                                c.draw_text("✓", chk_r, 9.5, TextWeight::Bold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
+                            }
+                            hits.push(Hit {
+                                rect: RectF::new(row.x, row.y, row.w - 108.0, row.h),
+                                kind: OverlayHitKind::TodoToggleDone(idx),
+                            });
+
+                            let txt_x = row.x + 28.0;
+                            let txt_w = row.w - 138.0;
+                            c.draw_text_ex(
+                                &it.text,
+                                RectF::new(txt_x, row.y, txt_w, row.h),
+                                12.0,
+                                if it.important && !it.done { TextWeight::SemiBold } else { TextWeight::Medium },
+                                if it.done { theme.text_tertiary } else { fg },
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+
+                            // Per-item controls: [!] [↑] [↓] [×]
+                            let b_imp = RectF::new(row.right() - 102.0, row.cy() - 10.0, 22.0, 20.0);
+                            let b_up = RectF::new(row.right() - 76.0, row.cy() - 10.0, 22.0, 20.0);
+                            let b_dn = RectF::new(row.right() - 50.0, row.cy() - 10.0, 22.0, 20.0);
+                            let b_rm = RectF::new(row.right() - 24.0, row.cy() - 10.0, 22.0, 20.0);
+
+                            c.fill_rounded_rect(
+                                b_imp,
+                                6.0,
+                                if it.important { theme.warn.with_alpha(0.24) } else { theme.input_bg },
+                            );
+                            c.draw_text("!", b_imp, 10.8, TextWeight::Bold, if it.important { theme.warn } else { muted }, TextAlign::Center);
+                            hits.push(Hit { rect: b_imp, kind: OverlayHitKind::TodoToggleImportant(idx) });
+
+                            c.fill_rounded_rect(b_up, 6.0, theme.input_bg);
+                            c.draw_text("↑", b_up, 10.5, TextWeight::Bold, if idx > 0 { fg } else { muted.with_alpha(0.4) }, TextAlign::Center);
+                            hits.push(Hit { rect: b_up, kind: OverlayHitKind::TodoMove(idx, -1) });
+
+                            c.fill_rounded_rect(b_dn, 6.0, theme.input_bg);
+                            c.draw_text("↓", b_dn, 10.5, TextWeight::Bold, if idx + 1 < todo_items.len() { fg } else { muted.with_alpha(0.4) }, TextAlign::Center);
+                            hits.push(Hit { rect: b_dn, kind: OverlayHitKind::TodoMove(idx, 1) });
+
+                            let hov_rm = hover_pos.is_some_and(|(hx, hy)| b_rm.contains(hx, hy));
+                            c.fill_rounded_rect(b_rm, 6.0, if hov_rm { theme.danger } else { theme.danger.with_alpha(0.16) });
+                            c.draw_text("×", b_rm, 11.5, TextWeight::Bold, if hov_rm { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.danger }, TextAlign::Center);
+                            hits.push(Hit { rect: b_rm, kind: OverlayHitKind::TodoDelete(idx) });
+                        }
+                    }
+
+                    let stat_txt = if todo_items.len() > 6 {
+                        format!("共 {} 项 | 已完成 {} 项 | 滚轮查看更多", todo_items.len(), done_cnt)
+                    } else {
+                        format!("共 {} 项 | 已完成 {} 项 | Ctrl+Enter 快速保存", todo_items.len(), done_cnt)
+                    };
+                    c.draw_text(
+                        &stat_txt,
+                        RectF::new(inner_x, list_bg.bottom() + 6.0, inner_w, 16.0),
+                        10.4,
+                        TextWeight::Normal,
+                        muted,
+                        TextAlign::Left,
+                    );
+                } else {
+                    // Multiline Note Editor Box
+                    let f2_label = "便签正文（支持中文输入，Enter 换行，Ctrl+V 粘贴）";
+                    c.draw_text(
+                        f2_label,
+                        RectF::new(inner_x, f1_box.bottom() + 14.0, inner_w, 18.0),
+                        11.2,
+                        TextWeight::SemiBold,
+                        muted,
+                        TextAlign::Left,
+                    );
+                    let f2_box = RectF::new(inner_x, f1_box.bottom() + 36.0, inner_w, 138.0);
+                    c.fill_rounded_rect(f2_box, 12.0, theme.input_bg);
+                    c.stroke_rounded_rect(
+                        f2_box,
+                        12.0,
+                        if ed_focus_body { theme.accent } else { theme.glass_divider },
+                        if ed_focus_body { 1.5 } else { 0.9 },
+                    );
+                    if let Some(pos) = c.draw_editable_text(
+                        &ed_body,
+                        if ed_focus_body { &ime_preedit } else { "" },
+                        "点击此处自由输入便签内容...",
+                        f2_box.inset(12.0, 10.0),
+                        12.2,
+                        TextWeight::Normal,
+                        fg,
+                        muted,
+                        theme.accent,
+                        ed_focus_body,
+                        true,
+                        false,
+                        ed_focus_body && select_all,
+                    ) {
+                        ime_caret = Some(pos);
+                    }
+                    hits.push(Hit {
+                        rect: f2_box,
+                        kind: OverlayHitKind::EditorFocusField(true),
+                    });
+
+                    c.draw_text(
+                        "Tab 切换输入框 | Ctrl+A 全选 | Ctrl+V 粘贴 | Ctrl+Enter 保存",
+                        RectF::new(inner_x, f2_box.bottom() + 6.0, inner_w, 16.0),
+                        10.2,
+                        TextWeight::Normal,
+                        muted.with_alpha(0.75),
+                        TextAlign::Left,
+                    );
+                }
+
+                // Bottom Action Bar
+                let foot_y = panel.bottom() - 44.0;
+                if kind == "note" {
+                    let clr_r = RectF::new(inner_x, foot_y, 78.0, 30.0);
+                    let hov_clr = hover_pos.is_some_and(|(hx, hy)| clr_r.contains(hx, hy));
+                    draw_pill_button(c, clr_r, "清空内容", false, hov_clr, theme);
+                    hits.push(Hit { rect: clr_r, kind: OverlayHitKind::EditorClearBody });
+                } else if kind == "todo" && todo_items.iter().any(|t| t.done) {
+                    let clr_r = RectF::new(inner_x, foot_y, 92.0, 30.0);
+                    let hov_clr = hover_pos.is_some_and(|(hx, hy)| clr_r.contains(hx, hy));
+                    draw_pill_button(c, clr_r, "清理已完成", false, hov_clr, theme);
+                    hits.push(Hit { rect: clr_r, kind: OverlayHitKind::TodoClearDone });
+                }
+                let cancel_r = RectF::new(panel.right() - 196.0, foot_y, 76.0, 30.0);
+                let save_r = RectF::new(panel.right() - 112.0, foot_y, 92.0, 30.0);
+                let hov_can = hover_pos.is_some_and(|(hx, hy)| cancel_r.contains(hx, hy));
+                let hov_sav = hover_pos.is_some_and(|(hx, hy)| save_r.contains(hx, hy));
+                draw_pill_button(c, cancel_r, "取消", false, hov_can, theme);
+                draw_pill_button(
+                    c,
+                    save_r,
+                    if kind == "weather" { "保存并刷新" } else { "完成保存" },
+                    true,
+                    hov_sav,
+                    theme,
+                );
+                hits.push(Hit { rect: cancel_r, kind: OverlayHitKind::Close });
+                hits.push(Hit { rect: save_r, kind: OverlayHitKind::EditorSave });
+            }
+            ActiveOverlay::RelayEditor { relay_id } => {
+                let panel = RectF::new(8.0, 8.0, w as f32 - 16.0, h as f32 - 16.0);
+                c.draw_liquid_glass(panel, 22.0, theme, true);
+                let fg = theme.text;
+                let muted = theme.text_muted;
+                let inner_x = panel.x + 20.0;
+                let inner_w = panel.w - 40.0;
+
+                let header = if relay_id.is_some() {
+                    "编辑 API 中转站 / 余额源"
+                } else {
+                    "添加 API 中转站 / 官方余额源"
+                };
+                c.draw_text(
+                    header,
+                    RectF::new(inner_x, panel.y + 14.0, inner_w - 36.0, 24.0),
+                    15.0,
+                    TextWeight::Bold,
+                    fg,
+                    TextAlign::Left,
+                );
+                let close_r = RectF::new(panel.right() - 42.0, panel.y + 13.0, 26.0, 26.0);
+                let hov_close = hover_pos.is_some_and(|(hx, hy)| close_r.contains(hx, hy));
+                c.fill_circle(
+                    close_r.cx(),
+                    close_r.cy(),
+                    11.0,
+                    if hov_close { theme.danger } else { theme.surface_card_hover },
+                );
+                c.draw_text(
+                    "×",
+                    close_r,
+                    13.0,
+                    TextWeight::Bold,
+                    if hov_close { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { muted },
+                    TextAlign::Center,
+                );
+                hits.push(Hit { rect: close_r, kind: OverlayHitKind::Close });
+
+                // Quick preset pills
+                c.draw_text(
+                    "快捷填充常用平台（或直接填写任意 New-API / One-API / Sub2API 地址）",
+                    RectF::new(inner_x, panel.y + 44.0, inner_w, 16.0),
+                    10.5,
+                    TextWeight::Normal,
+                    muted,
+                    TextAlign::Left,
+                );
+                let presets: &[(&str, &str, &str)] = &[
+                    ("New-API 中转", "我的中转站", "https://"),
+                    ("DeepSeek", "DeepSeek 官方", "https://api.deepseek.com"),
+                    ("硅基流动", "硅基流动", "https://api.siliconflow.cn"),
+                    ("OpenRouter", "OpenRouter", "https://openrouter.ai"),
+                    ("Kimi", "Moonshot Kimi", "https://api.moonshot.cn"),
+                ];
+                let mut px = inner_x;
+                let py = panel.y + 66.0;
+                for &(lbl, pname, purl) in presets {
+                    let pw = (lbl.chars().count() as f32 * 9.5 + 18.0).clamp(54.0, 112.0);
+                    let pr = RectF::new(px, py, pw, 24.0);
+                    let active_p = relay_url.trim().eq_ignore_ascii_case(purl) && purl != "https://";
+                    let hov = hover_pos.is_some_and(|(hx, hy)| pr.contains(hx, hy));
+                    draw_pill_button(c, pr, lbl, active_p, hov, theme);
+                    hits.push(Hit {
+                        rect: pr,
+                        kind: OverlayHitKind::RelayApplyPreset(pname, purl),
+                    });
+                    px += pw + 6.0;
+                }
+
+                // Field 0: Name
+                let y0 = py + 34.0;
+                c.draw_text("显示名称", RectF::new(inner_x, y0, inner_w, 16.0), 11.0, TextWeight::SemiBold, muted, TextAlign::Left);
+                let b0 = RectF::new(inner_x, y0 + 20.0, inner_w, 32.0);
+                c.fill_rounded_rect(b0, 10.0, theme.input_bg);
+                c.stroke_rounded_rect(b0, 10.0, if relay_focus == 0 { theme.accent } else { theme.glass_divider }, if relay_focus == 0 { 1.5 } else { 0.9 });
+                if let Some(pos) = c.draw_editable_text(
+                    &relay_name,
+                    if relay_focus == 0 { &ime_preedit } else { "" },
+                    "例如：我的 New-API 中转",
+                    b0.inset(12.0, 0.0),
+                    12.2,
+                    TextWeight::Medium,
+                    fg,
+                    muted,
+                    theme.accent,
+                    relay_focus == 0,
+                    false,
+                    true,
+                    relay_focus == 0 && select_all,
+                ) {
+                    ime_caret = Some(pos);
+                }
+                hits.push(Hit { rect: b0, kind: OverlayHitKind::RelayFocusField(0) });
+
+                // Field 1: Base URL
+                let y1 = b0.bottom() + 12.0;
+                c.draw_text("接口地址 Base URL（支持粘贴完整 https://域名 或 /v1）", RectF::new(inner_x, y1, inner_w, 16.0), 11.0, TextWeight::SemiBold, muted, TextAlign::Left);
+                let b1 = RectF::new(inner_x, y1 + 20.0, inner_w, 32.0);
+                c.fill_rounded_rect(b1, 10.0, theme.input_bg);
+                c.stroke_rounded_rect(b1, 10.0, if relay_focus == 1 { theme.accent } else { theme.glass_divider }, if relay_focus == 1 { 1.5 } else { 0.9 });
+                if let Some(pos) = c.draw_editable_text(
+                    &relay_url,
+                    if relay_focus == 1 { &ime_preedit } else { "" },
+                    "https://api.example.com",
+                    b1.inset(12.0, 0.0),
+                    12.0,
+                    TextWeight::Medium,
+                    fg,
+                    muted,
+                    theme.accent,
+                    relay_focus == 1,
+                    false,
+                    true,
+                    relay_focus == 1 && select_all,
+                ) {
+                    ime_caret = Some(pos);
+                }
+                hits.push(Hit { rect: b1, kind: OverlayHitKind::RelayFocusField(1) });
+
+                // Field 2: API Key (masked by default + show/hide toggle)
+                let y2 = b1.bottom() + 12.0;
+                c.draw_text("API Key（支持 Ctrl+V 粘贴，仅保存在本机 config.json）", RectF::new(inner_x, y2, inner_w - 64.0, 16.0), 11.0, TextWeight::SemiBold, muted, TextAlign::Left);
+                let mask_r = RectF::new(inner_x + inner_w - 58.0, y2 - 2.0, 58.0, 20.0);
+                draw_pill_button(c, mask_r, if relay_show_key { "隐藏" } else { "显示" }, false, hover_pos.is_some_and(|(hx, hy)| mask_r.contains(hx, hy)), theme);
+                hits.push(Hit { rect: mask_r, kind: OverlayHitKind::RelayToggleMask });
+
+                let b2 = RectF::new(inner_x, y2 + 20.0, inner_w, 32.0);
+                c.fill_rounded_rect(b2, 10.0, theme.input_bg);
+                c.stroke_rounded_rect(b2, 10.0, if relay_focus == 2 { theme.accent } else { theme.glass_divider }, if relay_focus == 2 { 1.5 } else { 0.9 });
+                let key_committed = if relay_key.is_empty() || relay_show_key {
+                    relay_key.clone()
+                } else {
+                    let chars: Vec<char> = relay_key.chars().collect();
+                    if chars.len() <= 8 {
+                        "*".repeat(chars.len())
+                    } else {
+                        let head: String = chars[..4].iter().collect();
+                        let tail: String = chars[chars.len() - 4..].iter().collect();
+                        format!("{head}••••••••{tail}")
+                    }
+                };
+                if let Some(pos) = c.draw_editable_text(
+                    &key_committed,
+                    if relay_focus == 2 { &ime_preedit } else { "" },
+                    "sk-...",
+                    b2.inset(12.0, 0.0),
+                    12.0,
+                    TextWeight::Medium,
+                    fg,
+                    muted,
+                    theme.accent,
+                    relay_focus == 2,
+                    false,
+                    true,
+                    relay_focus == 2 && select_all,
+                ) {
+                    ime_caret = Some(pos);
+                }
+                hits.push(Hit { rect: b2, kind: OverlayHitKind::RelayFocusField(2) });
+
+                if let Some((msg, until)) = &self.status_toast {
+                    if Instant::now() < *until {
+                        c.draw_text(msg, RectF::new(inner_x, b2.bottom() + 8.0, inner_w, 16.0), 11.0, TextWeight::SemiBold, theme.danger, TextAlign::Left);
+                    }
+                } else {
+                    c.draw_text(
+                        "Tab 切换输入框 | Ctrl+V 直接粘贴 | 自动兼容 One-API / New-API / DeepSeek / 硅基流动 / OpenRouter",
+                        RectF::new(inner_x, b2.bottom() + 8.0, inner_w, 16.0),
+                        10.0,
+                        TextWeight::Normal,
+                        muted.with_alpha(0.8),
+                        TextAlign::Left,
+                    );
+                }
+
+                let foot_y = panel.bottom() - 44.0;
+                let cancel_r = RectF::new(panel.right() - 216.0, foot_y, 76.0, 30.0);
+                let save_r = RectF::new(panel.right() - 132.0, foot_y, 112.0, 30.0);
+                draw_pill_button(c, cancel_r, "取消", false, hover_pos.is_some_and(|(hx, hy)| cancel_r.contains(hx, hy)), theme);
+                draw_pill_button(c, save_r, "保存并查余额", true, hover_pos.is_some_and(|(hx, hy)| save_r.contains(hx, hy)), theme);
+                hits.push(Hit { rect: cancel_r, kind: OverlayHitKind::Close });
+                hits.push(Hit { rect: save_r, kind: OverlayHitKind::RelaySave });
+            }
         });
 
+        if let Some((cx, cy, lh)) = ime_caret {
+            self.win.set_ime_caret(cx, cy, lh);
+        } else {
+            self.win.clear_ime_caret();
+        }
         self.app_ctx_menu = app_ctx_menu;
         self.hits = hits;
         self.right_hits = right_hits;

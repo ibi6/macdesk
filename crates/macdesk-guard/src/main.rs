@@ -18,25 +18,122 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::{
-    OpenEventW, OpenProcess, WaitForMultipleObjects, INFINITE, PROCESS_SYNCHRONIZE,
-    SYNCHRONIZATION_SYNCHRONIZE,
+    OpenEventW, OpenProcess, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, ShowWindow, SystemParametersInfoW, SPIF_SENDCHANGE,
-    SPI_SETWORKAREA, SW_SHOW,
+    FindWindowExW, FindWindowW, GetWindowRect, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
 };
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Computes the exact restored primary-monitor work area in physical pixels from the real
+/// `Shell_TrayWnd` rectangle (handling 100%-250% DPI scaling and bottom/top/left/right taskbars).
+fn compute_restored_work_area(mon: RECT, tray_rc: Option<RECT>, auto_hide: bool) -> RECT {
+    if auto_hide {
+        return mon;
+    }
+    let mon_w = (mon.right - mon.left).max(1);
+    let mon_h = (mon.bottom - mon.top).max(1);
+    if let Some(t) = tray_rc {
+        let tw = t.right - t.left;
+        let th = t.bottom - t.top;
+        if tw > 0 && th > 0 {
+            // Horizontal taskbar (bottom or top)
+            if tw >= mon_w / 2 && th <= mon_h / 3 {
+                let dist_bot = (mon.bottom - t.bottom).abs();
+                let dist_top = (t.top - mon.top).abs();
+                if dist_bot <= dist_top {
+                    return RECT {
+                        left: mon.left,
+                        top: mon.top,
+                        right: mon.right,
+                        bottom: t.top.clamp(mon.top + mon_h / 2, mon.bottom),
+                    };
+                } else {
+                    return RECT {
+                        left: mon.left,
+                        top: t.bottom.clamp(mon.top, mon.bottom - mon_h / 2),
+                        right: mon.right,
+                        bottom: mon.bottom,
+                    };
+                }
+            }
+            // Vertical taskbar (left or right, Win10)
+            if th >= mon_h / 2 && tw <= mon_w / 3 {
+                let dist_left = (t.left - mon.left).abs();
+                let dist_right = (mon.right - t.right).abs();
+                if dist_left <= dist_right {
+                    return RECT {
+                        left: t.right.clamp(mon.left, mon.right - mon_w / 2),
+                        top: mon.top,
+                        right: mon.right,
+                        bottom: mon.bottom,
+                    };
+                } else {
+                    return RECT {
+                        left: mon.left,
+                        top: mon.top,
+                        right: t.left.clamp(mon.left + mon_w / 2, mon.right),
+                        bottom: mon.bottom,
+                    };
+                }
+            }
+        }
+    }
+    // Fallback if Shell_TrayWnd rect wasn't readable: scale 48px conservatively by monitor height
+    let fallback_h = ((mon_h as f32 / 1080.0).clamp(1.0, 2.5) * 48.0).round() as i32;
+    RECT {
+        left: mon.left,
+        top: mon.top,
+        right: mon.right,
+        bottom: mon.bottom - fallback_h,
+    }
+}
+
+fn restore_native_osd() {
+    unsafe {
+        let host_cls = to_wide("NativeHWNDHost");
+        let mut after = HWND::default();
+        loop {
+            match FindWindowExW(None, Some(after), PCWSTR(host_cls.as_ptr()), PCWSTR::null()) {
+                Ok(h) if !h.0.is_null() => {
+                    let _ = SetWindowRgn(h, None, true);
+                    let mut rc = RECT::default();
+                    if GetWindowRect(h, &mut rc).is_ok() && (rc.left < -16000 || rc.top < -16000) {
+                        let _ = SetWindowPos(
+                            h,
+                            None,
+                            48,
+                            48,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    after = h;
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
 fn restore_taskbar(restore_autohide: Option<bool>) {
     unsafe {
+        let mut tray_hwnd = HWND::default();
         let tray_cls = to_wide("Shell_TrayWnd");
         if let Ok(hwnd) = FindWindowW(PCWSTR(tray_cls.as_ptr()), PCWSTR::null()) {
             if !hwnd.0.is_null() {
+                tray_hwnd = hwnd;
                 // ALWAYS clear any 0x0 clip region BEFORE showing the taskbar!
                 let _ = SetWindowRgn(hwnd, None, true);
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -89,7 +186,10 @@ fn restore_taskbar(restore_autohide: Option<bool>) {
             }
         }
 
-        // Restore clean primary monitor work area so no top/bottom margin remains stuck
+        // Restore Win10 Native OSD if it was clipped/parked offscreen
+        restore_native_osd();
+
+        // Restore clean primary monitor work area in physical Per-Monitor-DPI-v2 coordinates
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -97,12 +197,17 @@ fn restore_taskbar(restore_autohide: Option<bool>) {
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             let auto_hide = restore_autohide.unwrap_or(false);
-            let mut rc = RECT {
-                left: mi.rcMonitor.left,
-                top: mi.rcMonitor.top,
-                right: mi.rcMonitor.right,
-                bottom: mi.rcMonitor.bottom - if auto_hide { 0 } else { 40 },
+            let tray_rc = if !tray_hwnd.0.is_null() {
+                let mut tr = RECT::default();
+                if GetWindowRect(tray_hwnd, &mut tr).is_ok() {
+                    Some(tr)
+                } else {
+                    None
+                }
+            } else {
+                None
             };
+            let mut rc = compute_restored_work_area(mi.rcMonitor, tray_rc, auto_hide);
             let _ = SystemParametersInfoW(
                 SPI_SETWORKAREA,
                 0,
@@ -131,8 +236,17 @@ fn restore_gamma_ramp() {
 }
 
 fn main() {
+    // CRITICAL: Per-Monitor DPI v2 MUST be set before querying monitor/taskbar rects so 4K/200%
+    // displays never get their work area corrupted with virtualized 96-DPI coordinates!
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
     let args: Vec<String> = env::args().collect();
     let mut parent_pid: u32 = 0;
+    let mut proc_handle_raw: usize = 0;
+    let mut event_handle_raw: usize = 0;
+    let mut gamma_event_raw: usize = 0;
     let mut event_name = String::new();
     let mut restore_autohide: Option<bool> = None;
     let mut restore_gamma = false;
@@ -143,6 +257,18 @@ fn main() {
         match args[i].as_str() {
             "--pid" if i + 1 < args.len() => {
                 parent_pid = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--proc-handle" if i + 1 < args.len() => {
+                proc_handle_raw = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--event-handle" if i + 1 < args.len() => {
+                event_handle_raw = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--gamma-handle" if i + 1 < args.len() => {
+                gamma_event_raw = args[i + 1].parse().unwrap_or(0);
                 i += 2;
             }
             "--event" if i + 1 < args.len() => {
@@ -173,23 +299,38 @@ fn main() {
         return;
     }
 
-    if parent_pid == 0 {
-        return;
-    }
-
     unsafe {
-        let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) else {
-            // Parent already gone before guard attached -> restore immediately for safety
-            restore_taskbar(restore_autohide);
-            if restore_gamma {
-                restore_gamma_ramp();
+        // Preferred: inherited parent process handle (zero PID-reuse / startup-race zombies!)
+        let proc_handle = if proc_handle_raw != 0 {
+            HANDLE(proc_handle_raw as *mut _)
+        } else if parent_pid != 0 {
+            match OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) {
+                Ok(h) => h,
+                Err(_) => {
+                    // Parent already exited before legacy PID-mode guard attached.
+                    // Only restore if clean event was NOT already missing from clean exit.
+                    restore_taskbar(restore_autohide);
+                    if restore_gamma {
+                        restore_gamma_ramp();
+                    }
+                    return;
+                }
             }
+        } else {
             return;
         };
 
-        let clean_event: Option<HANDLE> = if !event_name.is_empty() {
+        let clean_event: Option<HANDLE> = if event_handle_raw != 0 {
+            Some(HANDLE(event_handle_raw as *mut _))
+        } else if !event_name.is_empty() {
             let wide = to_wide(&event_name);
             OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wide.as_ptr())).ok()
+        } else {
+            None
+        };
+
+        let gamma_event: Option<HANDLE> = if gamma_event_raw != 0 {
+            Some(HANDLE(gamma_event_raw as *mut _))
         } else {
             None
         };
@@ -209,13 +350,50 @@ fn main() {
             }
         };
 
+        let gamma_dirty = if let Some(gev) = gamma_event {
+            let dirty = WaitForSingleObject(gev, 0) == WAIT_OBJECT_0;
+            let _ = CloseHandle(gev);
+            dirty
+        } else {
+            restore_gamma
+        };
+
         let _ = CloseHandle(proc_handle);
 
         if should_restore {
             restore_taskbar(restore_autohide);
-            if restore_gamma {
+            if gamma_dirty {
                 restore_gamma_ramp();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_work_area_accurately_at_4k_and_all_taskbar_edges() {
+        let mon_4k = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        // Win11 4K@200% bottom taskbar = 96px tall
+        let bot_tb = RECT { left: 0, top: 2064, right: 3840, bottom: 2160 };
+        let wa = compute_restored_work_area(mon_4k, Some(bot_tb), false);
+        assert_eq!((wa.left, wa.top, wa.right, wa.bottom), (0, 0, 3840, 2064));
+
+        // Auto-hide reclaims full 4K screen
+        let wa_auto = compute_restored_work_area(mon_4k, Some(bot_tb), true);
+        assert_eq!((wa_auto.left, wa_auto.top, wa_auto.right, wa_auto.bottom), (0, 0, 3840, 2160));
+
+        // Top taskbar (Win10)
+        let top_tb = RECT { left: 0, top: 0, right: 1920, bottom: 40 };
+        let mon_fhd = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let wa_top = compute_restored_work_area(mon_fhd, Some(top_tb), false);
+        assert_eq!((wa_top.left, wa_top.top, wa_top.right, wa_top.bottom), (0, 40, 1920, 1080));
+
+        // Left taskbar (Win10)
+        let left_tb = RECT { left: 0, top: 0, right: 62, bottom: 1080 };
+        let wa_left = compute_restored_work_area(mon_fhd, Some(left_tb), false);
+        assert_eq!((wa_left.left, wa_left.top, wa_left.right, wa_left.bottom), (62, 0, 1920, 1080));
     }
 }

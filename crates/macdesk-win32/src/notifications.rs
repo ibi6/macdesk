@@ -144,10 +144,8 @@ impl NotificationDirWatcher {
         self.handle
     }
 
-    pub fn rearm(&self) {
-        unsafe {
-            let _ = FindNextChangeNotification(self.handle);
-        }
+    pub fn rearm(&self) -> bool {
+        unsafe { FindNextChangeNotification(self.handle).is_ok() }
     }
 }
 
@@ -195,10 +193,14 @@ pub fn read_windows_notifications(limit: usize) -> Vec<NotificationItem> {
         return items;
     }
 
-    // Attempt 2 (fallback only on exclusive WPN lock): transient snapshot copy + cleanup
+    // Attempt 2 (fallback only on exclusive WPN lock): mutex-serialized unique snapshot copy + cleanup
+    static WPN_SNAP_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    static WPN_SNAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let _guard = WPN_SNAP_LOCK.lock();
+    let seq = WPN_SNAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let snap_dir = std::env::temp_dir().join("macdesk-rs-wpn-snap");
     let _ = fs::create_dir_all(&snap_dir);
-    let snap_db = snap_dir.join("wpn.db");
+    let snap_db = snap_dir.join(format!("wpn-{}-{seq}.db", std::process::id()));
     for suffix in ["", "-wal", "-shm"] {
         let src = PathBuf::from(format!("{}{}", src_db.display(), suffix));
         let dst = PathBuf::from(format!("{}{}", snap_db.display(), suffix));
@@ -229,6 +231,9 @@ fn query_wpn_sqlite(
         let mut db: *mut core::ffi::c_void = std::ptr::null_mut();
         // SQLITE_OPEN_READONLY = 1
         if (api.open_v2)(c_path.as_ptr(), &mut db, 1, std::ptr::null()) != 0 || db.is_null() {
+            if !db.is_null() {
+                let _ = (api.close)(db);
+            }
             return None;
         }
         let sql = format!(

@@ -1,7 +1,10 @@
 use macdesk_core::state::MediaState;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
-    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSessionManager,
+    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
+    GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
     PlaybackInfoChangedEventArgs,
 };
@@ -14,12 +17,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 /// Persistent WinRT SMTC watcher: obtains `SessionManager` ONCE and binds OS event callbacks
 /// (`CurrentSessionChanged` / `PlaybackInfoChanged` / `MediaPropertiesChanged`) to signal `wake_event`
-/// — ZERO periodic `RequestAsync().join()` polling!
+/// — ZERO periodic `RequestAsync().join()` polling, with full `EventRegistrationToken` revocation on Drop!
 pub struct MediaWatcher {
     mgr: GlobalSystemMediaTransportControlsSessionManager,
+    mgr_token: Option<i64>,
     bound_app_id: String,
     wake_raw: isize,
-    _session_guard: Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession>,
+    alive: Arc<AtomicBool>,
+    session_guard: Option<(GlobalSystemMediaTransportControlsSession, Option<i64>, Option<i64>)>,
 }
 
 unsafe impl Send for MediaWatcher {}
@@ -31,58 +36,98 @@ impl MediaWatcher {
             .join()
             .ok()?;
         let wake_raw = wake_event.0 as isize;
-        let _ = mgr.CurrentSessionChanged(&TypedEventHandler::<
-            GlobalSystemMediaTransportControlsSessionManager,
-            CurrentSessionChangedEventArgs,
-        >::new(move |_, _| {
-            unsafe {
-                let _ = SetEvent(HANDLE(wake_raw as *mut _));
-            }
-            Ok(())
-        }));
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_cb = alive.clone();
+        let mgr_token = mgr
+            .CurrentSessionChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                CurrentSessionChangedEventArgs,
+            >::new(move |_, _| {
+                if alive_cb.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = SetEvent(HANDLE(wake_raw as *mut _));
+                    }
+                }
+                Ok(())
+            }))
+            .ok();
         Some(Self {
             mgr,
+            mgr_token,
             bound_app_id: String::new(),
             wake_raw,
-            _session_guard: None,
+            alive,
+            session_guard: None,
         })
+    }
+
+    fn detach_session(&mut self) {
+        if let Some((sess, t_play, t_prop)) = self.session_guard.take() {
+            if let Some(t) = t_play {
+                let _ = sess.RemovePlaybackInfoChanged(t);
+            }
+            if let Some(t) = t_prop {
+                let _ = sess.RemoveMediaPropertiesChanged(t);
+            }
+        }
+        self.bound_app_id.clear();
     }
 
     pub fn read_state(&mut self) -> MediaState {
         let Ok(session) = self.mgr.GetCurrentSession() else {
-            self.bound_app_id.clear();
-            self._session_guard = None;
+            self.detach_session();
             return MediaState::default();
         };
         let app_name = session
             .SourceAppUserModelId()
             .map(|s| s.to_string())
             .unwrap_or_default();
-        if app_name != self.bound_app_id || self._session_guard.is_none() {
+        if app_name != self.bound_app_id || self.session_guard.is_none() {
+            self.detach_session();
             let w1 = self.wake_raw;
-            let _ = session.PlaybackInfoChanged(&TypedEventHandler::<
-                windows::Media::Control::GlobalSystemMediaTransportControlsSession,
-                PlaybackInfoChangedEventArgs,
-            >::new(move |_, _| {
-                unsafe {
-                    let _ = SetEvent(HANDLE(w1 as *mut _));
-                }
-                Ok(())
-            }));
+            let a1 = self.alive.clone();
+            let t_play = session
+                .PlaybackInfoChanged(&TypedEventHandler::<
+                    GlobalSystemMediaTransportControlsSession,
+                    PlaybackInfoChangedEventArgs,
+                >::new(move |_, _| {
+                    if a1.load(Ordering::Acquire) {
+                        unsafe {
+                            let _ = SetEvent(HANDLE(w1 as *mut _));
+                        }
+                    }
+                    Ok(())
+                }))
+                .ok();
             let w2 = self.wake_raw;
-            let _ = session.MediaPropertiesChanged(&TypedEventHandler::<
-                windows::Media::Control::GlobalSystemMediaTransportControlsSession,
-                MediaPropertiesChangedEventArgs,
-            >::new(move |_, _| {
-                unsafe {
-                    let _ = SetEvent(HANDLE(w2 as *mut _));
-                }
-                Ok(())
-            }));
+            let a2 = self.alive.clone();
+            let t_prop = session
+                .MediaPropertiesChanged(&TypedEventHandler::<
+                    GlobalSystemMediaTransportControlsSession,
+                    MediaPropertiesChangedEventArgs,
+                >::new(move |_, _| {
+                    if a2.load(Ordering::Acquire) {
+                        unsafe {
+                            let _ = SetEvent(HANDLE(w2 as *mut _));
+                        }
+                    }
+                    Ok(())
+                }))
+                .ok();
             self.bound_app_id = app_name.clone();
-            self._session_guard = Some(session.clone());
+            self.session_guard = Some((session.clone(), t_play, t_prop));
         }
         read_session_state(&session, app_name)
+    }
+}
+
+impl Drop for MediaWatcher {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.detach_session();
+        if let Some(t) = self.mgr_token.take() {
+            let _ = self.mgr.RemoveCurrentSessionChanged(t);
+        }
     }
 }
 

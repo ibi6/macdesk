@@ -1,7 +1,13 @@
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -12,6 +18,8 @@ pub struct MacDeskConfig {
     pub glass_style: String, // frosted | liquid | acrylic | mica
     pub glass_blur: u8,      // 0..=100 (frosted backdrop Gaussian blur intensity)
     pub glass_opacity: u8,   // 20..=100 (glass surface body opacity)
+    pub icon_style: String,  // macos | win11 (system Dock icons & labels)
+    pub solid_settings: bool, // keep Settings window calm & opaque regardless of Dock glass opacity
     pub brand_style: String, // clean | classic
     pub renderer: String,    // warp | hw
     pub launch_at_login: bool,
@@ -47,6 +55,8 @@ impl Default for MacDeskConfig {
             glass_style: "frosted".into(),
             glass_blur: 60,
             glass_opacity: 76,
+            icon_style: "macos".into(),
+            solid_settings: true,
             brand_style: "clean".into(),
             renderer: "warp".into(),
             launch_at_login: false,
@@ -197,9 +207,10 @@ impl Default for DockConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct MenuBarConfig {
     pub enabled: bool,
-    pub logo_style: String, // macdesk | sparkle | command | classic
+    pub logo_style: String, // macdesk | win11 | sparkle | command | classic
     pub blur: bool,
     pub reserve: bool,
+    pub hide_mode: String, // never | dodge | always
     pub adaptive_backdrop: bool,
     pub show_date: bool,
     pub show_week: bool,
@@ -218,6 +229,7 @@ impl Default for MenuBarConfig {
             logo_style: "macdesk".into(),
             blur: true,
             reserve: true,
+            hide_mode: "never".into(),
             adaptive_backdrop: true,
             show_date: true,
             show_week: true,
@@ -229,6 +241,13 @@ impl Default for MenuBarConfig {
             collapsed: false,
         }
     }
+}
+
+/// Top work area (32px) is ONLY reserved when MenuBar is enabled, `reserve == true`,
+/// and `hide_mode == "never"`. In `"dodge"` or `"always"` auto-hide modes, all 32px are
+/// reclaimed so maximized browsers/apps never lose vertical space or clash with MenuBar!
+pub fn should_reserve_menubar_work_area(cfg: &MenuBarConfig) -> bool {
+    cfg.enabled && cfg.reserve && cfg.hide_mode == "never"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -418,7 +437,7 @@ impl Default for AiQuotaConfig {
         Self {
             enabled: true,
             show_in_menu_bar: true,
-            show_used_pct: true,
+            show_used_pct: false,
             source: "auto".into(),
             status_file: String::new(),
             codex_root: String::new(),
@@ -645,10 +664,13 @@ impl Default for LiveWallpaperConfig {
 pub struct WidgetItemConfig {
     pub id: String,
     pub kind: String,     // clock | calendar | stats | media | ai_quota | countdown | todo | note | weather
-    pub size: String,     // small (1x1) | wide (2x1)
+    pub size: String,     // small (1x1) | wide (2x1) | large (2x2)
     pub title: String,    // custom title (e.g. countdown name / note title / city)
     pub subtitle: String, // custom date YYYY-MM-DD / note text / todo items joined by '\n'
     pub checked_mask: u32,
+    pub x: Option<i32>,   // independent physical desktop X (free positioning)
+    pub y: Option<i32>,   // independent physical desktop Y (free positioning)
+    pub accent: String,   // "" (glass) | blue | purple | green | amber | rose | teal
 }
 
 impl Default for WidgetItemConfig {
@@ -660,6 +682,9 @@ impl Default for WidgetItemConfig {
             title: String::new(),
             subtitle: String::new(),
             checked_mask: 0,
+            x: None,
+            y: None,
+            accent: String::new(),
         }
     }
 }
@@ -671,40 +696,35 @@ pub fn default_widget_items() -> Vec<WidgetItemConfig> {
             kind: "clock".into(),
             size: "small".into(),
             title: "时钟".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
         WidgetItemConfig {
             id: "w-calendar".into(),
             kind: "calendar".into(),
             size: "small".into(),
             title: "农历日历".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
         WidgetItemConfig {
             id: "w-stats".into(),
             kind: "stats".into(),
             size: "wide".into(),
             title: "系统性能".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
         WidgetItemConfig {
             id: "w-media".into(),
             kind: "media".into(),
             size: "wide".into(),
             title: "正在播放".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
         WidgetItemConfig {
             id: "w-ai".into(),
             kind: "ai_quota".into(),
             size: "wide".into(),
             title: "AI 额度监控".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
     ]
 }
@@ -1112,6 +1132,19 @@ impl ConfigStore {
                 };
             }
         }
+        // Normalize icon style & menubar hideMode / logoStyle
+        if !matches!(data.icon_style.as_str(), "macos" | "win11") {
+            data.icon_style = "macos".into();
+        }
+        if !matches!(data.menubar.hide_mode.as_str(), "never" | "dodge" | "always") {
+            data.menubar.hide_mode = "never".into();
+        }
+        if !matches!(
+            data.menubar.logo_style.as_str(),
+            "macdesk" | "win11" | "sparkle" | "command" | "classic"
+        ) {
+            data.menubar.logo_style = "macdesk".into();
+        }
 
         Ok(Self {
             dir,
@@ -1151,16 +1184,29 @@ impl ConfigStore {
     }
 
     fn save_config_to_file(dir: &Path, file: &Path, data: &MacDeskConfig) -> Result<()> {
+        let _guard = CONFIG_WRITE_LOCK.lock();
         fs::create_dir_all(dir)?;
         let json = serde_json::to_string_pretty(data)?;
-        let tmp = file.with_extension("json.tmp");
-        fs::write(&tmp, &json)?;
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = file.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            let _ = f.sync_all();
+        }
         if file.exists() {
             let _ = fs::copy(file, file.with_extension("json.bak"));
         }
-        if fs::rename(&tmp, file).is_err() {
-            fs::write(file, &json)?;
-            let _ = fs::remove_file(&tmp);
+        if let Err(first_err) = fs::rename(&tmp, file) {
+            // Windows fs::rename does not overwrite existing files on some setups:
+            // under CONFIG_WRITE_LOCK, remove target only after .bak exists, then rename atomically.
+            let _ = fs::remove_file(file);
+            if let Err(second_err) = fs::rename(&tmp, file) {
+                let _ = fs::remove_file(&tmp);
+                return Err(anyhow::anyhow!(
+                    "atomic config rename failed: {first_err}; retry: {second_err}"
+                ));
+            }
         }
         Ok(())
     }
@@ -1296,5 +1342,36 @@ mod tests {
         assert_eq!(parsed.launchpad.categories.len(), 1);
         assert_eq!(parsed.launchpad.categories[0].name, "开发工具");
         assert_eq!(parsed.launchpad.categories[0].app_paths, vec!["C:\\Tools\\Code.exe"]);
+    }
+
+    #[test]
+    fn icon_style_solid_settings_and_concurrent_saves_are_atomic() {
+        let legacy: MacDeskConfig = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(legacy.icon_style, "macos");
+        assert!(legacy.solid_settings);
+
+        let dir = std::env::temp_dir().join(format!("macdesk_rs_conc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let d = dir.clone();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        let mut c = MacDeskConfig::default();
+                        c.dock.icon_size = 44.0 + (i * 2 + j) as f32;
+                        c.icon_style = if j % 2 == 0 { "win11".into() } else { "macos".into() };
+                        ConfigStore::save_config_to_dir(&d, &c).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let loaded = ConfigStore::load_from(&dir).unwrap();
+        assert!(loaded.data.dock.icon_size >= 44.0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

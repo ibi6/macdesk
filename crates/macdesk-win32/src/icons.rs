@@ -1,8 +1,5 @@
 use crate::util::{from_wide_slice, hwnd_from_isize, to_wide};
-use parking_lot::Mutex;
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -15,8 +12,8 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    STGM,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, STGM,
 };
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW, ShellLink,
@@ -71,39 +68,45 @@ pub fn resolve_shortcut(lnk_path: &str) -> Option<ResolvedShortcut> {
         return None;
     }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let persist: IPersistFile = link.cast().ok()?;
-        let wide = to_wide(lnk_path);
-        persist.Load(PCWSTR(wide.as_ptr()), STGM(0)).ok()?;
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> Option<ResolvedShortcut> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let persist: IPersistFile = link.cast().ok()?;
+            let wide = to_wide(lnk_path);
+            persist.Load(PCWSTR(wide.as_ptr()), STGM(0)).ok()?;
 
-        let mut target_buf = [0u16; 520];
-        let mut target = String::new();
-        if link
-            .GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-            .is_ok()
-        {
-            let s = from_wide_slice(&target_buf);
-            if !s.is_empty() {
-                target = expand_env_vars(s.trim());
+            let mut target_buf = [0u16; 520];
+            let mut target = String::new();
+            if link
+                .GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                .is_ok()
+            {
+                let s = from_wide_slice(&target_buf);
+                if !s.is_empty() {
+                    target = expand_env_vars(s.trim());
+                }
             }
-        }
 
-        let mut icon_buf = [0u16; 520];
-        let mut icon_idx = 0i32;
-        let mut icon_path = String::new();
-        if link.GetIconLocation(&mut icon_buf, &mut icon_idx).is_ok() {
-            let s = from_wide_slice(&icon_buf);
-            if !s.is_empty() {
-                icon_path = expand_env_vars(s.trim());
+            let mut icon_buf = [0u16; 520];
+            let mut icon_idx = 0i32;
+            let mut icon_path = String::new();
+            if link.GetIconLocation(&mut icon_buf, &mut icon_idx).is_ok() {
+                let s = from_wide_slice(&icon_buf);
+                if !s.is_empty() {
+                    icon_path = expand_env_vars(s.trim());
+                }
             }
-        }
 
-        Some(ResolvedShortcut {
-            target_path: target,
-            icon_path,
-            icon_index: icon_idx,
-        })
+            Some(ResolvedShortcut {
+                target_path: target,
+                icon_path,
+                icon_index: icon_idx,
+            })
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
     }
 }
 
@@ -113,96 +116,6 @@ pub struct IconBitmap {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
-}
-
-pub struct IconCache {
-    entries: Mutex<HashMap<String, Option<Arc<IconBitmap>>>>,
-    max_entries: usize,
-}
-
-impl IconCache {
-    pub fn new(max_entries: usize) -> Self {
-        Self {
-            entries: Mutex::new(HashMap::with_capacity(192)),
-            max_entries,
-        }
-    }
-
-    pub fn get_or_extract(&self, path: &str, size: i32) -> Option<Arc<IconBitmap>> {
-        if path.is_empty() {
-            return None;
-        }
-        let key = format!("{}@{size}", path.to_ascii_lowercase());
-        if let Some(hit) = self.entries.lock().get(&key) {
-            return hit.clone();
-        }
-        let extracted = extract_icon_bgra(path, size).map(Arc::new);
-        let mut map = self.entries.lock();
-        if map.len() >= self.max_entries {
-            map.clear();
-        }
-        map.insert(key, extracted.clone());
-        extracted
-    }
-
-    pub fn get_or_extract_for_window(&self, key: &str, path: &str, hwnd: isize, size: i32) -> Option<Arc<IconBitmap>> {
-        let norm_key = format!("{}@{size}", key.to_ascii_lowercase());
-        if let Some(hit) = self.entries.lock().get(&norm_key) {
-            return hit.clone();
-        }
-        let is_uwp_host = path.to_ascii_lowercase().ends_with("applicationframehost.exe");
-        let extracted = if is_uwp_host || path.is_empty() {
-            extract_window_icon_bgra(hwnd, size as u32)
-                .or_else(|| extract_icon_bgra(path, size))
-        } else {
-            extract_icon_bgra(path, size)
-                .or_else(|| extract_window_icon_bgra(hwnd, size as u32))
-        }
-        .map(Arc::new);
-
-        let mut map = self.entries.lock();
-        if map.len() >= self.max_entries {
-            map.clear();
-        }
-        map.insert(norm_key, extracted.clone());
-        extracted
-    }
-
-    pub fn get_or_extract_tray(
-        &self,
-        key: &str,
-        h_icon: isize,
-        exe_path: &str,
-        is_system: bool,
-        size: u32,
-    ) -> Option<Arc<IconBitmap>> {
-        if key.is_empty() {
-            return None;
-        }
-        let norm_key = format!("tray:{}@{size}", key.to_ascii_lowercase());
-        if let Some(hit) = self.entries.lock().get(&norm_key) {
-            return hit.clone();
-        }
-        let extracted = extract_tray_hicon_bgra(h_icon, size)
-            .or_else(|| {
-                if !is_system && !exe_path.is_empty() {
-                    extract_icon_bgra(exe_path, size.max(64) as i32)
-                } else {
-                    None
-                }
-            })
-            .map(Arc::new);
-        let mut map = self.entries.lock();
-        if map.len() >= self.max_entries {
-            map.clear();
-        }
-        map.insert(norm_key, extracted.clone());
-        extracted
-    }
-
-    pub fn clear(&self) {
-        self.entries.lock().clear();
-    }
 }
 
 /// Extracts a live system tray `HICON` (including cross-process Explorer/Bluetooth/USB/WeChat tray icons)
@@ -547,6 +460,48 @@ fn extract_direct_shell_image(path: &str, out_dim: u32) -> Option<IconBitmap> {
         }
     }
     None
+}
+
+/// Extracts crisp 128px native Windows 10/11 system icons directly from Windows shell &
+/// `imageres.dll` (`explorer`, `downloads`, `trash_empty`, `trash_full`, `settings`) with zero
+/// bundled image assets so the `win11` icon style matches the host OS natively!
+pub fn extract_win11_system_icon(kind: &str, desired_size: i32) -> Option<IconBitmap> {
+    let dim = desired_size.clamp(64, 160) as u32;
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let imageres = format!("{windir}\\System32\\imageres.dll");
+    match kind {
+        "explorer" => {
+            let exp = format!("{windir}\\explorer.exe");
+            extract_direct_shell_image(&exp, dim)
+                .or_else(|| extract_indexed_icon_bgra(&exp, 0, dim))
+        }
+        "downloads" => {
+            let dl_path = dirs::download_dir().map(|p| p.to_string_lossy().to_string());
+            dl_path
+                .as_deref()
+                .and_then(|p| extract_direct_shell_image(p, dim))
+                .or_else(|| extract_indexed_icon_bgra(&imageres, -184, dim))
+                .or_else(|| extract_indexed_icon_bgra(&imageres, -3, dim))
+        }
+        "trash_empty" => extract_indexed_icon_bgra(&imageres, -55, dim)
+            .or_else(|| {
+                extract_direct_shell_image("shell:::{645FF040-5081-101B-9F08-00AA002F954E}", dim)
+            }),
+        "trash_full" => extract_indexed_icon_bgra(&imageres, -54, dim)
+            .or_else(|| {
+                extract_direct_shell_image("shell:::{645FF040-5081-101B-9F08-00AA002F954E}", dim)
+            }),
+        "settings" => {
+            let sys_settings = format!("{windir}\\ImmersiveControlPanel\\SystemSettings.exe");
+            extract_direct_shell_image(
+                "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+                dim,
+            )
+            .or_else(|| extract_direct_shell_image(&sys_settings, dim))
+            .or_else(|| extract_indexed_icon_bgra(&imageres, -114, dim))
+        }
+        _ => None,
+    }
 }
 
 pub fn extract_icon_bgra(path: &str, desired_size: i32) -> Option<IconBitmap> {
@@ -1015,5 +970,24 @@ fn premultiply_resize(
         width: out_size,
         height: out_size,
         pixels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_native_win11_system_icons() {
+        for kind in ["explorer", "downloads", "trash_empty", "trash_full", "settings"] {
+            let bmp = extract_win11_system_icon(kind, 96)
+                .unwrap_or_else(|| panic!("expected native Windows icon for {kind}"));
+            assert_eq!(bmp.width, 96);
+            assert_eq!(bmp.height, 96);
+            assert!(
+                bmp.pixels.chunks_exact(4).any(|p| p[3] > 24),
+                "expected visible alpha pixels for {kind}"
+            );
+        }
     }
 }

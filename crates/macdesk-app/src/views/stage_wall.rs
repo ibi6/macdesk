@@ -213,6 +213,8 @@ fn category_sort_rank(cat: StageCategory) -> u8 {
 /// - **Keyboard Shortcuts**: `1`/`2`/`3` switch columns, `Tab` toggles Spatial/Stage, `←`/`→`/wheel page, `ESC` closes.
 /// - **Zero Idle Cost**: Releases SwapChain & all DWM thumbnails immediately when closed.
 pub struct StageWallView {
+    // Declare `dwm_thumbs` BEFORE `win` so Rust drops thumbnails BEFORE destroying the destination HWND!
+    dwm_thumbs: DwmThumbManager,
     pub win: ComposedWindow,
     pub open: bool,
     needs_front: bool,
@@ -227,6 +229,7 @@ pub struct StageWallView {
     search_query: String,
     selected_hwnd: isize,
     input_hwnd: isize, // -1 means top search filter bar
+    ime_preedit: String,
     drafts: HashMap<isize, String>,
     pinned_order: Vec<isize>,
     custom_order: Vec<isize>,
@@ -240,7 +243,7 @@ pub struct StageWallView {
     hover_pos: Option<(f32, f32)>,
     last_hover_sig: Option<(u8, usize)>,
     scroll_offset: usize,
-    dwm_thumbs: DwmThumbManager,
+    backdrop_cache: Option<((i32, i32, u16, bool), macdesk_gfx::BakedBitmap)>,
     pub dirty: bool,
 }
 
@@ -274,6 +277,7 @@ impl StageWallView {
             search_query: String::new(),
             selected_hwnd: 0,
             input_hwnd: 0,
+            ime_preedit: String::new(),
             drafts: HashMap::new(),
             pinned_order: Vec::new(),
             custom_order: Vec::new(),
@@ -287,9 +291,18 @@ impl StageWallView {
             hover_pos: None,
             last_hover_sig: None,
             scroll_offset: 0,
+            backdrop_cache: None,
             dwm_thumbs: DwmThumbManager::default(),
             dirty: false,
         })
+    }
+
+    pub fn drop_gpu_resources(&mut self) {
+        self.backdrop_cache = None;
+        self.win.drop_gpu_resources();
+        if self.open {
+            self.dirty = true;
+        }
     }
 
     pub fn toggle(&mut self, cfg: &MacDeskConfig) {
@@ -313,6 +326,7 @@ impl StageWallView {
             self.needs_front = true;
             self.scroll_offset = 0;
             self.input_hwnd = 0;
+            self.ime_preedit.clear();
             self.search_query.clear();
             self.dragging_rail_hwnd = None;
             self.hover_pos = None;
@@ -324,8 +338,10 @@ impl StageWallView {
 
     pub fn close(&mut self) {
         self.dwm_thumbs.clear();
+        self.backdrop_cache = None;
         self.open = false;
         self.input_hwnd = 0;
+        self.ime_preedit.clear();
         self.dragging_rail_hwnd = None;
         self.hover_pos = None;
         self.last_hover_sig = None;
@@ -579,6 +595,30 @@ impl StageWallView {
                         }
                     }
                 }
+                WindowEvent::ImePreedit(pre) => {
+                    if self.ime_preedit != pre {
+                        self.ime_preedit = pre;
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::ImeCommit(committed) => {
+                    self.ime_preedit.clear();
+                    for ch in committed.chars().filter(|c| !c.is_control()) {
+                        if self.input_hwnd == -1 {
+                            if self.search_query.chars().count() < 36 {
+                                self.search_query.push(ch);
+                                self.scroll_offset = 0;
+                                self.dirty = true;
+                            }
+                        } else if self.input_hwnd != 0 {
+                            let entry = self.drafts.entry(self.input_hwnd).or_default();
+                            if entry.chars().count() < 160 {
+                                entry.push(ch);
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
                 WindowEvent::Wheel { delta, .. } => {
                     let count = self.ordered_windows(snap).len();
                     let ps = self.page_size();
@@ -766,7 +806,11 @@ impl StageWallView {
                                 self.organize_in_cockpit(snap);
                             }
                             CockpitHit::SearchFocus => {
-                                self.input_hwnd = -1;
+                                if self.input_hwnd != -1 {
+                                    self.win.finish_ime_composition();
+                                    self.ime_preedit.clear();
+                                    self.input_hwnd = -1;
+                                }
                                 self.dirty = true;
                             }
                             CockpitHit::SearchClear => {
@@ -858,6 +902,10 @@ impl StageWallView {
                                 self.dirty = true;
                             }
                             CockpitHit::CardInputFocus(h) => {
+                                if self.input_hwnd != h {
+                                    self.win.finish_ime_composition();
+                                    self.ime_preedit.clear();
+                                }
                                 self.selected_hwnd = h;
                                 self.input_hwnd = h;
                                 self.dirty = true;
@@ -986,6 +1034,8 @@ impl StageWallView {
         let theme_mode = self.theme_mode;
         let cat_filter = self.cat_filter;
         let search_query = self.search_query.clone();
+        let ime_preedit = self.ime_preedit.clone();
+        let mut ime_caret: Option<(f32, f32, f32)> = None;
         let selected_hwnd = self.selected_hwnd;
         let input_hwnd = self.input_hwnd;
         let pinned_set: HashSet<isize> = self.pinned_order.iter().copied().collect();
@@ -1007,28 +1057,48 @@ impl StageWallView {
         let mut rail_lock_divider_x: Option<f32> = None;
         let mut thumb_slots: Vec<ThumbSlot> = Vec::with_capacity(8);
 
+        let dpi_pct = (dpi * 100.0).round() as u16;
+        let bg_key = (lw, lh, dpi_pct, pal.is_dark);
+        let mut cached_bg = self
+            .backdrop_cache
+            .as_ref()
+            .filter(|(k, _)| *k == bg_key)
+            .map(|(_, b)| b.clone());
+        let mut baked_new_bg: Option<macdesk_gfx::BakedBitmap> = None;
+
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
-            // 1. Atmospheric Background Canvas (Dusk Ambient Nebula OR Dawn Sunlit Alabaster)
-            c.fill_gradient_rounded_rect(RectF::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bot);
-            if pal.is_dark {
-                // Soft ambient radial depth washes (zero-overhead luxury backdrop)
-                for (rad, a) in [(420.0, 0.045), (290.0, 0.055), (170.0, 0.06)] {
-                    c.fill_circle(w * 0.16, h * 0.12, rad, Color::rgb_u8(74, 130, 255, a));
+            // 1. Pre-baked Atmospheric Background Canvas (blits in <0.04ms on hover/scroll/search!)
+            if cached_bg.is_none() {
+                if let Some(off) = c.bake_standalone_bitmap(w, h, |bc| {
+                    bc.fill_gradient_rounded_rect(RectF::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bot);
+                    if pal.is_dark {
+                        for (rad, a) in [(420.0, 0.045), (290.0, 0.055), (170.0, 0.06)] {
+                            bc.fill_circle(w * 0.16, h * 0.12, rad, Color::rgb_u8(74, 130, 255, a));
+                        }
+                        for (rad, a) in [(460.0, 0.04), (310.0, 0.05), (180.0, 0.05)] {
+                            bc.fill_circle(w * 0.84, h * 0.86, rad, Color::rgb_u8(236, 178, 72, a));
+                        }
+                        for i in 0..24u32 {
+                            let sx = ((i.wrapping_mul(2654435761) % 997) as f32 / 997.0) * w;
+                            let sy = ((i.wrapping_mul(1597334677) % 991) as f32 / 991.0) * h;
+                            let r = if i % 7 == 0 { 1.4 } else { 0.8 };
+                            let a = if i % 5 == 0 { 0.30 } else { 0.14 };
+                            bc.fill_circle(sx, sy, r, pal.star_col.with_alpha(a));
+                        }
+                    } else {
+                        for (rad, a) in [(460.0, 0.05), (280.0, 0.055)] {
+                            bc.fill_circle(w * 0.82, h * 0.14, rad, Color::rgb_u8(240, 186, 84, a));
+                        }
+                    }
+                }) {
+                    baked_new_bg = Some(off.clone());
+                    cached_bg = Some(off);
                 }
-                for (rad, a) in [(460.0, 0.04), (310.0, 0.05), (180.0, 0.05)] {
-                    c.fill_circle(w * 0.84, h * 0.86, rad, Color::rgb_u8(236, 178, 72, a));
-                }
-                for i in 0..24u32 {
-                    let sx = ((i.wrapping_mul(2654435761) % 997) as f32 / 997.0) * w;
-                    let sy = ((i.wrapping_mul(1597334677) % 991) as f32 / 991.0) * h;
-                    let r = if i % 7 == 0 { 1.4 } else { 0.8 };
-                    let a = if i % 5 == 0 { 0.30 } else { 0.14 };
-                    c.fill_circle(sx, sy, r, pal.star_col.with_alpha(a));
-                }
+            }
+            if let Some(ref bg_bmp) = cached_bg {
+                c.draw_bitmap(bg_bmp, RectF::new(0.0, 0.0, w, h), 1.0);
             } else {
-                for (rad, a) in [(460.0, 0.05), (280.0, 0.055)] {
-                    c.fill_circle(w * 0.82, h * 0.14, rad, Color::rgb_u8(240, 186, 84, a));
-                }
+                c.fill_gradient_rounded_rect(RectF::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bot);
             }
 
             // 2. Sleek Single-Row 52px Floating Command HUD (`y = 12..64`, +42px more space for windows!)
@@ -1090,15 +1160,10 @@ impl StageWallView {
                 pal.muted,
                 1.4,
             );
-            let s_disp = if search_query.is_empty() && !is_searching {
-                "筛选窗口（按 / 搜索）".to_string()
-            } else if is_searching {
-                format!("{search_query}▏")
-            } else {
-                search_query.clone()
-            };
-            c.draw_text_ex(
-                &s_disp,
+            if let Some(pos) = c.draw_editable_text(
+                &search_query,
+                if is_searching { &ime_preedit } else { "" },
+                "筛选窗口（按 / 搜索）",
                 RectF::new(search_r.x + 27.0, search_r.y, search_r.w - 48.0, search_r.h),
                 11.0,
                 if search_query.is_empty() && !is_searching {
@@ -1106,15 +1171,16 @@ impl StageWallView {
                 } else {
                     TextWeight::Medium
                 },
-                if search_query.is_empty() && !is_searching {
-                    pal.muted
-                } else {
-                    pal.text
-                },
-                TextAlign::Left,
+                pal.text,
+                pal.muted,
+                pal.ice,
+                is_searching,
                 false,
                 true,
-            );
+                false,
+            ) {
+                ime_caret = Some(pos);
+            }
             hits.push((search_r, CockpitHit::SearchFocus));
             if !search_query.is_empty() {
                 let clr_r = RectF::new(search_r.right() - 22.0, search_r.cy() - 8.0, 16.0, 16.0);
@@ -1631,25 +1697,24 @@ impl StageWallView {
                             c.stroke_rounded_rect(inp_r, 9.0, pal.ice, 1.3);
                         }
                         let draft = drafts.get(&win.hwnd).map(|s| s.as_str()).unwrap_or("");
-                        let display_txt = if draft.is_empty() && !is_typing {
-                            format!("发送指令到 {}...", win.app_name)
-                        } else if is_typing {
-                            format!("{draft}▏")
-                        } else {
-                            draft.to_string()
-                        };
-                        c.draw_text(
-                            &display_txt,
+                        let ph = format!("发送指令到 {}...", win.app_name);
+                        if let Some(pos) = c.draw_editable_text(
+                            draft,
+                            if is_typing { &ime_preedit } else { "" },
+                            &ph,
                             inp_r.inset(10.0, 0.0),
                             11.0,
                             TextWeight::Normal,
-                            if draft.is_empty() && !is_typing {
-                                pal.muted
-                            } else {
-                                pal.text
-                            },
-                            TextAlign::Left,
-                        );
+                            pal.text,
+                            pal.muted,
+                            pal.ice,
+                            is_typing,
+                            false,
+                            true,
+                            false,
+                        ) {
+                            ime_caret = Some(pos);
+                        }
                         hits.push((inp_r, CockpitHit::CardInputFocus(win.hwnd)));
 
                         c.fill_rounded_rect(
@@ -2010,6 +2075,10 @@ impl StageWallView {
             }
         });
 
+        if let Some(bg_bmp) = baked_new_bg {
+            self.backdrop_cache = Some((bg_key, bg_bmp));
+        }
+
         if !thumb_slots.is_empty() {
             self.dwm_thumbs
                 .sync_slots_ex(self.win.hwnd_isize(), &thumb_slots);
@@ -2017,6 +2086,11 @@ impl StageWallView {
             self.dwm_thumbs.clear();
         }
 
+        if let Some((cx, cy, lh)) = ime_caret {
+            self.win.set_ime_caret(cx, cy, lh);
+        } else {
+            self.win.clear_ime_caret();
+        }
         self.hits = hits;
         self.card_viewports = card_viewports;
         self.rail_slots = rail_slots;

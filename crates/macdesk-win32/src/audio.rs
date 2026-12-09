@@ -12,7 +12,8 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
@@ -442,64 +443,75 @@ pub fn spawn_volume_callback_thread(
     on_vol: impl Fn(u8, bool) + Send + Sync + 'static,
     on_device_changed: impl Fn() + Send + Sync + 'static,
     stop_event: HANDLE,
-) {
+) -> Option<std::thread::JoinHandle<()>> {
     let stop_raw = stop_event.0 as isize;
     let on_vol = std::sync::Arc::new(on_vol);
     std::thread::Builder::new()
         .name("macdesk-vol-cb".into())
         .spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            else {
-                return;
-            };
-            let Ok(rebind_event) = CreateEventW(None, false, true, PCWSTR::null()) else {
-                return;
-            };
-            let dev_cb: IMMNotificationClient = DeviceChangeCallback {
-                rebind_event_raw: rebind_event.0 as isize,
-            }
-            .into();
-            let _ = enumerator.RegisterEndpointNotificationCallback(&dev_cb);
-
-            let cb: windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback =
-                VolumeCallback { on_vol }.into();
-            let mut bound_id = String::new();
-            let mut bound_ep: Option<IAudioEndpointVolume> = None;
-            let handles = [HANDLE(stop_raw as *mut _), rebind_event];
-            let mut first = true;
-
-            loop {
-                let wait = WaitForMultipleObjects(&handles, false, INFINITE);
-                if wait == WAIT_OBJECT_0 {
-                    break;
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            {
+                let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                else {
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                    return;
+                };
+                let Ok(rebind_event) = CreateEventW(None, false, true, PCWSTR::null()) else {
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                    return;
+                };
+                let dev_cb: IMMNotificationClient = DeviceChangeCallback {
+                    rebind_event_raw: rebind_event.0 as isize,
                 }
-                if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
-                    let cur_id = read_device_id(&dev);
-                    if !cur_id.is_empty() && cur_id != bound_id {
-                        if let Some(old_ep) = bound_ep.take() {
-                            let _ = old_ep.UnregisterControlChangeNotify(&cb);
-                        }
-                        if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                            if ep.RegisterControlChangeNotify(&cb).is_ok() {
-                                bound_id = cur_id;
-                                bound_ep = Some(ep);
+                .into();
+                let _ = enumerator.RegisterEndpointNotificationCallback(&dev_cb);
+
+                let cb: windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback =
+                    VolumeCallback { on_vol }.into();
+                let mut bound_id = String::new();
+                let mut bound_ep: Option<IAudioEndpointVolume> = None;
+                let handles = [HANDLE(stop_raw as *mut _), rebind_event];
+                let mut first = true;
+
+                loop {
+                    let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+                    if wait == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                        let cur_id = read_device_id(&dev);
+                        if !cur_id.is_empty() && cur_id != bound_id {
+                            if let Some(old_ep) = bound_ep.take() {
+                                let _ = old_ep.UnregisterControlChangeNotify(&cb);
                             }
+                            if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                                if ep.RegisterControlChangeNotify(&cb).is_ok() {
+                                    bound_id = cur_id;
+                                    bound_ep = Some(ep);
+                                }
+                            }
+                            if !first {
+                                on_device_changed();
+                            }
+                            first = false;
                         }
-                        if !first {
-                            on_device_changed();
-                        }
-                        first = false;
                     }
                 }
-            }
 
-            if let Some(old_ep) = bound_ep.take() {
-                let _ = old_ep.UnregisterControlChangeNotify(&cb);
+                if let Some(old_ep) = bound_ep.take() {
+                    let _ = old_ep.UnregisterControlChangeNotify(&cb);
+                }
+                let _ = enumerator.UnregisterEndpointNotificationCallback(&dev_cb);
+                let _ = CloseHandle(rebind_event);
             }
-            let _ = enumerator.UnregisterEndpointNotificationCallback(&dev_cb);
-            let _ = CloseHandle(rebind_event);
+            if com_ok {
+                CoUninitialize();
+            }
         })
-        .ok();
+        .ok()
 }

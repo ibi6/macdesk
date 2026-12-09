@@ -269,7 +269,7 @@ fn walk_shortcuts(
     }
 }
 
-pub fn list_folder_entries(dir_path: &str, limit: usize) -> Vec<String> {
+pub fn list_folder_entries_with_kind(dir_path: &str, limit: usize) -> Vec<(String, bool)> {
     if dir_path.is_empty() {
         return Vec::new();
     }
@@ -292,7 +292,18 @@ pub fn list_folder_entries(dir_path: &str, limit: usize) -> Vec<String> {
         .collect();
     // Folders first, then newest modified files/shortcuts first
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    entries.into_iter().take(limit).map(|(_, _, p)| p).collect()
+    entries
+        .into_iter()
+        .take(limit)
+        .map(|(is_dir, _, p)| (p, is_dir))
+        .collect()
+}
+
+pub fn list_folder_entries(dir_path: &str, limit: usize) -> Vec<String> {
+    list_folder_entries_with_kind(dir_path, limit)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
 }
 
 pub fn list_recent_downloads(limit: usize) -> Vec<String> {

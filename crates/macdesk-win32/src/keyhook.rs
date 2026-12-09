@@ -3,10 +3,10 @@ use macdesk_core::config::{parse_hotkey_combo, KeysConfig, ParsedHotkey};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -14,9 +14,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
-    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const LLKHF_INJECTED: u32 = 0x10;
@@ -53,6 +53,7 @@ struct HookState {
     other_key: bool,
     win_down_at: Option<Instant>,
     swallowed_key: u16,
+    swallowed_hotkey_vk: u16,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,8 +107,10 @@ static INTERCEPT_WIN_TAP: AtomicBool = AtomicBool::new(false);
 static INTERCEPT_WIN_A: AtomicBool = AtomicBool::new(false);
 static GLOBAL_HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
 static RECORDING_HOTKEY: AtomicBool = AtomicBool::new(false);
+static FULLSCREEN_BYPASS: AtomicBool = AtomicBool::new(false);
 static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static WAKE_MSG: AtomicU32 = AtomicU32::new(0);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_hotkey_wake_target(hwnd: isize, msg: u32) {
     WAKE_HWND.store(hwnd, Ordering::Relaxed);
@@ -118,6 +121,39 @@ pub fn set_hotkey_wake_target(hwnd: isize, msg: u32) {
 /// key combination inside Preferences so their chosen shortcut reaches the recorder cleanly.
 pub fn set_hotkey_recording(recording: bool) {
     RECORDING_HOTKEY.store(recording, Ordering::Relaxed);
+}
+
+/// Pauses custom global hotkey interception while an exclusive fullscreen app/game is active.
+pub fn set_fullscreen_bypass(bypass: bool) {
+    FULLSCREEN_BYPASS.store(bypass, Ordering::Relaxed);
+}
+
+/// Clears latched modifier/swallow state (called on desktop session unlock / power resume).
+pub fn reset_hook_state() {
+    if let Some(lock) = STATE.get() {
+        let mut st = lock.lock();
+        st.win_down = false;
+        st.other_key = false;
+        st.win_down_at = None;
+        st.swallowed_key = 0;
+        st.swallowed_hotkey_vk = 0;
+    }
+}
+
+/// Unhooks `WH_KEYBOARD_LL` and exits the hook & mask threads cleanly on shutdown.
+pub fn stop_keyboard_hook_thread() {
+    let tid = HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    if let Some(lock) = MASK_TX.get() {
+        *lock.lock() = None;
+    }
+    if let Some(lock) = HOOK_TX.get() {
+        *lock.lock() = None;
+    }
 }
 
 /// Returns live `(ctrl, alt, shift)` modifier key state for the Settings shortcut recorder.
@@ -227,6 +263,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     other_key: false,
                     win_down_at: None,
                     swallowed_key: 0,
+                    swallowed_hotkey_vk: 0,
                 })
             });
 
@@ -247,6 +284,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     let pure_tap = st.win_down
                         && !st.other_key
                         && no_mods
+                        && !FULLSCREEN_BYPASS.load(Ordering::Relaxed)
                         && INTERCEPT_WIN_TAP.load(Ordering::Relaxed);
                     st.win_down = false;
                     st.other_key = false;
@@ -265,13 +303,27 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 
             {
                 let mut st = st_lock.lock();
-                if st.win_down && !key_down(VK_LWIN.0 as i32) && !key_down(VK_RWIN.0 as i32) {
+                let stale_win = st
+                    .win_down_at
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(10));
+                if st.win_down
+                    && (stale_win || (!key_down(VK_LWIN.0 as i32) && !key_down(VK_RWIN.0 as i32)))
+                {
                     st.win_down = false;
                     st.other_key = false;
+                    st.win_down_at = None;
                     st.swallowed_key = 0;
                 }
                 if is_up && st.swallowed_key != 0 && vk == st.swallowed_key {
                     st.swallowed_key = 0;
+                    return LRESULT(1);
+                }
+                if is_up && st.swallowed_hotkey_vk != 0 && vk == st.swallowed_hotkey_vk {
+                    st.swallowed_hotkey_vk = 0;
+                    return LRESULT(1);
+                }
+                if is_down && st.swallowed_hotkey_vk != 0 && vk == st.swallowed_hotkey_vk {
+                    // Swallow keyboard auto-repeat while a global hotkey is held down!
                     return LRESULT(1);
                 }
                 if st.win_down && is_down {
@@ -279,7 +331,13 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     if st.swallowed_key != 0 && vk == st.swallowed_key {
                         return LRESULT(1);
                     }
-                    if !shift && !ctrl && !alt && vk == b'A' as u16 && INTERCEPT_WIN_A.load(Ordering::Relaxed) {
+                    if !shift
+                        && !ctrl
+                        && !alt
+                        && vk == b'A' as u16
+                        && !FULLSCREEN_BYPASS.load(Ordering::Relaxed)
+                        && INTERCEPT_WIN_A.load(Ordering::Relaxed)
+                    {
                         st.swallowed_key = vk;
                         drop(st);
                         enqueue_mask(MaskCmd::MaskOnly);
@@ -294,6 +352,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             // 3. MacDesk Global Hotkeys (fully toggleable & user-customizable!)
             if is_down
                 && !RECORDING_HOTKEY.load(Ordering::Relaxed)
+                && !FULLSCREEN_BYPASS.load(Ordering::Relaxed)
                 && GLOBAL_HOTKEYS_ENABLED.load(Ordering::Relaxed)
             {
                 let hk = *COMPILED_HOTKEYS
@@ -324,6 +383,11 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 }
 
                 if let Some(event) = ev {
+                    st_lock.lock().swallowed_hotkey_vk = vk;
+                    if alt {
+                        // Mask pure Alt release so the foreground app doesn't focus its Win32 menu bar.
+                        enqueue_mask(MaskCmd::MaskOnly);
+                    }
                     emit(event);
                     return LRESULT(1);
                 }
@@ -375,9 +439,11 @@ pub fn spawn_keyboard_hook_thread(tx: Sender<HotkeyEvent>) {
         .spawn(move || unsafe {
             // Keep WH_KEYBOARD_LL thread above normal so system-wide keyboard responsiveness
             // NEVER hitches even while background apps or startup tasks are busy!
+            HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0)
             else {
+                HOOK_THREAD_ID.store(0, Ordering::SeqCst);
                 return;
             };
             let mut msg = MSG::default();
@@ -386,6 +452,7 @@ pub fn spawn_keyboard_hook_thread(tx: Sender<HotkeyEvent>) {
                 DispatchMessageW(&msg);
             }
             let _ = UnhookWindowsHookEx(hook);
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
         })
         .ok();
 }

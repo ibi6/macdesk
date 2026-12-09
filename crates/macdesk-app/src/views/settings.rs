@@ -231,7 +231,10 @@ impl SettingsView {
                         let ny = gy - (self.drag_offset.1 * self.win.dpi_scale).round() as i32;
                         if nx != self.win.x || ny != self.win.y {
                             self.win.set_bounds(nx, ny, Self::W, Self::H);
-                            if self.last_drag_paint.elapsed() >= std::time::Duration::from_millis(16) {
+                            // Opaque Settings backdrop doesn't depend on wallpaper position -> zero drag repaint!
+                            if !cfg.solid_settings
+                                && self.last_drag_paint.elapsed() >= std::time::Duration::from_millis(16)
+                            {
                                 self.last_drag_paint = std::time::Instant::now();
                                 self.dirty = true;
                             }
@@ -285,8 +288,10 @@ impl SettingsView {
                     y,
                     button: MouseButton::Left,
                 } => {
-                    // Clicking anywhere on Settings ensures it rises cleanly to the foreground
-                    self.win.bring_to_front();
+                    // Only invoke SetWindowPos if Settings is not already foreground!
+                    if !macdesk_win32::windows::is_window_foreground(self.win.hwnd_isize()) {
+                        self.win.bring_to_front();
+                    }
 
                     // Sliders
                     if let Some(sh) = self
@@ -466,6 +471,7 @@ impl SettingsView {
                 cfg.keys.window_snap_enabled = !cfg.keys.window_snap_enabled;
             }
             "osd.replaceNative" => cfg.osd.replace_native = !cfg.osd.replace_native,
+            "solidSettings" => cfg.solid_settings = !cfg.solid_settings,
             "updates.autoCheck" => cfg.updates.auto_check = !cfg.updates.auto_check,
             "logging.debug" => actions.push(AppAction::ToggleDebugLogging),
             _ => {}
@@ -475,7 +481,44 @@ impl SettingsView {
     fn apply_choice(cfg: &mut MacDeskConfig, key: &str, val: String, actions: &mut Vec<AppAction>) {
         match key {
             "theme" => actions.push(AppAction::SetThemeMode(val)),
+            "stylePreset" => match val.as_str() {
+                "macos_frosted" => {
+                    cfg.glass_style = "frosted".into();
+                    cfg.glass_blur = 60;
+                    cfg.glass_opacity = 78;
+                    cfg.icon_style = "macos".into();
+                    cfg.menubar.logo_style = "macdesk".into();
+                    cfg.solid_settings = true;
+                }
+                "macos_liquid" => {
+                    cfg.glass_style = "liquid".into();
+                    cfg.glass_blur = 72;
+                    cfg.glass_opacity = 62;
+                    cfg.icon_style = "macos".into();
+                    cfg.menubar.logo_style = "macdesk".into();
+                    cfg.solid_settings = true;
+                }
+                "win11_mica" => {
+                    cfg.glass_style = "mica".into();
+                    cfg.glass_blur = 52;
+                    cfg.glass_opacity = 84;
+                    cfg.icon_style = "win11".into();
+                    cfg.menubar.logo_style = "win11".into();
+                    cfg.solid_settings = true;
+                }
+                "win11_acrylic" => {
+                    cfg.glass_style = "acrylic".into();
+                    cfg.glass_blur = 68;
+                    cfg.glass_opacity = 74;
+                    cfg.icon_style = "win11".into();
+                    cfg.menubar.logo_style = "win11".into();
+                    cfg.solid_settings = true;
+                }
+                _ => {}
+            },
             "glassStyle" => cfg.glass_style = val,
+            "iconStyle" => cfg.icon_style = val,
+            "menubar.logoStyle" => cfg.menubar.logo_style = val,
             "renderer" => cfg.renderer = val,
             "taskbar.mode" => actions.push(AppAction::SetTaskbarMode(val)),
             "dock.hoverStyle" => cfg.dock.hover_style = val,
@@ -483,6 +526,11 @@ impl SettingsView {
             "dock.hideMode" => {
                 cfg.dock.auto_hide = val == "always";
                 cfg.dock.hide_mode = val;
+            }
+            "menubar.hideMode" => cfg.menubar.hide_mode = val,
+            "aiQuota.displayMode" => {
+                cfg.ai_quota.show_used_pct = val == "used";
+                actions.push(AppAction::RefreshAll);
             }
             "island.placement" => cfg.island.placement = val,
             "keys.winKeyAction" => cfg.keys.win_key_action = val,
@@ -573,7 +621,7 @@ impl SettingsView {
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             let root = RectF::new(8.0, 8.0, Self::W as f32 - 16.0, Self::H as f32 - 16.0);
-            c.draw_liquid_glass(root, 22.0, theme, true);
+            c.draw_settings_backdrop(root, 22.0, theme, cfg.solid_settings);
 
             // Sidebar
             let sb = RectF::new(root.x, root.y, 198.0, root.h);
@@ -615,7 +663,7 @@ impl SettingsView {
                 TextAlign::Left,
             );
             c.draw_text(
-                "Pure Rust · DirectComposition",
+                "Pure Rust | DirectComposition",
                 RectF::new(sb.x + 16.0, sb.y + 64.0, sb.w - 32.0, 16.0),
                 10.5,
                 TextWeight::Medium,
@@ -730,7 +778,13 @@ impl SettingsView {
                         0.85,
                     );
                 } else {
-                    c.fill_rounded_rect(rect, radius, theme.card_bg.with_alpha(0.76 * alpha_mul));
+                    c.fill_rounded_rect(rect, radius, theme.card_bg.with_alpha(0.84 * alpha_mul));
+                    c.stroke_rounded_rect(
+                        rect.inset(0.5, 0.5),
+                        radius,
+                        Color::rgba(0.08, 0.12, 0.22, 0.085 * alpha_mul),
+                        0.85,
+                    );
                 }
             }
 
@@ -773,38 +827,20 @@ impl SettingsView {
                 }
 
                 fn add_compact_choices(&mut self, title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]) {
-                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 46.0);
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 42.0);
                     draw_settings_card(self.c, card, 12.0, self.theme, 1.0);
-                    self.c.draw_text(title, RectF::new(card.x + 14.0, card.y, 168.0, card.h), 12.8, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
+                    self.c.draw_text(title, RectF::new(card.x + 14.0, card.y, 160.0, card.h), 12.6, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
                     let n = opts.len() as f32;
-                    let max_area = if opts.len() >= 4 { 378.0 } else { 340.0 };
-                    let area_w = (card.w - 180.0).min(max_area);
+                    let max_area = if opts.len() >= 4 { 404.0 } else { 340.0 };
+                    let area_w = (card.w - 174.0).min(max_area);
                     let bw = (area_w - (n - 1.0) * 6.0) / n;
                     let start_x = card.right() - area_w - 12.0;
                     for (i, (lbl, val)) in opts.iter().enumerate() {
-                        let r = RectF::new(start_x + i as f32 * (bw + 6.0), card.cy() - 13.0, bw, 26.0);
+                        let r = RectF::new(start_x + i as f32 * (bw + 6.0), card.cy() - 12.5, bw, 25.0);
                         draw_pill_button(self.c, r, lbl, cur == *val, self.hover_pos.is_some_and(|(x, y)| r.contains(x, y)), self.theme);
                         self.hits.push((r, SettingHit::Choice(key, (*val).into())));
                     }
-                    self.row_y += 52.0;
-                }
-
-                fn add_slider(&mut self, title: &str, cur_val: f32, min: f32, max: f32, unit: &str, key: &'static str) {
-                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 60.0);
-                    draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
-                    self.c.draw_text(
-                        &format!("{title}: {cur_val:.0}{unit}"),
-                        RectF::new(card.x + 16.0, card.y + 8.0, card.w - 32.0, 18.0),
-                        13.0,
-                        TextWeight::SemiBold,
-                        self.theme.text,
-                        TextAlign::Left,
-                    );
-                    let sr = RectF::new(card.x + 16.0, card.y + 30.0, card.w - 32.0, 22.0);
-                    let pct = ((cur_val - min) / (max - min).max(1.0) * 100.0).clamp(0.0, 100.0);
-                    draw_mac_slider(self.c, sr, pct, self.theme.accent, self.theme);
-                    self.sliders.push(SliderHit { rect: sr, key, min, max });
-                    self.row_y += 68.0;
+                    self.row_y += 48.0;
                 }
             }
 
@@ -820,6 +856,28 @@ impl SettingsView {
 
             match active_tab {
                 0 => {
+                    let cur_preset = if cfg.icon_style == "win11" && cfg.glass_style == "mica" {
+                        "win11_mica"
+                    } else if cfg.icon_style == "win11" && cfg.glass_style == "acrylic" {
+                        "win11_acrylic"
+                    } else if cfg.icon_style == "macos" && cfg.glass_style == "liquid" {
+                        "macos_liquid"
+                    } else if cfg.icon_style == "macos" && cfg.glass_style == "frosted" {
+                        "macos_frosted"
+                    } else {
+                        ""
+                    };
+                    fb.add_compact_choices(
+                        "一键视觉预设",
+                        cur_preset,
+                        "stylePreset",
+                        &[
+                            ("macOS 磨砂", "macos_frosted"),
+                            ("macOS 液态", "macos_liquid"),
+                            ("Win11 现代", "win11_mica"),
+                            ("Fluent 亚克力", "win11_acrylic"),
+                        ],
+                    );
                     fb.add_compact_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色模式", "light"), ("深色模式", "dark")]);
                     fb.add_compact_choices(
                         "界面材质风格",
@@ -827,55 +885,78 @@ impl SettingsView {
                         "glassStyle",
                         &[("经典磨砂", "frosted"), ("液态玻璃", "liquid"), ("亚克力", "acrylic"), ("云母", "mica")],
                     );
+                    fb.add_compact_choices(
+                        "系统图标风格",
+                        &cfg.icon_style,
+                        "iconStyle",
+                        &[("macOS 经典", "macos"), ("Windows 原生", "win11")],
+                    );
 
                     // Side-by-side live Glass Blur & Glass Opacity Sliders
-                    let g_card = RectF::new(content.x, fb.row_y, content.w, 56.0);
+                    let g_card = RectF::new(content.x, fb.row_y, content.w, 52.0);
                     draw_settings_card(c, g_card, 12.0, theme, 1.0);
                     let half = (g_card.w - 36.0) * 0.5;
                     let draw_glass_slider = |x: f32, lbl: &str, val: f32, min: f32, max: f32, key: &'static str, sliders: &mut Vec<SliderHit>| {
-                        c.draw_text(lbl, RectF::new(x, g_card.y + 6.0, half - 46.0, 18.0), 11.8, TextWeight::SemiBold, theme.text, TextAlign::Left);
-                        c.draw_text(&format!("{}%", val.round() as i32), RectF::new(x + half - 46.0, g_card.y + 6.0, 46.0, 18.0), 11.8, TextWeight::Bold, theme.accent, TextAlign::Right);
-                        let tr = RectF::new(x, g_card.y + 33.0, half, 12.0);
+                        c.draw_text(lbl, RectF::new(x, g_card.y + 5.0, half - 46.0, 17.0), 11.6, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        c.draw_text(&format!("{}%", val.round() as i32), RectF::new(x + half - 46.0, g_card.y + 5.0, 46.0, 17.0), 11.6, TextWeight::Bold, theme.accent, TextAlign::Right);
+                        let tr = RectF::new(x, g_card.y + 30.0, half, 12.0);
                         let pct = (((val - min) / (max - min).max(0.001)).clamp(0.0, 1.0) * 100.0).round();
                         draw_mac_slider(c, tr, pct, theme.accent, theme);
                         sliders.push(SliderHit { rect: tr, key, min, max });
                     };
                     draw_glass_slider(g_card.x + 14.0, "面板模糊强度", cfg.glass_blur as f32, 0.0, 100.0, "glass.blur", fb.sliders);
                     draw_glass_slider(g_card.x + 22.0 + half, "面板不透明度", cfg.glass_opacity as f32, 20.0, 100.0, "glass.opacity", fb.sliders);
-                    fb.row_y += 62.0;
+                    fb.row_y += 58.0;
 
-                    fb.add_compact_choices("图形渲染引擎", &cfg.renderer, "renderer", &[("软件省电 (WARP)", "warp"), ("硬件 GPU (重启生效)", "hw")]);
                     fb.add_compact_choices("Windows 原生任务栏", &cfg.taskbar.mode, "taskbar.mode", &[("保持显示", "normal"), ("自动隐藏", "autohide"), ("完全隐藏", "hidden")]);
 
-                    // Compact dual toggle card: Launch at Login + Night Shift
-                    let sw_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    // Compact dual toggle card: Solid Settings Backdrop + Launch at Login
+                    let sw_card = RectF::new(content.x, fb.row_y, content.w, 42.0);
                     draw_settings_card(c, sw_card, 12.0, theme, 1.0);
                     let seg_w = (sw_card.w - 28.0) * 0.5;
                     for (i, (lbl, on, key)) in [
+                        ("设置窗保持实底 (防透字)", cfg.solid_settings, "solidSettings"),
                         ("开机自动启动", cfg.launch_at_login, "launchAtLogin"),
-                        ("护眼夜览 (Night Shift)", cfg.night_shift.enabled, "nightShift.enabled"),
                     ]
                     .iter()
                     .enumerate()
                     {
                         let sx = sw_card.x + 14.0 + i as f32 * (seg_w + 8.0);
-                        c.draw_text(lbl, RectF::new(sx, sw_card.y, seg_w - 50.0, sw_card.h), 12.5, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        c.draw_text(lbl, RectF::new(sx, sw_card.y, seg_w - 50.0, sw_card.h), 12.2, TextWeight::SemiBold, theme.text, TextAlign::Left);
                         let sw = RectF::new(sx + seg_w - 46.0, sw_card.cy() - 10.5, 38.0, 21.0);
                         draw_mac_switch(c, sw, *on, theme);
                         fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle(key)));
                     }
-                    fb.row_y += 52.0;
+                    fb.row_y += 48.0;
 
-                    fb.add_slider("夜览暖色强度", cfg.night_shift.warmth as f32, 10.0, 90.0, "%", "nightShift.warmth");
+                    // Combined Night Shift toggle + Warmth slider card
+                    let ns_card = RectF::new(content.x, fb.row_y, content.w, 48.0);
+                    draw_settings_card(c, ns_card, 12.0, theme, 1.0);
+                    let ns_left = (ns_card.w - 36.0) * 0.44;
+                    c.draw_text("护眼夜览 (Night Shift)", RectF::new(ns_card.x + 14.0, ns_card.y, ns_left - 48.0, ns_card.h), 12.2, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                    let ns_sw = RectF::new(ns_card.x + 14.0 + ns_left - 44.0, ns_card.cy() - 10.5, 38.0, 21.0);
+                    draw_mac_switch(c, ns_sw, cfg.night_shift.enabled, theme);
+                    fb.hits.push((ns_sw.inset(-6.0, -6.0), SettingHit::Toggle("nightShift.enabled")));
+                    let ns_rx = ns_card.x + 24.0 + ns_left;
+                    let ns_rw = ns_card.right() - ns_rx - 14.0;
+                    c.draw_text("夜览暖色强度", RectF::new(ns_rx, ns_card.y + 4.0, ns_rw - 42.0, 16.0), 11.2, TextWeight::SemiBold, theme.text_muted, TextAlign::Left);
+                    c.draw_text(&format!("{}%", cfg.night_shift.warmth), RectF::new(ns_rx + ns_rw - 42.0, ns_card.y + 4.0, 42.0, 16.0), 11.2, TextWeight::Bold, theme.accent, TextAlign::Right);
+                    let ns_tr = RectF::new(ns_rx, ns_card.y + 27.0, ns_rw, 12.0);
+                    let ns_pct = ((cfg.night_shift.warmth as f32 - 10.0) / 80.0 * 100.0).clamp(0.0, 100.0);
+                    draw_mac_slider(c, ns_tr, ns_pct, theme.accent, theme);
+                    fb.sliders.push(SliderHit { rect: ns_tr, key: "nightShift.warmth", min: 10.0, max: 90.0 });
+                    fb.row_y += 54.0;
+
+                    fb.add_compact_choices("图形渲染引擎", &cfg.renderer, "renderer", &[("软件省电 (WARP)", "warp"), ("硬件 GPU (重启生效)", "hw")]);
 
                     // Administrator privilege status + 1-click UAC restart for controlling elevated windows (e.g. AIDA64)
-                    let elev_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
-                    draw_settings_card(c, elev_card, 13.0, theme, 1.0);
+                    let elev_card = RectF::new(content.x, fb.row_y, content.w, 48.0);
+                    draw_settings_card(c, elev_card, 12.0, theme, 1.0);
                     let is_admin = macdesk_win32::windows::is_current_process_elevated();
                     c.draw_text(
                         if is_admin { "运行权限：管理员模式" } else { "运行权限：标准用户" },
-                        RectF::new(elev_card.x + 14.0, elev_card.y + 8.0, elev_card.w - 170.0, 19.0),
-                        12.8,
+                        RectF::new(elev_card.x + 14.0, elev_card.y + 6.0, elev_card.w - 170.0, 18.0),
+                        12.4,
                         TextWeight::SemiBold,
                         if is_admin { theme.success } else { theme.text },
                         TextAlign::Left,
@@ -884,16 +965,16 @@ impl SettingsView {
                         if is_admin {
                             "已启用管理员权限，可正常恢复和控制 AIDA64 / 任务管理器等高权限窗口"
                         } else {
-                            "如 AIDA64 等管理员权限窗口最小化后被系统限制无法恢复，可点右侧提权重启"
+                            "如 AIDA64 等管理员窗口最小化后被系统限制无法恢复，可点右侧提权重启"
                         },
-                        RectF::new(elev_card.x + 14.0, elev_card.y + 28.0, elev_card.w - 170.0, 16.0),
-                        10.6,
+                        RectF::new(elev_card.x + 14.0, elev_card.y + 25.0, elev_card.w - 170.0, 16.0),
+                        10.4,
                         TextWeight::Normal,
                         theme.text_muted,
                         TextAlign::Left,
                     );
                     if !is_admin {
-                        let btn = RectF::new(elev_card.right() - 146.0, elev_card.cy() - 14.0, 132.0, 28.0);
+                        let btn = RectF::new(elev_card.right() - 146.0, elev_card.cy() - 13.0, 132.0, 26.0);
                         draw_pill_button(
                             c,
                             btn,
@@ -1179,7 +1260,9 @@ impl SettingsView {
                 }
                 3 => {
                     fb.add_toggle("启用顶部菜单栏", "分翼悬浮玻璃顶栏，最大化窗口时智能融合", cfg.menubar.enabled, "menubar.enabled");
-                    fb.add_toggle("预留顶部工作区 (防遮挡标题栏)", "窗口最大化时保留顶部 32px 安全区，确保应用关闭/最小化按钮始终可见", cfg.menubar.reserve, "menubar.reserve");
+                    fb.add_compact_choices("顶栏隐藏模式", &cfg.menubar.hide_mode, "menubar.hideMode", &[("常驻显示", "never"), ("最大化避让", "dodge"), ("自动隐藏", "always")]);
+                    fb.add_compact_choices("顶栏左上角徽标", &cfg.menubar.logo_style, "menubar.logoStyle", &[("MacDesk 风格", "macdesk"), ("Windows 11", "win11")]);
+                    fb.add_toggle("预留顶部工作区 (常驻防遮挡)", "仅「常驻显示」时保留顶部 32px；开启「最大化避让 / 自动隐藏」会自动释放全部高度", cfg.menubar.reserve, "menubar.reserve");
                     fb.add_toggle("显示日期与星期", "顶栏右侧时钟附带月日与周几", cfg.menubar.show_date, "menubar.showDate");
                     fb.add_toggle("显示秒数", "时钟精确刷新到秒", cfg.menubar.show_seconds, "menubar.showSeconds");
                     fb.add_toggle("显示 CPU / 内存占用", "实时展示硬件负载百分比", cfg.menubar.show_stats, "menubar.showStats");
@@ -1192,19 +1275,19 @@ impl SettingsView {
                     fb.add_toggle("屏蔽 Win10 原生黑框 OSD", "接管媒体键并隐藏系统左上角黑色音量框", cfg.osd.replace_native, "osd.replaceNative");
                 }
                 5 => {
-                    fb.add_toggle("启用壁纸层桌面小组件", "贴合桌面底层，悬停顶部条可添加/编辑/拖拽小组件", cfg.widgets.enabled, "widgets.enabled");
+                    fb.add_toggle("启用桌面独立小组件", "每个组件可单独自由拖拽到桌面任意位置，悬停顶部可切 1×1/2×1/2×2 尺寸、换色与编辑", cfg.widgets.enabled, "widgets.enabled");
                     let btn_gal = RectF::new(content.x, fb.row_y + 2.0, 184.0, 34.0);
-                    let btn_rst = RectF::new(content.x + 196.0, fb.row_y + 2.0, 132.0, 34.0);
+                    let btn_rst = RectF::new(content.x + 196.0, fb.row_y + 2.0, 148.0, 34.0);
                     draw_pill_button(c, btn_gal, "+ 打开小组件库添加...", true, hover_pos.is_some_and(|(x, y)| btn_gal.contains(x, y)), theme);
-                    draw_pill_button(c, btn_rst, "重置桌面位置", false, hover_pos.is_some_and(|(x, y)| btn_rst.contains(x, y)), theme);
+                    draw_pill_button(c, btn_rst, "一键整齐重排位置", false, hover_pos.is_some_and(|(x, y)| btn_rst.contains(x, y)), theme);
                     fb.hits.push((btn_gal, SettingHit::Action(AppAction::OpenWidgetGallery)));
                     fb.hits.push((btn_rst, SettingHit::Action(AppAction::WidgetResetPosition)));
 
                     let mut ly = fb.row_y + 48.0;
                     c.draw_text(
-                        &format!("已添加的桌面组件（{} 个 · 支持自由排序、改尺寸与删除）", cfg.widgets.items.len()),
+                        &format!("已添加的桌面组件（{} 个 | 桌面直接按住卡片自由拖放，悬停可改尺寸与配色）", cfg.widgets.items.len()),
                         RectF::new(content.x, ly, content.w, 18.0),
-                        11.5,
+                        11.2,
                         TextWeight::SemiBold,
                         theme.text_muted,
                         TextAlign::Left,
@@ -1213,41 +1296,117 @@ impl SettingsView {
                     for item in cfg.widgets.items.iter().take(7) {
                         let r = RectF::new(content.x, ly, content.w, 38.0);
                         draw_settings_card(c, r, 11.0, theme, 1.0);
-                        let sz_lbl = if item.size == "wide" { "2×1 宽幅" } else { "1×1 小号" };
+                        let sz_lbl = match item.size.as_str() {
+                            "wide" => "2×1 宽幅",
+                            "large" => "2×2 大号",
+                            _ => "1×1 小号",
+                        };
                         let title = if item.title.is_empty() { &item.kind } else { &item.title };
+                        let editable = matches!(item.kind.as_str(), "note" | "todo" | "weather" | "countdown");
+                        let right_pad = if editable { 280.0 } else { 226.0 };
                         c.draw_text_ex(
                             &format!("{title}  ({sz_lbl})"),
-                            RectF::new(r.x + 14.0, r.y, r.w - 220.0, r.h),
-                            12.5,
+                            RectF::new(r.x + 14.0, r.y, r.w - right_pad, r.h),
+                            12.2,
                             TextWeight::SemiBold,
                             theme.text,
                             TextAlign::Left,
                             false,
                             true,
                         );
-                        let b_sz = RectF::new(r.right() - 202.0, r.cy() - 12.0, 64.0, 24.0);
-                        let b_up = RectF::new(r.right() - 130.0, r.cy() - 12.0, 30.0, 24.0);
-                        let b_dn = RectF::new(r.right() - 94.0, r.cy() - 12.0, 30.0, 24.0);
+                        if editable {
+                            let b_ed = RectF::new(r.right() - 266.0, r.cy() - 12.0, 48.0, 24.0);
+                            draw_pill_button(c, b_ed, "编辑", true, hover_pos.is_some_and(|(x, y)| b_ed.contains(x, y)), theme);
+                            fb.hits.push((b_ed, SettingHit::Action(AppAction::OpenWidgetEditor(item.id.clone()))));
+                        }
+                        let b_sz = RectF::new(r.right() - 212.0, r.cy() - 12.0, 62.0, 24.0);
+                        let b_col = RectF::new(r.right() - 144.0, r.cy() - 12.0, 48.0, 24.0);
+                        let b_up = RectF::new(r.right() - 90.0, r.cy() - 12.0, 26.0, 24.0);
                         let b_rm = RectF::new(r.right() - 56.0, r.cy() - 12.0, 46.0, 24.0);
                         draw_pill_button(c, b_sz, "切尺寸", false, hover_pos.is_some_and(|(x, y)| b_sz.contains(x, y)), theme);
+                        draw_pill_button(c, b_col, "换色", !item.accent.is_empty(), hover_pos.is_some_and(|(x, y)| b_col.contains(x, y)), theme);
                         draw_pill_button(c, b_up, "↑", false, hover_pos.is_some_and(|(x, y)| b_up.contains(x, y)), theme);
-                        draw_pill_button(c, b_dn, "↓", false, hover_pos.is_some_and(|(x, y)| b_dn.contains(x, y)), theme);
                         c.fill_rounded_rect(b_rm, 12.0, theme.danger.with_alpha(0.20));
                         c.draw_text("删除", b_rm, 11.0, TextWeight::SemiBold, theme.danger, TextAlign::Center);
                         fb.hits.push((b_sz, SettingHit::Action(AppAction::WidgetToggleSize(item.id.clone()))));
+                        fb.hits.push((b_col, SettingHit::Action(AppAction::WidgetCycleAccent(item.id.clone()))));
                         fb.hits.push((b_up, SettingHit::Action(AppAction::WidgetMove { id: item.id.clone(), delta: -1 })));
-                        fb.hits.push((b_dn, SettingHit::Action(AppAction::WidgetMove { id: item.id.clone(), delta: 1 })));
                         fb.hits.push((b_rm, SettingHit::Action(AppAction::WidgetRemove(item.id.clone()))));
                         ly += 44.0;
                     }
                 }
                 6 => {
-                    fb.add_toggle("启用 AI 额度监控套件", "自动读取 Claude Code / Codex / AGY 本地会话额度", cfg.ai_quota.enabled, "aiQuota.enabled");
+                    fb.add_toggle("启用 AI 额度监控套件", "自动识别本机已登录 AGY / Codex / Claude / Copilot 额度，无需重复登录", cfg.ai_quota.enabled, "aiQuota.enabled");
                     fb.add_toggle("在菜单栏显示 AI 状态条", "点击展开完整 AI 监控浮窗", cfg.ai_quota.show_in_menu_bar, "aiQuota.showInMenuBar");
+                    let ai_mode = if cfg.ai_quota.show_used_pct { "used" } else { "remaining" };
+                    fb.add_choices("额度百分比显示模式", ai_mode, "aiQuota.displayMode", &[("显示剩余%", "remaining"), ("显示已用%", "used")]);
                     fb.add_toggle("在菜单栏显示台前调度入口", "一键打开 Stage Wall 实时窗口驾驶舱", cfg.stage_wall.show_in_menu_bar, "stageWall.showInMenuBar");
-                    let btn = RectF::new(content.x, fb.row_y + 8.0, 210.0, 36.0);
-                    draw_pill_button(c, btn, "立即打开 Stage Wall 驾驶舱", true, hover_pos.is_some_and(|(x, y)| btn.contains(x, y)), theme);
-                    fb.hits.push((btn, SettingHit::Action(AppAction::ToggleStageWall)));
+
+                    // API Relay / Official Billing Balance Manager
+                    let hdr_y = fb.row_y + 4.0;
+                    c.draw_text(
+                        &format!("API 中转站 / 官方面板余额监控（{} 个 | 兼容 New-API / One-API / DeepSeek / 硅基流动 / OpenRouter / Kimi）", cfg.ai_quota.relays.len()),
+                        RectF::new(content.x, hdr_y, content.w, 18.0),
+                        11.0,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let btn_y = hdr_y + 22.0;
+                    let b_add = RectF::new(content.x, btn_y, 152.0, 30.0);
+                    let b_scan = RectF::new(b_add.right() + 8.0, btn_y, 148.0, 30.0);
+                    let b_ref = RectF::new(b_scan.right() + 8.0, btn_y, 92.0, 30.0);
+                    let b_stage = RectF::new(b_ref.right() + 8.0, btn_y, 134.0, 30.0);
+                    draw_pill_button(c, b_add, "+ 添加中转站 / Key", true, hover_pos.is_some_and(|(x, y)| b_add.contains(x, y)), theme);
+                    draw_pill_button(c, b_scan, "自动扫描环境变量", false, hover_pos.is_some_and(|(x, y)| b_scan.contains(x, y)), theme);
+                    draw_pill_button(c, b_ref, "刷新余额", false, hover_pos.is_some_and(|(x, y)| b_ref.contains(x, y)), theme);
+                    draw_pill_button(c, b_stage, "打开台前驾驶舱", false, hover_pos.is_some_and(|(x, y)| b_stage.contains(x, y)), theme);
+                    fb.hits.push((b_add, SettingHit::Action(AppAction::OpenRelayEditor(None))));
+                    fb.hits.push((b_scan, SettingHit::Action(AppAction::AutoDiscoverRelays)));
+                    fb.hits.push((b_ref, SettingHit::Action(AppAction::RefreshAll)));
+                    fb.hits.push((b_stage, SettingHit::Action(AppAction::ToggleStageWall)));
+
+                    let mut ry = btn_y + 38.0;
+                    if cfg.ai_quota.relays.is_empty() {
+                        let empty_card = RectF::new(content.x, ry, content.w, 46.0);
+                        draw_settings_card(c, empty_card, 12.0, theme, 0.9);
+                        c.draw_text(
+                            "暂未添加中转站。点击上方「+ 添加中转站 / Key」填入域名和 API Key 即可自动实时监控余额",
+                            empty_card.inset(14.0, 0.0),
+                            11.5,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Left,
+                        );
+                    } else {
+                        for r in cfg.ai_quota.relays.iter().take(4) {
+                            let row = RectF::new(content.x, ry, content.w, 38.0);
+                            draw_settings_card(c, row, 11.0, theme, if r.enabled { 1.0 } else { 0.6 });
+                            let host = macdesk_win32::ai_relay::relay_host_label(&r.base_url);
+                            let title = if r.name.trim().is_empty() { host.clone() } else { format!("{} | {host}", r.name) };
+                            c.draw_text_ex(
+                                &title,
+                                RectF::new(row.x + 14.0, row.y, row.w - 194.0, row.h),
+                                12.0,
+                                TextWeight::SemiBold,
+                                if r.enabled { theme.text } else { theme.text_muted },
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+                            let b_en = RectF::new(row.right() - 178.0, row.cy() - 12.0, 56.0, 24.0);
+                            let b_ed = RectF::new(row.right() - 116.0, row.cy() - 12.0, 50.0, 24.0);
+                            let b_rm = RectF::new(row.right() - 58.0, row.cy() - 12.0, 48.0, 24.0);
+                            draw_pill_button(c, b_en, if r.enabled { "已启用" } else { "已停用" }, r.enabled, hover_pos.is_some_and(|(x, y)| b_en.contains(x, y)), theme);
+                            draw_pill_button(c, b_ed, "编辑", false, hover_pos.is_some_and(|(x, y)| b_ed.contains(x, y)), theme);
+                            c.fill_rounded_rect(b_rm, 12.0, theme.danger.with_alpha(0.20));
+                            c.draw_text("删除", b_rm, 11.0, TextWeight::SemiBold, theme.danger, TextAlign::Center);
+                            fb.hits.push((b_en, SettingHit::Action(AppAction::ToggleRelayEnabled(r.id.clone()))));
+                            fb.hits.push((b_ed, SettingHit::Action(AppAction::OpenRelayEditor(Some(r.id.clone())))));
+                            fb.hits.push((b_rm, SettingHit::Action(AppAction::DeleteRelayConfig(r.id.clone()))));
+                            ry += 44.0;
+                        }
+                    }
                 }
                 7 => {
                     fb.add_choices("单按 Win 键行为", &cfg.keys.win_key_action, "keys.winKeyAction", &[("快捷电源菜单", "powermenu"), ("原生开始", "none"), ("启动台", "launchpad")]);

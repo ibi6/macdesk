@@ -8,354 +8,773 @@ use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
+use std::time::{Duration, Instant};
+
+const CARD_PAD: f32 = 8.0;
+const SMALL_W: f32 = 164.0;
+const SMALL_H: f32 = 154.0;
+const WIDE_W: f32 = 340.0; // exact SMALL_W * 2 + 12
+const WIDE_H: f32 = 154.0;
+const LARGE_W: f32 = 340.0;
+const LARGE_H: f32 = 320.0; // exact SMALL_H * 2 + 12
+const GRID_GAP: f32 = 12.0;
+const MAX_WIDGET_SLOTS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoLine {
+    pub text: String,
+    pub important: bool,
+    pub done: bool,
+}
+
+pub fn parse_todo_lines(subtitle: &str, checked_mask: u32) -> Vec<TodoLine> {
+    subtitle
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .map(|(i, raw)| {
+            let (important, text) = if let Some(rest) = raw.strip_prefix("! ") {
+                (true, rest.trim())
+            } else if let Some(rest) = raw.strip_prefix("！ ") {
+                (true, rest.trim())
+            } else if let Some(rest) = raw.strip_prefix('!') {
+                (true, rest.trim())
+            } else {
+                (false, raw)
+            };
+            TodoLine {
+                text: text.to_string(),
+                important,
+                done: (checked_mask & (1u32 << (i % 31))) != 0,
+            }
+        })
+        .filter(|t| !t.text.is_empty())
+        .collect()
+}
+
+pub fn serialize_todo_lines(items: &[TodoLine]) -> (String, u32) {
+    let mut lines = Vec::with_capacity(items.len());
+    let mut mask = 0u32;
+    for (i, it) in items.iter().take(24).enumerate() {
+        let t = it.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if it.important {
+            lines.push(format!("! {t}"));
+        } else {
+            lines.push(t.to_string());
+        }
+        if it.done && i < 31 {
+            mask |= 1u32 << i;
+        }
+    }
+    (lines.join("\n"), mask)
+}
+
+pub fn todo_delete_at(subtitle: &str, checked_mask: u32, index: usize) -> (String, u32) {
+    let mut items = parse_todo_lines(subtitle, checked_mask);
+    if index < items.len() {
+        items.remove(index);
+    }
+    serialize_todo_lines(&items)
+}
+
+pub fn todo_clear_done(subtitle: &str, checked_mask: u32) -> (String, u32) {
+    let items: Vec<TodoLine> = parse_todo_lines(subtitle, checked_mask)
+        .into_iter()
+        .filter(|t| !t.done)
+        .collect();
+    serialize_todo_lines(&items)
+}
 
 #[derive(Clone)]
 pub enum WidgetHit {
     OpenGallery,
-    ToggleEdit,
     Action(AppAction),
 }
 
-/// Fully Customizable Wallpaper-Layer (`HWND_BOTTOM`) 2-Column macOS Widget Deck!
-/// Supports 1x1 & 2x1 dynamic grid packing across 9 widget kinds, hover toolbar (+ 添加组件 / 拖拽 / 编辑),
-/// in-place Edit Mode (reorder ↑↓, resize 1x1↔2x1, delete ×), interactive Todo checkboxes & Media controls.
-pub struct WidgetsView {
-    pub win: ComposedWindow,
-    screen_w: i32,
-    screen_h: i32,
-    pub editing: bool,
+/// Returns logical `(card_w, card_h)` for `"small"` (`1x1`), `"wide"` (`2x1`), or `"large"` (`2x2`).
+pub fn widget_card_dims(size: &str) -> (f32, f32) {
+    match size {
+        "wide" => (WIDE_W, WIDE_H),
+        "large" => (LARGE_W, LARGE_H),
+        _ => (SMALL_W, SMALL_H),
+    }
+}
+
+pub fn next_widget_size(size: &str) -> &'static str {
+    match size {
+        "small" => "wide",
+        "wide" => "large",
+        _ => "small",
+    }
+}
+
+pub fn next_widget_accent(accent: &str) -> &'static str {
+    match accent {
+        "" => "blue",
+        "blue" => "purple",
+        "purple" => "green",
+        "green" => "amber",
+        "amber" => "rose",
+        "rose" => "teal",
+        _ => "",
+    }
+}
+
+pub fn accent_color_opt(accent: &str, theme: &Theme) -> Option<Color> {
+    match accent {
+        "blue" => Some(Color::rgb_u8(28, 126, 255, 1.0)),
+        "purple" => Some(theme.purple),
+        "green" => Some(theme.success),
+        "amber" => Some(theme.warn),
+        "rose" => Some(Color::rgb_u8(255, 55, 95, 1.0)),
+        "teal" => Some(Color::rgb_u8(48, 198, 212, 1.0)),
+        _ => None,
+    }
+}
+
+fn widget_win_dims(size: &str) -> (i32, i32) {
+    let (cw, ch) = widget_card_dims(size);
+    (
+        (cw + CARD_PAD * 2.0).round() as i32,
+        (ch + CARD_PAD * 2.0).round() as i32,
+    )
+}
+
+fn rects_overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), pad: f32) -> bool {
+    a.0 < b.0 + b.2 + pad
+        && a.0 + a.2 + pad > b.0
+        && a.1 < b.1 + b.3 + pad
+        && a.1 + a.3 + pad > b.1
+}
+
+/// Computes a crisp, non-overlapping logical `(card_x, card_y)` slot on the primary desktop,
+/// flowing top-to-bottom along right-aligned 2-column tracks and spilling cleanly leftward when full
+/// (NEVER clipping off the bottom of the screen!).
+pub fn find_free_widget_slot(
+    size: &str,
+    log_screen_w: f32,
+    log_screen_h: f32,
+    occupied: &[(f32, f32, f32, f32)],
+) -> (f32, f32) {
+    let (cw, ch) = widget_card_dims(size);
+    let top_min = 46.0f32;
+    let bottom_lim = (log_screen_h - 96.0).max(top_min + LARGE_H);
+    let right_margin = 20.0f32;
+    let macro_col_w = WIDE_W + GRID_GAP;
+    let step_y = SMALL_H + GRID_GAP;
+    let max_cols = ((log_screen_w - 24.0) / macro_col_w).floor().max(1.0) as usize;
+    let max_rows = (((bottom_lim - top_min) + GRID_GAP) / step_y).floor().max(1.0) as usize;
+
+    for col in 0..max_cols {
+        let col_right = log_screen_w - right_margin - col as f32 * macro_col_w;
+        let col_left = (col_right - WIDE_W).max(12.0);
+        for row in 0..max_rows {
+            let y = top_min + row as f32 * step_y;
+            if y + ch > bottom_lim + 6.0 && row > 0 {
+                continue;
+            }
+            let x_candidates: &[f32] = if cw <= SMALL_W + 1.0 {
+                &[col_left, col_left + SMALL_W + GRID_GAP]
+            } else {
+                &[col_left]
+            };
+            for &x in x_candidates {
+                if x < 10.0 || x + cw > log_screen_w - 8.0 {
+                    continue;
+                }
+                let cand = (x, y, cw, ch);
+                if !occupied.iter().any(|&o| rects_overlap(cand, o, 6.0)) {
+                    return (x, y);
+                }
+            }
+        }
+    }
+
+    // Fallback: stagger slightly if desktop is completely packed
+    let n = occupied.len() as f32;
+    let fx = (log_screen_w - right_margin - cw - (n % 4.0) * 24.0).max(14.0);
+    let fy = (top_min + (n % 5.0) * 28.0).min((bottom_lim - ch).max(top_min));
+    (fx, fy)
+}
+
+struct WidgetSlot {
+    id: String,
+    kind: String,
+    size: String,
+    win: ComposedWindow,
     hovered: bool,
     hover_pos: Option<(f32, f32)>,
     last_hover_idx: Option<usize>,
-    dragging: bool,
+    press_start_screen: Option<(i32, i32)>,
     drag_offset: (f32, f32),
-    last_drag_paint: std::time::Instant,
+    dragging: bool,
+    pending_click: Option<AppAction>,
+    last_drag_paint: Instant,
     hits: Vec<(RectF, WidgetHit)>,
-    cur_h: i32,
+    dirty: bool,
+}
+
+/// Independent Per-Widget Wallpaper-Layer (`HWND_BOTTOM`) Desktop Widgets Host!
+/// Each widget gets its own lightweight DirectComposition surface so:
+/// - Every widget can be dragged freely to ANY position on the desktop (with 12px magnetic snap)
+/// - Spaces between widgets stay 100% native desktop (zero click-through blockage!)
+/// - Supports 3 macOS sizes (`1x1`, `2x1`, `2x2`), custom glass tints, and direct editing
+/// - Only dirty widgets repaint when clock/stats/media/AI/weather updates!
+pub struct WidgetsView {
+    slots: Vec<WidgetSlot>,
+    screen_w: i32,
+    screen_h: i32,
     pub dirty: bool,
 }
 
 impl WidgetsView {
-    const W: i32 = 344;
-
-    pub fn new(screen_w: i32, screen_h: i32, cfg: &MacDeskConfig) -> anyhow::Result<Self> {
-        let mut win = ComposedWindow::new(
-            "MacDesk Widgets",
-            WindowSpec {
-                x: 0,
-                y: 52,
-                width: Self::W,
-                height: 460,
-                topmost: false,
-                no_activate: true,
-                accept_drops: false,
-                desktop_layer: true,
-            },
-        )?;
-        let dpi = win.dpi_scale.max(0.5);
-        let phys_w = (Self::W as f32 * dpi).round() as i32;
-        let def_x = (screen_w - phys_w - (22.0 * dpi).round() as i32).max(8);
-        let def_y = (46.0 * dpi).round() as i32;
-        let max_x = (screen_w - phys_w - 4).max(4);
-        let min_y = (36.0 * dpi).round() as i32;
-        let max_y = (screen_h - (140.0 * dpi).round() as i32).max(min_y);
-        let x = cfg.widgets.x.unwrap_or(def_x).clamp(4, max_x);
-        let y = cfg.widgets.y.unwrap_or(def_y).clamp(min_y, max_y);
-        win.set_bounds(x, y, Self::W, 460);
+    pub fn new(screen_w: i32, screen_h: i32, _cfg: &MacDeskConfig) -> anyhow::Result<Self> {
         Ok(Self {
-            win,
+            slots: Vec::with_capacity(8),
             screen_w,
             screen_h,
-            editing: false,
-            hovered: false,
-            hover_pos: None,
-            last_hover_idx: None,
-            dragging: false,
-            drag_offset: (0.0, 0.0),
-            last_drag_paint: std::time::Instant::now() - std::time::Duration::from_secs(1),
-            hits: Vec::new(),
-            cur_h: 460,
             dirty: true,
         })
     }
 
-    pub fn default_pos(&self) -> (i32, i32) {
-        let dpi = self.win.dpi_scale.max(0.5);
-        let phys_w = (Self::W as f32 * dpi).round() as i32;
-        let x = (self.screen_w - phys_w - (22.0 * dpi).round() as i32).max(8);
-        let y = (46.0 * dpi).round() as i32;
-        (x, y)
+    pub fn any_visible(&self) -> bool {
+        self.slots.iter().any(|s| s.win.visible)
     }
 
-    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
-        self.win.refresh_dpi_scale();
-        self.screen_w = screen_w;
-        self.screen_h = screen_h;
-        if self.win.visible {
+    pub fn drop_gpu_resources(&mut self) {
+        for s in &mut self.slots {
+            s.win.drop_gpu_resources();
+            s.dirty = true;
+        }
+        self.dirty = true;
+    }
+
+    pub fn take_device_lost(&mut self) -> bool {
+        let mut lost = false;
+        for s in &mut self.slots {
+            if s.win.take_device_lost() {
+                lost = true;
+            }
+        }
+        lost
+    }
+
+    pub fn mark_all_dirty(&mut self) {
+        for s in &mut self.slots {
+            s.dirty = true;
+        }
+        self.dirty = true;
+    }
+
+    pub fn mark_kind_dirty(&mut self, kind: &str) {
+        let mut any = false;
+        for s in &mut self.slots {
+            if s.kind == kind {
+                s.dirty = true;
+                any = true;
+            }
+        }
+        if any {
             self.dirty = true;
         }
     }
 
+    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.screen_w = screen_w;
+        self.screen_h = screen_h;
+        for s in &mut self.slots {
+            s.win.refresh_dpi_scale();
+            s.dirty = true;
+        }
+        self.dirty = true;
+    }
+
+    pub fn reset_positions(&mut self, cfg: &mut MacDeskConfig) {
+        cfg.widgets.x = None;
+        cfg.widgets.y = None;
+        for item in &mut cfg.widgets.items {
+            item.x = None;
+            item.y = None;
+        }
+        self.mark_all_dirty();
+    }
+
+    fn clamp_phys_pos(&self, dpi: f32, win_w: i32, win_h: i32, x: i32, y: i32) -> (i32, i32) {
+        let phys_w = (win_w as f32 * dpi).round() as i32;
+        let phys_h = (win_h as f32 * dpi).round() as i32;
+        let min_x = 4;
+        let max_x = (self.screen_w - phys_w - 4).max(min_x);
+        let min_y = (34.0 * dpi).round() as i32;
+        let max_y = (self.screen_h - phys_h - (8.0 * dpi).round() as i32).max(min_y);
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    }
+
+    fn sync_slots(&mut self, cfg: &mut MacDeskConfig, dpi_hint: f32) -> bool {
+        let mut positions_assigned = false;
+
+        // Drop slots whose widget was removed from config
+        let valid_ids: std::collections::HashSet<&str> = cfg
+            .widgets
+            .items
+            .iter()
+            .take(MAX_WIDGET_SLOTS)
+            .map(|w| w.id.as_str())
+            .collect();
+        self.slots.retain(|s| valid_ids.contains(s.id.as_str()));
+
+        // Use real primary-monitor DPI scale (never fall back to 1.0 on 4K/150% screens!)
+        let dpi = self
+            .slots
+            .first()
+            .map(|s| s.win.dpi_scale.max(0.5))
+            .unwrap_or_else(|| dpi_hint.max(0.5));
+        let log_screen_w = self.screen_w as f32 / dpi;
+        let log_screen_h = self.screen_h as f32 / dpi;
+
+        // Gather already-positioned widgets so new/unpositioned widgets never overlap them
+        let mut occupied: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for item in cfg.widgets.items.iter().take(MAX_WIDGET_SLOTS) {
+            if let (Some(px), Some(py)) = (item.x, item.y) {
+                let (cw, ch) = widget_card_dims(&item.size);
+                let lx = px as f32 / dpi + CARD_PAD;
+                let ly = py as f32 / dpi + CARD_PAD;
+                occupied.push((lx, ly, cw, ch));
+            }
+        }
+
+        for item in cfg.widgets.items.iter_mut().take(MAX_WIDGET_SLOTS) {
+            let (win_w, win_h) = widget_win_dims(&item.size);
+            if item.x.is_none() || item.y.is_none() {
+                let (lx, ly) = find_free_widget_slot(&item.size, log_screen_w, log_screen_h, &occupied);
+                let (cw, ch) = widget_card_dims(&item.size);
+                occupied.push((lx, ly, cw, ch));
+                let raw_px = ((lx - CARD_PAD) * dpi).round() as i32;
+                let raw_py = ((ly - CARD_PAD) * dpi).round() as i32;
+                let (px, py) = self.clamp_phys_pos(dpi, win_w, win_h, raw_px, raw_py);
+                item.x = Some(px);
+                item.y = Some(py);
+                positions_assigned = true;
+            }
+
+            let target_x = item.x.unwrap_or(20);
+            let target_y = item.y.unwrap_or(46);
+            let sw = self.screen_w;
+            let sh = self.screen_h;
+
+            if let Some(slot) = self.slots.iter_mut().find(|s| s.id == item.id) {
+                let s_dpi = slot.win.dpi_scale.max(0.5);
+                let phys_w = (win_w as f32 * s_dpi).round() as i32;
+                let phys_h = (win_h as f32 * s_dpi).round() as i32;
+                let max_x = (sw - phys_w - 4).max(4);
+                let min_y = (34.0 * s_dpi).round() as i32;
+                let max_y = (sh - phys_h - (8.0 * s_dpi).round() as i32).max(min_y);
+                let cx = target_x.clamp(4, max_x);
+                let cy = target_y.clamp(min_y, max_y);
+                if slot.size != item.size
+                    || slot.kind != item.kind
+                    || slot.win.width != win_w
+                    || slot.win.height != win_h
+                    || (!slot.dragging && (slot.win.x != cx || slot.win.y != cy))
+                {
+                    slot.kind = item.kind.clone();
+                    slot.size = item.size.clone();
+                    slot.win.set_bounds(cx, cy, win_w, win_h);
+                    slot.dirty = true;
+                }
+            } else if let Ok(mut win) = ComposedWindow::new(
+                &format!("MacDesk Widget {}", item.id),
+                WindowSpec {
+                    x: target_x,
+                    y: target_y,
+                    width: win_w,
+                    height: win_h,
+                    topmost: false,
+                    no_activate: true,
+                    accept_drops: false,
+                    desktop_layer: true,
+                },
+            ) {
+                // Single-buffered IDCompositionSurface cuts Desktop Widget pixel memory by 50%!
+                win.set_single_buffered(true);
+                let s_dpi = win.dpi_scale.max(0.5);
+                // Re-place using real window DPI if initial DPI differed
+                let (cx, cy) = if (s_dpi - dpi).abs() > 0.05 && positions_assigned {
+                    let (lx, ly) = find_free_widget_slot(
+                        &item.size,
+                        self.screen_w as f32 / s_dpi,
+                        self.screen_h as f32 / s_dpi,
+                        &[],
+                    );
+                    let p = self.clamp_phys_pos(
+                        s_dpi,
+                        win_w,
+                        win_h,
+                        ((lx - CARD_PAD) * s_dpi).round() as i32,
+                        ((ly - CARD_PAD) * s_dpi).round() as i32,
+                    );
+                    item.x = Some(p.0);
+                    item.y = Some(p.1);
+                    p
+                } else {
+                    self.clamp_phys_pos(s_dpi, win_w, win_h, target_x, target_y)
+                };
+                win.set_bounds(cx, cy, win_w, win_h);
+                self.slots.push(WidgetSlot {
+                    id: item.id.clone(),
+                    kind: item.kind.clone(),
+                    size: item.size.clone(),
+                    win,
+                    hovered: false,
+                    hover_pos: None,
+                    last_hover_idx: None,
+                    press_start_screen: None,
+                    drag_offset: (0.0, 0.0),
+                    dragging: false,
+                    pending_click: None,
+                    last_drag_paint: Instant::now() - Duration::from_secs(1),
+                    hits: Vec::new(),
+                    dirty: true,
+                });
+            }
+        }
+        positions_assigned
+    }
+
     pub fn handle_events(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
-        for ev in self.win.drain_events() {
-            match ev {
-                WindowEvent::PointerMove { x, y } => {
-                    self.hover_pos = Some((x, y));
-                    if !self.hovered {
-                        self.hovered = true;
-                        self.dirty = true;
-                    }
-                    if self.dragging {
-                        let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
-                        let (mon, _) = macdesk_win32::windows::get_primary_monitor_rects();
-                        let scale = self.win.dpi_scale.max(0.5);
-                        let phys_w = (Self::W as f32 * scale).round() as i32;
-                        let top_min = mon.top + (36.0 * scale).round() as i32;
-                        let max_x = (mon.right - phys_w - 4).max(mon.left + 4);
-                        let max_y = (mon.bottom - (140.0 * scale).round() as i32).max(top_min);
-                        let nx = (gx - (self.drag_offset.0 * scale).round() as i32)
-                            .clamp(mon.left + 4, max_x);
-                        let ny = (gy - (self.drag_offset.1 * scale).round() as i32)
-                            .clamp(top_min, max_y);
-                        if nx != self.win.x || ny != self.win.y {
-                            self.win.set_bounds(nx, ny, Self::W, self.cur_h);
-                            cfg.widgets.x = Some(nx);
-                            cfg.widgets.y = Some(ny);
-                            if self.last_drag_paint.elapsed() >= std::time::Duration::from_millis(16) {
-                                self.last_drag_paint = std::time::Instant::now();
+        for slot in &mut self.slots {
+            for ev in slot.win.drain_events() {
+                match ev {
+                    WindowEvent::PointerMove { x, y } => {
+                        slot.hover_pos = Some((x, y));
+                        if !slot.hovered {
+                            slot.hovered = true;
+                            slot.dirty = true;
+                            self.dirty = true;
+                        }
+                        if let Some((sx, sy)) = slot.press_start_screen {
+                            let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
+                            if !slot.dragging && ((gx - sx).abs() >= 5 || (gy - sy).abs() >= 5) {
+                                slot.dragging = true;
+                                slot.pending_click = None;
+                                slot.dirty = true;
+                                self.dirty = true;
+                            }
+                            if slot.dragging {
+                                let (mon, _) = macdesk_win32::windows::get_primary_monitor_rects();
+                                let scale = slot.win.dpi_scale.max(0.5);
+                                let phys_w = (slot.win.width as f32 * scale).round() as i32;
+                                let phys_h = (slot.win.height as f32 * scale).round() as i32;
+                                let min_x = mon.left + 4;
+                                let max_x = (mon.right - phys_w - 4).max(min_x);
+                                let min_y = mon.top + (34.0 * scale).round() as i32;
+                                let max_y = (mon.bottom - phys_h - (8.0 * scale).round() as i32)
+                                    .max(min_y);
+                                let nx = (gx - (slot.drag_offset.0 * scale).round() as i32)
+                                    .clamp(min_x, max_x);
+                                let ny = (gy - (slot.drag_offset.1 * scale).round() as i32)
+                                    .clamp(min_y, max_y);
+                                if nx != slot.win.x || ny != slot.win.y {
+                                    slot.win.set_bounds(nx, ny, slot.win.width, slot.win.height);
+                                    if let Some(item) =
+                                        cfg.widgets.items.iter_mut().find(|w| w.id == slot.id)
+                                    {
+                                        item.x = Some(nx);
+                                        item.y = Some(ny);
+                                    }
+                                    if slot.last_drag_paint.elapsed() >= Duration::from_millis(16) {
+                                        slot.last_drag_paint = Instant::now();
+                                        slot.dirty = true;
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            let next = slot.hits.iter().rposition(|(r, _)| r.contains(x, y));
+                            if next != slot.last_hover_idx {
+                                slot.last_hover_idx = next;
+                                slot.dirty = true;
                                 self.dirty = true;
                             }
                         }
-                    } else {
-                        let next = self.hits.iter().position(|(r, _)| r.contains(x, y));
-                        if next != self.last_hover_idx {
-                            self.last_hover_idx = next;
+                    }
+                    WindowEvent::PointerLeave => {
+                        if !slot.dragging && slot.press_start_screen.is_none() {
+                            slot.hovered = false;
+                            slot.hover_pos = None;
+                            slot.last_hover_idx = None;
+                            slot.dirty = true;
                             self.dirty = true;
                         }
                     }
-                }
-                WindowEvent::PointerLeave => {
-                    self.hovered = false;
-                    self.hover_pos = None;
-                    self.last_hover_idx = None;
-                    self.dirty = true;
-                }
-                WindowEvent::PointerDown {
-                    x,
-                    y,
-                    button: MouseButton::Left,
-                } => {
-                    if let Some((_, hit)) = self.hits.iter().find(|(r, _)| r.contains(x, y)).cloned()
-                    {
-                        match hit {
-                            WidgetHit::OpenGallery => actions.push(AppAction::OpenWidgetGallery),
-                            WidgetHit::ToggleEdit => {
-                                self.editing = !self.editing;
-                                self.dirty = true;
+                    WindowEvent::PointerDown {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                    } => {
+                        if let Some((_, hit)) =
+                            slot.hits.iter().rev().find(|(r, _)| r.contains(x, y)).cloned()
+                        {
+                            match hit {
+                                WidgetHit::OpenGallery => {
+                                    actions.push(AppAction::OpenWidgetGallery);
+                                }
+                                WidgetHit::Action(act) => actions.push(act),
                             }
-                            WidgetHit::Action(act) => actions.push(act),
+                        } else {
+                            // Drag ANY widget freely anywhere on desktop; if released within <5px,
+                            // treat as a clean click for editable / AI cards!
+                            let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
+                            slot.press_start_screen = Some((gx, gy));
+                            slot.drag_offset = (x, y);
+                            slot.dragging = false;
+                            slot.pending_click = match slot.kind.as_str() {
+                                "note" | "weather" | "countdown" => {
+                                    Some(AppAction::OpenWidgetEditor(slot.id.clone()))
+                                }
+                                "ai_quota" => {
+                                    let scale = slot.win.dpi_scale.max(0.5);
+                                    let ax = (slot.win.x as f32 / scale) + slot.win.width as f32 * 0.5;
+                                    Some(AppAction::ToggleAiQuotaPopover(ax))
+                                }
+                                _ => None,
+                            };
+                            slot.win.set_capture();
                         }
-                    } else {
-                        self.dragging = true;
-                        self.drag_offset = (x, y);
                     }
-                }
-                WindowEvent::PointerDown {
-                    button: MouseButton::Right,
-                    ..
-                } => {
-                    actions.push(AppAction::OpenWidgetGallery);
-                }
-                WindowEvent::PointerUp {
-                    button: MouseButton::Left,
-                    ..
-                } => {
-                    if self.dragging {
-                        self.dragging = false;
-                        actions.push(AppAction::SaveConfig);
+                    WindowEvent::PointerDown {
+                        button: MouseButton::Right,
+                        ..
+                    } => {
+                        actions.push(AppAction::OpenWidgetGallery);
                     }
+                    WindowEvent::PointerUp {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        let was_pressed = slot.press_start_screen.take().is_some();
+                        if was_pressed {
+                            slot.win.release_capture();
+                        }
+                        if slot.dragging {
+                            slot.dragging = false;
+                            // Gentle 12px magnetic grid snap on drop so widgets line up effortlessly!
+                            let (mon, _) = macdesk_win32::windows::get_primary_monitor_rects();
+                            let scale = slot.win.dpi_scale.max(0.5);
+                            let snap_px = (12.0 * scale).round().max(8.0);
+                            let phys_w = (slot.win.width as f32 * scale).round() as i32;
+                            let phys_h = (slot.win.height as f32 * scale).round() as i32;
+                            let min_x = mon.left + 4;
+                            let max_x = (mon.right - phys_w - 4).max(min_x);
+                            let min_y = mon.top + (34.0 * scale).round() as i32;
+                            let max_y =
+                                (mon.bottom - phys_h - (8.0 * scale).round() as i32).max(min_y);
+                            let sx = (((slot.win.x - mon.left) as f32 / snap_px).round() * snap_px)
+                                .round() as i32
+                                + mon.left;
+                            let sy = (((slot.win.y - mon.top) as f32 / snap_px).round() * snap_px)
+                                .round() as i32
+                                + mon.top;
+                            let fx = sx.clamp(min_x, max_x);
+                            let fy = sy.clamp(min_y, max_y);
+                            slot.win.set_bounds(fx, fy, slot.win.width, slot.win.height);
+                            if let Some(item) =
+                                cfg.widgets.items.iter_mut().find(|w| w.id == slot.id)
+                            {
+                                item.x = Some(fx);
+                                item.y = Some(fy);
+                            }
+                            slot.dirty = true;
+                            self.dirty = true;
+                            actions.push(AppAction::SaveConfig);
+                        } else if let Some(act) = slot.pending_click.take() {
+                            actions.push(act);
+                        }
+                    }
+                    WindowEvent::Deactivated => {
+                        macdesk_win32::windows::send_window_to_bottom(slot.win.hwnd_isize());
+                    }
+                    _ => {}
                 }
-                WindowEvent::Deactivated => {
-                    macdesk_win32::windows::send_window_to_bottom(self.win.hwnd_isize());
-                }
-                _ => {}
             }
         }
-    }
-
-    fn compute_grid_rects(items: &[WidgetItemConfig]) -> (Vec<RectF>, f32) {
-        let pad_x = 10.0;
-        let gap = 12.0;
-        let full_w = Self::W as f32 - pad_x * 2.0;
-        let half_w = (full_w - gap) * 0.5;
-        let small_h = 138.0;
-        let wide_h = 120.0;
-
-        let mut rects = Vec::with_capacity(items.len());
-        let mut y = 36.0; // leave 30px top hover toolbar
-        let mut pending_col1 = false;
-
-        for item in items {
-            let is_wide = item.size == "wide";
-            if is_wide {
-                if pending_col1 {
-                    y += small_h + gap;
-                    pending_col1 = false;
-                }
-                rects.push(RectF::new(pad_x, y, full_w, wide_h));
-                y += wide_h + gap;
-            } else if !pending_col1 {
-                rects.push(RectF::new(pad_x, y, half_w, small_h));
-                pending_col1 = true;
-            } else {
-                rects.push(RectF::new(pad_x + half_w + gap, y, half_w, small_h));
-                y += small_h + gap;
-                pending_col1 = false;
-            }
-        }
-        if pending_col1 {
-            y += small_h + gap;
-        }
-        let total_h = (y + 10.0).clamp(180.0, 860.0);
-        (rects, total_h)
     }
 
     pub fn render(
         &mut self,
         gpu: &GpuDevice,
-        cfg: &MacDeskConfig,
+        cfg: &mut MacDeskConfig,
         snap: &AppSnapshot,
         theme: &Theme,
+        dpi_hint: f32,
+        suppress_for_system: bool,
     ) {
-        if !cfg.widgets.enabled {
-            self.win.hide_and_release();
+        if !cfg.widgets.enabled || cfg.widgets.items.is_empty() {
+            for slot in &mut self.slots {
+                slot.win.hide_and_release();
+                slot.dirty = false;
+            }
+            self.dirty = false;
+            return;
+        }
+        if suppress_for_system {
+            // Release widget GPU surfaces while fullscreen apps/games or Windows lock screen are active!
+            for slot in &mut self.slots {
+                slot.win.hide_and_release();
+            }
             self.dirty = false;
             return;
         }
 
-        let items = &cfg.widgets.items;
-        let (card_rects, total_h) = Self::compute_grid_rects(items);
-        let new_h = total_h.round() as i32;
-        let dpi = self.win.dpi_scale.max(0.5);
-        let phys_w = (Self::W as f32 * dpi).round() as i32;
-        let max_x = (self.screen_w - phys_w - 4).max(4);
-        let min_y = (36.0 * dpi).round() as i32;
-        let max_y = (self.screen_h - (140.0 * dpi).round() as i32).max(min_y);
-        let (def_x, def_y) = self.default_pos();
-        let clamped_x = cfg.widgets.x.unwrap_or(def_x).clamp(4, max_x);
-        let clamped_y = cfg.widgets.y.unwrap_or(def_y).clamp(min_y, max_y);
-        if (new_h - self.cur_h).abs() >= 2
-            || clamped_x != self.win.x
-            || clamped_y != self.win.y
-        {
-            self.cur_h = new_h;
-            self.win.set_bounds(clamped_x, clamped_y, Self::W, self.cur_h);
-        }
+        let _assigned = self.sync_slots(cfg, dpi_hint);
 
-        let was_visible = self.win.visible;
-        self.win.show();
-        if !was_visible {
-            macdesk_win32::windows::send_window_to_bottom(self.win.hwnd_isize());
-        }
-
-        let show_toolbar = self.hovered || self.editing || items.is_empty();
-        let editing = self.editing;
-        let hover_pos = self.hover_pos;
-        let mut hits: Vec<(RectF, WidgetHit)> = Vec::new();
-        let w = Self::W as f32;
-
-        let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
-            // Top Hover Control Strip: [+ 添加组件]  [── drag pill ──]  [编辑 / 完成]
-            if show_toolbar {
-                let add_r = RectF::new(10.0, 5.0, 84.0, 22.0);
-                let edit_r = RectF::new(w - 66.0, 5.0, 56.0, 22.0);
-                let pill_r = RectF::new((w - 52.0) * 0.5, 13.0, 52.0, 5.0);
-
-                let hov_add = hover_pos.is_some_and(|(x, y)| add_r.contains(x, y));
-                let hov_ed = hover_pos.is_some_and(|(x, y)| edit_r.contains(x, y));
-                let bar_bg = Color::rgb_u8(20, 24, 34, 0.78);
-                let white = Color::rgba(1.0, 1.0, 1.0, 0.96);
-
-                c.fill_rounded_rect(add_r, 11.0, if hov_add { theme.accent } else { bar_bg });
-                c.stroke_rounded_rect(add_r, 11.0, Color::rgba(1.0, 1.0, 1.0, 0.28), 0.8);
-                c.draw_text("+ 添加组件", add_r, 10.5, TextWeight::SemiBold, white, TextAlign::Center);
-                hits.push((add_r, WidgetHit::OpenGallery));
-
-                c.fill_rounded_rect(pill_r, 2.5, Color::rgba(1.0, 1.0, 1.0, 0.60));
-
-                c.fill_rounded_rect(
-                    edit_r,
-                    11.0,
-                    if editing || hov_ed { theme.accent } else { bar_bg },
-                );
-                c.stroke_rounded_rect(edit_r, 11.0, Color::rgba(1.0, 1.0, 1.0, 0.28), 0.8);
-                c.draw_text(
-                    if editing { "完成" } else { "编辑" },
-                    edit_r,
-                    10.5,
-                    TextWeight::SemiBold,
-                    white,
-                    TextAlign::Center,
-                );
-                hits.push((edit_r, WidgetHit::ToggleEdit));
+        for slot in &mut self.slots {
+            let Some(item) = cfg.widgets.items.iter().find(|w| w.id == slot.id) else {
+                slot.win.hide_and_release();
+                slot.dirty = false;
+                continue;
+            };
+            if !slot.dirty && slot.win.visible {
+                continue;
             }
 
-            if items.is_empty() {
-                let empty = RectF::new(10.0, 38.0, w - 20.0, 120.0);
-                c.draw_liquid_glass(empty, 22.0, theme, false);
-                c.draw_text(
-                    "暂无桌面小组件\n点击左上角「+ 添加组件」自由定制",
-                    empty,
-                    12.5,
-                    TextWeight::Medium,
-                    theme.text_muted,
-                    TextAlign::Center,
-                );
-                hits.push((empty, WidgetHit::OpenGallery));
-                return;
+            let was_visible = slot.win.visible;
+            slot.win.show();
+            if !was_visible {
+                macdesk_win32::windows::send_window_to_bottom(slot.win.hwnd_isize());
             }
 
-            for (item, rect) in items.iter().zip(card_rects.into_iter()) {
-                render_widget_card(c, item, rect, snap, theme, editing, &mut hits);
+            let (cw, ch) = widget_card_dims(&item.size);
+            let card = RectF::new(CARD_PAD, CARD_PAD, cw, ch);
+            let hovered = slot.hovered;
+            let dragging = slot.dragging;
+            let hover_pos = slot.hover_pos;
+            let mut hits: Vec<(RectF, WidgetHit)> = Vec::new();
 
-                // In-place macOS Edit Mode controls: × Delete | 1x1↔2x1 Resize | ↑ ↓ Reorder
-                if editing {
-                    let bar = RectF::new(rect.x + 6.0, rect.y + 6.0, rect.w - 12.0, 22.0);
-                    c.fill_rounded_rect(bar, 11.0, Color::rgb_u8(12, 14, 22, 0.72));
-                    let white = Color::rgba(1.0, 1.0, 1.0, 0.96);
+            let _ = slot.win.render(gpu, |c: &mut GlassCanvas<'_>| {
+                render_widget_card(c, item, card, snap, theme, false, hover_pos, &mut hits);
 
-                    let del_r = RectF::new(bar.x + 2.0, bar.y + 1.0, 20.0, 20.0);
-                    c.fill_circle(del_r.cx(), del_r.cy(), 9.0, theme.danger);
-                    c.draw_text("×", del_r, 12.0, TextWeight::Bold, white, TextAlign::Center);
-                    hits.push((del_r.inset(-2.0, -2.0), WidgetHit::Action(AppAction::WidgetRemove(item.id.clone()))));
-
-                    let sz_r = RectF::new(bar.cx() - 26.0, bar.y + 2.0, 52.0, 18.0);
-                    c.fill_rounded_rect(sz_r, 9.0, Color::rgba(1.0, 1.0, 1.0, 0.18));
-                    c.draw_text(
-                        if item.size == "wide" { "变 1×1" } else { "变 2×1" },
-                        sz_r,
-                        9.5,
-                        TextWeight::SemiBold,
-                        white,
-                        TextAlign::Center,
-                    );
-                    hits.push((sz_r, WidgetHit::Action(AppAction::WidgetToggleSize(item.id.clone()))));
-
-                    let up_r = RectF::new(bar.right() - 44.0, bar.y + 1.0, 20.0, 20.0);
-                    let dn_r = RectF::new(bar.right() - 22.0, bar.y + 1.0, 20.0, 20.0);
-                    c.fill_circle(up_r.cx(), up_r.cy(), 8.5, Color::rgba(1.0, 1.0, 1.0, 0.22));
-                    c.fill_circle(dn_r.cx(), dn_r.cy(), 8.5, Color::rgba(1.0, 1.0, 1.0, 0.22));
-                    c.draw_text("↑", up_r, 10.5, TextWeight::Bold, white, TextAlign::Center);
-                    c.draw_text("↓", dn_r, 10.5, TextWeight::Bold, white, TextAlign::Center);
-                    hits.push((up_r, WidgetHit::Action(AppAction::WidgetMove { id: item.id.clone(), delta: -1 })));
-                    hits.push((dn_r, WidgetHit::Action(AppAction::WidgetMove { id: item.id.clone(), delta: 1 })));
+                // Tactile border highlight while dragging
+                if dragging {
+                    c.stroke_rounded_rect(card.inset(0.5, 0.5), 22.0, theme.accent.with_alpha(0.88), 2.0);
                 }
-            }
-        });
 
-        self.hits = hits;
+                // Per-widget hover floating action toolbar (zero clutter when not hovered!)
+                if hovered && !dragging {
+                    let editable = matches!(item.kind.as_str(), "note" | "todo" | "weather" | "countdown");
+                    let sz_lbl = match item.size.as_str() {
+                        "wide" => "2×1",
+                        "large" => "2×2",
+                        _ => "1×1",
+                    };
+                    let bar_w = if editable { 140.0 } else { 114.0 };
+                    let bar = RectF::new(card.right() - bar_w - 6.0, card.y + 6.0, bar_w, 22.0);
+                    let bar_bg = Color::rgb_u8(16, 20, 30, 0.80);
+                    let white = Color::rgba(1.0, 1.0, 1.0, 0.96);
+                    c.fill_rounded_rect(bar, 11.0, bar_bg);
+                    c.stroke_rounded_rect(bar, 11.0, Color::rgba(1.0, 1.0, 1.0, 0.22), 0.75);
+
+                    let mut bx = bar.x + 4.0;
+                    if editable {
+                        let ed_r = RectF::new(bx, bar.y + 2.0, 24.0, 18.0);
+                        let hov = hover_pos.is_some_and(|(hx, hy)| ed_r.contains(hx, hy));
+                        if hov {
+                            c.fill_rounded_rect(ed_r, 9.0, theme.accent);
+                        }
+                        c.draw_text("✎", ed_r, 10.5, TextWeight::Bold, white, TextAlign::Center);
+                        hits.push((ed_r, WidgetHit::Action(AppAction::OpenWidgetEditor(item.id.clone()))));
+                        bx += 26.0;
+                    }
+
+                    // Size cycle button (1x1 -> 2x1 -> 2x2)
+                    let sz_r = RectF::new(bx, bar.y + 2.0, 32.0, 18.0);
+                    let hov_sz = hover_pos.is_some_and(|(hx, hy)| sz_r.contains(hx, hy));
+                    c.fill_rounded_rect(
+                        sz_r,
+                        9.0,
+                        if hov_sz { theme.accent } else { Color::rgba(1.0, 1.0, 1.0, 0.14) },
+                    );
+                    c.draw_text(sz_lbl, sz_r, 9.2, TextWeight::SemiBold, white, TextAlign::Center);
+                    hits.push((sz_r, WidgetHit::Action(AppAction::WidgetToggleSize(item.id.clone()))));
+                    bx += 35.0;
+
+                    // Accent tint cycle dot
+                    let col_r = RectF::new(bx, bar.y + 2.0, 20.0, 18.0);
+                    let dot_c = accent_color_opt(&item.accent, theme)
+                        .unwrap_or_else(|| Color::rgba(1.0, 1.0, 1.0, 0.78));
+                    let hov_c = hover_pos.is_some_and(|(hx, hy)| col_r.contains(hx, hy));
+                    if hov_c {
+                        c.fill_circle(col_r.cx(), col_r.cy(), 8.5, Color::rgba(1.0, 1.0, 1.0, 0.22));
+                    }
+                    c.fill_circle(col_r.cx(), col_r.cy(), 5.5, dot_c);
+                    c.stroke_rounded_rect(
+                        RectF::new(col_r.cx() - 5.5, col_r.cy() - 5.5, 11.0, 11.0),
+                        5.5,
+                        Color::rgba(1.0, 1.0, 1.0, 0.85),
+                        0.9,
+                    );
+                    hits.push((col_r, WidgetHit::Action(AppAction::WidgetCycleAccent(item.id.clone()))));
+                    bx += 23.0;
+
+                    // + Open Widget Gallery
+                    let add_r = RectF::new(bx, bar.y + 2.0, 20.0, 18.0);
+                    let hov_a = hover_pos.is_some_and(|(hx, hy)| add_r.contains(hx, hy));
+                    if hov_a {
+                        c.fill_circle(add_r.cx(), add_r.cy(), 8.5, theme.accent);
+                    }
+                    c.draw_text("+", add_r, 12.0, TextWeight::Bold, white, TextAlign::Center);
+                    hits.push((add_r, WidgetHit::OpenGallery));
+                    bx += 22.0;
+
+                    // × Remove this widget
+                    let del_r = RectF::new(bx, bar.y + 2.0, 20.0, 18.0);
+                    let hov_d = hover_pos.is_some_and(|(hx, hy)| del_r.contains(hx, hy));
+                    c.fill_circle(
+                        del_r.cx(),
+                        del_r.cy(),
+                        8.0,
+                        if hov_d { theme.danger } else { theme.danger.with_alpha(0.76) },
+                    );
+                    c.draw_text("×", del_r, 11.0, TextWeight::Bold, white, TextAlign::Center);
+                    hits.push((del_r, WidgetHit::Action(AppAction::WidgetRemove(item.id.clone()))));
+                }
+            });
+
+            slot.hits = hits;
+            slot.dirty = false;
+        }
+
         self.dirty = false;
     }
+}
+
+/// Draws a single-pass clipped macOS top header banner whose top corners match the card's
+/// exact circular `22px` corner radius with ZERO double-alpha seam and ZERO corner gap.
+fn draw_card_top_banner(
+    c: &GlassCanvas<'_>,
+    card: RectF,
+    banner_h: f32,
+    top_col: Color,
+    bot_col: Color,
+) {
+    let inner = card.inset(0.8, 0.8);
+    let clip = RectF::new(inner.x, inner.y, inner.w, banner_h);
+    c.push_clip(clip);
+    c.fill_gradient_rounded_rect(inner, 21.2, top_col, bot_col);
+    c.pop_clip();
+    // Crisp subtle bottom hairline + preserve translucent top glass rim
+    c.draw_line(
+        inner.x,
+        clip.bottom(),
+        inner.right(),
+        clip.bottom(),
+        Color::rgba(0.0, 0.0, 0.0, 0.10),
+        0.75,
+    );
+    c.stroke_rounded_rect(inner, 21.2, Color::rgba(1.0, 1.0, 1.0, 0.24), 0.85);
 }
 
 pub fn render_widget_card(
@@ -364,16 +783,41 @@ pub fn render_widget_card(
     card: RectF,
     snap: &AppSnapshot,
     theme: &Theme,
-    editing: bool,
+    is_preview: bool,
+    hover_pos: Option<(f32, f32)>,
     hits: &mut Vec<(RectF, WidgetHit)>,
 ) {
     let now = Local::now();
     let is_wide = card.w > 220.0;
-    c.draw_liquid_glass(card, 22.0, theme, false);
+    let is_large = card.h > 200.0;
+    if item.kind == "weather" {
+        // Weather paints its own 0.94-alpha gradient over the full card — skip redundant frosted-glass
+        // panel baking and draw only a lightweight drop shadow!
+        c.fill_rounded_rect(
+            RectF::new(card.x + 1.0, card.y + 4.0, card.w, card.h),
+            22.0,
+            Color::rgba(0.0, 0.0, 0.0, if theme.dark { 0.28 } else { 0.14 }),
+        );
+    } else {
+        c.draw_liquid_glass(card, 22.0, theme, false);
+    }
+
+    // Optional user-selected glass color tint
+    if item.kind != "weather" {
+        if let Some(tint) = accent_color_opt(&item.accent, theme) {
+            c.fill_rounded_rect(
+                card.inset(1.0, 1.0),
+                21.0,
+                tint.with_alpha(if theme.dark { 0.14 } else { 0.10 }),
+            );
+            c.stroke_rounded_rect(card.inset(0.8, 0.8), 21.2, tint.with_alpha(0.32), 1.0);
+        }
+    }
 
     match item.kind.as_str() {
         "clock" => {
             let hm = now.format("%H:%M").to_string();
+            let sec = now.format(":%S").to_string();
             let wd = match now.weekday() {
                 chrono::Weekday::Mon => "星期一",
                 chrono::Weekday::Tue => "星期二",
@@ -383,157 +827,598 @@ pub fn render_widget_card(
                 chrono::Weekday::Sat => "星期六",
                 chrono::Weekday::Sun => "星期日",
             };
-            let lunar_sub = solar_to_lunar(now.date_naive())
-                .map(|l| format!("{} {}{}", now.format("%m月%d日"), l.month_name, l.short_label))
-                .unwrap_or_else(|| now.format("%Y年%m月%d日").to_string());
-            c.draw_text(
+            let lunar_only = solar_to_lunar(now.date_naive())
+                .map(|l| format!("{}{}", l.month_name, l.short_label))
+                .unwrap_or_default();
+            let short_date_lunar = if lunar_only.is_empty() {
+                now.format("%Y年%m月%d日").to_string()
+            } else {
+                format!("{} {}", now.format("%m月%d日"), lunar_only)
+            };
+            let acc = accent_color_opt(&item.accent, theme).unwrap_or(theme.accent);
+
+            c.draw_text_ex(
                 wd,
-                RectF::new(card.x + 14.0, card.y + 14.0, card.w - 28.0, 18.0),
-                11.5,
+                RectF::new(card.x + 16.0, card.y + 14.0, card.w - 32.0, 18.0),
+                12.0,
                 TextWeight::SemiBold,
-                theme.accent,
+                acc,
                 TextAlign::Left,
+                false,
+                true,
             );
-            c.draw_text(
-                &hm,
-                RectF::new(card.x + 12.0, card.y + 36.0, card.w - 24.0, 46.0),
-                if is_wide { 42.0 } else { 34.0 },
-                TextWeight::Bold,
-                theme.text,
-                TextAlign::Left,
-            );
-            c.draw_text(
-                &lunar_sub,
-                RectF::new(card.x + 14.0, card.bottom() - 32.0, card.w - 28.0, 18.0),
-                11.5,
-                TextWeight::Medium,
-                theme.text_muted,
-                TextAlign::Left,
-            );
+            if is_large {
+                let time_sz = if card.h >= 280.0 { 54.0 } else { 42.0 };
+                let time_h = if card.h >= 280.0 { 74.0 } else { 56.0 };
+                let time_y = card.y + (card.h * 0.14).clamp(34.0, 48.0);
+                c.draw_text_ex(
+                    &format!("{hm}{sec}"),
+                    RectF::new(card.x + 14.0, time_y, card.w - 28.0, time_h),
+                    time_sz,
+                    TextWeight::Bold,
+                    theme.text,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                let date_y = time_y + time_h + 10.0;
+                c.draw_text_ex(
+                    &format!("{}  {}", now.format("%Y年%m月%d日"), wd),
+                    RectF::new(card.x + 16.0, date_y, card.w - 32.0, 22.0),
+                    13.8,
+                    TextWeight::SemiBold,
+                    theme.text_muted,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                if !lunar_only.is_empty() {
+                    c.draw_text_ex(
+                        &format!("农历 {}", lunar_only),
+                        RectF::new(card.x + 16.0, date_y + 26.0, card.w - 32.0, 20.0),
+                        12.4,
+                        TextWeight::Medium,
+                        acc,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                }
+                if card.h >= 260.0 {
+                    c.draw_line(
+                        card.x + 16.0,
+                        card.bottom() - 48.0,
+                        card.right() - 16.0,
+                        card.bottom() - 48.0,
+                        theme.glass_divider,
+                        0.8,
+                    );
+                    c.draw_text(
+                        "MacDesk Native 桌面时钟",
+                        RectF::new(card.x + 16.0, card.bottom() - 34.0, card.w - 32.0, 18.0),
+                        11.0,
+                        TextWeight::Normal,
+                        theme.text_tertiary,
+                        TextAlign::Left,
+                    );
+                }
+            } else if is_wide {
+                c.draw_text_ex(
+                    &format!("{hm}{sec}"),
+                    RectF::new(card.x + 14.0, card.y + 36.0, card.w - 28.0, 66.0),
+                    44.0,
+                    TextWeight::Bold,
+                    theme.text,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                let wide_sub = if lunar_only.is_empty() {
+                    now.format("%Y年%m月%d日").to_string()
+                } else {
+                    format!("{} | 农历 {}", now.format("%Y年%m月%d日"), lunar_only)
+                };
+                c.draw_text_ex(
+                    &wide_sub,
+                    RectF::new(card.x + 16.0, card.bottom() - 30.0, card.w - 32.0, 18.0),
+                    11.8,
+                    TextWeight::Medium,
+                    theme.text_muted,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+            } else {
+                c.draw_text_ex(
+                    &hm,
+                    RectF::new(card.x + 12.0, card.y + 38.0, card.w - 24.0, 58.0),
+                    38.0,
+                    TextWeight::Bold,
+                    theme.text,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                c.draw_text_ex(
+                    &short_date_lunar,
+                    RectF::new(card.x + 14.0, card.bottom() - 30.0, card.w - 28.0, 18.0),
+                    11.0,
+                    TextWeight::Medium,
+                    theme.text_muted,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+            }
         }
         "calendar" => {
-            // Classic macOS Calendar red header strip
-            let hdr = RectF::new(card.x + 1.0, card.y + 1.0, card.w - 2.0, 30.0);
-            c.fill_rounded_rect(hdr, 20.0, theme.danger.with_alpha(0.90));
+            let base_col = accent_color_opt(&item.accent, theme).unwrap_or(theme.danger);
+            let top_col = Color::rgba(
+                (base_col.r * 1.06).min(1.0),
+                (base_col.g * 1.06).min(1.0),
+                (base_col.b * 1.06).min(1.0),
+                0.95,
+            );
+            let bot_col = Color::rgba(
+                base_col.r * 0.90,
+                base_col.g * 0.90,
+                base_col.b * 0.90,
+                0.96,
+            );
+            let banner_col = base_col.with_alpha(0.94);
+            draw_card_top_banner(c, card, 32.0, top_col, bot_col);
+            let wd_short = match now.weekday() {
+                chrono::Weekday::Mon => "周一",
+                chrono::Weekday::Tue => "周二",
+                chrono::Weekday::Wed => "周三",
+                chrono::Weekday::Thu => "周四",
+                chrono::Weekday::Fri => "周五",
+                chrono::Weekday::Sat => "周六",
+                chrono::Weekday::Sun => "周日",
+            };
+            let hdr_txt = if is_wide {
+                format!("{}年{}月 | {}", now.year(), now.month(), wd_short)
+            } else {
+                format!("{}月 {wd_short}", now.month())
+            };
             c.draw_text(
-                &format!("{}月", now.month()),
-                hdr,
-                12.5,
+                &hdr_txt,
+                RectF::new(card.x + 12.0, card.y + 1.0, card.w - 24.0, 32.0),
+                12.2,
                 TextWeight::Bold,
                 Color::rgba(1.0, 1.0, 1.0, 0.98),
-                TextAlign::Center,
-            );
-            c.draw_text(
-                &now.day().to_string(),
-                RectF::new(card.x + 8.0, card.y + 34.0, card.w - 16.0, 56.0),
-                44.0,
-                TextWeight::Bold,
-                theme.text,
                 TextAlign::Center,
             );
             let lunar_txt = solar_to_lunar(now.date_naive())
                 .map(|l| format!("{} {}", l.month_name, l.short_label))
                 .unwrap_or_default();
-            c.draw_text(
-                &lunar_txt,
-                RectF::new(card.x + 8.0, card.bottom() - 28.0, card.w - 16.0, 18.0),
-                11.5,
-                TextWeight::SemiBold,
-                theme.accent,
-                TextAlign::Center,
-            );
+
+            if is_large {
+                // Full Monthly Calendar Grid (2x2), adaptive height for both desktop and gallery preview!
+                let today = now.date_naive();
+                let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+                let lead = first.weekday().num_days_from_sunday() as i32;
+                let days_in_month = (if today.month() == 12 {
+                    NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)
+                } else {
+                    NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1)
+                })
+                .unwrap_or(today)
+                .signed_duration_since(first)
+                .num_days() as i32;
+                let total_rows = ((lead + days_in_month + 6) / 7).clamp(4, 6);
+
+                let cell_w = (card.w - 24.0) / 7.0;
+                let dow_y = card.y + 39.0;
+                for (i, d) in ["日", "一", "二", "三", "四", "五", "六"].iter().enumerate() {
+                    c.draw_text(
+                        d,
+                        RectF::new(card.x + 12.0 + i as f32 * cell_w, dow_y, cell_w, 16.0),
+                        10.6,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Center,
+                    );
+                }
+                let grid_y0 = dow_y + 19.0;
+                let foot_y = card.bottom() - 28.0;
+                let cell_h = ((foot_y - 6.0 - grid_y0) / total_rows as f32).clamp(20.0, 34.0);
+                let dot_r = (cell_h * 0.39).clamp(9.0, 13.0);
+                let day_fs = if cell_h < 25.0 { 10.6 } else { 12.0 };
+                for day in 1..=days_in_month {
+                    let slot = lead + day - 1;
+                    let row = slot / 7;
+                    let col = slot % 7;
+                    if row >= 6 {
+                        break;
+                    }
+                    let r = RectF::new(
+                        card.x + 12.0 + col as f32 * cell_w,
+                        grid_y0 + row as f32 * cell_h,
+                        cell_w,
+                        cell_h,
+                    );
+                    let is_today = day as u32 == today.day();
+                    if is_today {
+                        c.fill_circle(r.cx(), r.cy(), dot_r, banner_col);
+                    }
+                    c.draw_text(
+                        &day.to_string(),
+                        r,
+                        day_fs,
+                        if is_today { TextWeight::Bold } else { TextWeight::Medium },
+                        if is_today {
+                            Color::rgba(1.0, 1.0, 1.0, 0.98)
+                        } else {
+                            theme.text
+                        },
+                        TextAlign::Center,
+                    );
+                }
+                c.draw_line(
+                    card.x + 14.0,
+                    foot_y - 4.0,
+                    card.right() - 14.0,
+                    foot_y - 4.0,
+                    theme.glass_divider.with_alpha(0.55),
+                    0.7,
+                );
+                c.draw_text_ex(
+                    &format!("今日农历：{}", lunar_txt),
+                    RectF::new(card.x + 14.0, foot_y, card.w - 28.0, 20.0),
+                    11.0,
+                    TextWeight::SemiBold,
+                    theme.accent,
+                    TextAlign::Center,
+                    false,
+                    true,
+                );
+            } else if is_wide {
+                // 2x1 Wide Calendar: Left Big Day + Right Current Week Strip
+                c.draw_text(
+                    &now.day().to_string(),
+                    RectF::new(card.x + 14.0, card.y + 42.0, 96.0, 64.0),
+                    50.0,
+                    TextWeight::Bold,
+                    theme.text,
+                    TextAlign::Center,
+                );
+                c.draw_text_ex(
+                    &lunar_txt,
+                    RectF::new(card.x + 10.0, card.bottom() - 28.0, 104.0, 18.0),
+                    11.2,
+                    TextWeight::SemiBold,
+                    theme.accent,
+                    TextAlign::Center,
+                    false,
+                    true,
+                );
+                c.draw_line(
+                    card.x + 118.0,
+                    card.y + 44.0,
+                    card.x + 118.0,
+                    card.bottom() - 16.0,
+                    theme.glass_divider,
+                    0.8,
+                );
+                let today = now.date_naive();
+                let sun = today - chrono::Duration::days(today.weekday().num_days_from_sunday() as i64);
+                let wx0 = card.x + 128.0;
+                let col_w = (card.right() - wx0 - 10.0) / 7.0;
+                for (i, d) in ["日", "一", "二", "三", "四", "五", "六"].iter().enumerate() {
+                    let dt = sun + chrono::Duration::days(i as i64);
+                    let cx = wx0 + i as f32 * col_w;
+                    c.draw_text(d, RectF::new(cx, card.y + 54.0, col_w, 18.0), 10.2, TextWeight::SemiBold, theme.text_muted, TextAlign::Center);
+                    let dr = RectF::new(cx, card.y + 82.0, col_w, 28.0);
+                    if dt == today {
+                        c.fill_circle(dr.cx(), dr.cy(), 12.0, banner_col);
+                    }
+                    c.draw_text(
+                        &dt.day().to_string(),
+                        dr,
+                        11.5,
+                        if dt == today { TextWeight::Bold } else { TextWeight::Medium },
+                        if dt == today { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.text },
+                        TextAlign::Center,
+                    );
+                }
+            } else {
+                c.draw_text(
+                    &now.day().to_string(),
+                    RectF::new(card.x + 8.0, card.y + 42.0, card.w - 16.0, 64.0),
+                    50.0,
+                    TextWeight::Bold,
+                    theme.text,
+                    TextAlign::Center,
+                );
+                c.draw_text_ex(
+                    &lunar_txt,
+                    RectF::new(card.x + 10.0, card.bottom() - 28.0, card.w - 20.0, 18.0),
+                    11.5,
+                    TextWeight::SemiBold,
+                    theme.accent,
+                    TextAlign::Center,
+                    false,
+                    true,
+                );
+            }
         }
         "stats" => {
-            c.draw_text(
-                "系统性能",
-                RectF::new(card.x + 14.0, card.y + 10.0, 90.0, 18.0),
-                11.5,
-                TextWeight::SemiBold,
-                theme.text_muted,
-                TextAlign::Left,
-            );
-            c.draw_text(
-                &format!("{:.1} MB", snap.stats.process_mem_mb),
-                RectF::new(card.right() - 80.0, card.y + 10.0, 66.0, 18.0),
-                10.5,
-                TextWeight::Bold,
-                theme.success,
-                TextAlign::Right,
-            );
-            let cy = card.y + 66.0;
             let track = theme.slider_track;
             if is_wide {
-                let xs = [card.x + 56.0, card.cx(), card.right() - 56.0];
-                c.draw_arc_ring(xs[0], cy, 24.0, 5.0, snap.stats.cpu_pct as f32 / 100.0, track, theme.accent);
-                c.draw_text(&format!("{}%", snap.stats.cpu_pct), RectF::new(xs[0] - 24.0, cy - 10.0, 48.0, 20.0), 12.0, TextWeight::Bold, theme.text, TextAlign::Center);
-                c.draw_text("CPU", RectF::new(xs[0] - 24.0, cy + 26.0, 48.0, 16.0), 10.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                c.draw_text(
+                    "系统性能",
+                    RectF::new(card.x + 14.0, card.y + 12.0, 90.0, 18.0),
+                    11.8,
+                    TextWeight::SemiBold,
+                    theme.text_muted,
+                    TextAlign::Left,
+                );
+                if hover_pos.is_none() {
+                    c.draw_text(
+                        &format!("MacDesk {:.1} MB", snap.stats.process_mem_mb),
+                        RectF::new(card.right() - 134.0, card.y + 12.0, 120.0, 18.0),
+                        10.5,
+                        TextWeight::SemiBold,
+                        theme.success,
+                        TextAlign::Right,
+                    );
+                }
+                let cy = if is_large && card.h < 250.0 { card.y + 66.0 } else { card.y + 76.0 };
+                let ring_r = if is_large && card.h < 250.0 { 23.0 } else { 27.0 };
+                let xs = [card.x + 62.0, card.cx(), card.right() - 62.0];
+                c.draw_arc_ring(xs[0], cy, ring_r, 5.2, snap.stats.cpu_pct as f32 / 100.0, track, theme.accent);
+                c.draw_text(&format!("{}%", snap.stats.cpu_pct), RectF::new(xs[0] - 26.0, cy - 10.0, 52.0, 20.0), 12.0, TextWeight::Bold, theme.text, TextAlign::Center);
+                c.draw_text("CPU", RectF::new(xs[0] - 26.0, cy + ring_r + 5.0, 52.0, 16.0), 10.5, TextWeight::Medium, theme.text_muted, TextAlign::Center);
 
-                c.draw_arc_ring(xs[1], cy, 24.0, 5.0, snap.stats.ram_pct as f32 / 100.0, track, theme.purple);
-                c.draw_text(&format!("{}%", snap.stats.ram_pct), RectF::new(xs[1] - 24.0, cy - 10.0, 48.0, 20.0), 12.0, TextWeight::Bold, theme.text, TextAlign::Center);
-                c.draw_text("内存", RectF::new(xs[1] - 24.0, cy + 26.0, 48.0, 16.0), 10.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                c.draw_arc_ring(xs[1], cy, ring_r, 5.2, snap.stats.ram_pct as f32 / 100.0, track, theme.purple);
+                c.draw_text(&format!("{}%", snap.stats.ram_pct), RectF::new(xs[1] - 26.0, cy - 10.0, 52.0, 20.0), 12.0, TextWeight::Bold, theme.text, TextAlign::Center);
+                c.draw_text("内存", RectF::new(xs[1] - 26.0, cy + ring_r + 5.0, 52.0, 16.0), 10.5, TextWeight::Medium, theme.text_muted, TextAlign::Center);
 
                 let net_p = ((snap.stats.net_rx_bps as f32) / (10.0 * 1024.0 * 1024.0)).clamp(0.05, 1.0);
-                c.draw_arc_ring(xs[2], cy, 24.0, 5.0, net_p, track, theme.success);
-                c.draw_text(&format_net_speed_short(snap.stats.net_rx_bps), RectF::new(xs[2] - 26.0, cy - 10.0, 52.0, 20.0), 10.5, TextWeight::Bold, theme.text, TextAlign::Center);
-                c.draw_text("下行", RectF::new(xs[2] - 24.0, cy + 26.0, 48.0, 16.0), 10.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                c.draw_arc_ring(xs[2], cy, ring_r, 5.2, net_p, track, theme.success);
+                c.draw_text_ex(&format_net_speed_short(snap.stats.net_rx_bps), RectF::new(xs[2] - 26.0, cy - 9.0, 52.0, 18.0), 9.6, TextWeight::Bold, theme.text, TextAlign::Center, false, true);
+                c.draw_text("下行网速", RectF::new(xs[2] - 32.0, cy + ring_r + 5.0, 64.0, 16.0), 10.5, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+
+                if is_large {
+                    let by = cy + ring_r + 28.0;
+                    c.draw_line(card.x + 14.0, by, card.right() - 14.0, by, theme.glass_divider, 0.8);
+                    let rows = [
+                        ("CPU 处理器占用", format!("{}%", snap.stats.cpu_pct), snap.stats.cpu_pct as f32 / 100.0, theme.accent),
+                        ("物理内存使用率", format!("{}%", snap.stats.ram_pct), snap.stats.ram_pct as f32 / 100.0, theme.purple),
+                        ("下行吞吐", format!("↓ {}", format_net_speed_short(snap.stats.net_rx_bps)), net_p, theme.success),
+                    ];
+                    let row_gap = ((card.bottom() - by - 16.0) / 3.0).clamp(27.0, 46.0);
+                    for (i, (lbl, val, ratio, col)) in rows.iter().enumerate() {
+                        let ry = by + 10.0 + i as f32 * row_gap;
+                        c.draw_text(lbl, RectF::new(card.x + 16.0, ry, 160.0, 16.0), 11.0, TextWeight::Medium, theme.text, TextAlign::Left);
+                        c.draw_text(val, RectF::new(card.right() - 110.0, ry, 94.0, 16.0), 11.0, TextWeight::Bold, *col, TextAlign::Right);
+                        let pb = RectF::new(card.x + 16.0, ry + (row_gap * 0.52).clamp(18.0, 24.0), card.w - 32.0, 5.5);
+                        c.fill_rounded_rect(pb, 2.75, track);
+                        c.fill_rounded_rect(RectF::new(pb.x, pb.y, pb.w * ratio.clamp(0.0, 1.0), pb.h), 2.75, *col);
+                    }
+                }
             } else {
-                c.draw_arc_ring(card.cx(), cy + 2.0, 30.0, 6.0, snap.stats.cpu_pct as f32 / 100.0, track, theme.accent);
-                c.draw_text(&format!("{}%", snap.stats.cpu_pct), RectF::new(card.x, cy - 8.0, card.w, 20.0), 14.0, TextWeight::Bold, theme.text, TextAlign::Center);
-                c.draw_text(&format!("RAM {}%", snap.stats.ram_pct), RectF::new(card.x, card.bottom() - 24.0, card.w, 16.0), 10.5, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                // 1x1 Small Stats (zero overlap!)
+                c.draw_text(
+                    "性能",
+                    RectF::new(card.x + 14.0, card.y + 12.0, 48.0, 18.0),
+                    11.5,
+                    TextWeight::SemiBold,
+                    theme.text_muted,
+                    TextAlign::Left,
+                );
+                let cy = card.y + 74.0;
+                c.draw_arc_ring(card.cx(), cy, 31.0, 6.0, snap.stats.cpu_pct as f32 / 100.0, track, theme.accent);
+                c.draw_text(&format!("{}%", snap.stats.cpu_pct), RectF::new(card.x + 10.0, cy - 11.0, card.w - 20.0, 22.0), 15.0, TextWeight::Bold, theme.text, TextAlign::Center);
+                c.draw_text_ex(
+                    &format!("CPU | 内存 {}%", snap.stats.ram_pct),
+                    RectF::new(card.x + 10.0, card.bottom() - 28.0, card.w - 20.0, 16.0),
+                    10.5,
+                    TextWeight::Medium,
+                    theme.text_muted,
+                    TextAlign::Center,
+                    false,
+                    true,
+                );
             }
         }
         "media" => {
-            c.draw_text("♫ 正在播放", RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 16.0), 11.0, TextWeight::SemiBold, theme.accent, TextAlign::Left);
+            c.draw_text(
+                "♫ 正在播放",
+                RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 18.0),
+                11.5,
+                TextWeight::SemiBold,
+                theme.accent,
+                TextAlign::Left,
+            );
             let title = if snap.media.title.is_empty() { "暂无媒体播放" } else { &snap.media.title };
             let artist = if snap.media.artist.is_empty() { "打开音乐应用自动联动" } else { &snap.media.artist };
-            c.draw_text(title, RectF::new(card.x + 14.0, card.y + 32.0, card.w - 28.0, 22.0), 13.5, TextWeight::Bold, theme.text, TextAlign::Left);
-            c.draw_text(artist, RectF::new(card.x + 14.0, card.y + 54.0, card.w - 28.0, 18.0), 11.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+            let title_y = if is_large { card.y + (card.h * 0.20).clamp(44.0, 64.0) } else { card.y + 38.0 };
+            let artist_y = title_y + if is_large { 36.0 } else { 28.0 };
+            c.draw_text_ex(
+                title,
+                RectF::new(card.x + 14.0, title_y, card.w - 28.0, 30.0),
+                if is_large { 19.0 } else { 14.5 },
+                TextWeight::Bold,
+                theme.text,
+                TextAlign::Left,
+                false,
+                true,
+            );
+            c.draw_text_ex(
+                artist,
+                RectF::new(card.x + 14.0, artist_y, card.w - 28.0, 20.0),
+                if is_large { 13.0 } else { 11.5 },
+                TextWeight::Normal,
+                theme.text_muted,
+                TextAlign::Left,
+                false,
+                true,
+            );
+            if is_large {
+                let status_txt = if snap.media.playing { "正在播放中" } else { "已暂停" };
+                c.draw_text(
+                    status_txt,
+                    RectF::new(card.x + 14.0, artist_y + 30.0, card.w - 28.0, 18.0),
+                    11.5,
+                    TextWeight::SemiBold,
+                    if snap.media.playing { theme.success } else { theme.text_tertiary },
+                    TextAlign::Left,
+                );
+            }
 
-            if !editing {
-                let by = card.bottom() - 36.0;
+            if !is_preview {
+                let by = card.bottom() - if is_large { 52.0 } else { 40.0 };
+                let bh = if is_large { 34.0 } else { 28.0 };
                 let cx = card.cx();
-                let b_prev = RectF::new(cx - 56.0, by, 32.0, 26.0);
-                let b_play = RectF::new(cx - 18.0, by, 36.0, 26.0);
-                let b_next = RectF::new(cx + 24.0, by, 32.0, 26.0);
-                for (r, lbl, act) in [
-                    (b_prev, "⏮", "prev"),
-                    (b_play, if snap.media.playing { "⏸" } else { "▶" }, "toggle"),
-                    (b_next, "⏭", "next"),
+                let b_prev = RectF::new(cx - 60.0, by, 34.0, bh);
+                let b_play = RectF::new(cx - 20.0, by, 40.0, bh);
+                let b_next = RectF::new(cx + 26.0, by, 34.0, bh);
+                for (r, lbl, act, is_play) in [
+                    (b_prev, "⏮", "prev", false),
+                    (b_play, if snap.media.playing { "⏸" } else { "▶" }, "toggle", true),
+                    (b_next, "⏭", "next", false),
                 ] {
-                    c.fill_rounded_rect(r, 9.0, theme.input_bg);
-                    c.draw_text(lbl, r, 12.0, TextWeight::Bold, theme.text, TextAlign::Center);
+                    let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
+                    let fill = if hov {
+                        theme.accent
+                    } else if is_play && snap.media.playing {
+                        theme.accent.with_alpha(0.22)
+                    } else {
+                        theme.input_bg
+                    };
+                    let fg = if hov {
+                        Color::rgba(1.0, 1.0, 1.0, 0.98)
+                    } else if is_play && snap.media.playing {
+                        theme.accent
+                    } else {
+                        theme.text
+                    };
+                    c.fill_rounded_rect(r, 10.0, fill);
+                    c.draw_text(lbl, r, 13.0, TextWeight::Bold, fg, TextAlign::Center);
                     hits.push((r, WidgetHit::Action(AppAction::MediaControl(act))));
                 }
             }
         }
         "ai_quota" => {
-            c.draw_text("✦ AI 额度监控", RectF::new(card.x + 14.0, card.y + 12.0, 120.0, 18.0), 11.5, TextWeight::SemiBold, theme.purple, TextAlign::Left);
             c.draw_text(
-                &snap.ai_quota.compact_text,
-                RectF::new(card.x + 14.0, card.y + 34.0, card.w - 28.0, 24.0),
-                15.0,
-                TextWeight::Bold,
-                if snap.ai_quota.is_low { theme.danger } else { theme.text },
+                "✦ AI 额度监控",
+                RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 18.0),
+                11.5,
+                TextWeight::SemiBold,
+                theme.purple,
                 TextAlign::Left,
             );
-            c.draw_text_ex(
-                &snap.ai_quota.summary_line,
-                RectF::new(card.x + 14.0, card.y + 62.0, card.w - 28.0, 32.0),
-                10.5,
-                TextWeight::Normal,
-                theme.text_muted,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            let pct = snap.ai_quota.primary_pct.unwrap_or(0) as f32 / 100.0;
-            let bar = RectF::new(card.x + 14.0, card.bottom() - 18.0, card.w - 28.0, 5.0);
-            c.fill_rounded_rect(bar, 2.5, theme.input_bg);
-            c.fill_rounded_rect(
-                RectF::new(bar.x, bar.y, bar.w * pct.clamp(0.0, 1.0), bar.h),
-                2.5,
-                if snap.ai_quota.is_low { theme.danger } else { theme.purple },
-            );
+            if is_large {
+                // 2x2 Multi-Provider Live AI Dashboard (adaptive row cap so nothing ever clips!)
+                c.draw_text_ex(
+                    &snap.ai_quota.compact_text,
+                    RectF::new(card.x + 14.0, card.y + 34.0, card.w - 28.0, 26.0),
+                    17.0,
+                    TextWeight::Bold,
+                    if snap.ai_quota.is_low { theme.danger } else { theme.text },
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                let mut py = card.y + 66.0;
+                if snap.ai_quota.providers.is_empty() {
+                    c.draw_text(
+                        "暂未检测到本机已登录 AI\n点击卡片可添加中转站监控",
+                        RectF::new(card.x + 14.0, py + 28.0, card.w - 28.0, 48.0),
+                        11.5,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Center,
+                    );
+                } else {
+                    let avail = (card.bottom() - py - 10.0).max(54.0);
+                    let max_n = ((avail / 56.0).floor() as usize).clamp(2, 4);
+                    let count = snap.ai_quota.providers.len().min(max_n);
+                    let row_h = ((avail - (count.saturating_sub(1) as f32) * 6.0) / count as f32)
+                        .clamp(42.0, 54.0);
+                    for p in snap.ai_quota.providers.iter().take(count) {
+                        let row = RectF::new(card.x + 12.0, py, card.w - 24.0, row_h);
+                        c.fill_rounded_rect(row, 11.0, theme.surface_card);
+                        c.draw_text_ex(
+                            &p.label,
+                            RectF::new(row.x + 10.0, row.y + 5.0, row.w - 20.0, 16.0),
+                            11.5,
+                            TextWeight::SemiBold,
+                            theme.text,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        c.draw_text_ex(
+                            &p.detail,
+                            RectF::new(row.x + 10.0, row.y + 21.0, row.w - 20.0, 15.0),
+                            10.0,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        if let Some(u) = p.used_pct {
+                            let rem = p.remaining_pct.unwrap_or((100.0 - u).clamp(0.0, 100.0));
+                            let pb = RectF::new(row.x + 10.0, row.bottom() - 8.0, row.w - 20.0, 3.8);
+                            c.fill_rounded_rect(pb, 1.9, theme.slider_track);
+                            c.fill_rounded_rect(
+                                RectF::new(pb.x, pb.y, pb.w * (rem as f32 / 100.0).clamp(0.0, 1.0), pb.h),
+                                1.9,
+                                if p.status == "low" { theme.danger } else { theme.success },
+                            );
+                        }
+                        py += row_h + 6.0;
+                    }
+                }
+            } else {
+                c.draw_text_ex(
+                    &snap.ai_quota.compact_text,
+                    RectF::new(card.x + 14.0, card.y + 38.0, card.w - 28.0, 26.0),
+                    if is_wide { 17.0 } else { 14.5 },
+                    TextWeight::Bold,
+                    if snap.ai_quota.is_low { theme.danger } else { theme.text },
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                if is_wide && !snap.ai_quota.providers.is_empty() {
+                    for (idx, p) in snap.ai_quota.providers.iter().take(2).enumerate() {
+                        c.draw_text_ex(
+                            &format!("{}: {}", p.label, p.detail),
+                            RectF::new(card.x + 14.0, card.y + 72.0 + idx as f32 * 19.0, card.w - 28.0, 17.0),
+                            10.6,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                    }
+                } else {
+                    c.draw_text_ex(
+                        &snap.ai_quota.primary_subtitle,
+                        RectF::new(card.x + 14.0, card.y + 74.0, card.w - 28.0, 18.0),
+                        10.5,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                }
+                let pct = snap.ai_quota.primary_pct.unwrap_or(0) as f32 / 100.0;
+                let bar = RectF::new(card.x + 14.0, card.bottom() - 22.0, card.w - 28.0, 5.5);
+                c.fill_rounded_rect(bar, 2.75, theme.slider_track);
+                c.fill_rounded_rect(
+                    RectF::new(bar.x, bar.y, bar.w * pct.clamp(0.0, 1.0), bar.h),
+                    2.75,
+                    if snap.ai_quota.is_low { theme.danger } else { theme.purple },
+                );
+            }
         }
         "countdown" => {
             let target_str = if item.subtitle.is_empty() { "2027-01-01" } else { &item.subtitle };
@@ -541,95 +1426,612 @@ pub fn render_widget_card(
             let days = NaiveDate::parse_from_str(target_str, "%Y-%m-%d")
                 .map(|d| (d - now.date_naive()).num_days())
                 .unwrap_or(30);
-            c.draw_text("倒数日", RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 16.0), 11.0, TextWeight::SemiBold, theme.warn, TextAlign::Left);
-            c.draw_text(
+            let acc = accent_color_opt(&item.accent, theme).unwrap_or(theme.warn);
+            let dir_lbl = if days >= 0 { "倒数日 | 还有" } else { "倒数日 | 已过" };
+            c.draw_text_ex(
+                dir_lbl,
+                RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 18.0),
+                11.4,
+                TextWeight::SemiBold,
+                acc,
+                TextAlign::Left,
+                false,
+                true,
+            );
+            let num_y = if is_large {
+                card.y + (card.h * 0.28).clamp(52.0, 86.0)
+            } else {
+                card.y + 40.0
+            };
+            let num_h = if is_large { 76.0 } else if is_wide { 62.0 } else { 52.0 };
+            c.draw_text_ex(
                 &format!("{} 天", days.abs()),
-                RectF::new(card.x + 14.0, card.y + 38.0, card.w - 28.0, 42.0),
-                32.0,
+                RectF::new(card.x + 14.0, num_y, card.w - 28.0, num_h),
+                if is_large { 50.0 } else if is_wide { 40.0 } else { 32.0 },
                 TextWeight::Bold,
                 theme.text,
                 TextAlign::Left,
+                false,
+                true,
             );
-            c.draw_text(
-                &format!("{title} · {target_str}"),
-                RectF::new(card.x + 14.0, card.bottom() - 28.0, card.w - 28.0, 18.0),
-                11.0,
+            if is_large {
+                let badge = RectF::new(card.x + 14.0, num_y + num_h + 12.0, card.w - 28.0, 28.0);
+                c.fill_rounded_rect(badge, 10.0, acc.with_alpha(0.14));
+                c.draw_text_ex(
+                    &format!("目标日期 {}", target_str),
+                    badge.inset(10.0, 0.0),
+                    11.5,
+                    TextWeight::SemiBold,
+                    acc,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+            }
+            c.draw_text_ex(
+                &format!("{title} | {target_str}"),
+                RectF::new(card.x + 14.0, card.bottom() - 30.0, card.w - 28.0, 18.0),
+                11.5,
                 TextWeight::Medium,
                 theme.text_muted,
                 TextAlign::Left,
+                false,
+                true,
             );
         }
         "todo" => {
             let title = if item.title.is_empty() { "今日待办" } else { &item.title };
-            c.draw_text(&format!("☑ {title}"), RectF::new(card.x + 14.0, card.y + 10.0, card.w - 28.0, 18.0), 12.0, TextWeight::Bold, theme.success, TextAlign::Left);
-            let lines: Vec<&str> = if item.subtitle.is_empty() {
-                vec!["检查今日 AI 任务进度", "整理代码与提交", "喝水休息 5 分钟"]
+            let parsed = parse_todo_lines(&item.subtitle, item.checked_mask);
+            let total = parsed.len();
+            let done_cnt = parsed.iter().filter(|t| t.done).count();
+            let all_done = total > 0 && done_cnt == total;
+            let acc = accent_color_opt(&item.accent, theme).unwrap_or(theme.success);
+
+            // Clean Reminders Header + Adaptive Progress Pill (never crowds 1x1 title!)
+            let show_badge = total > 0 && hover_pos.is_none();
+            let badge_txt = if all_done {
+                "✓ 全完".to_string()
             } else {
-                item.subtitle.lines().filter(|s| !s.trim().is_empty()).collect()
+                format!("{done_cnt}/{total}")
             };
-            for (idx, line) in lines.iter().take(3).enumerate() {
-                let row = RectF::new(card.x + 12.0, card.y + 34.0 + idx as f32 * 26.0, card.w - 24.0, 22.0);
-                let done = (item.checked_mask & (1 << idx)) != 0;
-                c.fill_circle(
-                    row.x + 8.0,
-                    row.cy(),
-                    6.5,
-                    if done { theme.success } else { theme.input_bg },
+            let bw = if show_badge {
+                (badge_txt.chars().count() as f32 * 8.0 + 14.0).clamp(36.0, 58.0)
+            } else {
+                0.0
+            };
+            let title_w = (card.w - 28.0 - if show_badge { bw + 6.0 } else { 0.0 }).max(48.0);
+            c.draw_text_ex(
+                &format!("☑ {title}"),
+                RectF::new(card.x + 14.0, card.y + 10.0, title_w, 20.0),
+                12.2,
+                TextWeight::Bold,
+                acc,
+                TextAlign::Left,
+                false,
+                true,
+            );
+            if show_badge {
+                let br = RectF::new(card.right() - bw - 12.0, card.y + 11.0, bw, 18.0);
+                let bcol = if all_done { theme.success } else { acc };
+                c.fill_rounded_rect(br, 9.0, bcol.with_alpha(0.16));
+                c.draw_text(&badge_txt, br, 9.5, TextWeight::Bold, bcol, TextAlign::Center);
+            }
+
+            // Sleek completion progress bar right under header
+            let prog_y = card.y + 34.0;
+            let prog_r = RectF::new(card.x + 14.0, prog_y, card.w - 28.0, 3.5);
+            c.fill_rounded_rect(prog_r, 1.75, theme.slider_track);
+            if total > 0 {
+                let frac = (done_cnt as f32 / total as f32).clamp(0.0, 1.0);
+                c.fill_rounded_rect(
+                    RectF::new(prog_r.x, prog_r.y, prog_r.w * frac, prog_r.h),
+                    1.75,
+                    if all_done { theme.success } else { acc },
+                );
+            }
+
+            let footer_h = if is_preview { 10.0 } else { 28.0 };
+            let list_top = prog_y + 8.0;
+            let list_bot = card.bottom() - footer_h - 4.0;
+            let avail_h = (list_bot - list_top).max(60.0);
+            let max_rows = if is_large {
+                ((avail_h / 26.0).floor() as usize).clamp(4, 9)
+            } else {
+                3usize
+            };
+
+            if parsed.is_empty() {
+                let empty_r = RectF::new(card.x + 14.0, list_top, card.w - 28.0, avail_h);
+                c.draw_text(
+                    "暂无待办事项\n点击下方「+ 新建待办」立即记录",
+                    empty_r,
+                    11.2,
+                    TextWeight::Normal,
+                    theme.text_muted,
+                    TextAlign::Center,
+                );
+                if !is_preview {
+                    hits.push((empty_r, WidgetHit::Action(AppAction::OpenWidgetEditor(item.id.clone()))));
+                }
+            } else {
+                // Show active (unfinished) tasks first, then completed tasks with strikethrough,
+                // preserving every item's original index for accurate toggle & delete!
+                let mut ordered: Vec<(usize, &TodoLine)> = parsed.iter().enumerate().collect();
+                ordered.sort_by_key(|(idx, t)| (t.done, !t.important, *idx));
+
+                let row_step = if is_large {
+                    (avail_h / max_rows as f32).clamp(24.0, 27.0)
+                } else {
+                    (avail_h / max_rows as f32).clamp(24.0, 27.0)
+                };
+
+                for (vis_i, (orig_idx, line)) in ordered.iter().take(max_rows).enumerate() {
+                    let row = RectF::new(
+                        card.x + 10.0,
+                        list_top + vis_i as f32 * row_step,
+                        card.w - 20.0,
+                        row_step - 2.0,
+                    );
+                    let row_hov = !is_preview && hover_pos.is_some_and(|(hx, hy)| row.contains(hx, hy));
+                    if row_hov {
+                        c.fill_rounded_rect(row, 8.0, theme.surface_card_hover);
+                    }
+
+                    // Circular tactile checkbox
+                    let chk_cx = row.x + 12.0;
+                    let chk_cy = row.cy();
+                    let chk_fill = if line.done {
+                        theme.success
+                    } else if line.important {
+                        theme.warn.with_alpha(0.16)
+                    } else {
+                        theme.input_bg
+                    };
+                    c.fill_circle(chk_cx, chk_cy, 7.0, chk_fill);
+                    if !line.done {
+                        c.stroke_rounded_rect(
+                            RectF::new(chk_cx - 7.0, chk_cy - 7.0, 14.0, 14.0),
+                            7.0,
+                            if line.important {
+                                theme.warn
+                            } else if row_hov {
+                                acc
+                            } else {
+                                theme.text_tertiary.with_alpha(0.65)
+                            },
+                            if line.important { 1.4 } else { 1.1 },
+                        );
+                    } else {
+                        c.draw_text(
+                            "✓",
+                            RectF::new(chk_cx - 6.0, chk_cy - 6.0, 12.0, 12.0),
+                            9.0,
+                            TextWeight::Bold,
+                            Color::rgba(1.0, 1.0, 1.0, 0.98),
+                            TextAlign::Center,
+                        );
+                    }
+
+                    // Optional urgent/important priority badge
+                    let mut text_x = row.x + 25.0;
+                    if line.important && !line.done {
+                        let dot_r = RectF::new(text_x, chk_cy - 6.5, 13.0, 13.0);
+                        c.fill_rounded_rect(dot_r, 4.0, theme.danger.with_alpha(0.18));
+                        c.draw_text("!", dot_r, 9.2, TextWeight::Bold, theme.danger, TextAlign::Center);
+                        text_x += 16.0;
+                    }
+
+                    // Delete button on hovered row right edge
+                    let del_w = if row_hov { 22.0 } else { 4.0 };
+                    let text_w = (row.right() - text_x - del_w).max(24.0);
+                    let font_sz = if is_large { 11.8 } else { 11.4 };
+                    let txt_r = RectF::new(text_x, row.y, text_w, row.h);
+                    let weight = if line.important && !line.done {
+                        TextWeight::SemiBold
+                    } else {
+                        TextWeight::Medium
+                    };
+                    c.draw_text_ex(
+                        &line.text,
+                        txt_r,
+                        font_sz,
+                        weight,
+                        if line.done { theme.text_tertiary } else { theme.text },
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+
+                    // Pixel-exact DirectWrite strikethrough line across completed items!
+                    if line.done {
+                        let (end_x, _, _) =
+                            c.measure_caret_end(&line.text, txt_r, font_sz, weight, false, true);
+                        let sw = (end_x - text_x).clamp(0.0, text_w - 2.0);
+                        if sw > 4.0 {
+                            c.draw_line(
+                                text_x,
+                                chk_cy + 0.5,
+                                text_x + sw,
+                                chk_cy + 0.5,
+                                theme.text_tertiary.with_alpha(0.82),
+                                1.1,
+                            );
+                        }
+                    }
+
+                    if !is_preview {
+                        let toggle_r = RectF::new(row.x, row.y, row.w - if row_hov { 22.0 } else { 0.0 }, row.h);
+                        hits.push((
+                            toggle_r,
+                            WidgetHit::Action(AppAction::WidgetToggleTodo {
+                                id: item.id.clone(),
+                                bit: *orig_idx as u32,
+                            }),
+                        ));
+                        if row_hov {
+                            let del_r = RectF::new(row.right() - 20.0, chk_cy - 8.5, 17.0, 17.0);
+                            let del_hov = hover_pos.is_some_and(|(hx, hy)| del_r.contains(hx, hy));
+                            c.fill_circle(
+                                del_r.cx(),
+                                del_r.cy(),
+                                7.5,
+                                if del_hov { theme.danger } else { theme.input_bg },
+                            );
+                            c.draw_text(
+                                "×",
+                                del_r,
+                                10.0,
+                                TextWeight::Bold,
+                                if del_hov {
+                                    Color::rgba(1.0, 1.0, 1.0, 0.98)
+                                } else {
+                                    theme.text_muted
+                                },
+                                TextAlign::Center,
+                            );
+                            hits.push((
+                                del_r.inset(-2.0, -2.0),
+                                WidgetHit::Action(AppAction::WidgetTodoDeleteItem {
+                                    id: item.id.clone(),
+                                    index: *orig_idx,
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Bottom Quick Action Strip: [+ 新建待办]  [还有 N 项]  [清理已完成]
+            if !is_preview {
+                let fy = card.bottom() - footer_h + 2.0;
+                let add_w = if is_wide { 86.0 } else { 64.0 };
+                let add_r = RectF::new(card.x + 12.0, fy, add_w, 20.0);
+                let hov_add = hover_pos.is_some_and(|(hx, hy)| add_r.contains(hx, hy));
+                c.fill_rounded_rect(
+                    add_r,
+                    10.0,
+                    if hov_add { acc } else { acc.with_alpha(0.16) },
                 );
                 c.draw_text(
-                    line,
-                    RectF::new(row.x + 22.0, row.y, row.w - 24.0, row.h),
-                    11.5,
-                    TextWeight::Medium,
-                    if done { theme.text_tertiary } else { theme.text },
-                    TextAlign::Left,
+                    if is_wide { "+ 新建待办" } else { "+ 新建" },
+                    add_r,
+                    9.8,
+                    TextWeight::SemiBold,
+                    if hov_add { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { acc },
+                    TextAlign::Center,
                 );
-                if !editing {
-                    hits.push((
-                        row,
-                        WidgetHit::Action(AppAction::WidgetToggleTodo {
-                            id: item.id.clone(),
-                            bit: idx as u32,
-                        }),
-                    ));
+                hits.push((add_r, WidgetHit::Action(AppAction::OpenWidgetEditor(item.id.clone()))));
+
+                if total > max_rows && is_wide {
+                    c.draw_text(
+                        &format!("还有 {} 项", total - max_rows),
+                        RectF::new(add_r.right() + 8.0, fy, 74.0, 20.0),
+                        9.8,
+                        TextWeight::Normal,
+                        theme.text_tertiary,
+                        TextAlign::Left,
+                    );
+                }
+
+                if done_cnt > 0 {
+                    let clr_w = if is_wide { 80.0 } else { 52.0 };
+                    let clr_r = RectF::new(card.right() - clr_w - 12.0, fy, clr_w, 20.0);
+                    let hov_clr = hover_pos.is_some_and(|(hx, hy)| clr_r.contains(hx, hy));
+                    c.fill_rounded_rect(
+                        clr_r,
+                        10.0,
+                        if hov_clr {
+                            theme.danger.with_alpha(0.85)
+                        } else {
+                            theme.surface_card_hover
+                        },
+                    );
+                    c.draw_text(
+                        if is_wide { "清理已完成" } else { "清理" },
+                        clr_r,
+                        9.6,
+                        TextWeight::SemiBold,
+                        if hov_clr { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.text_muted },
+                        TextAlign::Center,
+                    );
+                    hits.push((clr_r, WidgetHit::Action(AppAction::WidgetTodoClearDone(item.id.clone()))));
                 }
             }
         }
         "note" => {
-            // Yellow macOS Notes header bar
-            let hdr = RectF::new(card.x + 1.0, card.y + 1.0, card.w - 2.0, 28.0);
-            c.fill_rounded_rect(hdr, 20.0, Color::rgb_u8(245, 194, 48, 0.92));
+            let base_col = accent_color_opt(&item.accent, theme)
+                .unwrap_or_else(|| Color::rgb_u8(246, 196, 46, 1.0));
+            let top_col = Color::rgba(
+                (base_col.r * 1.05).min(1.0),
+                (base_col.g * 1.05).min(1.0),
+                (base_col.b * 1.05).min(1.0),
+                0.96,
+            );
+            let bot_col = Color::rgba(
+                base_col.r * 0.92,
+                base_col.g * 0.92,
+                base_col.b * 0.92,
+                0.97,
+            );
+            let title_fg = if item.accent.is_empty() || item.accent == "amber" {
+                Color::rgb_u8(38, 28, 6, 1.0)
+            } else {
+                Color::rgba(1.0, 1.0, 1.0, 0.98)
+            };
+            draw_card_top_banner(c, card, 32.0, top_col, bot_col);
             let title = if item.title.is_empty() { "桌面备忘录" } else { &item.title };
-            c.draw_text(title, hdr.inset(14.0, 0.0), 12.0, TextWeight::Bold, Color::rgb_u8(36, 28, 8, 1.0), TextAlign::Left);
+            c.draw_text_ex(
+                title,
+                RectF::new(card.x + 14.0, card.y + 1.0, card.w - 28.0, 32.0),
+                12.4,
+                TextWeight::Bold,
+                title_fg,
+                TextAlign::Left,
+                false,
+                true,
+            );
+
+            // Subtle Apple Notes horizontal notebook guide lines
+            let body_top = card.y + 42.0;
+            let body_bot = card.bottom() - 12.0;
+            let rule_col = if theme.dark {
+                Color::rgba(1.0, 1.0, 1.0, 0.055)
+            } else {
+                Color::rgba(0.08, 0.12, 0.22, 0.055)
+            };
+            let rule_step = if is_large { 24.0 } else { 22.0 };
+            let mut ry = body_top + rule_step - 3.0;
+            while ry < body_bot - 6.0 {
+                c.draw_line(card.x + 14.0, ry, card.right() - 14.0, ry, rule_col, 0.7);
+                ry += rule_step;
+            }
+
             let body = if item.subtitle.is_empty() {
-                "纯 Rust 原生 180Hz 液态玻璃桌面\n点击顶部「编辑」可自由增删排序小组件"
+                "点击便签自由编辑内容\n拖拽可放置到桌面任意位置"
             } else {
                 &item.subtitle
             };
             c.draw_text_ex(
                 body,
-                RectF::new(card.x + 14.0, card.y + 36.0, card.w - 28.0, card.h - 46.0),
-                11.5,
+                RectF::new(card.x + 14.0, body_top, card.w - 28.0, (body_bot - body_top).max(24.0)),
+                if is_large { 13.0 } else { 12.2 },
                 TextWeight::Normal,
-                theme.text,
+                if item.subtitle.is_empty() { theme.text_muted } else { theme.text },
                 TextAlign::Left,
                 true,
                 false,
             );
         }
         _ => {
-            // weather
-            let city = if item.title.is_empty() { "北京" } else { &item.title };
-            c.fill_gradient_rounded_rect(
-                card.inset(1.0, 1.0),
-                21.0,
-                Color::rgb_u8(46, 134, 222, 0.88),
-                Color::rgb_u8(27, 82, 168, 0.92),
-            );
+            // Live Weather Card (custom city + IP auto-location + click to switch city + drag anywhere!)
+            let city_cfg = item.title.trim();
+            let wkey = macdesk_win32::weather::normalize_weather_city_key(city_cfg);
+            let live = snap.weather_by_city.get(&wkey);
+
+            let (grad_top, grad_bot) = match live.filter(|w| w.ok).map(|w| w.icon.as_str()) {
+                Some("🌧" | "🌦" | "⛈") => (
+                    Color::rgb_u8(52, 86, 134, 0.94),
+                    Color::rgb_u8(28, 48, 84, 0.96),
+                ),
+                Some("☁" | "🌫") => (
+                    Color::rgb_u8(78, 114, 156, 0.92),
+                    Color::rgb_u8(46, 74, 112, 0.95),
+                ),
+                Some("❄") => (
+                    Color::rgb_u8(84, 148, 210, 0.92),
+                    Color::rgb_u8(52, 102, 168, 0.95),
+                ),
+                _ => (
+                    Color::rgb_u8(46, 134, 222, 0.90),
+                    Color::rgb_u8(27, 82, 168, 0.94),
+                ),
+            };
+            c.fill_gradient_rounded_rect(card.inset(0.8, 0.8), 21.2, grad_top, grad_bot);
+            c.stroke_rounded_rect(card.inset(0.8, 0.8), 21.2, Color::rgba(1.0, 1.0, 1.0, 0.24), 0.85);
+
             let white = Color::rgba(1.0, 1.0, 1.0, 0.96);
-            c.draw_text(city, RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 18.0), 12.5, TextWeight::SemiBold, white, TextAlign::Left);
-            c.draw_text("☀ 晴", RectF::new(card.x + 14.0, card.y + 42.0, card.w - 28.0, 38.0), 26.0, TextWeight::Bold, white, TextAlign::Left);
-            c.draw_text("空气良 · 适宜外出", RectF::new(card.x + 14.0, card.bottom() - 28.0, card.w - 28.0, 18.0), 10.5, TextWeight::Normal, white.with_alpha(0.85), TextAlign::Left);
+            let display_city = live
+                .filter(|w| !w.city.is_empty())
+                .map(|w| w.city.as_str())
+                .unwrap_or(if city_cfg.is_empty() { "自动定位" } else { city_cfg });
+
+            c.draw_text_ex(
+                display_city,
+                RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 20.0),
+                13.0,
+                TextWeight::SemiBold,
+                white,
+                TextAlign::Left,
+                false,
+                true,
+            );
+
+            if let Some(w) = live.filter(|w| w.ok) {
+                let main_txt = format!("{} {}°", w.icon, w.temp_c);
+                let temp_h = if is_large { 56.0 } else { 52.0 };
+                let temp_y = if is_large && card.h < 250.0 { card.y + 32.0 } else { card.y + 38.0 };
+                c.draw_text_ex(
+                    &main_txt,
+                    RectF::new(card.x + 14.0, temp_y, card.w - 28.0, temp_h),
+                    if is_large && card.h >= 260.0 { 42.0 } else if is_wide { 34.0 } else { 28.0 },
+                    TextWeight::Bold,
+                    white,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                let sub = match (w.min_c, w.max_c) {
+                    (Some(lo), Some(hi)) if is_wide => {
+                        format!("{} | {}° / {}° | 湿度 {}% | 风速 {}km/h", w.condition, lo, hi, w.humidity, w.wind_kmh)
+                    }
+                    (Some(lo), Some(hi)) => format!("{} {}°/{}° 湿{}%", w.condition, lo, hi, w.humidity),
+                    _ => format!("{} | 湿度 {}%", w.condition, w.humidity),
+                };
+                let sub_y = if is_large { temp_y + temp_h + 2.0 } else { card.bottom() - 32.0 };
+                c.draw_text_ex(
+                    &sub,
+                    RectF::new(card.x + 14.0, sub_y, card.w - 28.0, 20.0),
+                    11.0,
+                    TextWeight::Normal,
+                    white.with_alpha(0.90),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                if is_large {
+                    let tiles = [
+                        ("天气状况", w.condition.clone()),
+                        ("空气湿度", format!("{}%", w.humidity)),
+                        ("实时风速", format!("{} km/h", w.wind_kmh)),
+                        (
+                            "今日温差",
+                            match (w.min_c, w.max_c) {
+                                (Some(lo), Some(hi)) => format!("{lo}° ~ {hi}°"),
+                                _ => "--".into(),
+                            },
+                        ),
+                    ];
+                    let tw = (card.w - 38.0) * 0.5;
+                    let ty0 = sub_y + 26.0;
+                    let th = ((card.bottom() - ty0 - 20.0) * 0.5).clamp(38.0, 68.0);
+                    let val_fs = if th < 50.0 { 13.5 } else { 16.5 };
+                    for (i, (k, v)) in tiles.iter().enumerate() {
+                        let tr = RectF::new(
+                            card.x + 14.0 + (i % 2) as f32 * (tw + 10.0),
+                            ty0 + (i / 2) as f32 * (th + 8.0),
+                            tw,
+                            th,
+                        );
+                        c.fill_rounded_rect(tr, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
+                        c.draw_text(k, RectF::new(tr.x + 10.0, tr.y + 6.0, tr.w - 20.0, 15.0), 10.0, TextWeight::Medium, white.with_alpha(0.80), TextAlign::Left);
+                        c.draw_text_ex(v, RectF::new(tr.x + 10.0, tr.y + (th * 0.44).clamp(19.0, 30.0), tr.w - 20.0, 22.0), val_fs, TextWeight::Bold, white, TextAlign::Left, false, true);
+                    }
+                }
+            } else if let Some(w) = live {
+                c.draw_text(
+                    "☁ 暂离线",
+                    RectF::new(card.x + 14.0, card.y + 48.0, card.w - 28.0, 34.0),
+                    22.0,
+                    TextWeight::Bold,
+                    white,
+                    TextAlign::Left,
+                );
+                let err_hint = if w.error.is_empty() { "点击卡片切换城市重试" } else { &w.error };
+                c.draw_text_ex(
+                    err_hint,
+                    RectF::new(card.x + 14.0, card.bottom() - 30.0, card.w - 28.0, 18.0),
+                    10.5,
+                    TextWeight::Normal,
+                    white.with_alpha(0.86),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+            } else {
+                c.draw_text(
+                    "⛅ 获取中...",
+                    RectF::new(card.x + 14.0, card.y + 48.0, card.w - 28.0, 34.0),
+                    22.0,
+                    TextWeight::Bold,
+                    white,
+                    TextAlign::Left,
+                );
+                c.draw_text(
+                    "点击切换城市 | 拖拽自由摆放",
+                    RectF::new(card.x + 14.0, card.bottom() - 30.0, card.w - 28.0, 18.0),
+                    10.5,
+                    TextWeight::Normal,
+                    white.with_alpha(0.86),
+                    TextAlign::Left,
+                );
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_slot_layout_never_overlaps_and_spills_to_second_column() {
+        let mut occupied = Vec::new();
+        let screen_w = 1920.0;
+        let screen_h = 1080.0;
+        let sizes = ["small", "small", "wide", "wide", "wide", "wide", "large", "small"];
+        for sz in sizes {
+            let (x, y) = find_free_widget_slot(sz, screen_w, screen_h, &occupied);
+            let (cw, ch) = widget_card_dims(sz);
+            let cand = (x, y, cw, ch);
+            assert!(x >= 8.0 && x + cw <= screen_w, "x out of screen: {cand:?}");
+            assert!(y >= 40.0 && y + ch <= screen_h - 80.0, "y clipped off bottom: {cand:?}");
+            for prev in &occupied {
+                assert!(!rects_overlap(cand, *prev, 2.0), "overlap {cand:?} vs {prev:?}");
+            }
+            occupied.push(cand);
+        }
+        // Verify spill happened into column 2 (left of column 1)
+        let min_x = occupied.iter().map(|r| r.0).fold(f32::INFINITY, f32::min);
+        assert!(min_x < screen_w - 400.0, "expected second column spill, min_x={min_x}");
+    }
+
+    #[test]
+    fn widget_size_and_accent_cycle_cleanly() {
+        assert_eq!(next_widget_size("small"), "wide");
+        assert_eq!(next_widget_size("wide"), "large");
+        assert_eq!(next_widget_size("large"), "small");
+
+        let mut acc = "";
+        for _ in 0..7 {
+            acc = next_widget_accent(acc);
+        }
+        assert_eq!(acc, "");
+    }
+
+    #[test]
+    fn todo_delete_and_clear_done_preserve_checkmarks_and_priority() {
+        let sub = "! 核心功能上线\n回复用户评论\n喝水休息";
+        // items 0 and 2 checked (bits 0 and 2 -> mask 0b101 = 5)
+        let parsed = parse_todo_lines(sub, 0b101);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed[0].important && parsed[0].done);
+        assert!(!parsed[1].important && !parsed[1].done);
+        assert!(parsed[2].done);
+
+        // Delete item 1 ("回复用户评论"): remaining items are old 0 (done) and old 2 (done) -> mask 0b11 = 3!
+        let (sub2, mask2) = todo_delete_at(sub, 0b101, 1);
+        let p2 = parse_todo_lines(&sub2, mask2);
+        assert_eq!(p2.len(), 2);
+        assert_eq!(p2[0].text, "核心功能上线");
+        assert!(p2[0].important && p2[0].done);
+        assert_eq!(p2[1].text, "喝水休息");
+        assert!(p2[1].done);
+
+        // Clear done from original -> only unfinished item 1 stays, mask = 0
+        let (sub3, mask3) = todo_clear_done(sub, 0b101);
+        let p3 = parse_todo_lines(&sub3, mask3);
+        assert_eq!(p3.len(), 1);
+        assert_eq!(p3[0].text, "回复用户评论");
+        assert_eq!(mask3, 0);
     }
 }

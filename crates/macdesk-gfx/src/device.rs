@@ -1,13 +1,15 @@
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device, ID2D1DeviceContext,
+    ID2D1Factory, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_STROKE_STYLE_PROPERTIES,
 };
@@ -71,15 +73,67 @@ pub enum TextWeight {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TextFormatKey {
-    size_tenths: u16,
+    /// Quantized to 0.5 DIP steps so 180Hz Dock magnification never leaks unbounded COM TextFormats.
+    size_halves: u16,
     weight: TextWeight,
     align: TextAlign,
     wrap: bool,
     v_center: bool,
 }
 
+struct IconBitmapEntry {
+    bmp: ID2D1Bitmap1,
+    last_used: u64,
+    pinned: bool,
+}
+
+struct IconBitmapPool {
+    entries: HashMap<String, IconBitmapEntry>,
+    pinned_keys: HashSet<String>,
+    clock: u64,
+    evicted: Vec<String>,
+}
+
+impl IconBitmapPool {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(96),
+            pinned_keys: HashSet::with_capacity(32),
+            clock: 0,
+            evicted: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_protected(&self, key: &str) -> bool {
+        key.starts_with("win11:")
+            || key.starts_with("sys:")
+            || self.pinned_keys.contains(key)
+    }
+
+    fn evict_lru_if_needed(&mut self) {
+        const MAX_ENTRIES: usize = 224;
+        const EVICT_BATCH: usize = 32;
+        if self.entries.len() < MAX_ENTRIES {
+            return;
+        }
+        let mut victims: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .filter(|(k, e)| !e.pinned && !self.is_protected(k))
+            .map(|(k, e)| (e.last_used, k.clone()))
+            .collect();
+        victims.sort_unstable_by_key(|(ts, _)| *ts);
+        for (_, k) in victims.into_iter().take(EVICT_BATCH) {
+            if self.entries.remove(&k).is_some() {
+                self.evicted.push(k);
+            }
+        }
+    }
+}
+
 /// Shared singleton rendering device hosting Direct3D 11 + DXGI + DirectComposition + Direct2D 1.1 + DirectWrite.
-/// Supports both zero-hardware-driver WARP and display-matched single-GPU hardware acceleration.
+/// Owns ONE shared `render_ctx` + brush pools across all MacDesk windows (eliminating 7-23 duplicate D2D contexts!).
 pub struct GpuDevice {
     pub d3d_device: ID3D11Device,
     pub dxgi_device: IDXGIDevice,
@@ -88,13 +142,17 @@ pub struct GpuDevice {
     pub d2d_device: ID2D1Device,
     pub dcomp_device: IDCompositionDevice,
     pub dwrite_factory: IDWriteFactory,
-    pub shared_upload_ctx: ID2D1DeviceContext,
+    pub render_ctx: ID2D1DeviceContext,
     pub bake_ctx: ID2D1DeviceContext,
+    pub solid_brush: ID2D1SolidColorBrush,
+    pub grad_cache: RefCell<HashMap<(u32, u32), ID2D1LinearGradientBrush>>,
+    pub noise_brush: RefCell<Option<ID2D1BitmapBrush1>>,
+    pub wall_brush: RefCell<Option<(u64, ID2D1BitmapBrush1, f32, f32)>>,
     pub round_stroke_style: Option<ID2D1StrokeStyle>,
     pub renderer_mode: RendererMode,
     pub renderer_name: String,
     text_formats: Mutex<HashMap<TextFormatKey, IDWriteTextFormat>>,
-    icon_bitmaps: Mutex<HashMap<String, ID2D1Bitmap1>>,
+    icon_bitmaps: Mutex<IconBitmapPool>,
     frosted_noise_bmp: Option<ID2D1Bitmap1>,
     frosted_wallpaper: Mutex<Option<(u64, ID2D1Bitmap1, u32, u32)>>,
     frosted_wallpaper_gen: std::sync::atomic::AtomicU64,
@@ -296,12 +354,23 @@ impl GpuDevice {
                 DCompositionCreateDevice(&dxgi_device).context("DCompositionCreateDevice")?;
             let dwrite_factory: IDWriteFactory =
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).context("DWriteCreateFactory")?;
-            let shared_upload_ctx = d2d_device
+            let render_ctx = d2d_device
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-                .context("shared upload D2D ctx")?;
+                .context("shared render D2D ctx")?;
             let bake_ctx = d2d_device
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                 .context("glass panel bake D2D ctx")?;
+            let solid_brush = render_ctx
+                .CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                    None,
+                )
+                .context("shared solid brush")?;
 
             let style_props = D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND,
@@ -310,7 +379,7 @@ impl GpuDevice {
             };
             let round_stroke_style =
                 ID2D1Factory::CreateStrokeStyle(&d2d_factory, &style_props, None).ok();
-            let frosted_noise_bmp = create_frosted_noise_bitmap(&shared_upload_ctx);
+            let frosted_noise_bmp = create_frosted_noise_bitmap(&render_ctx);
 
             Ok(Self {
                 d3d_device,
@@ -320,13 +389,17 @@ impl GpuDevice {
                 d2d_device,
                 dcomp_device,
                 dwrite_factory,
-                shared_upload_ctx,
+                render_ctx,
                 bake_ctx,
+                solid_brush,
+                grad_cache: RefCell::new(HashMap::with_capacity(32)),
+                noise_brush: RefCell::new(None),
+                wall_brush: RefCell::new(None),
                 round_stroke_style,
                 renderer_mode: actual_mode,
                 renderer_name,
                 text_formats: Mutex::new(HashMap::with_capacity(32)),
-                icon_bitmaps: Mutex::new(HashMap::with_capacity(64)),
+                icon_bitmaps: Mutex::new(IconBitmapPool::new()),
                 frosted_noise_bmp,
                 frosted_wallpaper: Mutex::new(None),
                 frosted_wallpaper_gen: std::sync::atomic::AtomicU64::new(0),
@@ -343,8 +416,10 @@ impl GpuDevice {
         wrap: bool,
         v_center: bool,
     ) -> Result<IDWriteTextFormat> {
+        let size_halves = (size * 2.0).round().clamp(12.0, 400.0) as u16;
+        let q_size = size_halves as f32 * 0.5;
         let key = TextFormatKey {
-            size_tenths: (size * 10.0).round().clamp(60.0, 2000.0) as u16,
+            size_halves,
             weight,
             align,
             wrap,
@@ -371,7 +446,7 @@ impl GpuDevice {
                 dw_weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                size,
+                q_size,
                 PCWSTR(locale.as_ptr()),
             )?;
 
@@ -403,13 +478,41 @@ impl GpuDevice {
                 }
             }
 
-            self.text_formats.lock().insert(key, fmt.clone());
+            let mut map = self.text_formats.lock();
+            if map.len() >= 64 {
+                map.clear();
+            }
+            map.insert(key, fmt.clone());
             Ok(fmt)
         }
     }
 
+    /// Marks the active pinned Dock icon keys as protected from LRU eviction.
+    pub fn set_pinned_icon_keys(&self, keys: &[String]) {
+        let mut pool = self.icon_bitmaps.lock();
+        pool.pinned_keys.clear();
+        for k in keys {
+            if !k.is_empty() {
+                pool.pinned_keys.insert(k.clone());
+            }
+        }
+        let pinned_snapshot = pool.pinned_keys.clone();
+        for (k, e) in &mut pool.entries {
+            e.pinned = k.starts_with("win11:")
+                || k.starts_with("sys:")
+                || pinned_snapshot.contains(k);
+        }
+    }
+
+    /// Returns any icon keys evicted by LRU since the last check so workers & overlays can re-fetch on demand.
+    pub fn drain_evicted_icon_keys(&self) -> Vec<String> {
+        let mut pool = self.icon_bitmaps.lock();
+        std::mem::take(&mut pool.evicted)
+    }
+
     /// Uploads a premultiplied BGRA32 icon bitmap ONCE onto the shared `ID2D1Device` so all windows
     /// can render it directly on the GPU with zero duplicate VRAM copies.
+    /// Uses partitioned LRU eviction (protecting pinned Dock & built-in system sprites!).
     pub fn get_or_upload_bgra(
         &self,
         key: &str,
@@ -417,8 +520,14 @@ impl GpuDevice {
         height: u32,
         pixels: &[u8],
     ) -> Option<ID2D1Bitmap1> {
-        if let Some(hit) = self.icon_bitmaps.lock().get(key) {
-            return Some(hit.clone());
+        {
+            let mut pool = self.icon_bitmaps.lock();
+            pool.clock = pool.clock.wrapping_add(1);
+            let now = pool.clock;
+            if let Some(hit) = pool.entries.get_mut(key) {
+                hit.last_used = now;
+                return Some(hit.bmp.clone());
+            }
         }
         if width == 0 || height == 0 || pixels.len() < (width * height * 4) as usize {
             return None;
@@ -436,37 +545,71 @@ impl GpuDevice {
         let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width, height };
         unsafe {
             let bmp = self
-                .shared_upload_ctx
+                .render_ctx
                 .CreateBitmap(sz, Some(pixels.as_ptr() as *const _), width * 4, &props)
                 .ok()?;
-            let mut cache = self.icon_bitmaps.lock();
-            if cache.len() >= 256 {
-                cache.clear();
-            }
-            cache.insert(key.to_string(), bmp.clone());
+            let mut pool = self.icon_bitmaps.lock();
+            pool.evict_lru_if_needed();
+            pool.clock = pool.clock.wrapping_add(1);
+            let now = pool.clock;
+            let pinned = pool.is_protected(key);
+            pool.entries.insert(
+                key.to_string(),
+                IconBitmapEntry {
+                    bmp: bmp.clone(),
+                    last_used: now,
+                    pinned,
+                },
+            );
             Some(bmp)
         }
     }
 
     pub fn get_cached_bitmap(&self, key: &str) -> Option<ID2D1Bitmap1> {
-        self.icon_bitmaps.lock().get(key).cloned()
+        let mut pool = self.icon_bitmaps.lock();
+        pool.clock = pool.clock.wrapping_add(1);
+        let now = pool.clock;
+        pool.entries.get_mut(key).map(|e| {
+            e.last_used = now;
+            e.bmp.clone()
+        })
+    }
+
+    /// Inserts a pre-baked GPU bitmap sprite (e.g. built-in Dock vector icon) into the protected cache.
+    pub fn insert_baked_bitmap(&self, key: &str, bmp: ID2D1Bitmap1) {
+        let mut pool = self.icon_bitmaps.lock();
+        pool.clock = pool.clock.wrapping_add(1);
+        let now = pool.clock;
+        pool.entries.insert(
+            key.to_string(),
+            IconBitmapEntry {
+                bmp,
+                last_used: now,
+                pinned: true,
+            },
+        );
     }
 
     pub fn clear_bitmap_cache(&self) {
-        self.icon_bitmaps.lock().clear();
+        let mut pool = self.icon_bitmaps.lock();
+        pool.entries.clear();
+        pool.evicted.clear();
     }
 
-    /// Prunes stale dynamic `tray:*` GPU bitmaps whose HICON handle is no longer present,
+    /// Prunes stale dynamic `tray:*` AND `win11-snap:*` GPU bitmaps whose icon is no longer present,
     /// preventing unbounded VRAM growth across multi-day uptime. Returns number evicted.
-    pub fn prune_stale_tray_bitmaps(&self, active_tray_keys: &std::collections::HashSet<String>) -> usize {
-        let mut map = self.icon_bitmaps.lock();
-        let before = map.len();
-        map.retain(|k, _| !k.starts_with("tray:") || active_tray_keys.contains(k));
-        before.saturating_sub(map.len())
+    pub fn prune_stale_tray_bitmaps(&self, active_tray_keys: &HashSet<String>) -> usize {
+        let mut pool = self.icon_bitmaps.lock();
+        let before = pool.entries.len();
+        pool.entries.retain(|k, _| {
+            (!k.starts_with("tray:") && !k.starts_with("win11-snap:"))
+                || active_tray_keys.contains(k)
+        });
+        before.saturating_sub(pool.entries.len())
     }
 
     pub fn cached_bitmap_count(&self) -> usize {
-        self.icon_bitmaps.lock().len()
+        self.icon_bitmaps.lock().entries.len()
     }
 
     pub fn set_screen_logical_size(&self, w: f32, h: f32) {
@@ -499,7 +642,7 @@ impl GpuDevice {
         };
         let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width, height };
         let bmp_opt = unsafe {
-            self.shared_upload_ctx
+            self.render_ctx
                 .CreateBitmap(sz, Some(pixels.as_ptr() as *const _), width * 4, &props)
                 .ok()
         };
@@ -536,5 +679,42 @@ impl GpuDevice {
                 dev3.Trim();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_lru_evicts_dynamic_entries_while_protecting_pinned_and_system_keys() {
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp).expect("WARP GPU");
+        let px = vec![0xFFu8; 4 * 4 * 4];
+        gpu.set_pinned_icon_keys(&["pinned:edge".into()]);
+        assert!(gpu.get_or_upload_bgra("pinned:edge", 4, 4, &px).is_some());
+        assert!(gpu.get_or_upload_bgra("win11:explorer", 4, 4, &px).is_some());
+        assert!(gpu.get_or_upload_bgra("sys:finder", 4, 4, &px).is_some());
+
+        for i in 0..240 {
+            let k = format!("dyn:{i}");
+            assert!(gpu.get_or_upload_bgra(&k, 4, 4, &px).is_some());
+        }
+        let evicted = gpu.drain_evicted_icon_keys();
+        assert!(!evicted.is_empty(), "expected LRU eviction above 224 entries");
+        assert!(gpu.get_cached_bitmap("pinned:edge").is_some());
+        assert!(gpu.get_cached_bitmap("win11:explorer").is_some());
+        assert!(gpu.get_cached_bitmap("sys:finder").is_some());
+        assert!(gpu.cached_bitmap_count() <= 224);
+
+        // Verify prune_stale_tray_bitmaps cleans BOTH tray:* and win11-snap:*
+        assert!(gpu.get_or_upload_bgra("tray:old:1", 4, 4, &px).is_some());
+        assert!(gpu.get_or_upload_bgra("win11-snap:stale", 4, 4, &px).is_some());
+        assert!(gpu.get_or_upload_bgra("win11-snap:live", 4, 4, &px).is_some());
+        let mut active = HashSet::new();
+        active.insert("win11-snap:live".into());
+        let pruned = gpu.prune_stale_tray_bitmaps(&active);
+        assert_eq!(pruned, 2);
+        assert!(gpu.get_cached_bitmap("win11-snap:live").is_some());
+        assert!(gpu.get_cached_bitmap("win11-snap:stale").is_none());
     }
 }

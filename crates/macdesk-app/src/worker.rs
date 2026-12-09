@@ -1,18 +1,24 @@
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use macdesk_core::ai_quota::{AiQuotaCollector, AiQuotaSnapshot};
-use macdesk_core::config::{ConfigStore, MacDeskConfig};
+use macdesk_core::ai_quota::{collect_local_ai_quota, AiProviderQuota, AiQuotaCollector, AiQuotaSnapshot};
+use macdesk_core::config::{
+    should_reserve_menubar_work_area, AiRelayConfig, ConfigStore, DockPin, MacDeskConfig,
+};
 use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
 use macdesk_core::state::{
     AppCatalogItem, AudioState, MediaState, NotificationItem, ProxyStatus, SystemStats,
-    TrayAppItem, UpdateStatus, WallpaperItem,
+    TrayAppItem, UpdateStatus, WallpaperItem, WeatherSnapshot,
 };
-use macdesk_win32::apps::{list_recent_downloads, scan_app_catalog};
+use macdesk_win32::ai_relay::{discover_local_relays, query_relay_quota};
+use macdesk_win32::apps::{
+    discover_recommended_pins, list_folder_entries_with_kind, list_recent_downloads,
+    scan_app_catalog,
+};
 use macdesk_win32::audio;
 use macdesk_win32::brightness;
 use macdesk_win32::icons::{
     decode_icon_snapshot_bgra, extract_icon_bgra, extract_tray_hicon_bgra,
-    extract_window_icon_bgra, IconBitmap,
+    extract_win11_system_icon, extract_window_icon_bgra, IconBitmap,
 };
 use macdesk_win32::media::{self, MediaWatcher};
 use macdesk_win32::net_stats::{
@@ -32,9 +38,11 @@ use macdesk_win32::wallpapers::{
     apply_wallpaper, build_frosted_wallpaper_bgra_with_blur, current_wallpaper, discover_wallpapers,
     extract_wallpaper_thumb_bgra, pick_file_dialog, pick_folder_dialog,
 };
+use macdesk_win32::weather::{fetch_weather_for_city, normalize_weather_city_key};
 use macdesk_win32::windows::{
     get_desktop_icons_visible, get_primary_monitor_rects, scan_desktop_windows,
-    send_reply_to_window, spawn_desktop_window_event_hook, WindowScanResult,
+    send_reply_to_window, set_desktop_icons_visible, spawn_desktop_window_event_hook,
+    stop_desktop_window_event_hook, WindowScanResult,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -45,11 +53,33 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForMultipleObjects,
     THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init(mode: COINIT) -> Self {
+        let ok = unsafe { CoInitializeEx(None, mode).is_ok() };
+        Self(ok)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct DismissedNotifs {
@@ -75,7 +105,27 @@ impl DismissedNotifs {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(json) = serde_json::to_string(self) {
-            let _ = std::fs::write(p, json);
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                if std::fs::rename(&tmp, &p).is_err() {
+                    let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::rename(&tmp, &p);
+                }
+            }
+        }
+    }
+
+    fn cap_ids(&mut self) {
+        if self.dismissed_ids.len() > 2048 {
+            let mut sorted: Vec<i64> = self.dismissed_ids.iter().copied().collect();
+            sorted.sort_unstable();
+            if let Some(&median) = sorted.get(sorted.len() / 2) {
+                if median > self.cleared_before_id {
+                    self.cleared_before_id = median;
+                }
+            }
+            let cutoff = self.cleared_before_id;
+            self.dismissed_ids.retain(|&id| id > cutoff);
         }
     }
 
@@ -97,6 +147,13 @@ pub enum WorkerCommand {
     RefreshNotifications,
     ExtractIcon(String),
     ExtractIconsBatch(Vec<String>),
+    ExtractWin11Icons(Vec<String>),
+    InvalidateIcons(Vec<String>),
+    ListFolderBox { path: String },
+    DiscoverRecommendedPins,
+    AutoDiscoverRelays,
+    ToggleDesktopIcons,
+    ClearDdcCache,
     ApplyWallpaper(String),
     PickLocalWallpaper,
     PickCustomAppForDock,
@@ -122,6 +179,8 @@ pub enum WorkerCommand {
     SaveConfigDisk { dir: PathBuf, cfg: Box<MacDeskConfig> },
     UpdateConfig(Box<MacDeskConfig>),
     RebuildBackdrop(u8),
+    FetchWeather { key: String, city: String },
+    RefreshRelays,
     Shutdown,
 }
 
@@ -134,9 +193,14 @@ pub enum WorkerEvent {
     PrivacyUpdated { mic: bool, cam: bool },
     NotificationsUpdated(Vec<NotificationItem>),
     AiQuotaUpdated(Box<AiQuotaSnapshot>),
+    RelaysUpdated(Vec<AiProviderQuota>),
+    WeatherUpdated { key: String, weather: Box<WeatherSnapshot> },
     ProxyUpdated(Box<ProxyStatus>),
     TrayUpdated(Vec<TrayAppItem>),
     DownloadsUpdated(Vec<String>),
+    FolderBoxLoaded { path: String, entries: Vec<(String, bool)> },
+    RecommendedPinsReady(Vec<DockPin>),
+    RelaysDiscovered(Vec<AiRelayConfig>),
     CatalogUpdated(Vec<AppCatalogItem>),
     WallpapersUpdated { list: Vec<WallpaperItem>, current: String },
     OsEnvUpdated { dark_mode: bool, desktop_icons_visible: bool, current_wallpaper: String },
@@ -158,8 +222,13 @@ pub struct BackgroundRuntime {
     pub event_rx: Receiver<WorkerEvent>,
     stop: Arc<AtomicBool>,
     stop_event_raw: isize,
+    hub_wake_raw: isize,
+    wake_pending: Arc<AtomicBool>,
+    session_locked: Arc<AtomicBool>,
+    fullscreen_active: Arc<AtomicBool>,
     own_hwnds: Arc<Mutex<HashSet<isize>>>,
     shared_dpi: Arc<Mutex<f32>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl BackgroundRuntime {
@@ -174,6 +243,9 @@ impl BackgroundRuntime {
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let stop = Arc::new(AtomicBool::new(false));
         let temp_tb_vis = Arc::new(AtomicBool::new(false));
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let session_locked = Arc::new(AtomicBool::new(false));
+        let fullscreen_active = Arc::new(AtomicBool::new(false));
         // NEVER run blocking DDC/CI I2C (~61ms NVIDIA DPC hitch!) or SHQueryRecycleBinW (~17ms disk I/O)
         // synchronously on the main thread during boot! Brightness is queried lazily when Control Center opens,
         // and recycle bin count is deferred gently in the background hub.
@@ -183,7 +255,7 @@ impl BackgroundRuntime {
         let own_hwnds = Arc::new(Mutex::new(HashSet::new()));
         let dismissed_notifs = Arc::new(Mutex::new(DismissedNotifs::load()));
         let seen_icons: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::with_capacity(64)));
-        let cfg_shared = Arc::new(Mutex::new(initial_cfg.clone()));
+        let cfg_shared = Arc::new(Mutex::new(Arc::new(initial_cfg.clone())));
         let shared_dpi = Arc::new(Mutex::new(dpi_scale.max(0.5)));
         let backdrop_sig: Arc<Mutex<Option<(String, u64, u64, i32, i32, u8)>>> = Arc::new(Mutex::new(None));
 
@@ -206,16 +278,21 @@ impl BackgroundRuntime {
         let win_wake_raw = win_wake_event.0 as isize;
         let media_wake_raw = media_wake_event.0 as isize;
 
-        let notify_ui = move || unsafe {
-            if wake_hwnd != 0 {
-                let _ = PostMessageW(
-                    Some(HWND(wake_hwnd as *mut _)),
-                    wake_msg,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+        let make_notify = || {
+            let wp = wake_pending.clone();
+            move || unsafe {
+                if wake_hwnd != 0 && !wp.swap(true, Ordering::AcqRel) {
+                    let _ = PostMessageW(
+                        Some(HWND(wake_hwnd as *mut _)),
+                        wake_msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
             }
         };
+
+        let mut threads: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(4);
 
         // Sync initial event-driven taskbar hide guard inside Explorer SetWinEventHook
         set_taskbar_guard_hidden(initial_cfg.taskbar.mode == "hidden");
@@ -225,9 +302,9 @@ impl BackgroundRuntime {
         {
             let ev_tx_v = event_tx.clone();
             let ev_tx_d = event_tx.clone();
-            let notify_v = notify_ui;
-            let notify_d = notify_ui;
-            audio::spawn_volume_callback_thread(
+            let notify_v = make_notify();
+            let notify_d = make_notify();
+            if let Some(h) = audio::spawn_volume_callback_thread(
                 move |vol, muted| {
                     let _ = ev_tx_v.send(WorkerEvent::VolumeOsd { volume: vol, muted });
                     notify_v();
@@ -238,7 +315,9 @@ impl BackgroundRuntime {
                     notify_d();
                 },
                 stop_event,
-            );
+            ) {
+                threads.push(h);
+            }
         }
 
         // Thread 1: Pure blocking command executor & on-demand lazy data loader (0 wakeups/sec at idle!)
@@ -254,11 +333,13 @@ impl BackgroundRuntime {
             let dpi_c = shared_dpi.clone();
             let bsig_c = backdrop_sig.clone();
             let log_c = logger.clone();
-            let notify = notify_ui;
+            let notify = make_notify();
+            let notify_bg = make_notify();
 
-            std::thread::Builder::new()
+            if let Ok(h) = std::thread::Builder::new()
                 .name("macdesk-cmd-worker".into())
                 .spawn(move || {
+                    let _com = ComGuard::init(COINIT_APARTMENTTHREADED);
                     unsafe {
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
@@ -542,6 +623,31 @@ impl BackgroundRuntime {
                                         *bsig_c.lock() = Some(sig);
                                         let _ = ev_tx.send(WorkerEvent::BackdropReady(Arc::new(bmp)));
                                     }
+                                    let ai_cfg = cfg_c.lock().ai_quota.clone();
+                                    if ai_cfg.enabled {
+                                        let ai = collect_local_ai_quota(&ai_cfg);
+                                        let _ = ev_tx.send(WorkerEvent::AiQuotaUpdated(Box::new(ai)));
+                                        let enabled_relays: Vec<_> = ai_cfg
+                                            .relays
+                                            .iter()
+                                            .filter(|r| r.enabled)
+                                            .cloned()
+                                            .collect();
+                                        if !enabled_relays.is_empty() {
+                                            let ev_r = ev_tx.clone();
+                                            let notify_r = notify_bg.clone();
+                                            let show_used = ai_cfg.show_used_pct;
+                                            let low_thr = ai_cfg.low_threshold;
+                                            std::thread::spawn(move || {
+                                                let results: Vec<AiProviderQuota> = enabled_relays
+                                                    .iter()
+                                                    .map(|r| query_relay_quota(r, show_used, low_thr))
+                                                    .collect();
+                                                let _ = ev_r.send(WorkerEvent::RelaysUpdated(results));
+                                                notify_r();
+                                            });
+                                        }
+                                    }
                                     unsafe {
                                         let _ = SetEvent(HANDLE(win_wake_raw as *mut _));
                                         let _ = SetEvent(HANDLE(hub_wake_raw as *mut _));
@@ -572,6 +678,58 @@ impl BackgroundRuntime {
                                         notify();
                                     }
                                 }
+                                WorkerCommand::ExtractWin11Icons(kinds) => {
+                                    let icon_px = if *dpi_c.lock() >= 1.75 { 144 } else { 128 };
+                                    let mut sent = false;
+                                    for kind in kinds {
+                                        let key = format!("win11:{kind}");
+                                        if seen_c.lock().insert(key.clone()) {
+                                            if let Some(bmp) = extract_win11_system_icon(&kind, icon_px) {
+                                                let _ = ev_tx
+                                                    .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
+                                                sent = true;
+                                            }
+                                        }
+                                    }
+                                    if sent {
+                                        notify();
+                                    }
+                                }
+                                WorkerCommand::InvalidateIcons(keys) => {
+                                    let mut seen = seen_c.lock();
+                                    for k in keys {
+                                        seen.remove(&k);
+                                    }
+                                }
+                                WorkerCommand::ListFolderBox { path } => {
+                                    let entries = list_folder_entries_with_kind(&path, 28);
+                                    let _ = ev_tx.send(WorkerEvent::FolderBoxLoaded { path, entries });
+                                    notify();
+                                }
+                                WorkerCommand::DiscoverRecommendedPins => {
+                                    let pins = discover_recommended_pins();
+                                    let _ = ev_tx.send(WorkerEvent::RecommendedPinsReady(pins));
+                                    notify();
+                                }
+                                WorkerCommand::AutoDiscoverRelays => {
+                                    let relays = discover_local_relays();
+                                    let _ = ev_tx.send(WorkerEvent::RelaysDiscovered(relays));
+                                    notify();
+                                }
+                                WorkerCommand::ToggleDesktopIcons => {
+                                    let next = !get_desktop_icons_visible();
+                                    set_desktop_icons_visible(next);
+                                    let wall = current_wallpaper();
+                                    let _ = ev_tx.send(WorkerEvent::OsEnvUpdated {
+                                        dark_mode: is_os_dark_mode(),
+                                        desktop_icons_visible: get_desktop_icons_visible(),
+                                        current_wallpaper: wall,
+                                    });
+                                    notify();
+                                }
+                                WorkerCommand::ClearDdcCache => {
+                                    brightness::clear_ddc_cache();
+                                }
                                 WorkerCommand::ApplyWallpaper(path) => {
                                     if apply_wallpaper(&path) {
                                         if let Some(bmp) =
@@ -599,7 +757,7 @@ impl BackgroundRuntime {
                                     let ev_tx2 = ev_tx.clone();
                                     let bsig2 = bsig_c.clone();
                                     let blur_pct = cfg_c.lock().glass_blur;
-                                    let notify2 = notify;
+                                    let notify2 = notify_bg.clone();
                                     std::thread::spawn(move || {
                                         if let Some(picked) = pick_file_dialog(
                                             "选择桌面壁纸图片",
@@ -640,7 +798,7 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::PickCustomAppForDock => {
                                     let ev_tx2 = ev_tx.clone();
-                                    let notify2 = notify;
+                                    let notify2 = notify_bg.clone();
                                     std::thread::spawn(move || {
                                         if let Some(picked) = pick_file_dialog(
                                             "选择要添加到程序坞的应用",
@@ -655,7 +813,7 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::PickFolderBoxForDock => {
                                     let ev_tx2 = ev_tx.clone();
-                                    let notify2 = notify;
+                                    let notify2 = notify_bg.clone();
                                     std::thread::spawn(move || {
                                         if let Some(folder) = pick_folder_dialog(
                                             "选择要添加到程序坞右侧的收纳盒文件夹",
@@ -733,9 +891,7 @@ impl BackgroundRuntime {
                                 WorkerCommand::DismissNotif(id) => {
                                     let mut d = dismissed_c.lock();
                                     d.dismissed_ids.insert(id);
-                                    if d.dismissed_ids.len() > 2048 {
-                                        d.dismissed_ids.clear();
-                                    }
+                                    d.cap_ids();
                                     d.save();
                                 }
                                 WorkerCommand::ClearAllNotifs(max_id) => {
@@ -761,7 +917,7 @@ impl BackgroundRuntime {
                                 } => {
                                     let ev_tx2 = ev_tx.clone();
                                     let log2 = log_c.clone();
-                                    let notify2 = notify;
+                                    let notify2 = notify_bg.clone();
                                     std::thread::spawn(move || {
                                         log2.info(
                                             "updater",
@@ -786,7 +942,7 @@ impl BackgroundRuntime {
                                 WorkerCommand::DownloadUpdate { url, name, mirror } => {
                                     let ev_tx2 = ev_tx.clone();
                                     let log2 = log_c.clone();
-                                    let notify2 = notify;
+                                    let notify2 = notify_bg.clone();
                                     std::thread::spawn(move || {
                                         log2.info("updater", format!("开始下载更新包: {name}"));
                                         let res = download_release_asset(&url, &name, &mirror)
@@ -820,7 +976,7 @@ impl BackgroundRuntime {
                                     let tb_hidden = c.taskbar.mode == "hidden";
                                     let tv = temp_tb_c.load(Ordering::Relaxed);
                                     set_taskbar_guard_hidden(tb_hidden && !tv);
-                                    *cfg_c.lock() = *c;
+                                    *cfg_c.lock() = Arc::new(*c);
                                     unsafe {
                                         let _ = SetEvent(HANDLE(hub_wake_raw as *mut _));
                                     }
@@ -839,11 +995,51 @@ impl BackgroundRuntime {
                                         }
                                     }
                                 }
+                                WorkerCommand::FetchWeather { key, city } => {
+                                    let ev_tx2 = ev_tx.clone();
+                                    let notify2 = notify_bg.clone();
+                                    std::thread::spawn(move || {
+                                        let weather = fetch_weather_for_city(&city);
+                                        let _ = ev_tx2.send(WorkerEvent::WeatherUpdated {
+                                            key,
+                                            weather: Box::new(weather),
+                                        });
+                                        notify2();
+                                    });
+                                }
+                                WorkerCommand::RefreshRelays => {
+                                    let ai_cfg = cfg_c.lock().ai_quota.clone();
+                                    let enabled_relays: Vec<_> = ai_cfg
+                                        .relays
+                                        .iter()
+                                        .filter(|r| r.enabled)
+                                        .cloned()
+                                        .collect();
+                                    if enabled_relays.is_empty() {
+                                        let _ = ev_tx.send(WorkerEvent::RelaysUpdated(Vec::new()));
+                                        notify();
+                                    } else {
+                                        let ev_r = ev_tx.clone();
+                                        let notify_r = notify_bg.clone();
+                                        let show_used = ai_cfg.show_used_pct;
+                                        let low_thr = ai_cfg.low_threshold;
+                                        std::thread::spawn(move || {
+                                            let results: Vec<AiProviderQuota> = enabled_relays
+                                                .iter()
+                                                .map(|r| query_relay_quota(r, show_used, low_thr))
+                                                .collect();
+                                            let _ = ev_r.send(WorkerEvent::RelaysUpdated(results));
+                                            notify_r();
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
                 })
-                .ok();
+            {
+                threads.push(h);
+            }
         }
 
         // Thread 2: Unified OS Event-Driven Hub (`WaitForMultipleObjects`)
@@ -860,11 +1056,16 @@ impl BackgroundRuntime {
             let cfg_h = cfg_shared.clone();
             let dpi_h = shared_dpi.clone();
             let bsig_h = backdrop_sig.clone();
-            let notify_h = notify_ui;
+            let locked_h = session_locked.clone();
+            let fs_h = fullscreen_active.clone();
+            let notify_h = make_notify();
+            let notify_h_bg = make_notify();
 
-            std::thread::Builder::new()
+            if let Ok(h) = std::thread::Builder::new()
                 .name("macdesk-event-hub".into())
                 .spawn(move || {
+                    // MTA ensures WinRT SMTC callbacks & `.join()` never deadlock on a non-pumping STA.
+                    let _com = ComGuard::init(COINIT_MULTITHREADED);
                     // Run background telemetry / icon / probe hub at BELOW_NORMAL priority so it
                     // NEVER competes with user input, DWM, Explorer, or foreground apps on boot!
                     unsafe {
@@ -873,10 +1074,11 @@ impl BackgroundRuntime {
                     let hub_boot = Instant::now();
 
                     // Start zero-CPU SetWinEventHook for desktop window changes
-                    spawn_desktop_window_event_hook(HANDLE(win_wake_raw as *mut _));
+                    let win_hook_handle =
+                        spawn_desktop_window_event_hook(HANDLE(win_wake_raw as *mut _));
 
-                    let privacy_watcher = PrivacyRegWatcher::new();
-                    let notif_watcher = NotificationDirWatcher::new();
+                    let mut privacy_watcher = PrivacyRegWatcher::new();
+                    let mut notif_watcher = NotificationDirWatcher::new();
                     let mut media_watcher: Option<MediaWatcher> = None;
                     let mut stats_sampler = StatsSampler::default();
                     let mut ai_collector = AiQuotaCollector::default();
@@ -885,7 +1087,7 @@ impl BackgroundRuntime {
                     // ---- Stage 1 (t = 0ms): Instant lightweight shell hydration ONLY ----
                     // Heavy WinRT SMTC, SQLite notifications, RecycleBin, AI Quota disk scans, and
                     // Proxy HTTP probes are staggered cleanly at +450ms / +1050ms to keep boot buttery smooth!
-                    let init_cfg = cfg_h.lock().clone();
+                    let init_cfg = Arc::clone(&cfg_h.lock());
                     let init_wall = current_wallpaper();
                     let _ = ev_tx_h.send(WorkerEvent::OsEnvUpdated {
                         dark_mode: is_os_dark_mode(),
@@ -902,7 +1104,9 @@ impl BackgroundRuntime {
                     let mh = mon_rect_h.height().max(720);
                     let init_blur = init_cfg.glass_blur;
                     let init_sig = wallpaper_backdrop_sig(&init_wall, mw, mh, init_blur);
-                    if let Some(bg_bmp) = build_frosted_wallpaper_bgra_with_blur(&init_wall, mw, mh, init_blur) {
+                    if let Some(bg_bmp) =
+                        build_frosted_wallpaper_bgra_with_blur(&init_wall, mw, mh, init_blur)
+                    {
                         *bsig_h.lock() = Some(init_sig);
                         let _ = ev_tx_h.send(WorkerEvent::BackdropReady(Arc::new(bg_bmp)));
                         notify_h();
@@ -931,7 +1135,9 @@ impl BackgroundRuntime {
 
                     let mut last_media = MediaState::default();
                     let mut last_privacy = (false, false);
-                    let mut last_proxy: Option<ProxyStatus> = None;
+                    let last_proxy: Arc<Mutex<Option<ProxyStatus>>> = Arc::new(Mutex::new(None));
+                    let proxy_in_flight = Arc::new(AtomicBool::new(false));
+                    let proxy_fail_streak = Arc::new(AtomicU64::new(0));
                     let mut stage2_done = false;
                     let mut stage3_done = false;
 
@@ -946,37 +1152,46 @@ impl BackgroundRuntime {
                     let mut notif_dirty_since = Instant::now();
                     let mut last_stats_at = Instant::now();
                     let mut last_proxy_at = Instant::now();
+                    let mut last_relay_at: Option<Instant> = None;
                     let mut last_recycle_at = Instant::now();
-
-                    // Build static handle array for WaitForMultipleObjects
-                    let mut handles: Vec<HANDLE> = Vec::with_capacity(6);
-                    handles.push(HANDLE(stop_event_raw as *mut _)); // idx 0: stop
-                    handles.push(HANDLE(win_wake_raw as *mut _)); // idx 1: window hook
-                    handles.push(HANDLE(hub_wake_raw as *mut _)); // idx 2: manual/config wake
-                    handles.push(HANDLE(media_wake_raw as *mut _)); // idx 3: SMTC event
-                    let privacy_idx = if let Some(ref pw) = privacy_watcher {
-                        let idx = handles.len() as u32;
-                        handles.push(pw.event_handle());
-                        Some(idx)
-                    } else {
-                        None
-                    };
-                    let notif_idx = if let Some(ref nw) = notif_watcher {
-                        let idx = handles.len() as u32;
-                        handles.push(nw.handle());
-                        Some(idx)
-                    } else {
-                        None
-                    };
+                    let mut weather_fetched_at: HashMap<String, Instant> = HashMap::new();
+                    let mut handles: Vec<HANDLE> = Vec::with_capacity(8);
 
                     while !stop_h.load(Ordering::Relaxed) {
-                        let cfg = cfg_h.lock().clone();
-                        let need_live_stats = cfg.menubar.show_stats
-                            || cfg.menubar.show_net_speed
-                            || cfg.widgets.enabled;
+                        let cfg = Arc::clone(&cfg_h.lock());
+                        let is_locked = locked_h.load(Ordering::Relaxed);
+                        let is_fullscreen = fs_h.load(Ordering::Relaxed);
+                        let need_live_stats = !is_locked
+                            && (cfg.menubar.show_stats
+                                || cfg.menubar.show_net_speed
+                                || cfg.widgets.enabled);
+                        let stats_interval_ms: u64 = if is_fullscreen { 5_000 } else { 1_500 };
 
-                        // Compute exact minimum wait timeout so the thread sleeps deeply when idle!
-                        let mut timeout_ms: u32 = if win_dirty {
+                        // Rebuild wait-handle array (max 7 kernel handles) so dead watchers are cleanly dropped
+                        handles.clear();
+                        handles.push(HANDLE(stop_event_raw as *mut _)); // idx 0: stop
+                        handles.push(HANDLE(win_wake_raw as *mut _)); // idx 1: window hook
+                        handles.push(HANDLE(hub_wake_raw as *mut _)); // idx 2: manual/config wake
+                        handles.push(HANDLE(media_wake_raw as *mut _)); // idx 3: SMTC event
+                        let privacy_start = handles.len() as u32;
+                        if let Some(ref pw) = privacy_watcher {
+                            for h in pw.event_handles() {
+                                handles.push(h);
+                            }
+                        }
+                        let privacy_end = handles.len() as u32;
+                        let notif_idx = if let Some(ref nw) = notif_watcher {
+                            let idx = handles.len() as u32;
+                            handles.push(nw.handle());
+                            Some(idx)
+                        } else {
+                            None
+                        };
+
+                        // Compute exact minimum wait timeout so the thread sleeps deeply when idle or locked!
+                        let mut timeout_ms: u32 = if is_locked {
+                            30_000
+                        } else if win_dirty {
                             let rem = Duration::from_millis(75)
                                 .saturating_sub(win_dirty_since.elapsed());
                             rem.as_millis().min(75) as u32
@@ -985,22 +1200,25 @@ impl BackgroundRuntime {
                                 .saturating_sub(notif_dirty_since.elapsed());
                             rem.as_millis().min(300) as u32
                         } else if need_live_stats {
-                            let rem = Duration::from_millis(1500)
+                            let rem = Duration::from_millis(stats_interval_ms)
                                 .saturating_sub(last_stats_at.elapsed());
-                            rem.as_millis().clamp(50, 1500) as u32
+                            rem.as_millis().clamp(50, stats_interval_ms as u128) as u32
                         } else {
                             15_000
                         };
-                        if !stage2_done {
-                            let rem = Duration::from_millis(450).saturating_sub(hub_boot.elapsed());
-                            timeout_ms = timeout_ms.min(rem.as_millis().clamp(15, 450) as u32);
-                        } else if !stage3_done {
-                            let rem = Duration::from_millis(1050).saturating_sub(hub_boot.elapsed());
-                            timeout_ms = timeout_ms.min(rem.as_millis().clamp(15, 1050) as u32);
+                        if !is_locked {
+                            if !stage2_done {
+                                let rem =
+                                    Duration::from_millis(450).saturating_sub(hub_boot.elapsed());
+                                timeout_ms = timeout_ms.min(rem.as_millis().clamp(15, 450) as u32);
+                            } else if !stage3_done {
+                                let rem =
+                                    Duration::from_millis(1050).saturating_sub(hub_boot.elapsed());
+                                timeout_ms = timeout_ms.min(rem.as_millis().clamp(15, 1050) as u32);
+                            }
                         }
 
-                        let wait =
-                            unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+                        let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
                         let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0);
 
                         if idx == 0 || stop_h.load(Ordering::Relaxed) {
@@ -1013,14 +1231,18 @@ impl BackgroundRuntime {
                             }
                         } else if idx == 2 {
                             // Config/manual wake: check new pins & brightness immediately
+                            let dpi_s = (*dpi_h.lock()).max(0.5);
+                            let pin_px = if dpi_s >= 1.75 { 144 } else { 112 };
                             for pin in &cfg.pins {
                                 if !pin.path.is_empty() && seen_h.lock().insert(pin.path.clone()) {
-                                    if let Some(bmp) = extract_icon_bgra(&pin.path, 112) {
+                                    if let Some(bmp) = extract_icon_bgra(&pin.path, pin_px) {
                                         let _ = ev_tx_h.send(WorkerEvent::IconReady(
                                             pin.path.clone(),
                                             Arc::new(bmp),
                                         ));
                                         notify_h();
+                                    } else {
+                                        seen_h.lock().remove(&pin.path);
                                     }
                                 }
                             }
@@ -1047,9 +1269,12 @@ impl BackgroundRuntime {
                                     notify_h();
                                 }
                             }
-                        } else if privacy_idx == Some(idx) {
-                            if let Some(ref pw) = privacy_watcher {
-                                pw.rearm();
+                        } else if idx >= privacy_start && idx < privacy_end {
+                            let fired = handles[idx as usize];
+                            if let Some(ref mut pw) = privacy_watcher {
+                                if !pw.rearm_handle(fired) && pw.event_handles().is_empty() {
+                                    privacy_watcher = None;
+                                }
                             }
                             let p = check_privacy_in_use();
                             if p != last_privacy {
@@ -1061,13 +1286,22 @@ impl BackgroundRuntime {
                                 notify_h();
                             }
                         } else if notif_idx == Some(idx) {
-                            if let Some(ref nw) = notif_watcher {
-                                nw.rearm();
+                            let keep = notif_watcher
+                                .as_ref()
+                                .is_some_and(|nw| nw.rearm());
+                            if !keep {
+                                // Stop waiting on a dead FindFirstChangeNotification handle (prevents 100% spin!)
+                                notif_watcher = None;
                             }
                             if !notif_dirty {
                                 notif_dirty = true;
                                 notif_dirty_since = Instant::now();
                             }
+                        }
+
+                        // While Windows session is locked, skip all active desktop polling/probes.
+                        if locked_h.load(Ordering::Relaxed) {
+                            continue;
                         }
 
                         // Staggered Stage 2 (+450ms): WinRT SMTC, Privacy, WPN notifications, Recycle Bin
@@ -1108,7 +1342,7 @@ impl BackgroundRuntime {
                             notify_h();
                         }
 
-                        // Staggered Stage 3 (+1050ms): Slow AI Quota disk scan & Proxy HTTP probe
+                        // Staggered Stage 3 (+1050ms): Slow AI Quota disk scan & non-blocking Proxy probe
                         if stage2_done
                             && !stage3_done
                             && hub_boot.elapsed() >= Duration::from_millis(1050)
@@ -1121,15 +1355,30 @@ impl BackgroundRuntime {
                                     any_s3 = true;
                                 }
                             }
-                            if cfg.stage_wall.show_proxy_in_menu_bar {
+                            if cfg.stage_wall.show_proxy_in_menu_bar
+                                && !proxy_in_flight.swap(true, Ordering::AcqRel)
+                            {
                                 last_proxy_at = Instant::now();
-                                let p = probe_proxy_status(
-                                    &cfg.stage_wall.proxy_controller_url,
-                                    &cfg.stage_wall.proxy_secret,
-                                );
-                                let _ = ev_tx_h.send(WorkerEvent::ProxyUpdated(Box::new(p.clone())));
-                                last_proxy = Some(p);
-                                any_s3 = true;
+                                let ctrl_url = cfg.stage_wall.proxy_controller_url.clone();
+                                let secret = cfg.stage_wall.proxy_secret.clone();
+                                let ev_p = ev_tx_h.clone();
+                                let notify_p = notify_h_bg.clone();
+                                let in_flight = proxy_in_flight.clone();
+                                let last_p = last_proxy.clone();
+                                let streak = proxy_fail_streak.clone();
+                                std::thread::spawn(move || {
+                                    let p = probe_proxy_status(&ctrl_url, &secret);
+                                    if p.active {
+                                        streak.store(0, Ordering::Relaxed);
+                                    } else {
+                                        let cur = streak.load(Ordering::Relaxed);
+                                        streak.store((cur + 1).min(4), Ordering::Relaxed);
+                                    }
+                                    *last_p.lock() = Some(p.clone());
+                                    let _ = ev_p.send(WorkerEvent::ProxyUpdated(Box::new(p)));
+                                    in_flight.store(false, Ordering::Release);
+                                    notify_p();
+                                });
                             }
                             if any_s3 {
                                 notify_h();
@@ -1142,7 +1391,7 @@ impl BackgroundRuntime {
                             let own = hwnds_h.lock().clone();
                             let dpi_s = (*dpi_h.lock()).max(0.5);
                             let icon_px = if dpi_s >= 1.75 { 144 } else { 112 };
-                            let top_bar_h = if cfg.menubar.enabled && cfg.menubar.reserve {
+                            let top_bar_h = if should_reserve_menubar_work_area(&cfg.menubar) {
                                 (32.0 * dpi_s).round() as i32
                             } else {
                                 0
@@ -1151,6 +1400,25 @@ impl BackgroundRuntime {
                                 * dpi_s)
                                 .round() as i32;
                             let scan = scan_desktop_windows(&own, top_bar_h, dock_zone_h);
+
+                            // Prune stale per-HWND keys & retry entries so long sessions stay bounded
+                            if icon_fail_retries.len() > 256 {
+                                icon_fail_retries
+                                    .retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300));
+                            }
+                            let live_hwnd_keys: HashSet<String> = scan
+                                .windows
+                                .iter()
+                                .map(|w| format!("hwnd:{}", w.hwnd))
+                                .collect();
+                            {
+                                let mut seen = seen_h.lock();
+                                if seen.len() > 384 {
+                                    seen.retain(|k| {
+                                        !k.starts_with("hwnd:") || live_hwnd_keys.contains(k)
+                                    });
+                                }
+                            }
 
                             // Lazily extract icons ONLY for newly-seen running windows
                             let mut new_icon_sent = false;
@@ -1185,7 +1453,9 @@ impl BackgroundRuntime {
                                             .or_else(|| extract_icon_bgra(&w.exe_path, icon_px))
                                     } else {
                                         extract_icon_bgra(&w.exe_path, icon_px)
-                                            .or_else(|| extract_window_icon_bgra(w.hwnd, icon_px as u32))
+                                            .or_else(|| {
+                                                extract_window_icon_bgra(w.hwnd, icon_px as u32)
+                                            })
                                     };
                                     if let Some(bmp) = bmp_opt {
                                         icon_fail_retries.remove(&key);
@@ -1234,11 +1504,12 @@ impl BackgroundRuntime {
 
                         // 3. Lightweight system stats (CPU / RAM / Battery / Net, ~20us, 0 disk I/O!)
                         if need_live_stats
-                            && last_stats_at.elapsed() >= Duration::from_millis(1500)
+                            && last_stats_at.elapsed() >= Duration::from_millis(stats_interval_ms)
                         {
                             last_stats_at = Instant::now();
                             // Slowly refresh recycle bin count once per 60s (instead of 1.2s!)
-                            if last_recycle_at.elapsed() >= Duration::from_secs(60) {
+                            if !is_fullscreen && last_recycle_at.elapsed() >= Duration::from_secs(60)
+                            {
                                 last_recycle_at = Instant::now();
                                 shared_rec_h.store(query_recycle_bin_count(), Ordering::Relaxed);
                             }
@@ -1254,44 +1525,147 @@ impl BackgroundRuntime {
                         }
 
                         // 4. AI Quota (strictly obeys cfg.ai_quota.refresh_sec + file mtime/len cache!)
-                        if stage3_done && cfg.ai_quota.enabled {
+                        if stage3_done && !is_fullscreen && cfg.ai_quota.enabled {
                             if let Some(ai) = ai_collector.collect_if_due(&cfg.ai_quota, false) {
                                 let _ = ev_tx_h.send(WorkerEvent::AiQuotaUpdated(Box::new(ai)));
                                 notify_h();
                             }
+                            let relay_interval =
+                                Duration::from_secs(cfg.ai_quota.refresh_sec.max(90) as u64);
+                            let relays_due =
+                                last_relay_at.is_none_or(|t| t.elapsed() >= relay_interval);
+                            if relays_due {
+                                let enabled_relays: Vec<_> = cfg
+                                    .ai_quota
+                                    .relays
+                                    .iter()
+                                    .filter(|r| r.enabled)
+                                    .cloned()
+                                    .collect();
+                                if !enabled_relays.is_empty() {
+                                    last_relay_at = Some(Instant::now());
+                                    let ev_r = ev_tx_h.clone();
+                                    let notify_r = notify_h_bg.clone();
+                                    let show_used = cfg.ai_quota.show_used_pct;
+                                    let low_thr = cfg.ai_quota.low_threshold;
+                                    std::thread::spawn(move || {
+                                        let results: Vec<AiProviderQuota> = enabled_relays
+                                            .iter()
+                                            .map(|r| query_relay_quota(r, show_used, low_thr))
+                                            .collect();
+                                        let _ = ev_r.send(WorkerEvent::RelaysUpdated(results));
+                                        notify_r();
+                                    });
+                                }
+                            }
                         }
 
-                        // 5. Proxy status (only every 20s and ONLY if shown in menu bar!)
+                        // 5. Non-blocking Proxy status with exponential backoff when no Clash is running!
+                        let proxy_backoff_secs = match proxy_fail_streak.load(Ordering::Relaxed) {
+                            0 => 20,
+                            1 => 40,
+                            2 => 80,
+                            _ => 120,
+                        };
                         if stage3_done
+                            && !is_fullscreen
                             && cfg.stage_wall.show_proxy_in_menu_bar
-                            && last_proxy_at.elapsed() >= Duration::from_secs(20)
+                            && last_proxy_at.elapsed() >= Duration::from_secs(proxy_backoff_secs)
+                            && !proxy_in_flight.swap(true, Ordering::AcqRel)
                         {
                             last_proxy_at = Instant::now();
-                            let p = probe_proxy_status(
-                                &cfg.stage_wall.proxy_controller_url,
-                                &cfg.stage_wall.proxy_secret,
-                            );
-                            let changed = last_proxy.as_ref().is_none_or(|prev| {
-                                prev.active != p.active
-                                    || prev.delay_ms != p.delay_ms
-                                    || prev.mode != p.mode
-                                    || prev.node_name != p.node_name
+                            let ctrl_url = cfg.stage_wall.proxy_controller_url.clone();
+                            let secret = cfg.stage_wall.proxy_secret.clone();
+                            let ev_p = ev_tx_h.clone();
+                            let notify_p = notify_h_bg.clone();
+                            let in_flight = proxy_in_flight.clone();
+                            let last_p = last_proxy.clone();
+                            let streak = proxy_fail_streak.clone();
+                            std::thread::spawn(move || {
+                                let p = probe_proxy_status(&ctrl_url, &secret);
+                                if p.active {
+                                    streak.store(0, Ordering::Relaxed);
+                                } else {
+                                    let cur = streak.load(Ordering::Relaxed);
+                                    streak.store((cur + 1).min(4), Ordering::Relaxed);
+                                }
+                                let changed = {
+                                    let mut guard = last_p.lock();
+                                    let diff = guard.as_ref().is_none_or(|prev| {
+                                        prev.active != p.active
+                                            || prev.delay_ms != p.delay_ms
+                                            || prev.mode != p.mode
+                                            || prev.node_name != p.node_name
+                                    });
+                                    if diff {
+                                        *guard = Some(p.clone());
+                                    }
+                                    diff
+                                };
+                                if changed {
+                                    let _ = ev_p.send(WorkerEvent::ProxyUpdated(Box::new(p)));
+                                    notify_p();
+                                }
+                                in_flight.store(false, Ordering::Release);
                             });
-                            if changed {
-                                last_proxy = Some(p.clone());
-                                let _ = ev_tx_h.send(WorkerEvent::ProxyUpdated(Box::new(p)));
-                                notify_h();
+                        }
+
+                        // 6. Live Weather for active Weather Desktop Widgets (lazy at Stage 3 + every 20 min!)
+                        if stage3_done && !is_fullscreen && cfg.widgets.enabled {
+                            let mut due_cities: Vec<(String, String)> = Vec::new();
+                            let mut active_keys: HashSet<String> = HashSet::new();
+                            for item in &cfg.widgets.items {
+                                if item.kind == "weather" {
+                                    let city = if item.title.trim().is_empty() {
+                                        cfg.widgets.weather_city.clone()
+                                    } else {
+                                        item.title.clone()
+                                    };
+                                    let key = normalize_weather_city_key(&city);
+                                    active_keys.insert(key.clone());
+                                    let due = weather_fetched_at
+                                        .get(&key)
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(20 * 60));
+                                    if due && !due_cities.iter().any(|(k, _)| k == &key) {
+                                        weather_fetched_at.insert(key.clone(), Instant::now());
+                                        due_cities.push((key, city));
+                                    }
+                                }
+                            }
+                            if weather_fetched_at.len() > 32 {
+                                weather_fetched_at.retain(|k, _| active_keys.contains(k));
+                            }
+                            if !due_cities.is_empty() {
+                                let ev_tx_w = ev_tx_h.clone();
+                                let notify_w = notify_h_bg.clone();
+                                std::thread::spawn(move || {
+                                    for (key, city) in due_cities {
+                                        let weather = fetch_weather_for_city(&city);
+                                        let _ = ev_tx_w.send(WorkerEvent::WeatherUpdated {
+                                            key,
+                                            weather: Box::new(weather),
+                                        });
+                                        notify_w();
+                                    }
+                                });
                             }
                         }
                     }
 
+                    // Ordered teardown: revoke WinRT SMTC & stop SetWinEventHook BEFORE closing handles!
+                    drop(media_watcher);
+                    stop_desktop_window_event_hook();
+                    if let Some(wh) = win_hook_handle {
+                        let _ = wh.join();
+                    }
                     unsafe {
                         let _ = CloseHandle(HANDLE(win_wake_raw as *mut _));
-                        let _ = CloseHandle(HANDLE(hub_wake_raw as *mut _));
                         let _ = CloseHandle(HANDLE(media_wake_raw as *mut _));
                     }
                 })
-                .ok();
+            {
+                threads.push(h);
+            }
         }
 
         Self {
@@ -1299,8 +1673,37 @@ impl BackgroundRuntime {
             event_rx,
             stop,
             stop_event_raw,
+            hub_wake_raw,
+            wake_pending,
+            session_locked,
+            fullscreen_active,
             own_hwnds,
             shared_dpi,
+            threads,
+        }
+    }
+
+    /// Clears the coalesced UI wakeup flag right BEFORE draining `event_rx` on the UI thread.
+    #[inline]
+    pub fn ack_ui_wake(&self) {
+        self.wake_pending.store(false, Ordering::Release);
+    }
+
+    pub fn set_session_locked(&self, locked: bool) {
+        let prev = self.session_locked.swap(locked, Ordering::SeqCst);
+        if prev && !locked && self.hub_wake_raw != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(self.hub_wake_raw as *mut _));
+            }
+        }
+    }
+
+    pub fn set_fullscreen_active(&self, active: bool) {
+        let prev = self.fullscreen_active.swap(active, Ordering::SeqCst);
+        if prev && !active && self.hub_wake_raw != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(self.hub_wake_raw as *mut _));
+            }
         }
     }
 
@@ -1321,13 +1724,27 @@ impl Drop for BackgroundRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+        stop_desktop_window_event_hook();
         if self.stop_event_raw != 0 {
             unsafe {
-                let h = HANDLE(self.stop_event_raw as *mut _);
-                let _ = SetEvent(h);
-                let _ = CloseHandle(h);
+                let _ = SetEvent(HANDLE(self.stop_event_raw as *mut _));
+            }
+        }
+        // Join all worker threads BEFORE closing shared kernel handles (prevents UAF / handle reuse UB!)
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+        if self.stop_event_raw != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.stop_event_raw as *mut _));
             }
             self.stop_event_raw = 0;
+        }
+        if self.hub_wake_raw != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.hub_wake_raw as *mut _));
+            }
+            self.hub_wake_raw = 0;
         }
     }
 }

@@ -13,26 +13,36 @@ use crate::views::popovers::{ActivePopover, PopoverHost};
 use crate::views::settings::SettingsView;
 use crate::views::stage_wall::StageWallView;
 use crate::views::widget_gallery::WidgetGalleryView;
-use crate::views::widgets::WidgetsView;
+use crate::views::widgets::{
+    next_widget_accent, next_widget_size, todo_clear_done, todo_delete_at, WidgetsView,
+};
 use crate::worker::{BackgroundRuntime, WorkerCommand, WorkerEvent};
 use crossbeam_channel::unbounded;
+use macdesk_core::ai_quota::{merge_ai_quota_providers, AiProviderQuota};
 use macdesk_core::config::{
-    ConfigStore, DockPin, HotCornersConfig, LaunchpadCategory, WidgetItemConfig,
+    should_reserve_menubar_work_area, AiRelayConfig, ConfigStore, DockPin, HotCornersConfig,
+    LaunchpadCategory, WidgetItemConfig,
 };
 use macdesk_core::dock_metrics::{should_reserve_dock_work_area, ScreenRect};
 use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
 use macdesk_core::state::AppSnapshot;
 use macdesk_gfx::{
-    register_raw_mouse_sink, take_raw_mouse_flags, GlassStyle, GpuDevice, RendererMode, Theme,
-    WM_APP_TRAY, WM_APP_WAKE,
+    clear_any_window_event, has_any_window_event, is_raw_mouse_sink_active,
+    register_raw_mouse_sink, register_wts_session_notifications, take_dcomp_needs_commit,
+    take_raw_mouse_flags, unregister_raw_mouse_sink, unregister_wts_session_notifications,
+    GlassStyle, GpuDevice, RendererMode, Theme, WM_APP_TRAY, WM_APP_WAKE,
 };
 use macdesk_win32::drag_drop::start_file_drag_out;
 use macdesk_win32::keyhook::{
-    configure_hotkeys, set_hotkey_wake_target, spawn_keyboard_hook_thread, HotkeyEvent,
+    configure_hotkeys, reset_hook_state, set_fullscreen_bypass, set_hotkey_wake_target,
+    spawn_keyboard_hook_thread, stop_keyboard_hook_thread, HotkeyEvent,
 };
 use macdesk_win32::net_stats::{query_self_telemetry, ProcessTelemetry};
-use macdesk_win32::osd_suppress::{set_taskbar_guard_hidden, suppress_win10_native_osd, CrashGuardHandle};
+use macdesk_win32::osd_suppress::{
+    restart_osd_hook_for_explorer, set_taskbar_guard_hidden, stop_osd_hook_thread,
+    suppress_win10_native_osd, CrashGuardHandle,
+};
 use macdesk_win32::traybridge::OwnTrayIcon;
 use macdesk_win32::util::{
     friendly_app_name, open_explorer, open_recycle_bin, shell_open, show_in_folder, to_wide,
@@ -43,10 +53,9 @@ use macdesk_win32::windows::{
     get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
     open_native_system_tray, power_action, refit_maximized_windows_to_work_area,
     relaunch_as_admin, restore_default_work_area, restore_original_system_state,
-    set_desktop_icons_visible, set_gamma_brightness, set_keep_awake, set_night_shift,
-    set_primary_work_area_insets, set_taskbar_mode, set_taskbar_mode_explicit, show_desktop,
-    snap_foreground_window, snapshot_original_system_state, toggle_pin_top, unregister_appbar,
-    SnapLayout,
+    set_gamma_brightness, set_keep_awake, set_night_shift, set_primary_work_area_insets,
+    set_taskbar_mode, set_taskbar_mode_explicit, show_desktop, snap_foreground_window,
+    snapshot_original_system_state, toggle_pin_top, SnapLayout,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -55,14 +64,14 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
-    QS_ALLINPUT, WM_QUIT,
+    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
 };
 
 fn main() {
@@ -73,10 +82,21 @@ fn main() {
 
 fn run() -> anyhow::Result<()> {
     // 1. Per-Monitor DPI v2 & STA COM init for Direct2D/DirectWrite/OLE
-    unsafe {
+    let com_initialized = unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()
+    };
+    struct MainComGuard(bool);
+    impl Drop for MainComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
     }
+    let _main_com_guard = MainComGuard(com_initialized);
 
     let args: Vec<String> = std::env::args().collect();
     let smoke_test_secs: Option<u64> = args
@@ -130,11 +150,13 @@ fn run() -> anyhow::Result<()> {
         cfg_store.data.logging.debug,
     ));
 
-    // Crash-safe panic hook: logs full panic location to disk and immediately un-hides the
-    // native Windows taskbar before aborting (double safety net alongside macdesk-guard.exe!)
+    // Crash-safe panic hook: restore native Windows taskbar FIRST (before any disk I/O that could
+    // fail or lock) and then write the panic location to the log file!
     if !is_test_run {
         let panic_logger = logger.clone();
         std::panic::set_hook(Box::new(move |info| {
+            set_taskbar_guard_hidden(false);
+            set_taskbar_mode_explicit("normal", false);
             let loc = info
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -146,8 +168,6 @@ fn run() -> anyhow::Result<()> {
                 .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
                 .unwrap_or("panic");
             panic_logger.error("panic", format!("Fatal panic at {loc}: {payload}"));
-            set_taskbar_guard_hidden(false);
-            set_taskbar_mode_explicit("normal", false);
         }));
     }
 
@@ -178,7 +198,7 @@ fn run() -> anyhow::Result<()> {
     let renderer_mode = cli_renderer_mode
         .or_else(|| RendererMode::from_str_opt(&cfg_store.data.renderer))
         .unwrap_or(RendererMode::Warp);
-    let gpu = GpuDevice::new_with_mode(renderer_mode)?;
+    let mut gpu = GpuDevice::new_with_mode(renderer_mode)?;
     logger.info(
         "boot",
         format!(
@@ -193,9 +213,11 @@ fn run() -> anyhow::Result<()> {
     let mut screen_h = mon_rect.height().max(720);
 
     // 6. Create all DirectComposition views (Popovers/Overlays/Settings stay hidden = 0 VRAM until opened!)
-    let mut menubar = MenuBarView::new(screen_w)?;
+    let mut menubar = MenuBarView::new(screen_w, screen_h)?;
     let init_dpi = menubar.win.dpi_scale.max(0.5);
     gpu.set_screen_logical_size(screen_w as f32 / init_dpi, screen_h as f32 / init_dpi);
+    let pin_keys: Vec<String> = cfg_store.data.pins.iter().map(|p| p.path.clone()).collect();
+    gpu.set_pinned_icon_keys(&pin_keys);
     let mut dock = DockView::new(screen_w, screen_h, &cfg_store.data)?;
     let mut island = DynamicIslandView::new(screen_w)?;
     let mut widgets = WidgetsView::new(screen_w, screen_h, &cfg_store.data)?;
@@ -205,12 +227,17 @@ fn run() -> anyhow::Result<()> {
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
     let mut settings = SettingsView::new(screen_w, screen_h)?;
 
-    // Register zero-polling Win32 Raw Input mouse sink on MenuBar HWND so idle main loop sleeps at 0 Hz!
-    let raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
+    // Register zero-polling Win32 Raw Input mouse sink & WTS session lock/unlock notifications on MenuBar HWND
+    let mut raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
+    let wts_registered = if is_test_run {
+        false
+    } else {
+        register_wts_session_notifications(menubar.win.hwnd())
+    };
     set_hotkey_wake_target(menubar.win.hwnd_isize(), WM_APP_WAKE);
 
-    // Own system tray icon hosted on MenuBar HWND
-    let _own_tray = if is_test_run {
+    // Own system tray icon hosted on MenuBar HWND (recreated automatically if explorer.exe restarts!)
+    let mut own_tray = if is_test_run {
         None
     } else {
         Some(OwnTrayIcon::add(
@@ -230,7 +257,6 @@ fn run() -> anyhow::Result<()> {
         menubar.win.hwnd_isize(),
         dock.win.hwnd_isize(),
         island.win.hwnd_isize(),
-        widgets.win.hwnd_isize(),
         popovers.win.hwnd_isize(),
         overlays.win.hwnd_isize(),
         stage_wall.win.hwnd_isize(),
@@ -244,7 +270,7 @@ fn run() -> anyhow::Result<()> {
                         dpi_s: f32,
                         own: &HashSet<isize>,
                         refit: bool| {
-        let top_px = if cfg.menubar.enabled && cfg.menubar.reserve {
+        let top_px = if should_reserve_menubar_work_area(&cfg.menubar) {
             (32.0 * dpi_s).round() as i32
         } else {
             0
@@ -266,7 +292,7 @@ fn run() -> anyhow::Result<()> {
         // triggering a duplicate refit storm before Frame 1 renders! A single gentle staggered
         // refit runs once at +220ms ONLY for pre-existing maximized windows overlapping MenuBar.
         let dpi_s = menubar.win.dpi_scale;
-        let top_px = if cfg_store.data.menubar.enabled && cfg_store.data.menubar.reserve {
+        let top_px = if should_reserve_menubar_work_area(&cfg_store.data.menubar) {
             (32.0 * dpi_s).round() as i32
         } else {
             0
@@ -287,6 +313,9 @@ fn run() -> anyhow::Result<()> {
     }
     if cfg_store.data.night_shift.enabled && !is_test_run {
         set_night_shift(true, cfg_store.data.night_shift.warmth);
+        if let Some(ref g) = guard {
+            g.set_gamma_dirty(true);
+        }
     }
     if cfg_store.data.osd.replace_native && !is_test_run {
         suppress_win10_native_osd(true);
@@ -301,11 +330,24 @@ fn run() -> anyhow::Result<()> {
         cfg_store.data.clone(),
         logger.clone(),
     );
+    let win11_icon_kinds = || -> Vec<String> {
+        vec![
+            "explorer".into(),
+            "downloads".into(),
+            "trash_empty".into(),
+            "trash_full".into(),
+            "settings".into(),
+        ]
+    };
+    let mut win11_icons_requested = false;
+    if cfg_store.data.icon_style == "win11" {
+        win11_icons_requested = true;
+        bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));
+    }
     for h in [
         menubar.win.hwnd_isize(),
         dock.win.hwnd_isize(),
         island.win.hwnd_isize(),
-        widgets.win.hwnd_isize(),
         popovers.win.hwnd_isize(),
         overlays.win.hwnd_isize(),
         stage_wall.win.hwnd_isize(),
@@ -336,7 +378,10 @@ fn run() -> anyhow::Result<()> {
     let mut auto_update_checked = false;
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
     let mut last_frame = Instant::now();
-    let mut last_clock_sec = chrono::Local::now().timestamp();
+    let init_dt = chrono::Local::now();
+    let mut clock_anchor_instant = Instant::now();
+    let mut clock_anchor_unix_ms = init_dt.timestamp_millis();
+    let mut last_clock_sec = init_dt.timestamp();
     let mut last_clock_poll = Instant::now();
     let mut last_mid_cursor_at = Instant::now() - Duration::from_secs(1);
     let mut last_edge_cursor_at = Instant::now() - Duration::from_secs(1);
@@ -347,10 +392,12 @@ fn run() -> anyhow::Result<()> {
     let mut hot_corner_dwell: Option<(&'static str, Instant, bool)> = None;
     let mut keep_awake = false;
     let mut temp_taskbar_visible = false;
+    let mut session_locked = false;
     let mut prev_mouse_down = false;
     let mut smoothed_fps = 180.0f32;
     let mut running = true;
     let mut relaunching = false;
+    let mut end_session_restored = false;
     let mut was_heavy_open = false;
     let mut trim_due_at: Option<Instant> = None;
     let mut last_wa_check = Instant::now();
@@ -367,6 +414,7 @@ fn run() -> anyhow::Result<()> {
     let mut last_appbar_sig = (
         cfg_store.data.menubar.enabled,
         cfg_store.data.menubar.reserve,
+        cfg_store.data.menubar.hide_mode.clone(),
         cfg_store.data.dock.enabled,
         cfg_store.data.dock.reserve,
         cfg_store.data.dock.hide_mode.clone(),
@@ -374,12 +422,22 @@ fn run() -> anyhow::Result<()> {
         cfg_store.data.dock.bottom_offset.round() as i32,
         cfg_store.data.taskbar.mode.clone(),
     );
+    menubar.sync_hide_target(&cfg_store.data, &snap, false);
     let mut last_osd_replace = cfg_store.data.osd.replace_native;
     let mut last_keys_cfg = cfg_store.data.keys.clone();
     let mut app_vol_overrides: HashMap<String, (u8, bool, Instant)> = HashMap::new();
     let mut audio_dev_override: Option<(String, String, Instant)> = None;
     let mut local_cleared_notif_id: i64 = 0;
     let mut local_dismissed_notifs: HashSet<i64> = HashSet::new();
+    let mut latest_local_ai_providers: Vec<AiProviderQuota> = Vec::new();
+    let mut latest_relay_providers: Vec<AiProviderQuota> = Vec::new();
+
+    let queue_save_cfg = |bg: &BackgroundRuntime, store: &ConfigStore| {
+        bg.send(WorkerCommand::SaveConfigDisk {
+            dir: store.data_dir().to_path_buf(),
+            cfg: Box::new(store.data.clone()),
+        });
+    };
 
     while running {
         // Pump all pending Win32 messages without blocking
@@ -399,16 +457,20 @@ fn run() -> anyhow::Result<()> {
         }
 
         // Drain granular OS-event-driven background updates (zero monolithic AppSnapshot cloning!)
+        bg.ack_ui_wake();
+        let mut had_bg_event = false;
         while let Ok(ev) = bg.event_rx.try_recv() {
+            had_bg_event = true;
             match ev {
                 WorkerEvent::WindowsUpdated(scan) => {
                     let s = *scan;
                     let next_fs = s.fullscreen_active;
+                    let fs_changed = next_fs != snap.fullscreen_active;
                     let mb_changed = s.active_app_name != snap.active_app_name
-                        || next_fs != snap.fullscreen_active
+                        || fs_changed
                         || s.primary_has_maximized != snap.primary_has_maximized;
                     let dock_changed = s.active_hwnd != snap.active_hwnd
-                        || next_fs != snap.fullscreen_active
+                        || fs_changed
                         || s.primary_has_maximized != snap.primary_has_maximized
                         || s.dock_overlapped != snap.dock_overlapped
                         || s.windows.len() != snap.windows.len()
@@ -416,7 +478,7 @@ fn run() -> anyhow::Result<()> {
                             .iter()
                             .zip(snap.windows.iter())
                             .any(|(a, b)| a.hwnd != b.hwnd || a.minimized != b.minimized || a.is_active != b.is_active);
-                    let island_changed = next_fs != snap.fullscreen_active;
+                    let island_changed = fs_changed;
 
                     snap.active_hwnd = s.active_hwnd;
                     snap.active_app_name = s.active_app_name;
@@ -426,7 +488,23 @@ fn run() -> anyhow::Result<()> {
                     snap.dock_overlapped = s.dock_overlapped;
                     snap.windows = s.windows;
 
+                    if fs_changed {
+                        bg.set_fullscreen_active(next_fs);
+                        set_fullscreen_bypass(session_locked || next_fs);
+                        if !is_test_run {
+                            if next_fs {
+                                let _ = unregister_raw_mouse_sink();
+                            } else if !session_locked && !is_raw_mouse_sink_active() {
+                                raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
+                            }
+                        }
+                        if cfg_store.data.widgets.enabled || widgets.any_visible() {
+                            widgets.dirty = true;
+                        }
+                    }
+
                     dock.sync_hide_target(&cfg_store.data, &snap);
+                    menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
                     if next_fs && matches!(popovers.active, ActivePopover::DockPreview { .. }) {
                         popovers.close();
                     }
@@ -457,11 +535,12 @@ fn run() -> anyhow::Result<()> {
                     // Compare FORMATTED text so 1 B/s background TCP noise NEVER triggers full repaints!
                     let net_text_changed = format_net_speed_short(next.net_rx_bps)
                         != format_net_speed_short(snap.stats.net_rx_bps);
-                    let mb_changed = next.cpu_pct != snap.stats.cpu_pct
+                    let cpu_ram_bat_changed = next.cpu_pct != snap.stats.cpu_pct
                         || next.ram_pct != snap.stats.ram_pct
-                        || (cfg_store.data.menubar.show_net_speed && net_text_changed)
                         || next.battery_pct != snap.stats.battery_pct
                         || next.battery_charging != snap.stats.battery_charging;
+                    let mb_changed = cpu_ram_bat_changed
+                        || (cfg_store.data.menubar.show_net_speed && net_text_changed);
                     let dock_changed = next.recycle_count != snap.stats.recycle_count;
                     let has_stats_widget = if cfg_store.data.widgets.items.is_empty() {
                         cfg_store.data.widgets.stats
@@ -474,6 +553,7 @@ fn run() -> anyhow::Result<()> {
                             || next.ram_pct != snap.stats.ram_pct
                             || net_text_changed);
                     let cc_changed = next.brightness != snap.stats.brightness;
+                    let mem_changed = (next.process_mem_mb - snap.stats.process_mem_mb).abs() >= 0.5;
 
                     snap.stats = next;
                     if mb_changed {
@@ -483,15 +563,15 @@ fn run() -> anyhow::Result<()> {
                         dock.dirty = true;
                     }
                     if widgets_changed {
-                        widgets.dirty = true;
+                        widgets.mark_kind_dirty("stats");
                     }
                     if cc_changed && matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
                         popovers.dirty = true;
                     }
-                    if stage_wall.open {
+                    if stage_wall.open && (cpu_ram_bat_changed || net_text_changed) {
                         stage_wall.dirty = true;
                     }
-                    if settings.open && !settings.minimized && settings.active_tab == 8 {
+                    if settings.open && !settings.minimized && settings.active_tab == 8 && mem_changed {
                         settings.dirty = true;
                     }
                 }
@@ -544,7 +624,7 @@ fn run() -> anyhow::Result<()> {
                             cfg_store.data.widgets.items.iter().any(|w| w.kind == "media")
                         };
                         if cfg_store.data.widgets.enabled && has_media_widget {
-                            widgets.dirty = true;
+                            widgets.mark_kind_dirty("media");
                         }
                     }
                 }
@@ -572,10 +652,16 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 WorkerEvent::AiQuotaUpdated(ai) => {
-                    let ai = *ai;
-                    let changed = ai.compact_text != snap.ai_quota.compact_text
-                        || ai.is_low != snap.ai_quota.is_low;
-                    snap.ai_quota = ai;
+                    latest_local_ai_providers = ai.providers;
+                    let merged = merge_ai_quota_providers(
+                        &cfg_store.data.ai_quota,
+                        latest_local_ai_providers.clone(),
+                        latest_relay_providers.clone(),
+                    );
+                    let changed = merged.compact_text != snap.ai_quota.compact_text
+                        || merged.is_low != snap.ai_quota.is_low
+                        || merged.providers.len() != snap.ai_quota.providers.len();
+                    snap.ai_quota = merged;
                     if changed {
                         menubar.dirty = true;
                         island.mark_state_dirty();
@@ -585,7 +671,7 @@ fn run() -> anyhow::Result<()> {
                             cfg_store.data.widgets.items.iter().any(|w| w.kind == "ai_quota")
                         };
                         if cfg_store.data.widgets.enabled && has_ai_widget {
-                            widgets.dirty = true;
+                            widgets.mark_kind_dirty("ai_quota");
                         }
                     }
                     if matches!(popovers.active, ActivePopover::AiQuota { .. }) {
@@ -593,6 +679,34 @@ fn run() -> anyhow::Result<()> {
                     }
                     if stage_wall.open {
                         stage_wall.dirty = true;
+                    }
+                }
+                WorkerEvent::RelaysUpdated(relays) => {
+                    latest_relay_providers = relays;
+                    snap.ai_quota = merge_ai_quota_providers(
+                        &cfg_store.data.ai_quota,
+                        latest_local_ai_providers.clone(),
+                        latest_relay_providers.clone(),
+                    );
+                    menubar.dirty = true;
+                    island.mark_state_dirty();
+                    if cfg_store.data.widgets.enabled {
+                        widgets.mark_kind_dirty("ai_quota");
+                    }
+                    if matches!(popovers.active, ActivePopover::AiQuota { .. }) {
+                        popovers.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
+                }
+                WorkerEvent::WeatherUpdated { key, weather } => {
+                    snap.weather_by_city.insert(key, *weather);
+                    if cfg_store.data.widgets.enabled {
+                        widgets.mark_kind_dirty("weather");
+                    }
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
                     }
                 }
                 WorkerEvent::ProxyUpdated(p) => {
@@ -619,6 +733,82 @@ fn run() -> anyhow::Result<()> {
                     }
                     if stage_wall.open {
                         stage_wall.dirty = true;
+                    }
+                }
+                WorkerEvent::FolderBoxLoaded { path, entries } => {
+                    popovers.update_folder_box(&path, entries);
+                }
+                WorkerEvent::RecommendedPinsReady(recs) => {
+                    // Upgrade legacy cmd.exe pin to Windows Terminal if wt.exe is present
+                    if recs
+                        .iter()
+                        .any(|r| r.path.to_ascii_lowercase().ends_with("wt.exe"))
+                    {
+                        cfg_store
+                            .data
+                            .pins
+                            .retain(|p| !p.path.to_ascii_lowercase().ends_with("\\cmd.exe"));
+                    }
+                    let mut extract_paths = Vec::new();
+                    for rec in recs {
+                        let exists = cfg_store.data.pins.iter().any(|p| {
+                            p.path.eq_ignore_ascii_case(&rec.path)
+                                || (!rec.name.is_empty() && p.name.eq_ignore_ascii_case(&rec.name))
+                        });
+                        if !exists {
+                            extract_paths.push(rec.path.clone());
+                            cfg_store.data.pins.push(rec);
+                        }
+                    }
+                    if !extract_paths.is_empty() {
+                        bg.send(WorkerCommand::ExtractIconsBatch(extract_paths));
+                    }
+                    let pin_keys: Vec<String> = cfg_store.data.pins.iter().map(|p| p.path.clone()).collect();
+                    gpu.set_pinned_icon_keys(&pin_keys);
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    dock.dirty = true;
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                WorkerEvent::RelaysDiscovered(discovered) => {
+                    let mut added = 0usize;
+                    for item in discovered {
+                        let exists = cfg_store.data.ai_quota.relays.iter().any(|r| {
+                            macdesk_win32::ai_relay::normalize_relay_origin(&r.base_url)
+                                .eq_ignore_ascii_case(&item.base_url)
+                        });
+                        if !exists {
+                            cfg_store.data.ai_quota.relays.push(AiRelayConfig {
+                                id: format!(
+                                    "relay-{}-{}",
+                                    chrono::Utc::now().timestamp_millis(),
+                                    added
+                                ),
+                                ..item
+                            });
+                            added += 1;
+                        }
+                    }
+                    if added > 0 {
+                        queue_save_cfg(&bg, &cfg_store);
+                        bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                        bg.send(WorkerCommand::RefreshRelays);
+                        overlays.open(ActiveOverlay::Notice {
+                            title: format!("已自动导入 {added} 个本机中转站配置"),
+                            subtitle: "正在后台实时查询余额...".into(),
+                            expires_at: Instant::now() + Duration::from_millis(2400),
+                        });
+                    } else {
+                        overlays.open(ActiveOverlay::Notice {
+                            title: "未发现新的远端 API 中转站环境变量".into(),
+                            subtitle: "请点击「+ 添加中转站 / Key」手动粘贴域名和 API Key".into(),
+                            expires_at: Instant::now() + Duration::from_millis(2600),
+                        });
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
                     }
                 }
                 WorkerEvent::CatalogUpdated(items) => {
@@ -659,7 +849,7 @@ fn run() -> anyhow::Result<()> {
                         dock.dirty = true;
                         island.mark_state_dirty();
                         if cfg_store.data.widgets.enabled {
-                            widgets.dirty = true;
+                            widgets.mark_all_dirty();
                         }
                         if !popovers.active.is_none() {
                             popovers.dirty = true;
@@ -697,7 +887,7 @@ fn run() -> anyhow::Result<()> {
                         menubar.dirty = true;
                         dock.dirty = true;
                         if cfg_store.data.widgets.enabled {
-                            widgets.dirty = true;
+                            widgets.mark_all_dirty();
                         }
                         if !popovers.active.is_none() {
                             popovers.dirty = true;
@@ -715,15 +905,34 @@ fn run() -> anyhow::Result<()> {
                 }
                 WorkerEvent::IconReady(path, bmp) => {
                     gpu.get_or_upload_bgra(&path, bmp.width, bmp.height, &bmp.pixels);
-                    // Only dirty the exact view(s) that actually render this icon category!
-                    let is_tray = path.starts_with("tray:");
-                    let is_wall = path.starts_with("wall:");
-                    if !is_tray && !is_wall {
-                        dock.dirty = true;
+                    let evicted = gpu.drain_evicted_icon_keys();
+                    if !evicted.is_empty() {
+                        overlays.invalidate_requested_icons(&evicted);
+                        bg.send(WorkerCommand::InvalidateIcons(evicted));
                     }
-                    if !popovers.active.is_none()
-                        && (is_tray || !is_wall)
-                    {
+                    // Only dirty the exact view(s) that actually render this icon category!
+                    let is_tray = path.starts_with("tray:") || path.starts_with("win11-snap:");
+                    let is_wall = path.starts_with("wall:");
+                    let is_win11 = path.starts_with("win11:");
+                    if !is_tray && !is_wall {
+                        let used_by_dock = is_win11
+                            || cfg_store
+                                .data
+                                .pins
+                                .iter()
+                                .any(|p| p.path.eq_ignore_ascii_case(&path))
+                            || snap.windows.iter().any(|w| {
+                                w.exe_path.eq_ignore_ascii_case(&path)
+                                    || path
+                                        .strip_prefix("hwnd:")
+                                        .and_then(|s| s.parse::<isize>().ok())
+                                        == Some(w.hwnd)
+                            });
+                        if used_by_dock {
+                            dock.dirty = true;
+                        }
+                    }
+                    if !popovers.active.is_none() && (is_tray || !is_wall) {
                         popovers.dirty = true;
                     }
                     if overlays.active != ActiveOverlay::None && !is_tray && !is_wall {
@@ -840,7 +1049,9 @@ fn run() -> anyhow::Result<()> {
         }
 
         // Drain global hotkeys
+        let mut had_hotkey = false;
         while let Ok(hk) = hk_rx.try_recv() {
+            had_hotkey = true;
             match hk {
                 HotkeyEvent::ToggleLaunchpad => actions.push(AppAction::ToggleLaunchpad),
                 HotkeyEvent::ToggleSwitcher => actions.push(AppAction::ToggleSwitcher),
@@ -898,17 +1109,56 @@ fn run() -> anyhow::Result<()> {
             && if in_quiet_mid {
                 last_mid_cursor_at.elapsed() < Duration::from_millis(16)
             } else {
-                // Cap 1000Hz–8000Hz gaming mouse edge/hover polling to ~200Hz (5ms) when idle
-                // — faster than 180Hz VSync (5.55ms), zero latency penalty, 5x–40x fewer wakeups!
+                // Cap 1000Hz-8000Hz gaming mouse edge/hover polling to ~200Hz (5ms) when idle
+                // - faster than 180Hz VSync (5.55ms), zero latency penalty, 5x-40x fewer wakeups!
                 last_edge_cursor_at.elapsed() < Duration::from_millis(5)
             };
         let hot_corner_pending = matches!(hot_corner_dwell, Some((_, _, false)));
+
+        // Fast-path short-circuit for high-polling-rate (1000Hz-8000Hz) WM_INPUT storms:
+        // When ONLY a throttled raw mouse move woke us and no UI events/animations/dirty views exist,
+        // skip ALL 9+ view locks, ticks, Theme construction, and Local::now() and sleep immediately!
+        if can_throttle_cursor
+            && !had_bg_event
+            && !had_hotkey
+            && actions.is_empty()
+            && !hot_corner_pending
+            && !has_any_window_event()
+            && !menubar.dirty
+            && !dock.dirty
+            && !island.dirty
+            && !widgets.dirty
+            && !popovers.dirty
+            && !overlays.dirty
+            && !stage_wall.dirty
+            && !widget_gallery.dirty
+            && !settings.dirty
+            && !matches!(overlays.active, ActiveOverlay::ColorPicker)
+        {
+            let rem_ms = if in_quiet_mid {
+                Duration::from_millis(16)
+                    .saturating_sub(last_mid_cursor_at.elapsed())
+                    .as_millis()
+                    .clamp(1, 16) as u32
+            } else {
+                Duration::from_millis(5)
+                    .saturating_sub(last_edge_cursor_at.elapsed())
+                    .as_millis()
+                    .clamp(1, 5) as u32
+            };
+            unsafe {
+                MsgWaitForMultipleObjectsEx(None, rem_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+            woke_from_sleep = true;
+            continue;
+        }
+
         if (!can_throttle_cursor && raw_mouse_ev)
             || raw_click
             || first_cursor_sync
             || prev_any_animating
             || hot_corner_pending
-            || !raw_sink_ok
+            || (!raw_sink_ok && !session_locked && !snap.fullscreen_active)
         {
             first_cursor_sync = false;
             let now_cursor = Instant::now();
@@ -922,7 +1172,13 @@ fn run() -> anyhow::Result<()> {
             if last_cursor_in_mid {
                 last_mid_cursor_at = now_cursor;
             }
-            menubar.update_click_through(gx, gy);
+            menubar.update_global_cursor(
+                gx,
+                gy,
+                &cfg_store.data,
+                &snap,
+                popovers.is_top_popover_open(),
+            );
             dock.update_global_cursor(gx, gy, &cfg_store.data, &snap);
             island.update_global_cursor(gx, gy);
             popovers.update_dock_preview_hover(
@@ -1029,16 +1285,20 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
-        // Handle UI window events (including own tray icon clicks on menubar HWND)
-        menubar.handle_events(&mut actions);
-        dock.handle_events(&mut actions);
-        island.handle_events(&mut actions);
-        widgets.handle_events(&mut cfg_store.data, &mut actions);
-        popovers.handle_events(&snap, &mut actions);
-        overlays.handle_events(&cfg_store.data, &snap, &mut actions);
-        stage_wall.handle_events(&snap, &mut actions);
-        widget_gallery.handle_events(&mut actions);
-        settings.handle_events(&mut cfg_store.data, &mut actions);
+        // Handle UI window events ONLY when at least one window pushed an event since last drain
+        // (avoids 9-20 mutex locks on idle clock ticks or throttled raw-mouse wakeups!)
+        if has_any_window_event() {
+            clear_any_window_event();
+            menubar.handle_events(&mut actions);
+            dock.handle_events(&mut actions);
+            island.handle_events(&mut actions);
+            widgets.handle_events(&mut cfg_store.data, &mut actions);
+            popovers.handle_events(&snap, &mut actions);
+            overlays.handle_events(&cfg_store.data, &snap, &mut actions);
+            stage_wall.handle_events(&snap, &mut actions);
+            widget_gallery.handle_events(&mut actions);
+            settings.handle_events(&mut cfg_store.data, &mut actions);
+        }
 
         // Execute all queued typed actions
         for act in actions.drain(..) {
@@ -1081,13 +1341,16 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::ToggleFolderBox { title, path, anchor_x } => {
-                    let items = macdesk_win32::apps::list_folder_entries(&path, 24);
+                    let req_path = path.clone();
                     popovers.toggle(ActivePopover::FolderBox {
                         title,
                         path,
                         anchor_x,
-                        items,
+                        items: Vec::new(),
                     });
+                    if matches!(popovers.active, ActivePopover::FolderBox { .. }) {
+                        bg.send(WorkerCommand::ListFolderBox { path: req_path });
+                    }
                 }
                 AppAction::TogglePowerMenu { centered } => {
                     popovers.toggle(ActivePopover::PowerMenu { centered });
@@ -1169,7 +1432,7 @@ fn run() -> anyhow::Result<()> {
                                 path: trimmed,
                             },
                         );
-                        let _ = cfg_store.save();
+                        queue_save_cfg(&bg, &cfg_store);
                         dock.dirty = true;
                         settings.dirty = true;
                     }
@@ -1180,7 +1443,7 @@ fn run() -> anyhow::Result<()> {
                         .dock
                         .custom_boxes
                         .retain(|b| b.id != box_id);
-                    let _ = cfg_store.save();
+                    queue_save_cfg(&bg, &cfg_store);
                     dock.dirty = true;
                     settings.dirty = true;
                 }
@@ -1193,7 +1456,7 @@ fn run() -> anyhow::Result<()> {
                         "settings" => cfg_store.data.dock.show_settings = !cfg_store.data.dock.show_settings,
                         _ => {}
                     }
-                    let _ = cfg_store.save();
+                    queue_save_cfg(&bg, &cfg_store);
                     dock.dirty = true;
                     settings.dirty = true;
                 }
@@ -1279,6 +1542,17 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::OpenWidgetGallery => {
                     widget_gallery.open_gallery();
+                    if !snap.weather_by_city.contains_key("auto") {
+                        bg.send(WorkerCommand::FetchWeather {
+                            key: "auto".into(),
+                            city: "自动定位".into(),
+                        });
+                    }
+                }
+                AppAction::OpenWidgetEditor(id) => {
+                    if let Some(item) = cfg_store.data.widgets.items.iter().find(|w| w.id == id).cloned() {
+                        overlays.open_widget_editor(&item);
+                    }
                 }
                 AppAction::WidgetAdd {
                     kind,
@@ -1287,6 +1561,8 @@ fn run() -> anyhow::Result<()> {
                     subtitle,
                 } => {
                     let id = format!("w-{}-{}", kind, chrono::Utc::now().timestamp_millis());
+                    let is_weather = kind == "weather";
+                    let weather_city = title.clone();
                     cfg_store.data.widgets.enabled = true;
                     cfg_store.data.widgets.items.push(WidgetItemConfig {
                         id,
@@ -1295,15 +1571,63 @@ fn run() -> anyhow::Result<()> {
                         title,
                         subtitle,
                         checked_mask: 0,
+                        x: None,
+                        y: None,
+                        accent: String::new(),
                     });
-                    let _ = cfg_store.save();
-                    widgets.dirty = true;
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    if is_weather {
+                        let key = macdesk_win32::weather::normalize_weather_city_key(&weather_city);
+                        bg.send(WorkerCommand::FetchWeather {
+                            key,
+                            city: weather_city,
+                        });
+                    }
+                    widgets.mark_all_dirty();
                     settings.dirty = true;
+                }
+                AppAction::WidgetUpdateContent {
+                    id,
+                    title,
+                    subtitle,
+                } => {
+                    let mut fetch_city: Option<String> = None;
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                        item.title = title.clone();
+                        item.subtitle = subtitle.clone();
+                        if item.kind == "todo" {
+                            let cnt = item
+                                .subtitle
+                                .lines()
+                                .filter(|s| !s.trim().is_empty())
+                                .count()
+                                .min(30);
+                            let mask = if cnt == 0 { 0 } else { (1u32 << cnt) - 1 };
+                            item.checked_mask &= mask;
+                        } else if item.kind == "weather" {
+                            cfg_store.data.widgets.weather_city = title.clone();
+                            fetch_city = Some(title);
+                        }
+                        bg.send(WorkerCommand::SaveConfigDisk {
+                            dir: cfg_store.data_dir().to_path_buf(),
+                            cfg: Box::new(cfg_store.data.clone()),
+                        });
+                        bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                        if let Some(city) = fetch_city {
+                            let key = macdesk_win32::weather::normalize_weather_city_key(&city);
+                            bg.send(WorkerCommand::FetchWeather { key, city });
+                        }
+                        widgets.mark_all_dirty();
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
+                    }
                 }
                 AppAction::WidgetRemove(id) => {
                     cfg_store.data.widgets.items.retain(|w| w.id != id);
-                    let _ = cfg_store.save();
-                    widgets.dirty = true;
+                    queue_save_cfg(&bg, &cfg_store);
+                    widgets.mark_all_dirty();
                     settings.dirty = true;
                 }
                 AppAction::WidgetMove { id, delta } => {
@@ -1315,38 +1639,76 @@ fn run() -> anyhow::Result<()> {
                         if target != pos {
                             let item = list.remove(pos);
                             list.insert(target, item);
-                            let _ = cfg_store.save();
-                            widgets.dirty = true;
+                            queue_save_cfg(&bg, &cfg_store);
+                            widgets.mark_all_dirty();
                             settings.dirty = true;
                         }
                     }
                 }
                 AppAction::WidgetToggleSize(id) => {
                     if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
-                        item.size = if item.size == "wide" {
-                            "small".into()
-                        } else {
-                            "wide".into()
-                        };
-                        let _ = cfg_store.save();
-                        widgets.dirty = true;
+                        item.size = next_widget_size(&item.size).into();
+                        queue_save_cfg(&bg, &cfg_store);
+                        widgets.mark_all_dirty();
                         settings.dirty = true;
+                    }
+                }
+                AppAction::WidgetCycleAccent(id) => {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                        item.accent = next_widget_accent(&item.accent).into();
+                        queue_save_cfg(&bg, &cfg_store);
+                        widgets.mark_all_dirty();
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
                     }
                 }
                 AppAction::WidgetToggleTodo { id, bit } => {
                     if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
                         item.checked_mask ^= 1u32 << (bit % 31);
-                        let _ = cfg_store.save();
-                        widgets.dirty = true;
+                        queue_save_cfg(&bg, &cfg_store);
+                        widgets.mark_kind_dirty("todo");
+                    }
+                }
+                AppAction::WidgetTodoDeleteItem { id, index } => {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                        let (sub, mask) = todo_delete_at(&item.subtitle, item.checked_mask, index);
+                        item.subtitle = sub;
+                        item.checked_mask = mask;
+                        queue_save_cfg(&bg, &cfg_store);
+                        widgets.mark_kind_dirty("todo");
+                    }
+                }
+                AppAction::WidgetTodoClearDone(id) => {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                        let (sub, mask) = todo_clear_done(&item.subtitle, item.checked_mask);
+                        item.subtitle = sub;
+                        item.checked_mask = mask;
+                        queue_save_cfg(&bg, &cfg_store);
+                        widgets.mark_kind_dirty("todo");
+                    }
+                }
+                AppAction::WidgetUpdateTodo {
+                    id,
+                    title,
+                    subtitle,
+                    checked_mask,
+                } => {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                        item.title = title;
+                        item.subtitle = subtitle;
+                        item.checked_mask = checked_mask;
+                        queue_save_cfg(&bg, &cfg_store);
+                        bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                        widgets.mark_kind_dirty("todo");
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
                     }
                 }
                 AppAction::WidgetResetPosition => {
-                    cfg_store.data.widgets.x = None;
-                    cfg_store.data.widgets.y = None;
-                    let (rx, ry) = widgets.default_pos();
-                    widgets.win.set_bounds(rx, ry, widgets.win.width, widgets.win.height);
-                    let _ = cfg_store.save();
-                    widgets.dirty = true;
+                    widgets.reset_positions(&mut cfg_store.data);
+                    queue_save_cfg(&bg, &cfg_store);
                 }
                 AppAction::ToggleLaunchpad => {
                     if overlays.active == ActiveOverlay::Launchpad {
@@ -1451,13 +1813,17 @@ fn run() -> anyhow::Result<()> {
                             custom_icon: String::new(),
                         });
                         bg.send(WorkerCommand::ExtractIcon(p));
-                        let _ = cfg_store.save();
+                        let pin_keys: Vec<String> = cfg_store.data.pins.iter().map(|p| p.path.clone()).collect();
+                        gpu.set_pinned_icon_keys(&pin_keys);
+                        queue_save_cfg(&bg, &cfg_store);
                         dock.dirty = true;
                         settings.dirty = true;
                     }
                 }
                 AppAction::UnpinDockItem(id) => {
                     cfg_store.data.pins.retain(|p| p.id != id);
+                    let pin_keys: Vec<String> = cfg_store.data.pins.iter().map(|p| p.path.clone()).collect();
+                    gpu.set_pinned_icon_keys(&pin_keys);
                     bg.send(WorkerCommand::SaveConfigDisk {
                         dir: cfg_store.data_dir().to_path_buf(),
                         cfg: Box::new(cfg_store.data.clone()),
@@ -1523,34 +1889,8 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::RestoreRecommendedPins => {
-                    let recs = macdesk_win32::apps::discover_recommended_pins();
-                    // Upgrade legacy cmd.exe pin to Windows Terminal if wt.exe is present
-                    if recs
-                        .iter()
-                        .any(|r| r.path.to_ascii_lowercase().ends_with("wt.exe"))
-                    {
-                        cfg_store
-                            .data
-                            .pins
-                            .retain(|p| !p.path.to_ascii_lowercase().ends_with("\\cmd.exe"));
-                    }
-                    let mut extract_paths = Vec::new();
-                    for rec in recs {
-                        let exists = cfg_store.data.pins.iter().any(|p| {
-                            p.path.eq_ignore_ascii_case(&rec.path)
-                                || (!rec.name.is_empty() && p.name.eq_ignore_ascii_case(&rec.name))
-                        });
-                        if !exists {
-                            extract_paths.push(rec.path.clone());
-                            cfg_store.data.pins.push(rec);
-                        }
-                    }
-                    if !extract_paths.is_empty() {
-                        bg.send(WorkerCommand::ExtractIconsBatch(extract_paths));
-                    }
-                    let _ = cfg_store.save();
-                    dock.dirty = true;
-                    settings.dirty = true;
+                    // Run Start Menu & drive scan asynchronously off the UI thread!
+                    bg.send(WorkerCommand::DiscoverRecommendedPins);
                 }
                 AppAction::ToggleDockAutoHide => {
                     let next_always = cfg_store.data.dock.hide_mode != "always";
@@ -1564,7 +1904,7 @@ fn run() -> anyhow::Result<()> {
                             true,
                         );
                     }
-                    let _ = cfg_store.save();
+                    queue_save_cfg(&bg, &cfg_store);
                     dock.dirty = true;
                     settings.dirty = true;
                 }
@@ -1665,11 +2005,13 @@ fn run() -> anyhow::Result<()> {
                         cfg: Box::new(cfg_store.data.clone()),
                     });
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
+                    dock.sync_hide_target(&cfg_store.data, &snap);
                     menubar.dirty = true;
                     dock.dirty = true;
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
-                        widgets.dirty = true;
+                        widgets.mark_all_dirty();
                     }
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
@@ -1694,11 +2036,13 @@ fn run() -> anyhow::Result<()> {
                         cfg: Box::new(cfg_store.data.clone()),
                     });
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
+                    dock.sync_hide_target(&cfg_store.data, &snap);
                     menubar.dirty = true;
                     dock.dirty = true;
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
-                        widgets.dirty = true;
+                        widgets.mark_all_dirty();
                     }
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
@@ -1724,11 +2068,13 @@ fn run() -> anyhow::Result<()> {
                         cfg: Box::new(cfg_store.data.clone()),
                     });
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
+                    dock.sync_hide_target(&cfg_store.data, &snap);
                     menubar.dirty = true;
                     dock.dirty = true;
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
-                        widgets.dirty = true;
+                        widgets.mark_all_dirty();
                     }
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
@@ -1753,7 +2099,7 @@ fn run() -> anyhow::Result<()> {
                     dock.dirty = true;
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
-                        widgets.dirty = true;
+                        widgets.mark_all_dirty();
                     }
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
@@ -1777,7 +2123,7 @@ fn run() -> anyhow::Result<()> {
                     dock.dirty = true;
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
-                        widgets.dirty = true;
+                        widgets.mark_all_dirty();
                     }
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
@@ -1808,7 +2154,10 @@ fn run() -> anyhow::Result<()> {
                         cfg_store.data.night_shift.enabled,
                         cfg_store.data.night_shift.warmth,
                     );
-                    let _ = cfg_store.save();
+                    if let Some(ref g) = guard {
+                        g.set_gamma_dirty(cfg_store.data.night_shift.enabled);
+                    }
+                    queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     popovers.dirty = true;
                     settings.dirty = true;
@@ -1817,6 +2166,9 @@ fn run() -> anyhow::Result<()> {
                     cfg_store.data.night_shift.warmth = w;
                     if cfg_store.data.night_shift.enabled {
                         set_night_shift(true, w);
+                        if let Some(ref g) = guard {
+                            g.set_gamma_dirty(true);
+                        }
                     }
                     settings.dirty = true;
                 }
@@ -1829,16 +2181,15 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::ToggleDnd => {
                     cfg_store.data.notifications.dnd = !cfg_store.data.notifications.dnd;
-                    let _ = cfg_store.save();
+                    queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     island.mark_state_dirty();
                     popovers.dirty = true;
                     settings.dirty = true;
                 }
                 AppAction::ToggleDesktopIcons => {
-                    let next = !snap.desktop_icons_visible;
-                    set_desktop_icons_visible(next);
-                    snap.desktop_icons_visible = next;
+                    snap.desktop_icons_visible = !snap.desktop_icons_visible;
+                    bg.send(WorkerCommand::ToggleDesktopIcons);
                 }
                 AppAction::SetTaskbarMode(mode) => {
                     logger.debug("taskbar", format!("切换任务栏模式 -> {mode}"));
@@ -1967,6 +2318,88 @@ fn run() -> anyhow::Result<()> {
                     island.mark_state_dirty();
                     popovers.dirty = true;
                 }
+                AppAction::ToggleAiShowUsedPct => {
+                    cfg_store.data.ai_quota.show_used_pct = !cfg_store.data.ai_quota.show_used_pct;
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    bg.send(WorkerCommand::RefreshNow);
+                    menubar.dirty = true;
+                    popovers.dirty = true;
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::OpenRelayEditor(id_opt) => {
+                    let existing = id_opt.as_deref().and_then(|id| {
+                        cfg_store.data.ai_quota.relays.iter().find(|r| r.id == id).cloned()
+                    });
+                    overlays.open_relay_editor(existing.as_ref());
+                }
+                AppAction::SaveRelayConfig {
+                    id,
+                    name,
+                    base_url,
+                    api_key,
+                } => {
+                    let norm_url = macdesk_win32::ai_relay::normalize_relay_origin(&base_url);
+                    if let Some(eid) = id {
+                        if let Some(r) = cfg_store.data.ai_quota.relays.iter_mut().find(|r| r.id == eid) {
+                            r.name = name;
+                            r.base_url = norm_url;
+                            r.api_key = api_key;
+                            r.enabled = true;
+                        }
+                    } else {
+                        cfg_store.data.ai_quota.relays.push(AiRelayConfig {
+                            id: format!("relay-{}", chrono::Utc::now().timestamp_millis()),
+                            name,
+                            base_url: norm_url,
+                            api_key,
+                            enabled: true,
+                        });
+                    }
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    bg.send(WorkerCommand::RefreshRelays);
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::ToggleRelayEnabled(id) => {
+                    if let Some(r) = cfg_store.data.ai_quota.relays.iter_mut().find(|r| r.id == id) {
+                        r.enabled = !r.enabled;
+                    }
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    bg.send(WorkerCommand::RefreshRelays);
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::DeleteRelayConfig(id) => {
+                    cfg_store.data.ai_quota.relays.retain(|r| r.id != id);
+                    bg.send(WorkerCommand::SaveConfigDisk {
+                        dir: cfg_store.data_dir().to_path_buf(),
+                        cfg: Box::new(cfg_store.data.clone()),
+                    });
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    bg.send(WorkerCommand::RefreshRelays);
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::AutoDiscoverRelays => {
+                    bg.send(WorkerCommand::AutoDiscoverRelays);
+                }
                 AppAction::OpenUrl(url) => {
                     logger.info("link", format!("打开外部链接: {url}"));
                     shell_open(&url, "");
@@ -2043,8 +2476,8 @@ fn run() -> anyhow::Result<()> {
                             if cfg_store.data.logging.debug { "开启" } else { "关闭" }
                         ),
                     );
-                    let _ = cfg_store.save();
-                    snap.recent_logs = logger.read_tail_lines(120);
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::LoadLogs);
                     settings.dirty = true;
                 }
                 AppAction::OsSettingChanged => {
@@ -2072,7 +2505,7 @@ fn run() -> anyhow::Result<()> {
                     mon_rect = new_mon;
                     screen_w = next_w;
                     screen_h = next_h;
-                    menubar.update_screen_metrics(screen_w);
+                    menubar.update_screen_metrics(screen_w, screen_h);
                     gpu.set_screen_logical_size(
                         screen_w as f32 / new_dpi,
                         screen_h as f32 / new_dpi,
@@ -2089,21 +2522,108 @@ fn run() -> anyhow::Result<()> {
                     if !is_test_run {
                         sync_appbars(&cfg_store.data, new_dpi, &own_hwnd_set, false);
                     }
+                    bg.send(WorkerCommand::ClearDdcCache);
                     bg.send(WorkerCommand::RefreshOsEnv);
                     logger.info(
                         "display",
                         format!("显示器/DPI 热重排: {}x{} @ {:.0}%", screen_w, screen_h, new_dpi * 100.0),
                     );
                 }
+                AppAction::ExplorerRestarted => {
+                    logger.info("lifecycle", "检测到 Explorer 重启 (TaskbarCreated)，自动重建托盘与工作区");
+                    if !is_test_run {
+                        drop(own_tray.take());
+                        own_tray = Some(OwnTrayIcon::add(
+                            menubar.win.hwnd(),
+                            WM_APP_TRAY,
+                            "MacDesk Native (Rust 180Hz)",
+                        ));
+                        restart_osd_hook_for_explorer();
+                        if cfg_store.data.taskbar.mode != "normal" && !temp_taskbar_visible {
+                            set_taskbar_mode(&cfg_store.data.taskbar.mode);
+                        }
+                        sync_appbars(&cfg_store.data, menubar.win.dpi_scale, &own_hwnd_set, true);
+                    }
+                }
+                AppAction::SessionLocked(locked) => {
+                    session_locked = locked;
+                    bg.set_session_locked(locked);
+                    set_fullscreen_bypass(locked || snap.fullscreen_active);
+                    logger.debug("lifecycle", if locked { "系统已锁屏，暂停后台采样与输入监听" } else { "系统已解锁，恢复桌面服务" });
+                    if !is_test_run {
+                        if locked {
+                            let _ = unregister_raw_mouse_sink();
+                        } else {
+                            reset_hook_state();
+                            if !snap.fullscreen_active && !is_raw_mouse_sink_active() {
+                                raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
+                            }
+                            if cfg_store.data.night_shift.enabled {
+                                set_night_shift(true, cfg_store.data.night_shift.warmth);
+                            }
+                        }
+                    }
+                    if cfg_store.data.widgets.enabled || widgets.any_visible() {
+                        widgets.dirty = true;
+                    }
+                }
+                AppAction::PowerResume => {
+                    logger.info("lifecycle", "检测到系统休眠唤醒，恢复夜览色温与显示器缓存");
+                    reset_hook_state();
+                    if !is_test_run && cfg_store.data.night_shift.enabled {
+                        set_night_shift(true, cfg_store.data.night_shift.warmth);
+                    }
+                    bg.send(WorkerCommand::ClearDdcCache);
+                    bg.send(WorkerCommand::RefreshOsEnv);
+                }
+                AppAction::PowerStatusChanged => {
+                    bg.send(WorkerCommand::RefreshNow);
+                }
+                AppAction::EndSession => {
+                    logger.info("lifecycle", "收到 Windows 关机/注销通知 (WM_ENDSESSION)，立即恢复系统状态");
+                    stage_wall.close();
+                    if !is_test_run {
+                        set_taskbar_guard_hidden(false);
+                        suppress_win10_native_osd(false);
+                        set_keep_awake(false);
+                        if cfg_store.data.night_shift.enabled {
+                            set_night_shift(false, 0);
+                            set_gamma_brightness(100);
+                        }
+                        if cfg_store.data.taskbar.mode != "normal" || temp_taskbar_visible {
+                            if let Some(orig) = &cfg_store.data.original {
+                                let explicit_disable =
+                                    !orig.taskbar_auto_hide && cfg_store.data.taskbar.mode == "autohide";
+                                set_taskbar_mode_explicit(
+                                    if orig.taskbar_auto_hide { "autohide" } else { "normal" },
+                                    explicit_disable,
+                                );
+                                restore_default_work_area(orig.taskbar_auto_hide);
+                            } else {
+                                set_taskbar_mode_explicit("normal", false);
+                                restore_default_work_area(get_taskbar_auto_hide());
+                            }
+                        } else {
+                            restore_default_work_area(get_taskbar_auto_hide());
+                        }
+                    }
+                    if let Some(ref mut g) = guard {
+                        g.signal_clean_exit();
+                    }
+                    end_session_restored = true;
+                    running = false;
+                }
                 AppAction::SaveConfig => {
                     logger.debug("config", "保存配置并同步后台工作线程");
-                    bg.send(WorkerCommand::SaveConfigDisk {
-                        dir: cfg_store.data_dir().to_path_buf(),
-                        cfg: Box::new(cfg_store.data.clone()),
-                    });
+                    queue_save_cfg(&bg, &cfg_store);
+                    if cfg_store.data.icon_style == "win11" && !win11_icons_requested {
+                        win11_icons_requested = true;
+                        bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));
+                    }
                     let cur_appbar_sig = (
                         cfg_store.data.menubar.enabled,
                         cfg_store.data.menubar.reserve,
+                        cfg_store.data.menubar.hide_mode.clone(),
                         cfg_store.data.dock.enabled,
                         cfg_store.data.dock.reserve,
                         cfg_store.data.dock.hide_mode.clone(),
@@ -2139,11 +2659,13 @@ fn run() -> anyhow::Result<()> {
                         configure_hotkeys(cfg_store.data.osd.replace_native, &cfg_store.data.keys);
                     }
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
+                    dock.sync_hide_target(&cfg_store.data, &snap);
                     menubar.dirty = true;
                     dock.dirty = true;
                     island.mark_state_dirty();
-                    if cfg_store.data.widgets.enabled || widgets.win.visible {
-                        widgets.dirty = true;
+                    if cfg_store.data.widgets.enabled || widgets.any_visible() {
+                        widgets.mark_all_dirty();
                     }
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
@@ -2166,8 +2688,6 @@ fn run() -> anyhow::Result<()> {
                     set_taskbar_guard_hidden(false);
                     temp_taskbar_visible = false;
                     bg.send(WorkerCommand::SetTempTaskbarVisible(false));
-                    unregister_appbar(menubar.win.hwnd_isize());
-                    unregister_appbar(dock.win.hwnd_isize());
                     suppress_win10_native_osd(false);
                     if let Some(orig) = &cfg_store.data.original {
                         restore_original_system_state(orig);
@@ -2179,9 +2699,13 @@ fn run() -> anyhow::Result<()> {
                     }
                     cfg_store.data.taskbar.mode = "normal".into();
                     cfg_store.data.night_shift.enabled = false;
+                    if let Some(ref g) = guard {
+                        g.set_gamma_dirty(false);
+                    }
                     last_appbar_sig = (
                         cfg_store.data.menubar.enabled,
                         cfg_store.data.menubar.reserve,
+                        cfg_store.data.menubar.hide_mode.clone(),
                         cfg_store.data.dock.enabled,
                         cfg_store.data.dock.reserve,
                         cfg_store.data.dock.hide_mode.clone(),
@@ -2189,7 +2713,7 @@ fn run() -> anyhow::Result<()> {
                         cfg_store.data.dock.bottom_offset.round() as i32,
                         cfg_store.data.taskbar.mode.clone(),
                     );
-                    let _ = cfg_store.save();
+                    queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
@@ -2221,7 +2745,10 @@ fn run() -> anyhow::Result<()> {
         // Gate OS timezone clock lookup to <=5Hz (zero overhead during 180Hz animations / 1000Hz mouse sweeps)
         if now.duration_since(last_clock_poll) >= Duration::from_millis(200) {
             last_clock_poll = now;
-            let sec_now = chrono::Local::now().timestamp();
+            let dt_now = chrono::Local::now();
+            clock_anchor_instant = now;
+            clock_anchor_unix_ms = dt_now.timestamp_millis();
+            let sec_now = dt_now.timestamp();
             if sec_now != last_clock_sec {
                 let minute_changed = (sec_now / 60) != (last_clock_sec / 60);
                 last_clock_sec = sec_now;
@@ -2240,7 +2767,9 @@ fn run() -> anyhow::Result<()> {
                             .any(|w| matches!(w.kind.as_str(), "clock" | "calendar" | "countdown"))
                     };
                     if cfg_store.data.widgets.enabled && has_time_widget {
-                        widgets.dirty = true;
+                        widgets.mark_kind_dirty("clock");
+                        widgets.mark_kind_dirty("calendar");
+                        widgets.mark_kind_dirty("countdown");
                     }
                     if stage_wall.open {
                         stage_wall.dirty = true;
@@ -2251,6 +2780,7 @@ fn run() -> anyhow::Result<()> {
 
         let mut any_animating = false;
         dock.active_preview_uid = popovers.dock_preview_source_uid().map(str::to_string);
+        any_animating |= menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open());
         any_animating |= dock.tick(dt, &cfg_store.data, &mut actions);
         popovers.tick();
         any_animating |= island.tick(dt, &cfg_store.data, &snap);
@@ -2290,7 +2820,14 @@ fn run() -> anyhow::Result<()> {
             rendered_any = true;
         }
         if widgets.dirty {
-            widgets.render(&gpu, &cfg_store.data, &snap, &theme);
+            widgets.render(
+                &gpu,
+                &mut cfg_store.data,
+                &snap,
+                &theme,
+                menubar.win.dpi_scale,
+                snap.fullscreen_active || session_locked,
+            );
             rendered_any = true;
         }
         if popovers.dirty {
@@ -2313,13 +2850,74 @@ fn run() -> anyhow::Result<()> {
             settings.render(&gpu, &cfg_store.data, &snap, &theme, smoothed_fps);
             rendered_any = true;
         }
+        let dcomp_pending = take_dcomp_needs_commit();
         let mut pace_non_anim_burst = false;
-        if rendered_any {
+        if rendered_any || dcomp_pending {
             gpu.commit_composition();
-            if !any_animating {
+            if rendered_any && !any_animating {
                 let burst = last_non_anim_commit_at.elapsed() < Duration::from_millis(6);
                 last_non_anim_commit_at = Instant::now();
                 pace_non_anim_burst = burst;
+            }
+        }
+
+        // Recover gracefully from GPU driver updates / TDR resets / RDP display transitions!
+        let device_lost = menubar.win.take_device_lost()
+            || dock.win.take_device_lost()
+            || island.win.take_device_lost()
+            || widgets.take_device_lost()
+            || popovers.win.take_device_lost()
+            || overlays.win.take_device_lost()
+            || stage_wall.win.take_device_lost()
+            || widget_gallery.win.take_device_lost()
+            || settings.win.take_device_lost();
+        if device_lost {
+            logger.warn("gpu", "检测到 DXGI/D2D 设备重置 (TDR/驱动更新)，正在无损重建渲染管线");
+            menubar.win.drop_gpu_resources();
+            dock.win.drop_gpu_resources();
+            island.win.drop_gpu_resources();
+            widgets.drop_gpu_resources();
+            popovers.win.drop_gpu_resources();
+            overlays.win.drop_gpu_resources();
+            stage_wall.drop_gpu_resources();
+            widget_gallery.win.drop_gpu_resources();
+            settings.win.drop_gpu_resources();
+            if let Ok(new_gpu) = GpuDevice::new_with_mode(renderer_mode) {
+                let dpi_cur = menubar.win.dpi_scale.max(0.5);
+                new_gpu.set_screen_logical_size(
+                    screen_w as f32 / dpi_cur,
+                    screen_h as f32 / dpi_cur,
+                );
+                let pin_keys: Vec<String> = cfg_store.data.pins.iter().map(|p| p.path.clone()).collect();
+                new_gpu.set_pinned_icon_keys(&pin_keys);
+                gpu = new_gpu;
+                win11_icons_requested = false;
+                if cfg_store.data.icon_style == "win11" {
+                    win11_icons_requested = true;
+                    bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));
+                }
+                bg.send(WorkerCommand::RefreshNow);
+                menubar.dirty = true;
+                dock.dirty = true;
+                island.mark_state_dirty();
+                if cfg_store.data.widgets.enabled {
+                    widgets.mark_all_dirty();
+                }
+                if !popovers.active.is_none() {
+                    popovers.dirty = true;
+                }
+                if overlays.active != ActiveOverlay::None {
+                    overlays.dirty = true;
+                }
+                if stage_wall.open {
+                    stage_wall.dirty = true;
+                }
+                if widget_gallery.open {
+                    widget_gallery.dirty = true;
+                }
+                if settings.open && !settings.minimized {
+                    settings.dirty = true;
+                }
             }
         }
         if !post_boot_wa_done
@@ -2341,7 +2939,7 @@ fn run() -> anyhow::Result<()> {
         {
             last_wa_check = Instant::now();
             let dpi_s = menubar.win.dpi_scale;
-            let top_px = if cfg_store.data.menubar.enabled && cfg_store.data.menubar.reserve {
+            let top_px = if should_reserve_menubar_work_area(&cfg_store.data.menubar) {
                 (32.0 * dpi_s).round() as i32
             } else {
                 0
@@ -2477,17 +3075,25 @@ fn run() -> anyhow::Result<()> {
                 let _ = DwmFlush();
                 woke_from_sleep = false;
             } else {
-                let sleep_ms = if !raw_sink_ok {
+                let sleep_ms = if session_locked || snap.fullscreen_active {
+                    30_000
+                } else if !raw_sink_ok {
                     16
                 } else {
-                    let now_dt = chrono::Local::now();
-                    let sub_ms = now_dt.timestamp_subsec_millis().min(999);
+                    // Derive sub-second clock deadline monotonically (zero Local::now() syscall per wakeup!)
+                    let approx_unix_ms =
+                        clock_anchor_unix_ms + clock_anchor_instant.elapsed().as_millis() as i64;
+                    let sub_ms = (approx_unix_ms.rem_euclid(1000) as u32).min(999);
                     let mut ms: u32 = if cfg_store.data.menubar.show_seconds {
                         1000u32.saturating_sub(sub_ms).max(20)
                     } else {
-                        let rem_sec = 59u32.saturating_sub((now_dt.timestamp().rem_euclid(60)) as u32);
+                        let rem_sec =
+                            59u32.saturating_sub(((approx_unix_ms / 1000).rem_euclid(60)) as u32);
                         (rem_sec * 1000 + 1000u32.saturating_sub(sub_ms)).clamp(50, 60_000)
                     };
+                    if let Some(d) = menubar.next_deadline_ms() {
+                        ms = ms.min(d);
+                    }
                     if let Some(d) = island.next_deadline_ms() {
                         ms = ms.min(d);
                     }
@@ -2497,8 +3103,8 @@ fn run() -> anyhow::Result<()> {
                     if let Some(d) = popovers.next_deadline_ms() {
                         ms = ms.min(d);
                     }
-                    if matches!(overlays.active, ActiveOverlay::Osd { .. } | ActiveOverlay::Notice { .. }) {
-                        ms = ms.min(100);
+                    if let Some(d) = overlays.next_deadline_ms() {
+                        ms = ms.min(d);
                     }
                     if let Some((_, since, false)) = hot_corner_dwell {
                         let rem = Duration::from_millis(220).saturating_sub(since.elapsed());
@@ -2523,23 +3129,33 @@ fn run() -> anyhow::Result<()> {
                     }
                     ms
                 };
-                MsgWaitForMultipleObjects(None, false, sleep_ms, QS_ALLINPUT);
+                MsgWaitForMultipleObjectsEx(None, sleep_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 woke_from_sleep = true;
             }
         }
     }
 
-    // 9. Graceful shutdown: release docked real windows, restore taskbar, AppBars, Win10 OSD, Gamma, and signal CrashGuard clean exit!
+    // 9. Graceful shutdown: unregister listeners, stop hooks/workers cleanly, restore taskbar/gamma, and reap CrashGuard!
     stage_wall.close();
+    let _ = unregister_raw_mouse_sink();
+    if wts_registered {
+        unregister_wts_session_notifications(menubar.win.hwnd());
+    }
+    if !is_test_run {
+        stop_keyboard_hook_thread();
+        stop_osd_hook_thread();
+    }
+    // Drop background runtime BEFORE exit so queued SaveConfigDisk writes flush & worker threads join cleanly!
+    drop(bg);
     logger.info("shutdown", "MacDesk Native exiting cleanly");
-    if !is_test_run && !relaunching {
+    if !is_test_run && !relaunching && !end_session_restored {
         set_taskbar_guard_hidden(false);
-        unregister_appbar(menubar.win.hwnd_isize());
-        unregister_appbar(dock.win.hwnd_isize());
         suppress_win10_native_osd(false);
         set_keep_awake(false);
-        set_gamma_brightness(100);
-        set_night_shift(false, 0);
+        if cfg_store.data.night_shift.enabled {
+            set_gamma_brightness(100);
+            set_night_shift(false, 0);
+        }
         if cfg_store.data.taskbar.mode != "normal" || temp_taskbar_visible {
             if let Some(orig) = &cfg_store.data.original {
                 let explicit_disable =
@@ -2562,8 +3178,11 @@ fn run() -> anyhow::Result<()> {
         }
     }
     if let Some(ref mut g) = guard {
-        g.signal_clean_exit();
+        if !end_session_restored {
+            g.signal_clean_exit();
+        }
     }
+    drop(own_tray);
     Ok(())
 }
 

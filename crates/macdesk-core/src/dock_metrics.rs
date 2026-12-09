@@ -184,22 +184,43 @@ pub fn evaluate_window_coverage(
         };
     }
 
-    let pseudo_max = (vis_w as f32) >= (mon_w as f32) * 0.94
-        && (vis_h as f32) >= (mon_h as f32) * 0.88
-        && vis_t <= mon_rect.top + top_bar_h + 8;
-    let touches_top_maximized = is_zoomed || pseudo_max;
+    // Verify the window actually intersects this monitor so maximized windows on secondary
+    // monitors NEVER falsely hide the primary MenuBar or Dock!
+    let ix0 = vis_l.max(mon_rect.left);
+    let ix1 = vis_r.min(mon_rect.right);
+    let iy0 = vis_t.max(mon_rect.top);
+    let iy1 = vis_b.min(mon_rect.bottom);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return WindowCoverage {
+            touches_top_maximized: false,
+            overlaps_dock: false,
+        };
+    }
+    let cx = (vis_l + vis_r) / 2;
+    let cy = (vis_t + vis_b) / 2;
+    let center_on_mon = cx >= mon_rect.left
+        && cx <= mon_rect.right
+        && cy >= mon_rect.top
+        && cy <= mon_rect.bottom;
+    let zoomed_on_this_mon = is_zoomed && center_on_mon;
 
-    let mut overlaps_dock = is_zoomed;
+    let pseudo_max = center_on_mon
+        && (ix1 - ix0) as f32 >= (mon_w as f32) * 0.94
+        && (iy1 - iy0) as f32 >= (mon_h as f32) * 0.88
+        && vis_t <= mon_rect.top + top_bar_h + 8;
+    let touches_top_maximized = zoomed_on_this_mon || pseudo_max;
+
+    let mut overlaps_dock = zoomed_on_this_mon;
     if !overlaps_dock {
         let dock_top = mon_rect.bottom - dock_shelf_zone_h.max(24);
-        if vis_b > dock_top && vis_t < mon_rect.bottom {
+        if iy1 > dock_top && iy0 < mon_rect.bottom {
             let (span_l, span_r) = dock_span.unwrap_or_else(|| {
                 (
                     mon_rect.left + ((mon_w as f32) * 0.18).round() as i32,
                     mon_rect.right - ((mon_w as f32) * 0.18).round() as i32,
                 )
             });
-            overlaps_dock = vis_r > span_l && vis_l < span_r;
+            overlaps_dock = ix1 > span_l && ix0 < span_r;
         }
     }
 
@@ -318,5 +339,25 @@ mod tests {
         );
         assert!(!cov.touches_top_maximized);
         assert!(cov.overlaps_dock);
+    }
+
+    #[test]
+    fn secondary_monitor_maximized_window_does_not_overlap_primary() {
+        let primary = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Maximized window on a secondary monitor to the right (x = 1920..3840)
+        let secondary_max = ScreenRect {
+            left: 1912,
+            top: -8,
+            right: 3848,
+            bottom: 1088,
+        };
+        let cov = evaluate_window_coverage(secondary_max, true, primary, 32, 78, None);
+        assert!(!cov.touches_top_maximized);
+        assert!(!cov.overlaps_dock);
     }
 }

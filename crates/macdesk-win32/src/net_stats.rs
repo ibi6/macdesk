@@ -243,16 +243,33 @@ pub fn query_self_telemetry() -> ProcessTelemetry {
     out
 }
 
-/// Returns the process's TRUE Private Commit (`PrivateUsage`) in MB.
+/// Returns the process's TRUE Private Commit (`PrivateUsage`) in MB (without unnecessary IO counter syscall).
 pub fn query_self_private_mb() -> f32 {
-    query_self_telemetry().private_commit_mb
+    unsafe {
+        let proc_h = GetCurrentProcess();
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            proc_h,
+            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+        .is_ok()
+        {
+            (pmc.PrivateUsage as f64 / (1024.0 * 1024.0)) as f32
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Event-driven Win32 Registry watcher for Microphone & Webcam usage (`RegNotifyChangeKeyValue`).
-/// Zero idle CPU, zero registry polling, instant `<1ms` notification when privacy state changes!
+/// Each registry key owns its OWN kernel event handle so rearming ONLY re-registers the key that
+/// actually fired (zero stacked kernel notification block leaks!).
 pub struct PrivacyRegWatcher {
-    keys: Vec<HKEY>,
-    event: HANDLE,
+    entries: Vec<(HKEY, HANDLE)>,
 }
 
 unsafe impl Send for PrivacyRegWatcher {}
@@ -260,12 +277,11 @@ unsafe impl Send for PrivacyRegWatcher {}
 impl PrivacyRegWatcher {
     pub fn new() -> Option<Self> {
         unsafe {
-            let event = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
             let paths = [
                 "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone",
                 "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam",
             ];
-            let mut keys = Vec::with_capacity(paths.len());
+            let mut entries = Vec::with_capacity(paths.len());
             for p in paths {
                 let wide = to_wide(p);
                 let mut h = HKEY::default();
@@ -278,45 +294,72 @@ impl PrivacyRegWatcher {
                 )
                 .is_ok()
                 {
-                    keys.push(h);
+                    if let Ok(ev) = CreateEventW(None, false, false, PCWSTR::null()) {
+                        if RegNotifyChangeKeyValue(
+                            h,
+                            true,
+                            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                            Some(ev),
+                            true,
+                        )
+                        .is_ok()
+                        {
+                            entries.push((h, ev));
+                        } else {
+                            let _ = CloseHandle(ev);
+                            let _ = RegCloseKey(h);
+                        }
+                    } else {
+                        let _ = RegCloseKey(h);
+                    }
                 }
             }
-            if keys.is_empty() {
-                let _ = CloseHandle(event);
+            if entries.is_empty() {
                 return None;
             }
-            let w = Self { keys, event };
-            w.rearm();
-            Some(w)
+            Some(Self { entries })
         }
     }
 
-    pub fn event_handle(&self) -> HANDLE {
-        self.event
+    pub fn event_handles(&self) -> Vec<HANDLE> {
+        self.entries.iter().map(|(_, ev)| *ev).collect()
     }
 
-    pub fn rearm(&self) {
-        unsafe {
-            for &k in &self.keys {
-                let _ = RegNotifyChangeKeyValue(
+    /// Rearms ONLY the registry key matching `fired_event`. Returns `false` if rearm failed
+    /// (caller should drop the broken handle from its wait array!).
+    pub fn rearm_handle(&mut self, fired_event: HANDLE) -> bool {
+        if let Some(pos) = self.entries.iter().position(|(_, ev)| *ev == fired_event) {
+            let (k, ev) = self.entries[pos];
+            let ok = unsafe {
+                RegNotifyChangeKeyValue(
                     k,
                     true,
                     REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
-                    Some(self.event),
+                    Some(ev),
                     true,
-                );
+                )
+                .is_ok()
+            };
+            if !ok {
+                let (dead_k, dead_ev) = self.entries.remove(pos);
+                unsafe {
+                    let _ = RegCloseKey(dead_k);
+                    let _ = CloseHandle(dead_ev);
+                }
             }
+            return ok;
         }
+        false
     }
 }
 
 impl Drop for PrivacyRegWatcher {
     fn drop(&mut self) {
         unsafe {
-            for &k in &self.keys {
+            for &(k, ev) in &self.entries {
                 let _ = RegCloseKey(k);
+                let _ = CloseHandle(ev);
             }
-            let _ = CloseHandle(self.event);
         }
     }
 }

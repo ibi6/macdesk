@@ -1231,18 +1231,21 @@ pub fn try_wake_running_app(path: &str) -> bool {
         return false;
     }
 
-    // Pass 1: Native tray icon click (works on Win10 & Win11 classic notification area,
-    // even if the app destroyed its main window when closed to tray!)
-    let tray_items = list_tray_items();
-    if let Some(item) = tray_items
-        .iter()
-        .find(|it| !it.is_system && wake_exe_matches(&it.exe_path, &target_exe_low, target_norm))
-    {
-        click_tray_item(item, false);
-        return true;
+    // Pass 1: Native Win10 / classic ToolbarWindow32 tray icon click ONLY when legacy toolbars
+    // exist! Skips the expensive 2048-PID EnumProcesses + Win11 NotifyIconSettings registry scan
+    // on every Dock app click on Windows 11 22H2/23H2/24H2!
+    if !find_tray_toolbars().is_empty() {
+        let tray_items = list_tray_items();
+        if let Some(item) = tray_items
+            .iter()
+            .find(|it| !it.is_system && wake_exe_matches(&it.exe_path, &target_exe_low, target_norm))
+        {
+            click_tray_item(item, false);
+            return true;
+        }
     }
 
-    // Pass 2: Win11 XAML overflow tray & hidden-window fallback
+    // Pass 2: Fast EnumWindows wake for Win11 XAML overflow tray & hidden-window apps
     try_restore_matching_exe_window(&target_exe_low, target_norm)
 }
 

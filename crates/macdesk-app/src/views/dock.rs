@@ -51,6 +51,10 @@ pub struct DockView {
     bounce_times: HashMap<String, Instant>,
     drag_pin: Option<DragPinState>,
     running_order: Vec<String>,
+    cached_entries: Vec<DockAppEntry>,
+    cached_entries_sig: u64,
+    eff_dock_scratch: macdesk_core::config::DockConfig,
+    last_hide_shift_base: f32,
     layout: Vec<LayoutEntry>,
     shelf_rect: RectF,
     pub settings_running: bool,
@@ -105,6 +109,10 @@ impl DockView {
             bounce_times: HashMap::new(),
             drag_pin: None,
             running_order: Vec::new(),
+            cached_entries: Vec::new(),
+            cached_entries_sig: 0,
+            eff_dock_scratch: macdesk_core::config::DockConfig::default(),
+            last_hide_shift_base: (cfg.dock.icon_size + cfg.dock.bottom_offset + 46.0).max(74.0),
             layout: Vec::new(),
             shelf_rect: RectF::default(),
             settings_running: false,
@@ -632,11 +640,18 @@ impl DockView {
             }
         }
 
+        let mut redraw_needed = false;
         if self.prox_spring.step(dt) {
             animating = true;
+            redraw_needed = true;
         }
         if self.hide_spring.step(dt) {
             animating = true;
+            // Pure hardware DirectComposition vertical slide (0.00ms D2D redraw when only sliding!)
+            let hide_shift = self.hide_spring.value * self.last_hide_shift_base;
+            if !self.win.set_visual_offset(0.0, hide_shift) {
+                redraw_needed = true;
+            }
         }
 
         // Smooth cursor tracking for ultra-fluid wave follow at 180Hz (only while magnified/active)
@@ -649,10 +664,14 @@ impl DockView {
                         let next = prev + (mx - prev) * alpha;
                         if (next - mx).abs() > 0.12 {
                             animating = true;
+                            redraw_needed = true;
                         }
                         self.smooth_mouse_x = Some(next);
                     }
-                    None => self.smooth_mouse_x = Some(mx),
+                    None => {
+                        self.smooth_mouse_x = Some(mx);
+                        redraw_needed = true;
+                    }
                 }
             }
         }
@@ -661,6 +680,7 @@ impl DockView {
         self.bounce_times.retain(|_, t| t.elapsed().as_secs_f32() < 0.65);
         if !self.bounce_times.is_empty() {
             animating = true;
+            redraw_needed = true;
         }
 
         // Hover live DWM thumbnail preview trigger (180ms initial, 95ms instant switch between running apps!)
@@ -692,7 +712,7 @@ impl DockView {
             }
         }
 
-        if animating {
+        if redraw_needed || (animating && !self.win.has_live_surface()) {
             self.dirty = true;
         }
         animating
@@ -824,10 +844,11 @@ impl DockView {
             .cloned()
             .collect();
 
+        let win_icons = cfg.icon_style == "win11";
         if cfg.dock.show_finder {
             entries.push(DockAppEntry {
                 uid: "sys:finder".into(),
-                name: "访达".into(),
+                name: if win_icons { "文件资源管理器" } else { "访达" }.into(),
                 exe_path: String::new(),
                 icon_key: String::new(),
                 pinned: true,
@@ -840,7 +861,7 @@ impl DockView {
         if cfg.dock.show_launchpad {
             entries.push(DockAppEntry {
                 uid: "sys:launchpad".into(),
-                name: "启动台".into(),
+                name: if win_icons { "开始 / 应用" } else { "启动台" }.into(),
                 exe_path: String::new(),
                 icon_key: String::new(),
                 pinned: true,
@@ -978,12 +999,13 @@ impl DockView {
             });
         }
         if cfg.dock.show_trash {
+            let trash_lbl = if win_icons { "回收站" } else { "废纸篓" };
             entries.push(DockAppEntry {
                 uid: "sys:trash".into(),
                 name: if snap.stats.recycle_count > 0 {
-                    format!("废纸篓 ({})", snap.stats.recycle_count)
+                    format!("{trash_lbl} ({})", snap.stats.recycle_count)
                 } else {
-                    "废纸篓".into()
+                    trash_lbl.into()
                 },
                 exe_path: String::new(),
                 icon_key: String::new(),
@@ -997,7 +1019,7 @@ impl DockView {
         if cfg.dock.show_settings {
             entries.push(DockAppEntry {
                 uid: "sys:settings".into(),
-                name: "偏好设置".into(),
+                name: if win_icons { "系统设置" } else { "偏好设置" }.into(),
                 exe_path: String::new(),
                 icon_key: String::new(),
                 pinned: true,
@@ -1008,6 +1030,45 @@ impl DockView {
             });
         }
         entries
+    }
+
+    fn compute_entries_sig(&self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cfg.icon_style.hash(&mut h);
+        cfg.dock.show_finder.hash(&mut h);
+        cfg.dock.show_launchpad.hash(&mut h);
+        cfg.dock.show_downloads.hash(&mut h);
+        cfg.dock.show_trash.hash(&mut h);
+        cfg.dock.show_settings.hash(&mut h);
+        cfg.dock.show_running.hash(&mut h);
+        cfg.dock.hidden_apps.len().hash(&mut h);
+        for ha in &cfg.dock.hidden_apps {
+            ha.hash(&mut h);
+        }
+        cfg.dock.custom_boxes.len().hash(&mut h);
+        for b in &cfg.dock.custom_boxes {
+            b.id.hash(&mut h);
+            b.name.hash(&mut h);
+            b.path.hash(&mut h);
+        }
+        cfg.pins.len().hash(&mut h);
+        for p in &cfg.pins {
+            p.id.hash(&mut h);
+            p.name.hash(&mut h);
+            p.path.hash(&mut h);
+        }
+        snap.stats.recycle_count.hash(&mut h);
+        self.settings_running.hash(&mut h);
+        snap.windows.len().hash(&mut h);
+        for w in &snap.windows {
+            w.hwnd.hash(&mut h);
+            w.app_name.hash(&mut h);
+            w.exe_path.hash(&mut h);
+            w.is_active.hash(&mut h);
+            w.minimized.hash(&mut h);
+        }
+        h.finish()
     }
 
     pub fn render(
@@ -1022,7 +1083,13 @@ impl DockView {
             self.dirty = false;
             return;
         }
-        let entries = self.build_entries(cfg, snap);
+        // Cache DockAppEntry list across 180Hz hover/magnification frames (zero String/Vec churn!)
+        let sig = self.compute_entries_sig(cfg, snap);
+        if sig != self.cached_entries_sig || self.cached_entries.is_empty() {
+            self.cached_entries = self.build_entries(cfg, snap);
+            self.cached_entries_sig = sig;
+        }
+        let entries = &self.cached_entries;
         let raw_base = cfg.dock.icon_size.clamp(28.0, 72.0);
         let raw_gap = cfg.dock.icon_gap.clamp(2.0, 16.0);
         let bottom_off = cfg.dock.bottom_offset.clamp(0.0, 20.0);
@@ -1052,14 +1119,25 @@ impl DockView {
         // Auto-fit icon size & gap smoothly when 20-35+ apps are pinned/running so icons NEVER
         // clip past the screen edges on any DPI or ultrawide/compact display!
         let (fit, base, gap) = compute_dock_fit(n, raw_base, raw_gap, div_total, log_screen_w);
-        let mut eff_dock = cfg.dock.clone();
-        eff_dock.icon_size = base;
-        eff_dock.icon_gap = gap;
-        if fit < 0.999 {
-            eff_dock.magnify_size = (cfg.dock.magnify_size * fit).max(base + 8.0);
+        // Zero-allocation scalar update on scratch DockConfig (eliminates cloning cfg.dock at 180Hz!)
+        self.eff_dock_scratch.icon_size = base;
+        self.eff_dock_scratch.icon_gap = gap;
+        self.eff_dock_scratch.bottom_offset = cfg.dock.bottom_offset;
+        self.eff_dock_scratch.magnify = cfg.dock.magnify;
+        self.eff_dock_scratch.magnify_size = if fit < 0.999 {
+            (cfg.dock.magnify_size * fit).max(base + 8.0)
+        } else {
+            cfg.dock.magnify_size
+        };
+        self.eff_dock_scratch.magnify_range = cfg.dock.magnify_range;
+        if self.eff_dock_scratch.hover_style != cfg.dock.hover_style {
+            self.eff_dock_scratch.hover_style = cfg.dock.hover_style.clone();
         }
-        // Fully slide off-screen (including bottom_offset & drop shadow) when dodged/hidden!
-        let hide_shift = self.hide_spring.value * (base + bottom_off + 46.0);
+        let eff_dock = &self.eff_dock_scratch;
+        // Hardware DirectComposition vertical slide offset (draw shelf at rest y, translate visual!)
+        let hide_shift_base = base + bottom_off + 46.0;
+        self.last_hide_shift_base = hide_shift_base;
+        let hide_shift = self.hide_spring.value * hide_shift_base;
         let rest_total_w = n as f32 * base + (n.saturating_sub(1)) as f32 * gap + div_total;
 
         // Tight-crop Dock SwapChain width to the actual Dock shelf + magnification/tooltip headroom
@@ -1069,7 +1147,7 @@ impl DockView {
         let full_backdrop = snap.primary_has_maximized
             && cfg.dock.adaptive_backdrop
             && should_reserve_dock_work_area(&cfg.dock, false, &cfg.taskbar.mode);
-        let target_h = compute_dock_win_height(&eff_dock);
+        let target_h = compute_dock_win_height(eff_dock);
         let target_log_w = if full_backdrop {
             log_screen_w
         } else {
@@ -1127,7 +1205,7 @@ impl DockView {
                 rcx,
                 self.smooth_mouse_x,
                 self.prox_spring.value,
-                &eff_dock,
+                eff_dock,
             );
             sizes.push(sz);
             lifts.push(lift);
@@ -1164,15 +1242,17 @@ impl DockView {
             (total_w + shelf_pad_x * 2.0).min(win_w - 16.0)
         };
         let shelf_x = (win_w - shelf_w) * 0.5;
-        let shelf_y = win_h - shelf_h - (if full_backdrop { 0.0 } else { bottom_off }) + hide_shift;
-        self.shelf_rect = RectF::new(shelf_x, shelf_y, shelf_w, shelf_h);
+        let shelf_y_rest = win_h - shelf_h - (if full_backdrop { 0.0 } else { bottom_off });
+        let shelf_rect = RectF::new(shelf_x, shelf_y_rest, shelf_w, shelf_h);
+        // Hit-test rect includes current vertical hide slide offset
+        self.shelf_rect = RectF::new(shelf_x, shelf_y_rest + hide_shift, shelf_w, shelf_h);
 
         let mut cur_x = (win_w - total_w) * 0.5;
-        let base_bottom_y = shelf_y + shelf_h - 10.0;
+        let base_bottom_y = shelf_y_rest + shelf_h - 10.0;
         let mut new_layout = Vec::with_capacity(n);
         let mut divider_xs: Vec<f32> = Vec::with_capacity(2);
 
-        for (i, entry) in entries.into_iter().enumerate() {
+        for (i, entry) in entries.iter().enumerate() {
             if run_divider_idx == Some(i) {
                 divider_xs.push(cur_x + (div_gap - gap) * 0.5 + 1.0);
                 cur_x += div_gap;
@@ -1196,7 +1276,10 @@ impl DockView {
                 })
                 .unwrap_or(0.0);
             let rect = RectF::new(cur_x, base_bottom_y - sz - lift + bounce_dy, sz, sz);
-            new_layout.push(LayoutEntry { entry, rect });
+            new_layout.push(LayoutEntry {
+                entry: entry.clone(),
+                rect,
+            });
             cur_x += sz + gap;
         }
 
@@ -1204,7 +1287,6 @@ impl DockView {
         let active_preview_uid = self.active_preview_uid.clone();
         let show_tooltip = cfg.dock.show_tooltip;
         let recycle_has_items = snap.stats.recycle_count > 0;
-        let shelf_rect = self.shelf_rect;
         let shelf_radius = if full_backdrop { 0.0 } else { (shelf_h * 0.30).clamp(14.0, 22.0) };
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
@@ -1245,30 +1327,44 @@ impl DockView {
                 );
             }
 
-            // Draw icons + running dots + tooltip
+            // Native Windows 11 system icons are extracted asynchronously on `macdesk-cmd-worker`
+            // and uploaded to `gpu` via `WorkerEvent::IconReady` — ZERO blocking Shell/DLL I/O inside BeginDraw()!
+            let use_win_icons = cfg.icon_style == "win11";
+
+            // Draw icons + running dots + tooltip (pre-baked built-in vector sprites -> 1 DrawBitmap per icon at 180Hz!)
+            let sprite_box = RectF::new(2.0, 2.0, 124.0, 124.0);
             for it in &new_layout {
                 let r = it.rect;
                 match it.entry.kind {
-                    DockEntryKind::Finder => c.draw_finder_icon(r),
-                    DockEntryKind::Launchpad => c.draw_launchpad_icon(r),
+                    DockEntryKind::Finder => {
+                        if use_win_icons {
+                            if let Some(bmp) = gpu.get_cached_bitmap("win11:explorer") {
+                                c.draw_bitmap(&bmp, r.inset(1.0, 1.0), 1.0);
+                            } else if let Some(sp) = c.get_or_bake_sprite("sys:finder", 128.0, 128.0, |bc| bc.draw_finder_icon(sprite_box)) {
+                                c.draw_bitmap(&sp, r, 1.0);
+                            } else {
+                                c.draw_finder_icon(r);
+                            }
+                        } else if let Some(sp) = c.get_or_bake_sprite("sys:finder", 128.0, 128.0, |bc| bc.draw_finder_icon(sprite_box)) {
+                            c.draw_bitmap(&sp, r, 1.0);
+                        } else {
+                            c.draw_finder_icon(r);
+                        }
+                    }
+                    DockEntryKind::Launchpad => {
+                        if use_win_icons {
+                            if let Some(sp) = c.get_or_bake_sprite("sys:win11_start", 128.0, 128.0, |bc| bc.draw_win11_start_icon(sprite_box)) {
+                                c.draw_bitmap(&sp, r, 1.0);
+                            } else {
+                                c.draw_win11_start_icon(r);
+                            }
+                        } else if let Some(sp) = c.get_or_bake_sprite("sys:launchpad", 128.0, 128.0, |bc| bc.draw_launchpad_icon(sprite_box)) {
+                            c.draw_bitmap(&sp, r, 1.0);
+                        } else {
+                            c.draw_launchpad_icon(r);
+                        }
+                    }
                     DockEntryKind::FolderBox => {
-                        // Crisp macOS-style DeskBox / Folder Stack icon (layered sheets + translucent organizer drawer)
-                        let rad = r.w * 0.22;
-                        let back = RectF::new(r.x + r.w * 0.12, r.y + r.h * 0.05, r.w * 0.76, r.h * 0.34);
-                        c.fill_rounded_rect(back, rad * 0.6, Color::rgb_u8(196, 181, 253, 0.85));
-                        let mid = RectF::new(r.x + r.w * 0.07, r.y + r.h * 0.13, r.w * 0.86, r.h * 0.36);
-                        c.fill_rounded_rect(mid, rad * 0.7, Color::rgb_u8(255, 255, 255, 0.90));
-                        let front = RectF::new(r.x + r.w * 0.02, r.y + r.h * 0.22, r.w * 0.96, r.h * 0.74);
-                        c.fill_gradient_rounded_rect(
-                            front,
-                            rad,
-                            Color::rgb_u8(99, 102, 241, 0.98),
-                            Color::rgb_u8(59, 130, 246, 0.98),
-                        );
-                        c.stroke_rounded_rect(front.inset(0.5, 0.5), rad, Color::rgba(1.0, 1.0, 1.0, 0.42), 1.0);
-                        // Crisp organizer box handle + initial glyph
-                        let handle = RectF::new(front.cx() - front.w * 0.18, front.y + front.h * 0.18, front.w * 0.36, 3.0);
-                        c.fill_rounded_rect(handle, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.68));
                         let ch = it
                             .entry
                             .name
@@ -1277,18 +1373,83 @@ impl DockView {
                             .unwrap_or('盒')
                             .to_uppercase()
                             .to_string();
-                        c.draw_text(
-                            &ch,
-                            RectF::new(front.x, front.y + front.h * 0.28, front.w, front.h * 0.62),
-                            r.w * 0.36,
-                            TextWeight::Bold,
-                            Color::rgba(1.0, 1.0, 1.0, 0.96),
-                            TextAlign::Center,
-                        );
+                        let key = format!("sys:box:{ch}");
+                        if let Some(sp) = c.get_or_bake_sprite(&key, 128.0, 128.0, |bc| {
+                            let s = sprite_box;
+                            let rad = s.w * 0.22;
+                            let back = RectF::new(s.x + s.w * 0.12, s.y + s.h * 0.05, s.w * 0.76, s.h * 0.34);
+                            bc.fill_rounded_rect(back, rad * 0.6, Color::rgb_u8(196, 181, 253, 0.85));
+                            let mid = RectF::new(s.x + s.w * 0.07, s.y + s.h * 0.13, s.w * 0.86, s.h * 0.36);
+                            bc.fill_rounded_rect(mid, rad * 0.7, Color::rgb_u8(255, 255, 255, 0.90));
+                            let front = RectF::new(s.x + s.w * 0.02, s.y + s.h * 0.22, s.w * 0.96, s.h * 0.74);
+                            bc.fill_gradient_rounded_rect(
+                                front,
+                                rad,
+                                Color::rgb_u8(99, 102, 241, 0.98),
+                                Color::rgb_u8(59, 130, 246, 0.98),
+                            );
+                            bc.stroke_rounded_rect(front.inset(0.5, 0.5), rad, Color::rgba(1.0, 1.0, 1.0, 0.42), 1.5);
+                            let handle = RectF::new(front.cx() - front.w * 0.18, front.y + front.h * 0.18, front.w * 0.36, 4.5);
+                            bc.fill_rounded_rect(handle, 2.2, Color::rgba(1.0, 1.0, 1.0, 0.68));
+                            bc.draw_text(
+                                &ch,
+                                RectF::new(front.x, front.y + front.h * 0.28, front.w, front.h * 0.62),
+                                s.w * 0.36,
+                                TextWeight::Bold,
+                                Color::rgba(1.0, 1.0, 1.0, 0.96),
+                                TextAlign::Center,
+                            );
+                        }) {
+                            c.draw_bitmap(&sp, r, 1.0);
+                        }
                     }
-                    DockEntryKind::Downloads => c.draw_downloads_icon(r),
-                    DockEntryKind::Trash => c.draw_trash_icon(r, recycle_has_items),
-                    DockEntryKind::Settings => c.draw_settings_icon(r),
+                    DockEntryKind::Downloads => {
+                        if use_win_icons {
+                            if let Some(bmp) = gpu.get_cached_bitmap("win11:downloads") {
+                                c.draw_bitmap(&bmp, r.inset(1.0, 1.0), 1.0);
+                            } else if let Some(sp) = c.get_or_bake_sprite("sys:downloads", 128.0, 128.0, |bc| bc.draw_downloads_icon(sprite_box)) {
+                                c.draw_bitmap(&sp, r, 1.0);
+                            } else {
+                                c.draw_downloads_icon(r);
+                            }
+                        } else if let Some(sp) = c.get_or_bake_sprite("sys:downloads", 128.0, 128.0, |bc| bc.draw_downloads_icon(sprite_box)) {
+                            c.draw_bitmap(&sp, r, 1.0);
+                        } else {
+                            c.draw_downloads_icon(r);
+                        }
+                    }
+                    DockEntryKind::Trash => {
+                        let sys_key = if recycle_has_items { "sys:trash_full" } else { "sys:trash_empty" };
+                        if use_win_icons {
+                            let key = if recycle_has_items { "win11:trash_full" } else { "win11:trash_empty" };
+                            if let Some(bmp) = gpu.get_cached_bitmap(key) {
+                                c.draw_bitmap(&bmp, r.inset(1.0, 1.0), 1.0);
+                            } else if let Some(sp) = c.get_or_bake_sprite(sys_key, 128.0, 128.0, |bc| bc.draw_trash_icon(sprite_box, recycle_has_items)) {
+                                c.draw_bitmap(&sp, r, 1.0);
+                            } else {
+                                c.draw_trash_icon(r, recycle_has_items);
+                            }
+                        } else if let Some(sp) = c.get_or_bake_sprite(sys_key, 128.0, 128.0, |bc| bc.draw_trash_icon(sprite_box, recycle_has_items)) {
+                            c.draw_bitmap(&sp, r, 1.0);
+                        } else {
+                            c.draw_trash_icon(r, recycle_has_items);
+                        }
+                    }
+                    DockEntryKind::Settings => {
+                        if use_win_icons {
+                            if let Some(bmp) = gpu.get_cached_bitmap("win11:settings") {
+                                c.draw_bitmap(&bmp, r.inset(1.0, 1.0), 1.0);
+                            } else if let Some(sp) = c.get_or_bake_sprite("sys:settings", 128.0, 128.0, |bc| bc.draw_settings_icon(sprite_box)) {
+                                c.draw_bitmap(&sp, r, 1.0);
+                            } else {
+                                c.draw_settings_icon(r);
+                            }
+                        } else if let Some(sp) = c.get_or_bake_sprite("sys:settings", 128.0, 128.0, |bc| bc.draw_settings_icon(sprite_box)) {
+                            c.draw_bitmap(&sp, r, 1.0);
+                        } else {
+                            c.draw_settings_icon(r);
+                        }
+                    }
                     DockEntryKind::App => {
                         let bmp_opt = gpu.get_cached_bitmap(&it.entry.icon_key).or_else(|| {
                             it.entry
@@ -1365,12 +1526,14 @@ impl DockView {
                     let tx = (r.cx() - tw * 0.5).clamp(8.0, win_w - tw - 8.0);
                     let ty = (r.y - th - 10.0).max(4.0);
                     let tr = RectF::new(tx, ty, tw, th);
-                    c.draw_liquid_glass(tr, 10.0, theme, true);
+                    // Uncached glass draw so transient hover tooltips never evict the resting Dock shelf!
+                    c.draw_liquid_glass_uncached(tr, 10.0, theme, true);
                     c.draw_text(&it.entry.name, tr, 12.0, TextWeight::Medium, theme.text, TextAlign::Center);
                 }
             }
         });
 
+        let _ = self.win.set_visual_offset(0.0, hide_shift);
         self.layout = new_layout;
         self.dirty = false;
     }

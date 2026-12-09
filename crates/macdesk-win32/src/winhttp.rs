@@ -8,61 +8,106 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 /// Zero-dependency native Windows HTTPS GET client via OS `winhttp.dll`.
-/// Automatically respects Windows system proxy & TLS root store with 0 KB binary overhead.
+/// Automatically respects Windows system proxy & TLS root store with 0 KB binary overhead,
+/// while bypassing WPAD/system proxy for loopback (`127.0.0.1` / `localhost`).
 pub fn http_get_text(url: &str, bearer_token: Option<&str>) -> Result<String> {
     let extra = bearer_token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .map(|t| format!("Authorization: Bearer {}\r\n", sanitize_header_val(t)))
         .unwrap_or_default();
     http_get_with_headers(url, &extra, 8_000)
 }
 
+pub fn http_get_text_timeout(url: &str, bearer_token: Option<&str>, timeout_ms: i32) -> Result<String> {
+    let extra = bearer_token
+        .map(|t| format!("Authorization: Bearer {}\r\n", sanitize_header_val(t)))
+        .unwrap_or_default();
+    http_get_with_headers(url, &extra, timeout_ms)
+}
+
+fn sanitize_header_val(s: &str) -> String {
+    s.chars().filter(|&c| c != '\r' && c != '\n' && c != '\0').collect()
+}
+
 pub fn http_get_with_headers(url: &str, extra_headers: &str, timeout_ms: i32) -> Result<String> {
-    let (status, bytes) = http_get_raw(url, extra_headers, timeout_ms, 2 * 1024 * 1024)?;
+    let mut body = Vec::new();
+    let status = http_stream_get(url, extra_headers, timeout_ms, 2 * 1024 * 1024, |chunk| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    })?;
     if !(200..300).contains(&status) {
         return Err(anyhow!("HTTP {status}"));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
+/// Streams a download directly to disk in 64KB chunks (0 MB RAM buffering!), verifies
+/// `Content-Length` if provided by the server, and refuses to write truncated/corrupt files on error.
 pub fn http_download_to_file(
     url: &str,
     dest: &Path,
     extra_headers: &str,
     timeout_ms: i32,
 ) -> Result<u64> {
-    let (status, bytes) = http_get_raw(url, extra_headers, timeout_ms, 128 * 1024 * 1024)?;
-    if !(200..300).contains(&status) {
-        return Err(anyhow!("下载失败 HTTP {status}"));
-    }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let tmp = dest.with_extension("part");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.flush()?;
+    let tmp = dest.with_extension(format!("part.{}", std::process::id()));
+    let mut file = File::create(&tmp)?;
+    let mut total: u64 = 0;
+
+    let res = http_stream_get(url, extra_headers, timeout_ms, 256 * 1024 * 1024, |chunk| {
+        file.write_all(chunk)?;
+        total += chunk.len() as u64;
+        Ok(())
+    });
+
+    match res {
+        Ok(status) if (200..300).contains(&status) && total > 0 => {
+            file.flush()?;
+            let _ = file.sync_all();
+            drop(file);
+            if dest.exists() {
+                let _ = std::fs::remove_file(dest);
+            }
+            std::fs::rename(&tmp, dest)?;
+            Ok(total)
+        }
+        Ok(status) => {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            Err(anyhow!("下载失败 HTTP {status}"))
+        }
+        Err(e) => {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
     }
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-    std::fs::rename(&tmp, dest)?;
-    Ok(bytes.len() as u64)
 }
 
-fn http_get_raw(
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+fn http_stream_get<F>(
     url: &str,
     extra_headers: &str,
     timeout_ms: i32,
     max_bytes: usize,
-) -> Result<(u32, Vec<u8>)> {
+    mut on_chunk: F,
+) -> Result<u32>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
     let w_url = to_wide(url);
     let mut host_buf = vec![0u16; 256];
-    let mut path_buf = vec![0u16; 2048];
+    let mut path_buf = vec![0u16; 4096];
     let mut comps = URL_COMPONENTS {
         dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
         lpszHostName: windows::core::PWSTR(host_buf.as_mut_ptr()),
@@ -80,11 +125,16 @@ fn http_get_raw(
         let path = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
         let is_https = comps.nScheme
             == windows::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME(2);
+        let access_type = if is_loopback_host(&host) {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        };
 
-        let ua = to_wide("MacDesk-Updater/1.3 (Windows; PureRust)");
+        let ua = to_wide("MacDesk-Native/1.5 (Windows; PureRust)");
         let h_session = WinHttpOpen(
             PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            access_type,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
@@ -135,7 +185,10 @@ fn http_get_raw(
         };
 
         let mut status_code = 0u32;
-        let mut body = Vec::new();
+        let mut expected_len: Option<u64> = None;
+        let mut total_read: usize = 0;
+        let mut stream_err: Option<anyhow::Error> = None;
+
         if send_ok && WinHttpReceiveResponse(h_req, std::ptr::null_mut()).is_ok() {
             let mut sz = std::mem::size_of::<u32>() as u32;
             let _ = WinHttpQueryHeaders(
@@ -146,26 +199,53 @@ fn http_get_raw(
                 &mut sz,
                 std::ptr::null_mut(),
             );
+            let mut clen = 0u32;
+            let mut csz = std::mem::size_of::<u32>() as u32;
+            if WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut clen as *mut u32 as *mut _),
+                &mut csz,
+                std::ptr::null_mut(),
+            )
+            .is_ok()
+                && clen > 0
+            {
+                expected_len = Some(clen as u64);
+            }
+
+            let mut chunk = vec![0u8; 65536];
             loop {
                 let mut avail = 0u32;
-                if WinHttpQueryDataAvailable(h_req, &mut avail).is_err() || avail == 0 {
+                if let Err(e) = WinHttpQueryDataAvailable(h_req, &mut avail) {
+                    stream_err = Some(anyhow!("网络读取中断: {e}"));
                     break;
                 }
-                let mut chunk = vec![0u8; avail.min(65536) as usize];
+                if avail == 0 {
+                    break;
+                }
+                let to_read = (avail as usize).min(chunk.len());
                 let mut read = 0u32;
-                if WinHttpReadData(
+                if let Err(e) = WinHttpReadData(
                     h_req,
                     chunk.as_mut_ptr() as *mut _,
-                    chunk.len() as u32,
+                    to_read as u32,
                     &mut read,
-                )
-                .is_err()
-                    || read == 0
-                {
+                ) {
+                    stream_err = Some(anyhow!("网络下载流中断: {e}"));
                     break;
                 }
-                body.extend_from_slice(&chunk[..read as usize]);
-                if body.len() >= max_bytes {
+                if read == 0 {
+                    break;
+                }
+                total_read += read as usize;
+                if total_read > max_bytes {
+                    stream_err = Some(anyhow!("响应体超过安全上限 ({max_bytes} bytes)"));
+                    break;
+                }
+                if let Err(e) = on_chunk(&chunk[..read as usize]) {
+                    stream_err = Some(e);
                     break;
                 }
             }
@@ -175,9 +255,19 @@ fn http_get_raw(
         let _ = WinHttpCloseHandle(h_conn);
         let _ = WinHttpCloseHandle(h_session);
 
+        if let Some(e) = stream_err {
+            return Err(e);
+        }
         if !send_ok || status_code == 0 {
             return Err(anyhow!("连接失败或超时，可尝试切换国内镜像加速后重试"));
         }
-        Ok((status_code, body))
+        if (200..300).contains(&status_code) {
+            if let Some(exp) = expected_len {
+                if (total_read as u64) < exp {
+                    return Err(anyhow!("下载不完整: 预期 {exp} 字节，实收 {total_read} 字节"));
+                }
+            }
+        }
+        Ok(status_code)
     }
 }

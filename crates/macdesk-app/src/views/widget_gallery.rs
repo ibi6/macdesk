@@ -77,27 +77,27 @@ const GALLERY: &[GalleryEntry] = &[
     GalleryEntry {
         kind: "todo",
         name: "待办清单",
-        desc: "可直接在桌面上勾选完成的待办事项卡",
+        desc: "桌面直接勾选、删除、清理已完成，支持重要标记与进度条",
         default_size: "wide",
         default_title: "今日待办",
-        default_subtitle: "检查今日 AI 任务进度\n完成核心功能验收\n起身活动 5 分钟",
+        default_subtitle: "! 优先处理核心任务\n点击「+ 新建待办」快速添加\n喝水休息 5 分钟",
         badge_color: Color::rgb_u8(48, 209, 88, 1.0),
     },
     GalleryEntry {
         kind: "note",
         name: "备忘录",
-        desc: "经典黄顶 macOS 桌面便签卡片",
+        desc: "经典黄顶 macOS 桌面便签，点击卡片直接编辑文字",
         default_size: "wide",
         default_title: "桌面备忘录",
-        default_subtitle: "随时记录灵感与常用命令\n双击小组件栏「编辑」自由排版",
+        default_subtitle: "点击卡片即可自由编辑内容\n支持中文输入、换行与粘贴",
         badge_color: Color::rgb_u8(245, 194, 48, 1.0),
     },
     GalleryEntry {
         kind: "weather",
-        name: "天气卡片",
-        desc: "极简天空蓝桌面天气卡片",
+        name: "实时天气",
+        desc: "自动定位或自定义任意城市实时天气，点击卡片切换城市",
         default_size: "small",
-        default_title: "北京",
+        default_title: "自动定位",
         default_subtitle: "",
         badge_color: Color::rgb_u8(50, 173, 230, 1.0),
     },
@@ -377,8 +377,11 @@ impl WidgetGalleryView {
                 Color::rgb_u8(15, 36, 86, 1.0),
                 Color::rgb_u8(28, 110, 196, 1.0),
             );
-            let pw = if chosen_size == "wide" { 318.0 } else { 156.0 };
-            let ph = if chosen_size == "wide" { 126.0 } else { 142.0 };
+            let (pw, ph) = match chosen_size.as_str() {
+                "wide" => (320.0, 148.0),
+                "large" => (294.0, 212.0),
+                _ => (160.0, 150.0),
+            };
             let pv_rect = RectF::new(stage.cx() - pw * 0.5, stage.cy() - ph * 0.5, pw, ph);
             let demo_item = WidgetItemConfig {
                 id: "preview".into(),
@@ -387,19 +390,25 @@ impl WidgetGalleryView {
                 title: g.default_title.into(),
                 subtitle: g.default_subtitle.into(),
                 checked_mask: 1,
+                x: None,
+                y: None,
+                accent: String::new(),
             };
             let mut dummy_hits = Vec::new();
-            render_widget_card(c, &demo_item, pv_rect, snap, theme, true, &mut dummy_hits);
+            render_widget_card(c, &demo_item, pv_rect, snap, theme, true, None, &mut dummy_hits);
 
-            // Size Selector: 小号 1×1 | 宽幅 2×1
+            // Size Selector: 小号 1×1 | 宽幅 2×1 | 大号 2×2
             let sy = stage.bottom() + 22.0;
-            c.draw_text("卡片尺寸", RectF::new(main.x, sy, 80.0, 30.0), 13.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
-            let s1 = RectF::new(main.x + 86.0, sy, 100.0, 30.0);
-            let s2 = RectF::new(main.x + 194.0, sy, 100.0, 30.0);
+            c.draw_text("卡片尺寸", RectF::new(main.x, sy, 74.0, 30.0), 12.8, TextWeight::SemiBold, theme.text, TextAlign::Left);
+            let s1 = RectF::new(main.x + 80.0, sy, 92.0, 30.0);
+            let s2 = RectF::new(main.x + 178.0, sy, 92.0, 30.0);
+            let s3 = RectF::new(main.x + 276.0, sy, 92.0, 30.0);
             draw_pill_button(c, s1, "小号 1×1", chosen_size == "small", hover_pos.is_some_and(|(x, y)| s1.contains(x, y)), theme);
             draw_pill_button(c, s2, "宽幅 2×1", chosen_size == "wide", hover_pos.is_some_and(|(x, y)| s2.contains(x, y)), theme);
+            draw_pill_button(c, s3, "大号 2×2", chosen_size == "large", hover_pos.is_some_and(|(x, y)| s3.contains(x, y)), theme);
             hits.push((s1, GalHit::SetSize("small")));
             hits.push((s2, GalHit::SetSize("wide")));
+            hits.push((s3, GalHit::SetSize("large")));
 
             // Primary Add Button
             let add_btn = RectF::new(main.x, main.bottom() - 42.0, main.w, 40.0);

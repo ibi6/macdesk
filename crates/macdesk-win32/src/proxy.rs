@@ -1,8 +1,8 @@
 use crate::util::to_wide;
-use crate::winhttp::http_get_text;
+use crate::winhttp::http_get_text_timeout;
 use macdesk_core::state::ProxyStatus;
 use parking_lot::Mutex;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -64,7 +64,7 @@ pub fn probe_proxy_status(custom_controller: &str, custom_secret: &str) -> Proxy
             Some(secret.as_str())
         };
         let t0 = Instant::now();
-        if let Ok(cfg_body) = http_get_text(&format!("{base}/configs"), sec) {
+        if let Ok(cfg_body) = http_get_text_timeout(&format!("{base}/configs"), sec, 1_500) {
             if let Ok(cfg_json) = serde_json::from_str::<serde_json::Value>(&cfg_body) {
                 let raw_mode = cfg_json
                     .get("mode")
@@ -80,7 +80,7 @@ pub fn probe_proxy_status(custom_controller: &str, custom_secret: &str) -> Proxy
                 let mut delay_ms = Some(t0.elapsed().as_millis().max(1) as u32);
                 let mut active_node = String::new();
 
-                if let Ok(p_body) = http_get_text(&format!("{base}/proxies"), sec) {
+                if let Ok(p_body) = http_get_text_timeout(&format!("{base}/proxies"), sec, 1_800) {
                     if let Ok(p_json) = serde_json::from_str::<serde_json::Value>(&p_body) {
                         if let Some(map) = p_json.get("proxies").and_then(|v| v.as_object()) {
                             let group = [
@@ -200,6 +200,13 @@ fn normalize_ctrl(raw: &str) -> String {
         .replace("http://[::]", "http://127.0.0.1")
 }
 
+fn resolve_first_addr(host_port: &str) -> Option<SocketAddr> {
+    if let Ok(addr) = host_port.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    host_port.to_socket_addrs().ok()?.next()
+}
+
 fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
     let stripped = url
         .trim_start_matches("http://")
@@ -207,7 +214,7 @@ fn tcp_reachable(url: &str, timeout_ms: u64) -> bool {
         .split('/')
         .next()
         .unwrap_or("");
-    let Ok(addr) = stripped.parse::<SocketAddr>() else {
+    let Some(addr) = resolve_first_addr(stripped) else {
         return false;
     };
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
@@ -222,7 +229,7 @@ fn measure_proxy_tcp_ms(server: &str) -> Option<u32> {
         .trim_start_matches("http=")
         .trim_start_matches("https=")
         .trim_start_matches("http://");
-    let addr: SocketAddr = target.parse().ok()?;
+    let addr = resolve_first_addr(target)?;
     let t0 = Instant::now();
     if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
         Some(t0.elapsed().as_millis().max(1) as u32)

@@ -51,11 +51,17 @@ pub enum AppAction {
 
     // Customizable Desktop Widgets
     OpenWidgetGallery,
+    OpenWidgetEditor(String),
     WidgetAdd { kind: String, size: String, title: String, subtitle: String },
+    WidgetUpdateContent { id: String, title: String, subtitle: String },
     WidgetRemove(String),
     WidgetMove { id: String, delta: i32 },
     WidgetToggleSize(String),
+    WidgetCycleAccent(String),
     WidgetToggleTodo { id: String, bit: u32 },
+    WidgetTodoDeleteItem { id: String, index: usize },
+    WidgetTodoClearDone(String),
+    WidgetUpdateTodo { id: String, title: String, subtitle: String, checked_mask: u32 },
     WidgetResetPosition,
 
     // Dock & app actions
@@ -122,6 +128,14 @@ pub enum AppAction {
     NotifDismiss(i64),
     NotifClearAll,
 
+    // AI Quota & Relay Billing
+    ToggleAiShowUsedPct,
+    OpenRelayEditor(Option<String>),
+    SaveRelayConfig { id: Option<String>, name: String, base_url: String, api_key: String },
+    ToggleRelayEnabled(String),
+    DeleteRelayConfig(String),
+    AutoDiscoverRelays,
+
     // GitHub, Updater & Diagnostic Logs
     OpenUrl(String),
     CheckUpdate,
@@ -134,6 +148,11 @@ pub enum AppAction {
     // Config & lifecycle
     OsSettingChanged,
     DisplayMetricsChanged,
+    ExplorerRestarted,
+    SessionLocked(bool),
+    PowerResume,
+    PowerStatusChanged,
+    EndSession,
     SaveConfig,
     RestoreWindowsDefaults,
     RefreshAll,

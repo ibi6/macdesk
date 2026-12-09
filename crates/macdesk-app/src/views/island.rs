@@ -351,7 +351,11 @@ impl DynamicIslandView {
             _ => 2.0,
         };
         let target_y = (target_y_log * dpi).round() as i32;
-        let need_tall = self.expanded || self.h_spring.value > 38.0;
+        // Keep expanded swapchain height until collapse spring completely settles (eliminates mid-spring ResizeBuffers stutter!)
+        let currently_tall = self.win.height >= Self::WIN_H_EXPANDED;
+        let need_tall = self.expanded
+            || self.h_spring.value > 38.0
+            || (currently_tall && (self.h_spring.value > 31.0 || self.h_spring.velocity.abs() > 0.4));
         let target_win_h = if need_tall {
             Self::WIN_H_EXPANDED
         } else {

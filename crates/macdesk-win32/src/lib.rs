@@ -1,3 +1,4 @@
+pub mod ai_relay;
 pub mod apps;
 pub mod audio;
 pub mod brightness;
@@ -14,5 +15,6 @@ pub mod traybridge;
 pub mod updater;
 pub mod util;
 pub mod wallpapers;
+pub mod weather;
 pub mod windows;
 pub mod winhttp;

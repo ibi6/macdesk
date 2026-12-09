@@ -280,6 +280,11 @@ fn ddc_range_cache() -> &'static Mutex<HashMap<(isize, usize), (u32, u32)>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(4)))
 }
 
+/// Clears cached DDC/CI ranges after display hotplug, DPI change, or power resume.
+pub fn clear_ddc_cache() {
+    ddc_range_cache().lock().clear();
+}
+
 unsafe fn read_phys_monitor_brightness(h: HANDLE) -> Option<(u32, u32, u32)> {
     let mut min_b = 0u32;
     let mut cur_b = 0u32;

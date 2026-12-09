@@ -158,7 +158,7 @@ pub fn start_file_drag_out(paths: Vec<String>) -> bool {
         return false;
     }
     unsafe {
-        let _ = OleInitialize(None);
+        let ole_inited = OleInitialize(None).is_ok();
         let data_obj: IDataObject = FileDropDataObject { paths }.into();
         let drop_src: IDropSource = SimpleDropSource.into();
         let mut effect = DROPEFFECT(0);
@@ -168,6 +168,9 @@ pub fn start_file_drag_out(paths: Vec<String>) -> bool {
             DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
             &mut effect,
         );
+        if ole_inited {
+            windows::Win32::System::Ole::OleUninitialize();
+        }
         hr == DRAGDROP_S_DROP
     }
 }

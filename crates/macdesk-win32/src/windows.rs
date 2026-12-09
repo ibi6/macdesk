@@ -7,31 +7,35 @@ use macdesk_core::dock_metrics::{evaluate_window_coverage, ScreenRect};
 use macdesk_core::state::WindowInfo;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, GetDC, GetMonitorInfoW, MonitorFromPoint, RedrawWindow, ReleaseDC, SetWindowRgn,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, GetDC,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow, ReleaseDC, SelectObject,
+    SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
+    RDW_INVALIDATE, SRCCOPY,
 };
 use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows::Win32::System::Power::{
-    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    SetSuspendState, SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
+    ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_REBOOT, EWX_SHUTDOWN, SHTDN_REASON_MAJOR_OTHER,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    OpenProcessToken, QueryFullProcessImageNameW, SetEvent, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+    GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, SetEvent,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -48,19 +52,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup,
     GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, OpenIcon, PostMessageW, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow,
-    SystemParametersInfoW, TranslateMessage, ASFW_ANY, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG,
-    SC_RESTORE, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_SETTINGCHANGE,
-    WM_SYSCOMMAND, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
+    IsWindow, IsWindowVisible, IsZoomed, OpenIcon, PostMessageW, PostThreadMessageW,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
+    SwitchToThisWindow, SystemParametersInfoW, TranslateMessage, ASFW_ANY, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG, SC_RESTORE, SMTO_ABORTIFHUNG,
+    SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_QUIT, WM_SETTINGCHANGE, WM_SYSCOMMAND,
+    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,38 +121,62 @@ pub fn get_primary_monitor_rects() -> (ScreenRect, ScreenRect) {
     (fallback, fallback)
 }
 
-static PID_EXE_CACHE: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
+static PID_EXE_CACHE: OnceLock<Mutex<HashMap<u32, (u64, String)>>> = OnceLock::new();
 
 fn query_exe_path(pid: u32) -> String {
     let cache = PID_EXE_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)));
-    if let Some(hit) = cache.lock().get(&pid) {
-        return hit.clone();
-    }
-    let resolved = unsafe {
+    unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return String::new();
         };
+        let mut creation = FILETIME::default();
+        let mut exit_ft = FILETIME::default();
+        let mut kernel_ft = FILETIME::default();
+        let mut user_ft = FILETIME::default();
+        let creation_key =
+            if GetProcessTimes(h, &mut creation, &mut exit_ft, &mut kernel_ft, &mut user_ft).is_ok()
+            {
+                let k = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+                if k != 0 {
+                    if let Some((cached_k, hit)) = cache.lock().get(&pid) {
+                        if *cached_k == k {
+                            let out = hit.clone();
+                            let _ = CloseHandle(h);
+                            return out;
+                        }
+                    }
+                }
+                k
+            } else {
+                0
+            };
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let ok = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
         let _ = CloseHandle(h);
-        if ok {
-            String::from_utf16_lossy(&buf[..len as usize])
-        } else {
-            String::new()
+        if !ok {
+            return String::new();
         }
-    };
-    if !resolved.is_empty() {
-        let mut map = cache.lock();
-        if map.len() > 256 {
-            map.clear();
+        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
+        if !resolved.is_empty() && creation_key != 0 {
+            let mut map = cache.lock();
+            if map.len() > 256 {
+                map.clear();
+            }
+            map.insert(pid, (creation_key, resolved.clone()));
         }
-        map.insert(pid, resolved.clone());
+        resolved
     }
-    resolved
 }
 
 static DESKTOP_WIN_EVENT_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static WIN_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "system" fn desktop_winevent_proc(
     _hook: HWINEVENTHOOK,
@@ -182,6 +211,16 @@ unsafe extern "system" fn desktop_winevent_proc(
     if !relevant {
         return;
     }
+    // Reject child-control window churn (browsers/Electron/VSCode fire thousands of child
+    // SHOW/HIDE/NAMECHANGE events that never affect top-level desktop windows).
+    if event != EVENT_OBJECT_DESTROY {
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CHILD.0) != 0 || GetAncestor(hwnd, GA_ROOT) != hwnd {
+                return;
+            }
+        }
+    }
     let raw = DESKTOP_WIN_EVENT_HANDLE.load(Ordering::Relaxed);
     if raw != 0 {
         unsafe {
@@ -192,43 +231,86 @@ unsafe extern "system" fn desktop_winevent_proc(
 
 /// Spawns a zero-CPU OS `SetWinEventHook` listener that signals `wake_event` ONLY when a top-level
 /// desktop window changes foreground/visibility/title/size/lifecycle (replaces 450ms `EnumWindows` polling!).
-pub fn spawn_desktop_window_event_hook(wake_event: HANDLE) {
+pub fn spawn_desktop_window_event_hook(wake_event: HANDLE) -> Option<std::thread::JoinHandle<()>> {
     DESKTOP_WIN_EVENT_HANDLE.store(wake_event.0 as isize, Ordering::SeqCst);
     std::thread::Builder::new()
         .name("macdesk-win-hook".into())
         .spawn(move || unsafe {
+            WIN_HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-            let h1 = SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_MINIMIZEEND,
-                None,
-                Some(desktop_winevent_proc),
-                0,
-                0,
-                flags,
-            );
-            let h2 = SetWinEventHook(
-                EVENT_OBJECT_CREATE,
-                EVENT_OBJECT_NAMECHANGE,
-                None,
-                Some(desktop_winevent_proc),
-                0,
-                0,
-                flags,
-            );
+            // Narrow event ranges to avoid subscribing to high-frequency accessibility chatter
+            // (EVENT_OBJECT_REORDER/FOCUS/SELECTION/STATECHANGE/VALUECHANGE in browsers & IDEs).
+            let hooks = [
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(desktop_winevent_proc),
+                    0,
+                    0,
+                    flags,
+                ),
+                SetWinEventHook(
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    None,
+                    Some(desktop_winevent_proc),
+                    0,
+                    0,
+                    flags,
+                ),
+                SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(desktop_winevent_proc),
+                    0,
+                    0,
+                    flags,
+                ),
+                SetWinEventHook(
+                    EVENT_OBJECT_CREATE,
+                    EVENT_OBJECT_HIDE,
+                    None,
+                    Some(desktop_winevent_proc),
+                    0,
+                    0,
+                    flags,
+                ),
+                SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_NAMECHANGE,
+                    None,
+                    Some(desktop_winevent_proc),
+                    0,
+                    0,
+                    flags,
+                ),
+            ];
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if !h1.is_invalid() {
-                let _ = UnhookWinEvent(h1);
+            for h in hooks {
+                if !h.is_invalid() {
+                    let _ = UnhookWinEvent(h);
+                }
             }
-            if !h2.is_invalid() {
-                let _ = UnhookWinEvent(h2);
-            }
+            WIN_HOOK_THREAD_ID.store(0, Ordering::SeqCst);
         })
-        .ok();
+        .ok()
+}
+
+/// Stops the `SetWinEventHook` message thread cleanly before closing its wake event handle.
+pub fn stop_desktop_window_event_hook() {
+    DESKTOP_WIN_EVENT_HANDLE.store(0, Ordering::SeqCst);
+    let tid = WIN_HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn get_window_title(hwnd: HWND) -> String {
@@ -1088,9 +1170,10 @@ unsafe fn set_taskbar_hwnd_visible(hwnd: HWND, show: bool) {
         } else {
             let rgn = CreateRectRgn(0, 0, 0, 0);
             if !rgn.is_invalid() {
-                // Ownership of rgn transfers to Windows on success; zeros out the 2px Win10 bar
-                // without triggering a synchronous cross-process Explorer redraw stall!
-                let _ = SetWindowRgn(hwnd, Some(rgn), false);
+                // Ownership of rgn transfers to Windows on success; free it on failure so no GDI leak!
+                if SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+                    let _ = DeleteObject(rgn.into());
+                }
             }
             let _ = ShowWindowAsync(hwnd, SW_HIDE);
         }
@@ -1365,9 +1448,12 @@ pub fn register_appbar(hwnd_id: isize, top: bool, thickness: i32) {
 /// Uses non-blocking `ShowWindowAsync` so a slow/hung third-party app can NEVER stall MacDesk!
 pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>) {
     let (_, wa) = get_primary_monitor_rects();
+    let primary_hmon =
+        unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).0 as isize };
     struct Ctx<'a> {
         own: &'a HashSet<isize>,
         self_pid: u32,
+        primary_hmon: isize,
         wa: ScreenRect,
         targets: Vec<isize>,
     }
@@ -1380,6 +1466,10 @@ pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>) {
                 || !IsZoomed(hwnd).as_bool()
                 || IsHungAppWindow(hwnd).as_bool()
             {
+                return BOOL(1);
+            }
+            // NEVER restore/flicker maximized windows living on secondary monitors!
+            if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize != ctx.primary_hmon {
                 return BOOL(1);
             }
             let mut pid = 0u32;
@@ -1405,6 +1495,7 @@ pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>) {
     let mut ctx = Ctx {
         own: own_hwnds,
         self_pid: unsafe { GetCurrentProcessId() },
+        primary_hmon,
         wa,
         targets: Vec::new(),
     };
@@ -1416,15 +1507,31 @@ pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>) {
     }
     let targets = ctx.targets;
     std::thread::spawn(move || unsafe {
-        // Stagger refit one window at a time so 6-8 Chrome/Electron windows NEVER reallocate
-        // DXGI SwapChains and re-layout simultaneously causing a desktop-wide stutter!
+        // Stagger refit one window at a time with enough settle time (75ms) + SWP_FRAMECHANGED
+        // so Chromium/Edge/Electron multi-process frames ALWAYS recalculate non-client caption
+        // button hitboxes (`−` `□` `×`) cleanly instead of desyncing WM_NCHITTEST!
         for &hid in &targets {
             let h = hwnd_from_isize(hid);
             if IsWindow(Some(h)).as_bool() && IsZoomed(h).as_bool() {
                 let _ = ShowWindowAsync(h, SW_RESTORE);
-                std::thread::sleep(std::time::Duration::from_millis(28));
+                std::thread::sleep(std::time::Duration::from_millis(75));
                 if IsWindow(Some(h)).as_bool() {
                     let _ = ShowWindowAsync(h, SW_MAXIMIZE);
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                    let _ = SetWindowPos(
+                        h,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_FRAMECHANGED
+                            | SWP_ASYNCWINDOWPOS,
+                    );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(24));
             }
@@ -1805,7 +1912,9 @@ pub fn power_action(action: &str) {
                 let _ = LockWorkStation();
             }
             "sleep" => {
-                crate::util::shell_open("rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0");
+                // Direct Win32 PowrProf call (avoids rundll32 calling-convention ABI bug that
+                // accidentally passed hibernate=true on x64 systems!).
+                let _ = SetSuspendState(false, false, false);
             }
             "restart" => {
                 if std::process::Command::new("shutdown.exe")
@@ -1896,44 +2005,60 @@ pub fn get_cursor_pos() -> (i32, i32) {
 }
 
 pub fn get_pixel_rgb(x: i32, y: i32) -> (u8, u8, u8) {
-    unsafe {
-        use windows::Win32::Graphics::Gdi::GetPixel;
-        let hdc = GetDC(None);
-        if hdc.is_invalid() {
-            return (0, 0, 0);
-        }
-        let c = GetPixel(hdc, x, y).0;
-        ReleaseDC(None, hdc);
-        let r = (c & 0xFF) as u8;
-        let g = ((c >> 8) & 0xFF) as u8;
-        let b = ((c >> 16) & 0xFF) as u8;
-        (r, g, b)
-    }
+    let grid = sample_screen_grid_9x9(x, y);
+    grid[40]
 }
 
+/// Captures a 9x9 desktop pixel neighborhood in ONE single `BitBlt` into a 32-bit DIBSection
+/// (~0.2ms instead of 81 sequential DWM-flushing `GetPixel` calls taking 25-120ms!).
 pub fn sample_screen_grid_9x9(cx: i32, cy: i32) -> [(u8, u8, u8); 81] {
     let mut out = [(0u8, 0u8, 0u8); 81];
     unsafe {
-        use windows::Win32::Graphics::Gdi::GetPixel;
-        let hdc = GetDC(None);
-        if hdc.is_invalid() {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
             return out;
         }
-        for dy in -4..=4 {
-            for dx in -4..=4 {
-                let c = GetPixel(hdc, cx + dx, cy + dy).0;
-                let idx = ((dy + 4) * 9 + (dx + 4)) as usize;
-                out[idx] = ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8);
-            }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            ReleaseDC(None, screen_dc);
+            return out;
         }
-        ReleaseDC(None, hdc);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 9,
+                biHeight: -9,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        if let Ok(hbmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            if !hbmp.is_invalid() && !bits.is_null() {
+                let prev = SelectObject(mem_dc, hbmp.into());
+                if BitBlt(mem_dc, 0, 0, 9, 9, Some(screen_dc), cx - 4, cy - 4, SRCCOPY).is_ok() {
+                    let px = std::slice::from_raw_parts(bits as *const u8, 81 * 4);
+                    for i in 0..81 {
+                        let o = i * 4;
+                        out[i] = (px[o + 2], px[o + 1], px[o]);
+                    }
+                }
+                let _ = SelectObject(mem_dc, prev);
+            }
+            let _ = DeleteObject(hbmp.into());
+        }
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
     }
     out
 }
 
 pub fn copy_text_to_clipboard(text: &str) {
     unsafe {
-        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::Foundation::GlobalFree;
         use windows::Win32::System::DataExchange::{
             CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
         };
@@ -1949,12 +2074,15 @@ pub fn copy_text_to_clipboard(text: &str) {
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
                 let _ = GlobalUnlock(hmem);
-                // CF_UNICODETEXT = 13
-                let _ = SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(hmem.0)));
+                // CF_UNICODETEXT = 13; OS owns hmem ONLY on Ok!
+                if SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(hmem.0))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                }
+            } else {
+                let _ = GlobalFree(Some(hmem));
             }
         }
         let _ = CloseClipboard();
-        let _ = HGLOBAL::default();
     }
 }
 
@@ -1976,13 +2104,15 @@ pub fn get_clipboard_text() -> Option<String> {
                 let hmem = HGLOBAL(h.0);
                 let byte_len = GlobalSize(hmem);
                 let ptr = GlobalLock(hmem) as *const u16;
-                if !ptr.is_null() && byte_len >= 2 {
-                    let max_u16 = (byte_len / 2).min(4096);
-                    let slice = std::slice::from_raw_parts(ptr, max_u16);
-                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                    let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
-                    if !s.is_empty() {
-                        result = Some(s);
+                if !ptr.is_null() {
+                    if byte_len >= 2 {
+                        let max_u16 = (byte_len / 2).min(4096);
+                        let slice = std::slice::from_raw_parts(ptr, max_u16);
+                        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                        let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+                        if !s.is_empty() {
+                            result = Some(s);
+                        }
                     }
                     let _ = GlobalUnlock(hmem);
                 }

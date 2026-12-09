@@ -30,7 +30,7 @@ pub enum ActivePopover {
         title: String,
         path: String,
         anchor_x: f32,
-        items: Vec<String>,
+        items: Vec<(String, bool)>,
     },
     PowerMenu { centered: bool },
     DockContextMenu {
@@ -77,6 +77,8 @@ enum CtxRow {
 /// Only ONE popover is visible at a time -> hides & releases SwapChain immediately when dismissed ->
 /// ZERO idle VRAM/RAM overhead across all 9 popovers!
 pub struct PopoverHost {
+    // Declare `dwm_thumbs` BEFORE `win` so Rust drops thumbnails BEFORE destroying the destination HWND!
+    dwm_thumbs: DwmThumbManager,
     pub win: ComposedWindow,
     pub active: ActivePopover,
     pub opened_at: Option<Instant>,
@@ -100,7 +102,6 @@ pub struct PopoverHost {
     notif_scroll: f32,
     notif_max_scroll: f32,
     dock_preview_hide_at: Option<Instant>,
-    dwm_thumbs: DwmThumbManager,
     username: String,
     pub dirty: bool,
 }
@@ -208,6 +209,15 @@ impl PopoverHost {
         self.dirty = false;
     }
 
+    pub fn update_folder_box(&mut self, loaded_path: &str, entries: Vec<(String, bool)>) {
+        if let ActivePopover::FolderBox { path, items, .. } = &mut self.active {
+            if path.eq_ignore_ascii_case(loaded_path) {
+                *items = entries;
+                self.dirty = true;
+            }
+        }
+    }
+
     pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
         self.win.refresh_dpi_scale();
         self.screen_w = screen_w;
@@ -219,6 +229,18 @@ impl PopoverHost {
 
     pub fn is_dragging(&self) -> bool {
         self.dragging.is_some()
+    }
+
+    pub fn is_top_popover_open(&self) -> bool {
+        matches!(
+            self.active,
+            ActivePopover::ControlCenter { .. }
+                | ActivePopover::Calendar { .. }
+                | ActivePopover::Notifications { .. }
+                | ActivePopover::Tray { .. }
+                | ActivePopover::AiQuota { .. }
+                | ActivePopover::PowerMenu { centered: false }
+        )
     }
 
     pub fn contains_screen_point(&self, gx_phys: i32, gy_phys: i32) -> bool {
@@ -613,6 +635,7 @@ impl PopoverHost {
                                 | AppAction::OpenRecycleBin
                                 | AppAction::EmptyRecycleBin
                                 | AppAction::OpenWidgetGallery
+                                | AppAction::OpenRelayEditor(_)
                                 | AppAction::ToggleLaunchpad
                                 | AppAction::ToggleStageWall
                                 | AppAction::ShowDesktop
@@ -1076,9 +1099,22 @@ impl PopoverHost {
                 (w, h, anchor_px(*anchor_x, w), top_y)
             }
             ActivePopover::AiQuota { anchor_x } => {
-                let rows = snap.ai_quota.providers.len().clamp(1, 5) as i32;
-                let w = 384;
-                let h = (rows * 68 + 68).max(180);
+                let shown = snap.ai_quota.providers.iter().take(6);
+                let mut cards_h = 0i32;
+                let mut count = 0i32;
+                for p in shown {
+                    cards_h += if p.used_pct.is_some() { 74 } else { 58 };
+                    count += 1;
+                }
+                if count > 1 {
+                    cards_h += (count - 1) * 8;
+                }
+                let w = 416;
+                let h = if count == 0 {
+                    184
+                } else {
+                    (86 + cards_h + 18).clamp(184, 520)
+                };
                 (w, h, anchor_px(*anchor_x, w), top_y)
             }
             ActivePopover::Downloads { anchor_x } => {
@@ -2028,12 +2064,45 @@ impl PopoverHost {
                     let inner = panel.inset(14.0, 14.0);
                     c.draw_text(
                         "✦ AI 额度监控中心",
-                        RectF::new(inner.x, inner.y, 180.0, 22.0),
-                        14.5,
+                        RectF::new(inner.x, inner.y, 160.0, 22.0),
+                        14.2,
                         TextWeight::Bold,
                         theme.text,
                         TextAlign::Left,
                     );
+                    let add_r = RectF::new(inner.right() - 208.0, inner.y - 1.0, 72.0, 24.0);
+                    draw_pill_button(
+                        c,
+                        add_r,
+                        "+ 中转站",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| add_r.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: add_r,
+                        action: AppAction::OpenRelayEditor(None),
+                    });
+
+                    let mode_r = RectF::new(inner.right() - 130.0, inner.y - 1.0, 62.0, 24.0);
+                    let mode_lbl = if cfg.ai_quota.show_used_pct {
+                        "已用%"
+                    } else {
+                        "剩余%"
+                    };
+                    draw_pill_button(
+                        c,
+                        mode_r,
+                        mode_lbl,
+                        !cfg.ai_quota.show_used_pct,
+                        hover_pos.is_some_and(|(x, y)| mode_r.contains(x, y)),
+                        theme,
+                    );
+                    hits.push(Hit {
+                        rect: mode_r,
+                        action: AppAction::ToggleAiShowUsedPct,
+                    });
+
                     let ref_r = RectF::new(inner.right() - 62.0, inner.y - 1.0, 62.0, 24.0);
                     draw_pill_button(
                         c,
@@ -2048,11 +2117,22 @@ impl PopoverHost {
                         action: AppAction::RefreshAll,
                     });
 
+                    c.draw_text_ex(
+                        "自动识别本机已登录 AGY / Codex / Claude / Copilot，支持添加 New-API 等中转站余额",
+                        RectF::new(inner.x, inner.y + 25.0, inner.w, 16.0),
+                        10.0,
+                        TextWeight::Normal,
+                        theme.text_tertiary,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+
                     if snap.ai_quota.providers.is_empty() {
                         c.draw_text_ex(
-                            "暂未发现本地 Claude Code / Codex 会话。\n请在运行 Claude Code 或 Codex CLI 后自动读取，或在偏好设置中配置 API 中转站。",
-                            RectF::new(inner.x, inner.y + 72.0, inner.w, 80.0),
-                            12.0,
+                            "暂未发现本机已登录的 Claude / Codex / Antigravity / Copilot。\n在对应 CLI 或客户端登录后将自动识别并读取本地额度。",
+                            RectF::new(inner.x, inner.y + 66.0, inner.w, 72.0),
+                            11.8,
                             TextWeight::Normal,
                             theme.text_muted,
                             TextAlign::Center,
@@ -2060,14 +2140,61 @@ impl PopoverHost {
                             true,
                         );
                     } else {
-                        for (idx, p) in snap.ai_quota.providers.iter().take(4).enumerate() {
-                            let card =
-                                RectF::new(inner.x, inner.y + 34.0 + idx as f32 * 64.0, inner.w, 56.0);
+                        let mut cy = inner.y + 48.0;
+                        for p in snap.ai_quota.providers.iter().take(6) {
+                            let has_bar = p.used_pct.is_some();
+                            let card_h = if has_bar { 74.0 } else { 58.0 };
+                            let card = RectF::new(inner.x, cy, inner.w, card_h);
                             c.fill_rounded_rect(card, 12.0, theme.surface_card);
+
+                            let (badge_txt, badge_col) = if p.source_kind == "relay" {
+                                if p.status == "error" {
+                                    ("失败".into(), theme.danger)
+                                } else if let Some(rem) = p.remaining_usd {
+                                    let sym = if p.plan_type == "CNY" { "¥" } else { "$" };
+                                    (
+                                        format!("余 {sym}{rem:.2}"),
+                                        if p.status == "low" { theme.danger } else { theme.success },
+                                    )
+                                } else {
+                                    ("中转站".into(), theme.accent)
+                                }
+                            } else if p.logged_in {
+                                let txt = if !p.plan_type.is_empty()
+                                    && p.plan_type != "已登录"
+                                    && p.plan_type != "LOCAL"
+                                {
+                                    format!("已登录 {}", p.plan_type)
+                                } else {
+                                    "已登录".into()
+                                };
+                                (txt, theme.success)
+                            } else if !p.plan_type.is_empty() {
+                                (p.plan_type.clone(), theme.accent)
+                            } else {
+                                ("就绪".into(), theme.accent)
+                            };
+                            let badge_w = (badge_txt.chars().count() as f32 * 8.6 + 16.0).clamp(48.0, 114.0);
+                            let badge_r = RectF::new(card.right() - badge_w - 10.0, card.y + 8.0, badge_w, 18.0);
+                            c.fill_rounded_rect(badge_r, 9.0, badge_col.with_alpha(0.16));
+                            c.draw_text(
+                                &badge_txt,
+                                badge_r,
+                                9.8,
+                                TextWeight::SemiBold,
+                                badge_col,
+                                TextAlign::Center,
+                            );
+
+                            let title_txt = if !p.model.is_empty() && p.model != p.label {
+                                format!("{} | {}", p.label, p.model)
+                            } else {
+                                p.label.clone()
+                            };
                             c.draw_text_ex(
-                                &format!("{} · {}", p.label, p.model),
-                                RectF::new(card.x + 12.0, card.y + 6.0, card.w - 24.0, 18.0),
-                                12.5,
+                                &title_txt,
+                                RectF::new(card.x + 12.0, card.y + 8.0, card.w - badge_w - 28.0, 18.0),
+                                12.4,
                                 TextWeight::SemiBold,
                                 theme.text,
                                 TextAlign::Left,
@@ -2076,28 +2203,55 @@ impl PopoverHost {
                             );
                             c.draw_text_ex(
                                 &p.detail,
-                                RectF::new(card.x + 12.0, card.y + 26.0, card.w - 24.0, 16.0),
-                                11.0,
+                                RectF::new(card.x + 12.0, card.y + 29.0, card.w - 24.0, 17.0),
+                                10.8,
                                 TextWeight::Normal,
                                 theme.text_muted,
                                 TextAlign::Left,
                                 false,
                                 true,
                             );
+
                             if let Some(u) = p.used_pct {
-                                let pb = RectF::new(card.x + 12.0, card.y + 45.0, card.w - 24.0, 4.0);
-                                c.fill_rounded_rect(pb, 2.0, theme.slider_track);
+                                let rem = p.remaining_pct.unwrap_or((100.0 - u).clamp(0.0, 100.0));
+                                let (disp_pct, bar_col, pct_lbl) = if cfg.ai_quota.show_used_pct {
+                                    (
+                                        u,
+                                        if p.status == "low" { theme.danger } else { theme.purple },
+                                        format!("已用 {:.0}%", u),
+                                    )
+                                } else {
+                                    let col = if p.status == "low" || rem <= 20.0 {
+                                        theme.danger
+                                    } else if rem <= 50.0 {
+                                        theme.warn
+                                    } else {
+                                        theme.success
+                                    };
+                                    (rem, col, format!("剩余 {:.0}%", rem))
+                                };
+                                let pb = RectF::new(card.x + 12.0, card.y + 54.0, card.w - 86.0, 5.0);
+                                c.fill_rounded_rect(pb, 2.5, theme.slider_track);
                                 c.fill_rounded_rect(
                                     RectF::new(
                                         pb.x,
                                         pb.y,
-                                        pb.w * (u as f32 / 100.0).clamp(0.0, 1.0),
+                                        pb.w * (disp_pct as f32 / 100.0).clamp(0.0, 1.0),
                                         pb.h,
                                     ),
-                                    2.0,
-                                    if p.status == "low" { theme.danger } else { theme.purple },
+                                    2.5,
+                                    bar_col,
+                                );
+                                c.draw_text(
+                                    &pct_lbl,
+                                    RectF::new(pb.right() + 6.0, card.y + 48.0, 60.0, 16.0),
+                                    10.2,
+                                    TextWeight::SemiBold,
+                                    bar_col,
+                                    TextAlign::Right,
                                 );
                             }
+                            cy += card_h + 8.0;
                         }
                     }
                 }
@@ -2187,7 +2341,8 @@ impl PopoverHost {
                             TextAlign::Center,
                         );
                     } else {
-                        for (idx, p) in items.iter().take(8).enumerate() {
+                        for (idx, (p, is_dir)) in items.iter().take(8).enumerate() {
+                            let is_dir = *is_dir;
                             let row = RectF::new(inner.x, inner.y + 34.0 + idx as f32 * 36.0, inner.w, 32.0);
                             let hov = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
                             c.fill_rounded_rect(
@@ -2195,7 +2350,6 @@ impl PopoverHost {
                                 9.0,
                                 if hov { theme.surface_card_hover } else { theme.surface_card },
                             );
-                            let is_dir = Path::new(p).is_dir();
                             let badge = RectF::new(row.x + 8.0, row.cy() - 9.0, 28.0, 18.0);
                             c.fill_rounded_rect(
                                 badge,

@@ -1,6 +1,7 @@
 use crate::ai_quota::AiQuotaSnapshot;
 use crate::dock_metrics::ScreenRect;
 use crate::stage_model::StageCategory;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]
 pub struct WindowInfo {
@@ -204,6 +205,21 @@ pub struct UpdateStatus {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct WeatherSnapshot {
+    pub city: String,
+    pub temp_c: i32,
+    pub min_c: Option<i32>,
+    pub max_c: Option<i32>,
+    pub humidity: u8,
+    pub wind_kmh: u8,
+    pub condition: String,
+    pub icon: String,
+    pub updated_at: String,
+    pub ok: bool,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct AppSnapshot {
     pub active_hwnd: isize,
     pub active_app_name: String,
@@ -218,6 +234,7 @@ pub struct AppSnapshot {
     pub notifications: Vec<NotificationItem>,
     pub tray_items: Vec<TrayAppItem>,
     pub ai_quota: AiQuotaSnapshot,
+    pub weather_by_city: HashMap<String, WeatherSnapshot>,
     pub proxy: ProxyStatus,
     pub update: UpdateStatus,
     pub recent_logs: Vec<String>,

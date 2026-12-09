@@ -16,17 +16,24 @@ pub struct ThumbSlot {
     pub src_crop: Option<(f32, f32, f32, f32)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedThumb {
+    handle: isize,
+    last_dst: Option<(i32, i32, i32, i32)>,
+    last_src: Option<(i32, i32, i32, i32)>,
+}
+
 /// Hardware-composited DWM live window thumbnail manager for Dock hover previews & Stage Wall Cockpit.
 #[derive(Default)]
 pub struct DwmThumbManager {
-    thumbs: HashMap<isize, isize>, // src_hwnd -> HTHUMBNAIL
+    thumbs: HashMap<isize, CachedThumb>, // src_hwnd -> CachedThumb
 }
 
 impl DwmThumbManager {
     pub fn clear(&mut self) {
         unsafe {
-            for (_, th) in self.thumbs.drain() {
-                let _ = DwmUnregisterThumbnail(th);
+            for (_, entry) in self.thumbs.drain() {
+                let _ = DwmUnregisterThumbnail(entry.handle);
             }
         }
     }
@@ -47,10 +54,10 @@ impl DwmThumbManager {
         let dest = hwnd_from_isize(dest_hwnd);
         let live: std::collections::HashSet<isize> = slots.iter().map(|s| s.src_hwnd).collect();
 
-        self.thumbs.retain(|src, th| {
+        self.thumbs.retain(|src, entry| {
             if !live.contains(src) {
                 unsafe {
-                    let _ = DwmUnregisterThumbnail(*th);
+                    let _ = DwmUnregisterThumbnail(entry.handle);
                 }
                 false
             } else {
@@ -59,18 +66,20 @@ impl DwmThumbManager {
         });
 
         for slot in slots {
-            let th = match self.thumbs.get(&slot.src_hwnd).copied() {
+            let entry = match self.thumbs.get_mut(&slot.src_hwnd) {
                 Some(existing) => existing,
                 None => unsafe {
                     match DwmRegisterThumbnail(dest, hwnd_from_isize(slot.src_hwnd)) {
-                        Ok(h) => {
-                            self.thumbs.insert(slot.src_hwnd, h);
-                            h
-                        }
+                        Ok(h) => self.thumbs.entry(slot.src_hwnd).or_insert(CachedThumb {
+                            handle: h,
+                            last_dst: None,
+                            last_src: None,
+                        }),
                         Err(_) => continue,
                     }
                 },
             };
+            let th = entry.handle;
 
             let src_size = unsafe { DwmQueryThumbnailSourceSize(th).ok() };
             let (rc_src, use_src, fitted) = if let (Some(crop), Some(sz)) = (slot.src_crop, src_size)
@@ -102,6 +111,17 @@ impl DwmThumbManager {
                 (RECT::default(), false, slot.dst_rect)
             };
 
+            let dst_key = (fitted.left, fitted.top, fitted.right, fitted.bottom);
+            let src_key = if use_src {
+                Some((rc_src.left, rc_src.top, rc_src.right, rc_src.bottom))
+            } else {
+                None
+            };
+            // Skip redundant cross-process DWM IPC when thumbnail geometry is unchanged!
+            if entry.last_dst == Some(dst_key) && entry.last_src == src_key {
+                continue;
+            }
+
             let mut flags = DWM_TNP_RECTDESTINATION
                 | DWM_TNP_VISIBLE
                 | DWM_TNP_OPACITY
@@ -123,8 +143,17 @@ impl DwmThumbManager {
                 fVisible: true.into(),
                 fSourceClientAreaOnly: false.into(),
             };
-            unsafe {
-                let _ = DwmUpdateThumbnailProperties(th, &props);
+            let ok = unsafe { DwmUpdateThumbnailProperties(th, &props).is_ok() };
+            if ok {
+                entry.last_dst = Some(dst_key);
+                entry.last_src = src_key;
+            } else {
+                // Evict stale thumbnail handle if source window died!
+                if let Some(dead) = self.thumbs.remove(&slot.src_hwnd) {
+                    unsafe {
+                        let _ = DwmUnregisterThumbnail(dead.handle);
+                    }
+                }
             }
         }
     }

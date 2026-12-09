@@ -1,9 +1,9 @@
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -22,7 +22,8 @@ impl LogEntry {
 pub struct Logger {
     log_dir: PathBuf,
     file_path: PathBuf,
-    debug_enabled: Mutex<bool>,
+    debug_enabled: AtomicBool,
+    file_handle: Mutex<Option<File>>,
     ring: Mutex<VecDeque<LogEntry>>,
     ring_lines: Mutex<VecDeque<String>>,
     approx_bytes: AtomicU64,
@@ -47,10 +48,17 @@ impl Logger {
             }
         }
 
+        let handle = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file_path)
+            .ok();
+
         Self {
             file_path,
             log_dir: dir,
-            debug_enabled: Mutex::new(debug),
+            debug_enabled: AtomicBool::new(debug),
+            file_handle: Mutex::new(handle),
             ring: Mutex::new(VecDeque::with_capacity(256)),
             ring_lines: Mutex::new(init_lines),
             approx_bytes: AtomicU64::new(init_size),
@@ -60,11 +68,11 @@ impl Logger {
     }
 
     pub fn set_debug(&self, enabled: bool) {
-        *self.debug_enabled.lock() = enabled;
+        self.debug_enabled.store(enabled, Ordering::Relaxed);
     }
 
     pub fn is_debug(&self) -> bool {
-        *self.debug_enabled.lock()
+        self.debug_enabled.load(Ordering::Relaxed)
     }
 
     pub fn revision(&self) -> u64 {
@@ -84,7 +92,7 @@ impl Logger {
     }
 
     pub fn debug(&self, scope: &str, msg: impl AsRef<str>) {
-        if *self.debug_enabled.lock() {
+        if self.debug_enabled.load(Ordering::Relaxed) {
             self.write("DEBUG", scope, msg.as_ref());
         }
     }
@@ -113,25 +121,33 @@ impl Logger {
             rl.push_back(formatted);
         }
 
-        let prev_size = self
-            .approx_bytes
-            .fetch_add(disk_line.len() as u64, Ordering::Relaxed);
-        if prev_size >= self.max_bytes {
-            // Rotate up to 2 backups (6 MB hard cap)
-            let bak2 = self.log_dir.join("macdesk-rs.2.log");
-            let bak1 = self.log_dir.join("macdesk-rs.1.log");
-            let _ = fs::remove_file(&bak2);
-            let _ = fs::rename(&bak1, &bak2);
-            let _ = fs::rename(&self.file_path, &bak1);
-            self.approx_bytes
-                .store(disk_line.len() as u64, Ordering::Relaxed);
-        }
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.file_path)
+        // Single locked persistent file handle: zero per-line OpenFile/CloseHandle churn & race-free rotation!
         {
-            let _ = f.write_all(disk_line.as_bytes());
+            let mut guard = self.file_handle.lock();
+            let prev_size = self
+                .approx_bytes
+                .fetch_add(disk_line.len() as u64, Ordering::Relaxed);
+            if prev_size >= self.max_bytes {
+                // Drop open handle FIRST so Windows rename never fails with ERROR_SHARING_VIOLATION!
+                *guard = None;
+                let bak2 = self.log_dir.join("macdesk-rs.2.log");
+                let bak1 = self.log_dir.join("macdesk-rs.1.log");
+                let _ = fs::remove_file(&bak2);
+                let _ = fs::rename(&bak1, &bak2);
+                let _ = fs::rename(&self.file_path, &bak1);
+                self.approx_bytes
+                    .store(disk_line.len() as u64, Ordering::Relaxed);
+            }
+            if guard.is_none() {
+                *guard = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.file_path)
+                    .ok();
+            }
+            if let Some(f) = guard.as_mut() {
+                let _ = f.write_all(disk_line.as_bytes());
+            }
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
@@ -151,7 +167,16 @@ impl Logger {
     pub fn clear(&self) {
         self.ring.lock().clear();
         self.ring_lines.lock().clear();
-        let _ = fs::write(&self.file_path, "");
+        {
+            let mut guard = self.file_handle.lock();
+            *guard = None;
+            let _ = fs::write(&self.file_path, "");
+            *guard = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.file_path)
+                .ok();
+        }
         self.approx_bytes.store(0, Ordering::Relaxed);
         self.info("log", "日志已清空");
     }

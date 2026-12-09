@@ -8,12 +8,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1LinearGradientBrush,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
-    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_EXTEND_MODE_WRAP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
@@ -46,6 +46,9 @@ fn scaled_wall_opacity(base: f32, theme: &Theme) -> f32 {
     let blur_t = (0.52 + 0.80 * theme.glass_blur.clamp(0.0, 1.0)).clamp(0.32, 1.25);
     (base * (0.65 + 0.35 * op_t) * blur_t).clamp(0.06, 0.96)
 }
+
+/// Opaque GPU-resident offscreen Direct2D bitmap for cached sprites & backdrops.
+pub type BakedBitmap = ID2D1Bitmap1;
 
 /// Per-window multi-frame-stable offscreen bitmap cache for static glass panels (Settings, Launchpad,
 /// Control Center, Popovers, MenuBar wings, Widgets, resting Dock).
@@ -193,6 +196,19 @@ impl<'a> GlassCanvas<'a> {
                 b: 0.0,
                 a: 0.0,
             }));
+        }
+    }
+
+    pub fn push_clip(&self, rect: RectF) {
+        unsafe {
+            self.ctx
+                .PushAxisAlignedClip(&rect.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.ctx.PopAxisAlignedClip();
         }
     }
 
@@ -776,6 +792,20 @@ impl<'a> GlassCanvas<'a> {
                             );
                         }
                         let mut cache = self.panel_cache.borrow_mut();
+                        // Immediately prune stale wallpaper/theme/blur/opacity/DPI baked panels so
+                        // 4K Settings/Launchpad glass textures NEVER linger after style changes!
+                        cache.entries.retain(|(k, _, _)| {
+                            k.wall_gen == key.wall_gen
+                                && k.blur_q == key.blur_q
+                                && k.opacity_q == key.opacity_q
+                                && k.dpi_pct == key.dpi_pct
+                        });
+                        cache.miss_counts.retain(|(k, _)| {
+                            k.wall_gen == key.wall_gen
+                                && k.blur_q == key.blur_q
+                                && k.opacity_q == key.opacity_q
+                                && k.dpi_pct == key.dpi_pct
+                        });
                         if cache.entries.len() >= 8 {
                             cache.entries.remove(0);
                         }
@@ -787,6 +817,96 @@ impl<'a> GlassCanvas<'a> {
         }
 
         self.draw_liquid_glass_direct(rect, radius, theme, strong);
+    }
+
+    /// Direct uncached liquid-glass draw for transient pop-in elements (e.g. Dock hover tooltips)
+    /// so they never allocate offscreen bitmaps or evict resting shelf panels from `GlassPanelCache`.
+    pub fn draw_liquid_glass_uncached(&self, rect: RectF, radius: f32, theme: &Theme, strong: bool) {
+        self.draw_liquid_glass_direct(rect, radius, theme, strong);
+    }
+
+    /// Renders a custom vector drawing callback into a standalone offscreen GPU bitmap via `bake_ctx`
+    /// WITHOUT storing it in `GpuDevice::icon_bitmaps` (ideal for large full-screen backdrops like StageWall
+    /// that must release 100% of their VRAM the instant the overlay closes!).
+    pub fn bake_standalone_bitmap<F>(
+        &self,
+        logical_w: f32,
+        logical_h: f32,
+        draw_fn: F,
+    ) -> Option<BakedBitmap>
+    where
+        F: FnOnce(&GlassCanvas<'_>),
+    {
+        let phys_w = (logical_w * self.dpi_scale).ceil().clamp(16.0, 4096.0) as u32;
+        let phys_h = (logical_h * self.dpi_scale).ceil().clamp(16.0, 2560.0) as u32;
+        let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * self.dpi_scale,
+            dpiY: 96.0 * self.dpi_scale,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let sz = D2D_SIZE_U {
+            width: phys_w,
+            height: phys_h,
+        };
+        let offscreen = unsafe { self.gpu.bake_ctx.CreateBitmap(sz, None, 0, &bmp_props).ok()? };
+        let empty_panel = RefCell::new(GlassPanelCache::default());
+        let ok = unsafe {
+            let bctx = &self.gpu.bake_ctx;
+            bctx.SetTarget(&offscreen);
+            bctx.SetDpi(96.0 * self.dpi_scale, 96.0 * self.dpi_scale);
+            bctx.BeginDraw();
+            bctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            let bake_canvas = GlassCanvas {
+                gpu: self.gpu,
+                ctx: bctx,
+                solid_brush: self.solid_brush,
+                grad_cache: self.grad_cache,
+                noise_brush: self.noise_brush,
+                wall_brush: self.wall_brush,
+                panel_cache: &empty_panel,
+                dpi_scale: self.dpi_scale,
+                win_log_x: 0.0,
+                win_log_y: 0.0,
+                width: logical_w,
+                height: logical_h,
+            };
+            draw_fn(&bake_canvas);
+            let res = bctx.EndDraw(None, None).is_ok();
+            bctx.SetTarget(None);
+            res
+        };
+        if ok { Some(offscreen) } else { None }
+    }
+
+    /// Renders a custom vector drawing callback ONCE onto an offscreen GPU bitmap via `bake_ctx`
+    /// and caches it in `GpuDevice` under `key` (pinned). Subsequent calls return the cached bitmap
+    /// in `<100ns` for single-DrawBitmap icon/backdrop blitting!
+    pub fn get_or_bake_sprite<F>(
+        &self,
+        key: &str,
+        logical_w: f32,
+        logical_h: f32,
+        draw_fn: F,
+    ) -> Option<ID2D1Bitmap1>
+    where
+        F: FnOnce(&GlassCanvas<'_>),
+    {
+        if let Some(hit) = self.gpu.get_cached_bitmap(key) {
+            return Some(hit);
+        }
+        let offscreen = self.bake_standalone_bitmap(logical_w, logical_h, draw_fn)?;
+        self.gpu.insert_baked_bitmap(key, offscreen.clone());
+        Some(offscreen)
     }
 
     fn draw_liquid_glass_direct(&self, rect: RectF, radius: f32, theme: &Theme, strong: bool) {
@@ -1194,6 +1314,342 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
+    /// Measures the exact DirectWrite caret coordinates `(x, y, line_h)` at the end of `text`
+    /// laid out inside `rect`, matching `draw_text_ex` pixel-for-pixel (including CJK, emoji,
+    /// newlines, and multiline word-wrap). Used to anchor the Windows IME candidate window right
+    /// next to the live cursor inside any custom Direct2D input field.
+    pub fn measure_caret_end(
+        &self,
+        text: &str,
+        rect: RectF,
+        size: f32,
+        weight: TextWeight,
+        wrap: bool,
+        v_center: bool,
+    ) -> (f32, f32, f32) {
+        let line_h = (size * 1.38).max(16.0);
+        let fallback_y = if v_center {
+            rect.y + ((rect.h - line_h) * 0.5).max(0.0)
+        } else {
+            rect.y
+        };
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return (rect.x, fallback_y, line_h);
+        }
+        let Ok(fmt) = self
+            .gpu
+            .text_format(size, weight, TextAlign::Left, wrap, v_center)
+        else {
+            return (rect.x, fallback_y, line_h);
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.gpu.dwrite_factory.CreateTextLayout(
+                &wide,
+                &fmt,
+                rect.w.max(1.0),
+                rect.h.max(1.0),
+            ) else {
+                return (rect.x, fallback_y, line_h);
+            };
+            let mut pt_x = 0.0f32;
+            let mut pt_y = 0.0f32;
+            let mut metrics = std::mem::zeroed();
+            if layout
+                .HitTestTextPosition(
+                    wide.len() as u32,
+                    false,
+                    &mut pt_x,
+                    &mut pt_y,
+                    &mut metrics,
+                )
+                .is_ok()
+            {
+                let cx = (rect.x + pt_x).clamp(rect.x, (rect.right() - 2.0).max(rect.x));
+                let cy = (rect.y + pt_y).clamp(rect.y, (rect.bottom() - line_h).max(rect.y));
+                let lh = if metrics.height > 6.0 {
+                    metrics.height
+                } else {
+                    line_h
+                };
+                return (cx, cy, lh);
+            }
+        }
+        (rect.x, fallback_y, line_h)
+    }
+
+    /// Renders an editable Direct2D text input with committed text, optional inline IME preedit
+    /// (accent highlight + crisp underline), optional `Ctrl+A` selection highlight, and a native
+    /// vertical caret. Returns the exact logical `(x, y, line_h)` IME anchor when focused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_editable_text(
+        &self,
+        committed: &str,
+        preedit: &str,
+        placeholder: &str,
+        rect: RectF,
+        size: f32,
+        weight: TextWeight,
+        fg: Color,
+        muted: Color,
+        accent: Color,
+        focused: bool,
+        wrap: bool,
+        v_center: bool,
+        selected_all: bool,
+    ) -> Option<(f32, f32, f32)> {
+        if !focused {
+            if committed.is_empty() {
+                if !placeholder.is_empty() {
+                    self.draw_text_ex(
+                        placeholder,
+                        rect,
+                        size,
+                        TextWeight::Normal,
+                        muted,
+                        TextAlign::Left,
+                        wrap,
+                        v_center,
+                    );
+                }
+            } else {
+                self.draw_text_ex(
+                    committed,
+                    rect,
+                    size,
+                    weight,
+                    fg,
+                    TextAlign::Left,
+                    wrap,
+                    v_center,
+                );
+            }
+            return None;
+        }
+
+        if preedit.is_empty() {
+            if committed.is_empty() {
+                if !placeholder.is_empty() {
+                    self.draw_text_ex(
+                        placeholder,
+                        rect,
+                        size,
+                        TextWeight::Normal,
+                        muted.with_alpha(muted.a * 0.62),
+                        TextAlign::Left,
+                        wrap,
+                        v_center,
+                    );
+                }
+                let (cx, cy, lh) = self.measure_caret_end("", rect, size, weight, wrap, v_center);
+                self.draw_line(cx + 0.5, cy + 1.5, cx + 0.5, cy + lh - 1.5, accent, 1.6);
+                return Some((cx, cy, lh));
+            }
+
+            let line_h = (size * 1.38).max(16.0);
+            let fallback_y = if v_center {
+                rect.y + ((rect.h - line_h) * 0.5).max(0.0)
+            } else {
+                rect.y
+            };
+            let wide: Vec<u16> = committed.encode_utf16().collect();
+            let layout_opt = self
+                .gpu
+                .text_format(size, weight, TextAlign::Left, wrap, v_center)
+                .ok()
+                .and_then(|fmt| unsafe {
+                    self.gpu
+                        .dwrite_factory
+                        .CreateTextLayout(&wide, &fmt, rect.w.max(1.0), rect.h.max(1.0))
+                        .ok()
+                });
+            let (cx, cy, lh) = if let Some(ref layout) = layout_opt {
+                unsafe {
+                    let mut pt_x = 0.0f32;
+                    let mut pt_y = 0.0f32;
+                    let mut metrics = std::mem::zeroed();
+                    if layout
+                        .HitTestTextPosition(
+                            wide.len() as u32,
+                            false,
+                            &mut pt_x,
+                            &mut pt_y,
+                            &mut metrics,
+                        )
+                        .is_ok()
+                    {
+                        let cx = (rect.x + pt_x).clamp(rect.x, (rect.right() - 2.0).max(rect.x));
+                        let cy = (rect.y + pt_y).clamp(rect.y, (rect.bottom() - line_h).max(rect.y));
+                        let lh = if metrics.height > 6.0 { metrics.height } else { line_h };
+                        (cx, cy, lh)
+                    } else {
+                        (rect.x, fallback_y, line_h)
+                    }
+                }
+            } else {
+                (rect.x, fallback_y, line_h)
+            };
+            if selected_all {
+                let sel_h = if wrap {
+                    ((cy - rect.y) + lh).clamp(lh, rect.h)
+                } else {
+                    lh
+                };
+                let sel_w = if wrap && cy > rect.y + lh * 0.5 {
+                    rect.w
+                } else {
+                    (cx - rect.x + 2.0).clamp(4.0, rect.w)
+                };
+                let sel_y = if wrap { rect.y } else { cy };
+                self.fill_rounded_rect(
+                    RectF::new(rect.x - 2.0, sel_y, sel_w + 4.0, sel_h),
+                    4.0,
+                    accent.with_alpha(0.24),
+                );
+            }
+            if let Some(ref layout) = layout_opt {
+                self.set_solid(fg);
+                unsafe {
+                    self.ctx.DrawTextLayout(
+                        Vector2 { X: rect.x, Y: rect.y },
+                        layout,
+                        self.solid_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            } else {
+                self.draw_text_ex(
+                    committed,
+                    rect,
+                    size,
+                    weight,
+                    fg,
+                    TextAlign::Left,
+                    wrap,
+                    v_center,
+                );
+            }
+            self.draw_line(cx + 0.5, cy + 1.5, cx + 0.5, cy + lh - 1.5, accent, 1.6);
+            return Some((cx, cy, lh));
+        }
+
+        // Active Chinese/IME inline composition: build ONE single IDWriteTextLayout for `committed + preedit`,
+        // hit-test BOTH preedit start & end positions, and draw directly via DrawTextLayout (-67% DWrite work!).
+        let line_h = (size * 1.38).max(16.0);
+        let fallback_y = if v_center {
+            rect.y + ((rect.h - line_h) * 0.5).max(0.0)
+        } else {
+            rect.y
+        };
+        let committed_u16_len = committed.encode_utf16().count() as u32;
+        let combined = format!("{committed}{preedit}");
+        let wide: Vec<u16> = combined.encode_utf16().collect();
+        let layout_opt = self
+            .gpu
+            .text_format(size, weight, TextAlign::Left, wrap, v_center)
+            .ok()
+            .and_then(|fmt| unsafe {
+                self.gpu
+                    .dwrite_factory
+                    .CreateTextLayout(&wide, &fmt, rect.w.max(1.0), rect.h.max(1.0))
+                    .ok()
+            });
+        let hit_pos = |layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+                       pos: u32|
+         -> (f32, f32, f32) {
+            unsafe {
+                let mut pt_x = 0.0f32;
+                let mut pt_y = 0.0f32;
+                let mut metrics = std::mem::zeroed();
+                if layout
+                    .HitTestTextPosition(pos, false, &mut pt_x, &mut pt_y, &mut metrics)
+                    .is_ok()
+                {
+                    let cx = (rect.x + pt_x).clamp(rect.x, (rect.right() - 2.0).max(rect.x));
+                    let cy = (rect.y + pt_y).clamp(rect.y, (rect.bottom() - line_h).max(rect.y));
+                    let lh = if metrics.height > 6.0 { metrics.height } else { line_h };
+                    (cx, cy, lh)
+                } else {
+                    (rect.x, fallback_y, line_h)
+                }
+            }
+        };
+        let ((start_x, start_y, start_lh), (end_x, end_y, end_lh)) =
+            if let Some(ref layout) = layout_opt {
+                (hit_pos(layout, committed_u16_len), hit_pos(layout, wide.len() as u32))
+            } else {
+                (
+                    self.measure_caret_end(committed, rect, size, weight, wrap, v_center),
+                    self.measure_caret_end(&combined, rect, size, weight, wrap, v_center),
+                )
+            };
+
+        if (end_y - start_y).abs() < start_lh * 0.5 && end_x > start_x {
+            self.fill_rounded_rect(
+                RectF::new(start_x - 1.0, start_y, (end_x - start_x) + 2.0, start_lh),
+                3.0,
+                accent.with_alpha(0.15),
+            );
+            self.draw_line(
+                start_x,
+                start_y + start_lh - 0.5,
+                end_x,
+                start_y + start_lh - 0.5,
+                accent,
+                1.5,
+            );
+        } else {
+            // Wrapped composition: underline the trailing preedit segment on the current line
+            let line_x0 = rect.x;
+            let line_x1 = end_x.max(rect.x + 12.0);
+            self.fill_rounded_rect(
+                RectF::new(line_x0 - 1.0, end_y, (line_x1 - line_x0) + 2.0, end_lh),
+                3.0,
+                accent.with_alpha(0.15),
+            );
+            self.draw_line(
+                line_x0,
+                end_y + end_lh - 0.5,
+                line_x1,
+                end_y + end_lh - 0.5,
+                accent,
+                1.5,
+            );
+        }
+
+        if let Some(ref layout) = layout_opt {
+            self.set_solid(fg);
+            unsafe {
+                self.ctx.DrawTextLayout(
+                    Vector2 { X: rect.x, Y: rect.y },
+                    layout,
+                    self.solid_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        } else {
+            self.draw_text_ex(
+                &combined,
+                rect,
+                size,
+                weight,
+                fg,
+                TextAlign::Left,
+                wrap,
+                v_center,
+            );
+        }
+        self.draw_line(
+            end_x + 0.5,
+            end_y + 1.5,
+            end_x + 0.5,
+            end_y + end_lh - 1.5,
+            accent,
+            1.6,
+        );
+        Some((start_x, start_y, start_lh))
+    }
+
     /// Draws a cached `ID2D1Bitmap1` with crisp hardware/SIMD bilinear scaling (3-4x faster than 16-tap cubic at 180Hz).
     pub fn draw_bitmap(&self, bmp: &ID2D1Bitmap1, dst: RectF, opacity: f32) {
         unsafe {
@@ -1435,6 +1891,90 @@ impl<'a> GlassCanvas<'a> {
         self.fill_circle(cx + r * 0.35, cy + r * 0.2, r * 0.22, color);
     }
 
+    /// Crisp 4-pane Windows 11 Fluent logo glyph for the top MenuBar.
+    pub fn draw_win11_logo(&self, cx: f32, cy: f32, size: f32, color: Color) {
+        let gap = (size * 0.11).max(1.4);
+        let tile = ((size - gap) * 0.5).max(3.5);
+        let x0 = cx - tile - gap * 0.5;
+        let y0 = cy - tile - gap * 0.5;
+        let rad = (tile * 0.16).max(0.8);
+        for &(ix, iy) in &[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            self.fill_rounded_rect(
+                RectF::new(x0 + ix * (tile + gap), y0 + iy * (tile + gap), tile, tile),
+                rad,
+                color,
+            );
+        }
+    }
+
+    /// Crisp vector Windows 11 Fluent Start / Apps Dock icon (4 luminous blue tiles).
+    pub fn draw_win11_start_icon(&self, r: RectF) {
+        let inset = r.inset(r.w * 0.11, r.h * 0.11);
+        let gap = (inset.w * 0.085).max(2.2);
+        let tile_w = (inset.w - gap) * 0.5;
+        let tile_h = (inset.h - gap) * 0.5;
+        let rad = (tile_w * 0.16).max(2.0);
+        let panes = [
+            (0.0, 0.0, Color::rgb_u8(94, 210, 255, 1.0), Color::rgb_u8(46, 178, 255, 1.0)),
+            (1.0, 0.0, Color::rgb_u8(66, 194, 255, 1.0), Color::rgb_u8(20, 152, 244, 1.0)),
+            (0.0, 1.0, Color::rgb_u8(36, 168, 250, 1.0), Color::rgb_u8(8, 130, 226, 1.0)),
+            (1.0, 1.0, Color::rgb_u8(16, 142, 236, 1.0), Color::rgb_u8(0, 103, 192, 1.0)),
+        ];
+        for (ix, iy, top_c, bot_c) in panes {
+            let pr = RectF::new(
+                inset.x + ix * (tile_w + gap),
+                inset.y + iy * (tile_h + gap),
+                tile_w,
+                tile_h,
+            );
+            self.fill_gradient_rounded_rect(pr, rad, top_c, bot_c);
+            self.stroke_rounded_rect(
+                pr.inset(0.3, 0.3),
+                rad,
+                Color::rgba(1.0, 1.0, 1.0, 0.24),
+                0.7,
+            );
+        }
+    }
+
+    /// Draws the Preferences / Settings window surface. When `solid == true`, uses a calm,
+    /// high-contrast opaque Fluent/macOS satin surface (never turning see-through even if Dock
+    /// uses low-opacity Liquid Glass!). When `solid == false`, follows the global glass material.
+    pub fn draw_settings_backdrop(&self, rect: RectF, radius: f32, theme: &Theme, solid: bool) {
+        if !solid {
+            self.draw_liquid_glass(rect, radius, theme, true);
+            return;
+        }
+        // Soft outer elevation shadow
+        for (expand, dy, alpha) in [
+            (6.0, 4.0, if theme.dark { 0.26 } else { 0.11 }),
+            (2.5, 2.0, if theme.dark { 0.22 } else { 0.09 }),
+        ] {
+            let sr = RectF::new(
+                rect.x - expand,
+                rect.y - expand + dy,
+                rect.w + expand * 2.0,
+                rect.h + expand * 2.0,
+            );
+            self.fill_rounded_rect(sr, radius + expand * 0.6, Color::rgba(0.0, 0.0, 0.0, alpha));
+        }
+        let (top_c, bot_c, rim_c) = if theme.dark {
+            (
+                Color::rgb_u8(28, 31, 39, 0.99),
+                Color::rgb_u8(22, 25, 32, 0.99),
+                Color::rgba(1.0, 1.0, 1.0, 0.14),
+            )
+        } else {
+            (
+                Color::rgb_u8(247, 248, 252, 0.99),
+                Color::rgb_u8(239, 242, 248, 0.99),
+                Color::rgba(0.08, 0.12, 0.22, 0.13),
+            )
+        };
+        self.fill_gradient_rounded_rect(rect, radius, top_c, bot_c);
+        self.stroke_rounded_rect(rect.inset(0.5, 0.5), radius, rim_c, 1.0);
+    }
+
     pub fn draw_control_center_glyph(&self, cx: f32, cy: f32, color: Color) {
         // Two macOS mini toggle pills stacked
         let pill1 = RectF::new(cx - 7.5, cy - 6.0, 15.0, 5.2);
@@ -1609,6 +2149,34 @@ mod tests {
             assert!(
                 cached_ms < direct_ms,
                 "cached glass blit ({cached_ms:.3}ms) must be faster than direct ({direct_ms:.3}ms)"
+            );
+
+            // Upload a new wallpaper generation and verify stale baked panel is pruned immediately!
+            assert!(gpu.set_frosted_wallpaper(256, 144, &wall));
+            for _ in 0..3 {
+                d2d_ctx.BeginDraw();
+                let c = GlassCanvas::new(
+                    &gpu,
+                    &d2d_ctx,
+                    &solid,
+                    &grad_cache,
+                    &noise_brush,
+                    &wall_brush,
+                    &panel_cache,
+                    1.0,
+                    200.0,
+                    120.0,
+                    856.0,
+                    608.0,
+                );
+                c.clear_transparent();
+                c.draw_liquid_glass(panel, 22.0, &theme, true);
+                d2d_ctx.EndDraw(None, None).expect("EndDraw new gen");
+            }
+            assert_eq!(
+                panel_cache.borrow().entry_count(),
+                1,
+                "stale wallpaper-generation baked panels must be pruned immediately"
             );
         }
     }
