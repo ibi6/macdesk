@@ -1,13 +1,13 @@
 use crate::actions::AppAction;
 use crate::views::widgets::render_widget_card;
-use macdesk_core::config::WidgetItemConfig;
+use macdesk_core::config::{MacDeskConfig, WidgetItemConfig};
 use macdesk_core::state::AppSnapshot;
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
 use macdesk_gfx::widgets_ui::draw_pill_button;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct GalleryEntry {
     kind: &'static str,
@@ -86,16 +86,16 @@ const GALLERY: &[GalleryEntry] = &[
     GalleryEntry {
         kind: "note",
         name: "备忘录",
-        desc: "经典黄顶 macOS 桌面便签，点击卡片直接编辑文字",
+        desc: "经典黄顶 macOS 桌面便签，双击编辑、右键改尺寸与配色",
         default_size: "wide",
         default_title: "桌面备忘录",
-        default_subtitle: "点击卡片即可自由编辑内容\n支持中文输入、换行与粘贴",
+        default_subtitle: "双击卡片或右键即可自由编辑\n支持中文输入、换行与粘贴",
         badge_color: Color::rgb_u8(245, 194, 48, 1.0),
     },
     GalleryEntry {
         kind: "weather",
         name: "实时天气",
-        desc: "自动定位或自定义任意城市实时天气，点击卡片切换城市",
+        desc: "自动定位或自定义任意城市实时天气，双击切换城市",
         default_size: "small",
         default_title: "自动定位",
         default_subtitle: "",
@@ -104,7 +104,7 @@ const GALLERY: &[GalleryEntry] = &[
     GalleryEntry {
         kind: "battery",
         name: "电池与外设",
-        desc: "macOS 四环风格：本机电池、蓝牙鼠标/键盘/耳机与无线手柄电量",
+        desc: "macOS 四环风格：本机电池、蓝牙与 2.4G 无线键鼠/耳机/手柄电量",
         default_size: "wide",
         default_title: "电池与外设",
         default_subtitle: "",
@@ -135,6 +135,7 @@ pub struct WidgetGalleryView {
     dragging: bool,
     drag_offset: (f32, f32),
     last_drag_paint: Instant,
+    last_added: Option<(&'static str, Instant)>,
     pub dirty: bool,
 }
 
@@ -177,6 +178,7 @@ impl WidgetGalleryView {
             dragging: false,
             drag_offset: (0.0, 0.0),
             last_drag_paint: Instant::now() - std::time::Duration::from_secs(1),
+            last_added: None,
             dirty: false,
         })
     }
@@ -184,6 +186,7 @@ impl WidgetGalleryView {
     pub fn open_gallery(&mut self) {
         self.open = true;
         self.opened_at = Some(Instant::now());
+        self.last_added = None;
         self.chosen_size = GALLERY[self.selected].default_size.into();
         self.dirty = true;
     }
@@ -194,8 +197,24 @@ impl WidgetGalleryView {
         self.dragging = false;
         self.hover_pos = None;
         self.last_hover_idx = None;
+        self.last_added = None;
         self.win.hide_and_release();
         self.dirty = false;
+    }
+
+    pub fn tick(&mut self) {
+        if let Some((_, at)) = self.last_added {
+            if at.elapsed() >= Duration::from_millis(1500) {
+                self.last_added = None;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<u32> {
+        let (_, at) = self.last_added?;
+        let rem = Duration::from_millis(1500).saturating_sub(at.elapsed());
+        Some(rem.as_millis().clamp(20, 1500) as u32)
     }
 
     pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
@@ -288,7 +307,9 @@ impl WidgetGalleryView {
                                     title: g.default_title.into(),
                                     subtitle: g.default_subtitle.into(),
                                 });
-                                self.close();
+                                // Keep gallery open so users can add multiple widgets smoothly!
+                                self.last_added = Some((g.kind, Instant::now()));
+                                self.dirty = true;
                             }
                         }
                     } else if y <= 46.0 {
@@ -301,7 +322,13 @@ impl WidgetGalleryView {
         }
     }
 
-    pub fn render(&mut self, gpu: &GpuDevice, snap: &AppSnapshot, theme: &Theme) {
+    pub fn render(
+        &mut self,
+        gpu: &GpuDevice,
+        cfg: &MacDeskConfig,
+        snap: &AppSnapshot,
+        theme: &Theme,
+    ) {
         if !self.open {
             self.win.hide_and_release();
             self.dirty = false;
@@ -316,6 +343,9 @@ impl WidgetGalleryView {
         let sel = self.selected;
         let chosen_size = self.chosen_size.clone();
         let hover_pos = self.hover_pos;
+        let just_added = self
+            .last_added
+            .is_some_and(|(k, at)| k == GALLERY[sel].kind && at.elapsed() < Duration::from_millis(1500));
         let mut hits = Vec::new();
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
@@ -355,15 +385,37 @@ impl WidgetGalleryView {
                     if active { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.text },
                     TextAlign::Left,
                 );
-                let tag = if g.default_size == "wide" { "2×1" } else { "1×1" };
-                c.draw_text(
-                    tag,
-                    RectF::new(row.right() - 36.0, row.y, 28.0, row.h),
-                    10.0,
-                    TextWeight::SemiBold,
-                    if active { Color::rgba(1.0, 1.0, 1.0, 0.85) } else { theme.text_tertiary },
-                    TextAlign::Right,
-                );
+                let on_desk = cfg.widgets.items.iter().filter(|w| w.kind == g.kind).count();
+                if on_desk > 0 {
+                    let pill = RectF::new(row.right() - 40.0, row.cy() - 9.0, 34.0, 18.0);
+                    c.fill_rounded_rect(
+                        pill,
+                        9.0,
+                        if active {
+                            Color::rgba(1.0, 1.0, 1.0, 0.24)
+                        } else {
+                            theme.success.with_alpha(0.16)
+                        },
+                    );
+                    c.draw_text(
+                        &format!("×{on_desk}"),
+                        pill,
+                        9.8,
+                        TextWeight::Bold,
+                        if active { Color::rgba(1.0, 1.0, 1.0, 0.96) } else { theme.success },
+                        TextAlign::Center,
+                    );
+                } else {
+                    let tag = if g.default_size == "wide" { "2×1" } else { "1×1" };
+                    c.draw_text(
+                        tag,
+                        RectF::new(row.right() - 36.0, row.y, 28.0, row.h),
+                        10.0,
+                        TextWeight::SemiBold,
+                        if active { Color::rgba(1.0, 1.0, 1.0, 0.85) } else { theme.text_tertiary },
+                        TextAlign::Right,
+                    );
+                }
                 hits.push((row, GalHit::Select(idx)));
             }
 
@@ -419,18 +471,35 @@ impl WidgetGalleryView {
             hits.push((s2, GalHit::SetSize("wide")));
             hits.push((s3, GalHit::SetSize("large")));
 
-            // Primary Add Button
-            let add_btn = RectF::new(main.x, main.bottom() - 42.0, main.w, 40.0);
-            c.fill_rounded_rect(add_btn, 14.0, theme.accent);
+            // Primary Add Button + Done Button (keeps gallery open for effortless multi-widget picking!)
+            let done_w = 78.0f32;
+            let add_btn = RectF::new(main.x, main.bottom() - 42.0, main.w - done_w - 8.0, 40.0);
+            let done_btn = RectF::new(add_btn.right() + 8.0, main.bottom() - 42.0, done_w, 40.0);
+            let add_bg = if just_added { theme.success } else { theme.accent };
+            let add_txt = if just_added {
+                format!("✓ 已添加「{}」到桌面", g.name)
+            } else {
+                format!("+ 添加「{}」到桌面", g.name)
+            };
+            c.fill_rounded_rect(add_btn, 14.0, add_bg);
             c.draw_text(
-                &format!("+ 添加「{}」到桌面", g.name),
+                &add_txt,
                 add_btn,
-                14.0,
+                13.8,
                 TextWeight::Bold,
                 Color::rgba(1.0, 1.0, 1.0, 0.98),
                 TextAlign::Center,
             );
             hits.push((add_btn, GalHit::AddNow));
+
+            let hov_done = hover_pos.is_some_and(|(x, y)| done_btn.contains(x, y));
+            c.fill_rounded_rect(
+                done_btn,
+                14.0,
+                if hov_done { theme.surface_card_hover } else { theme.surface_card },
+            );
+            c.draw_text("完成", done_btn, 13.0, TextWeight::SemiBold, theme.text, TextAlign::Center);
+            hits.push((done_btn, GalHit::Close));
         });
 
         self.hits = hits;

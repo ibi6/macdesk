@@ -4,6 +4,7 @@ pub mod audio;
 pub mod brightness;
 pub mod drag_drop;
 pub mod dwm_thumb;
+pub mod hid_battery;
 pub mod icons;
 pub mod keyhook;
 pub mod media;

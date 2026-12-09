@@ -27,6 +27,7 @@ pub enum AppAction {
         hwnds: Vec<(isize, String, bool)>,
     },
     ShowDockContextMenu { anchor_x: f32, entry: Option<DockAppEntry> },
+    ShowWidgetContextMenu { widget_id: String, anchor_x_phys: i32, anchor_y_phys: i32 },
     ClosePopovers,
 
     // Tray interaction
@@ -65,7 +66,11 @@ pub enum AppAction {
     WidgetRemove(String),
     WidgetMove { id: String, delta: i32 },
     WidgetToggleSize(String),
+    WidgetSetSize { id: String, size: String },
     WidgetCycleAccent(String),
+    WidgetSetAccent { id: String, accent: String },
+    WidgetToggleLock,
+    WidgetSaveLayoutOnly,
     WidgetToggleTodo { id: String, bit: u32 },
     WidgetTodoDeleteItem { id: String, index: usize },
     WidgetTodoClearDone(String),

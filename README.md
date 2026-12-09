@@ -3,7 +3,7 @@
   <h1>MacDesk</h1>
   <p><strong>纯 Rust + DirectComposition 180Hz 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.7.0-007aff?style=flat-square" alt="Version v1.7.0" />
+    <img src="https://img.shields.io/badge/Version-v1.7.1-007aff?style=flat-square" alt="Version v1.7.1" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
     <img src="https://img.shields.io/badge/Binary-~1.6%20MB-34c759?style=flat-square" alt="Binary ~1.6 MB" />
@@ -13,6 +13,7 @@
     <a href="https://github.com/ibi6/macdesk/releases/latest">下载便携版</a> &nbsp;/&nbsp;
     <a href="#v130-纯-rust-重构亮点">架构飞跃</a> &nbsp;/&nbsp;
     <a href="#核心特性">核心特性</a> &nbsp;/&nbsp;
+    <a href="#无线外设电量支持列表">外设电量支持</a> &nbsp;/&nbsp;
     <a href="#快捷键">快捷键</a> &nbsp;/&nbsp;
     <a href="#从源码构建">从源码构建</a>
   </p>
@@ -50,8 +51,27 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + 原生 GPU 渲染管线（
 | **Win 键极简电源菜单** | 单按 `Win` 键在程序坞正上方弹出极简电源卡片（锁屏 `L` / 睡眠 `S` / 重启与关机二次防误触确认 + 偏好设置 / 换壁纸 / 台前调度 / 显示桌面），原生 `Win+D / Win+E / Win+Shift+S` 等组合键 100% 透传不受影响。 |
 | **台前驾驶舱 (Stage Wall)** | `Alt + Space` 全屏星空多窗指挥舱，支持 **空间 / 聚焦 / 连排** 与 **实景画面 / 原生会话流** 切换、实时 DWM 硬件缩略图、自定景框、`真窗` 置顶嵌入交互、以及每张卡片底部直接输入快捷回复；顶部实时展示本地 AI 额度与 Clash/Mihomo 代理延迟。 |
 | **AI 额度监控套件** | 自动读取本机 Claude Code、Codex CLI、Antigravity、OMP 会话与额度数据，顶栏紧凑状态条 + 详情监控浮窗 + 桌面小组件联动展示。 |
-| **自定义桌面小组件 & 壁纸中心** | 9 款壁纸层（`HWND_BOTTOM`）可自由添加、拖拽、切 `1×1 / 2×1` 尺寸与排序的桌面小组件（时钟、农历日历、性能环、媒体卡、AI 额度、倒数日、可勾选待办、备忘录、天气）；设置内置「壁纸与桌面」画廊，自动扫描已有 macOS 壁纸并内置 3 套纯 Rust 1080P 渐变壁纸，支持本地选图、一键还原原壁纸与隐藏桌面图标。 |
+| **电池与无线外设电量** | 纯 MIT 零驱动冲突原生电量引擎：覆盖本机电池、蓝牙/BLE 键鼠耳机、Xbox/PS5/PS4 手柄及主流 2.4G 接收器外设；支持顶部菜单栏外设胶囊与专属详情面板、macOS 四环「电池与外设」桌面小组件、低于 15% 灵动岛自动低电提醒，以及 2.4G 鼠标浅休眠防闪烁宽限与移动即时唤醒补刷。 |
+| **自定义桌面小组件 & 壁纸中心** | 10 款壁纸层（`HWND_BOTTOM`）纯净玻璃桌面小组件（时钟、农历日历、性能环、媒体卡、AI 额度、倒数日、可勾选待办、备忘录、天气、电池与外设）；每张卡片独立右键菜单直选 `1×1 / 2×1 / 2×2` 尺寸、7 色玻璃配色、编辑与锁定防误拖，拖动自动相邻边缘磁吸对齐，小组件库支持连续添加并实时显示桌面数量；内置「壁纸与桌面」画廊，支持本地选图、一键还原与隐藏桌面图标。 |
 | **GitHub 更新与实时日志** | 内置零依赖原生 `winhttp.dll` GitHub Releases 检查与一键下载（支持直连 / `gh-proxy` / `ghfast` 镜像加速）、纯内存环形缓冲实时日志终端（按级别高亮、支持 Debug 开关与一键复制脱敏诊断报告）。 |
+
+---
+
+## 无线外设电量支持列表
+
+MacDesk 内置纯 MIT 原生外设电量引擎（无需安装厂商驱动、零冲突、无需管理员权限），当前已支持以下设备类型与协议：
+
+| 类别 | 接入方式 / 协议 | 支持范围与典型设备 |
+| :--- | :--- | :--- |
+| **本机电池** | Windows 原生电源 API | 笔记本 / 平板本机电池百分比与充电状态 |
+| **蓝牙 / BLE 外设** | Windows `CfgMgr32` 原生蓝牙电池节点 | AirPods、Sony、Bose、JBL、MCHOSE 等蓝牙耳机，以及罗技、微软、Keychron、达尔优、狼蛛等支持标准蓝牙 / BLE 电量上报的无线鼠标、键盘与手写笔 |
+| **罗技 Logitech 2.4G** | HID++ 2.0（`VID 0x046D`） | Lightspeed / Logi Bolt / Unifying 接收器及有线 HID++ 2.0 键鼠（如 GPW / Superlight、G304 / G305、MX Master、MX Keys 等） |
+| **雷蛇 Razer 2.4G** | 标准 90B HID Feature Report（`VID 0x1532`） | 支持标准雷蛇 HID 协议的 2.4G 无线鼠标、键盘与耳机（如毒蝰 Viper、炼狱蝰蛇 DeathAdder、巴塞利斯蛇 Basilisk 等） |
+| **CompX 方案 2.4G 键鼠** | 原生 HID Report `0x08` / `0x13`（`VID 0x3554`） | 采用 CompX 主控的 2.4G 无线鼠标与 2.4G 三模无线机械键盘 |
+| **狼蛛 AULA / CompX-CB** | 33B HID 协议（`VID 0x089D / 0x088D`） | AULA SC580 及同方案 2.4G / 有线鼠标 |
+| **无线游戏手柄** | 原生 `XInput` + Sony HID 被动读取 | Xbox One / Series X\|S 无线手柄、Sony PS5 DualSense / DualSense Edge、PS4 DualShock 4（有线及蓝牙） |
+
+> 说明：普通无电池的有线鼠标/键盘不会出现在电量列表中；2.4G 无线鼠标进入短时省电浅休眠时，只要接收器仍在位，MacDesk 会保持 5 分钟宽限在线并在鼠标移动时自动唤醒补刷。若你的私有 2.4G 外设暂未支持，欢迎在 [Issues](https://github.com/ibi6/macdesk/issues) 留言设备型号与 VID/PID。
 
 ---
 
@@ -59,7 +79,7 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + 原生 GPU 渲染管线（
 
 ### 直接下载便携版（推荐）
 
-前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.7.0-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
+前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.7.1-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
 
 1. 解压压缩包，双击运行 **`macdesk.exe`** 即可启动。
 2. 正常退出时自动完整恢复 Windows 原生任务栏与色温；若遇到异常退出，`macdesk-guard.exe` 会在毫秒内自动复原，也可随时双击同目录的 **`恢复Windows任务栏.bat`** 手动还原。

@@ -1348,17 +1348,27 @@ impl SettingsView {
                     fb.add_toggle("屏蔽 Win10 原生黑框 OSD", "接管媒体键并隐藏系统左上角黑色音量框", cfg.osd.replace_native, "osd.replaceNative");
                 }
                 5 => {
-                    fb.add_toggle("启用桌面独立小组件", "每个组件可单独自由拖拽到桌面任意位置，悬停顶部可切 1×1/2×1/2×2 尺寸、换色与编辑", cfg.widgets.enabled, "widgets.enabled");
-                    let btn_gal = RectF::new(content.x, fb.row_y + 2.0, 184.0, 34.0);
-                    let btn_rst = RectF::new(content.x + 196.0, fb.row_y + 2.0, 148.0, 34.0);
+                    fb.add_toggle("启用桌面独立小组件", "纯玻璃卡片无遮挡：右键任意小组件可改尺寸、换配色、编辑与锁定，拖动自动磁吸对齐", cfg.widgets.enabled, "widgets.enabled");
+                    let btn_gal = RectF::new(content.x, fb.row_y + 2.0, 174.0, 34.0);
+                    let btn_rst = RectF::new(btn_gal.right() + 10.0, fb.row_y + 2.0, 140.0, 34.0);
+                    let btn_lck = RectF::new(btn_rst.right() + 10.0, fb.row_y + 2.0, 134.0, 34.0);
                     draw_pill_button(c, btn_gal, "+ 打开小组件库添加...", true, hover_pos.is_some_and(|(x, y)| btn_gal.contains(x, y)), theme);
                     draw_pill_button(c, btn_rst, "一键整齐重排位置", false, hover_pos.is_some_and(|(x, y)| btn_rst.contains(x, y)), theme);
+                    draw_pill_button(
+                        c,
+                        btn_lck,
+                        if cfg.widgets.locked { "✓ 已锁定位置" } else { "锁定全部位置" },
+                        cfg.widgets.locked,
+                        hover_pos.is_some_and(|(x, y)| btn_lck.contains(x, y)),
+                        theme,
+                    );
                     fb.hits.push((btn_gal, SettingHit::Action(AppAction::OpenWidgetGallery)));
                     fb.hits.push((btn_rst, SettingHit::Action(AppAction::WidgetResetPosition)));
+                    fb.hits.push((btn_lck, SettingHit::Action(AppAction::WidgetToggleLock)));
 
                     let mut ly = fb.row_y + 48.0;
                     c.draw_text(
-                        &format!("已添加的桌面组件（{} 个 | 桌面直接按住卡片自由拖放，悬停可改尺寸与配色）", cfg.widgets.items.len()),
+                        &format!("已添加的桌面组件（{} 个 | 右键桌面卡片管理，双击备忘录/待办/天气/倒数日即可编辑）", cfg.widgets.items.len()),
                         RectF::new(content.x, ly, content.w, 18.0),
                         11.2,
                         TextWeight::SemiBold,

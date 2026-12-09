@@ -760,6 +760,7 @@ pub fn default_widget_items() -> Vec<WidgetItemConfig> {
 #[serde(rename_all = "camelCase", default)]
 pub struct WidgetsConfig {
     pub enabled: bool,
+    pub locked: bool,
     pub items: Vec<WidgetItemConfig>,
     pub clock: bool,
     pub calendar: bool,
@@ -777,6 +778,7 @@ impl Default for WidgetsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            locked: false,
             items: default_widget_items(),
             clock: true,
             calendar: true,

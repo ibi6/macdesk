@@ -43,6 +43,7 @@ use macdesk_win32::osd_suppress::{
     restart_osd_hook_for_explorer, set_taskbar_guard_hidden, stop_osd_hook_thread,
     suppress_win10_native_osd, CrashGuardHandle,
 };
+use macdesk_win32::peripherals::{has_sleeping_hid_peripherals, register_hid_device_notifications};
 use macdesk_win32::traybridge::OwnTrayIcon;
 use macdesk_win32::util::{
     friendly_app_name, open_explorer, open_recycle_bin, shell_open, show_in_folder, to_wide,
@@ -233,6 +234,11 @@ fn run() -> anyhow::Result<()> {
         false
     } else {
         register_wts_session_notifications(menubar.win.hwnd())
+    };
+    let _hid_notify_guard = if is_test_run {
+        None
+    } else {
+        register_hid_device_notifications(menubar.win.hwnd_isize())
     };
     set_hotkey_wake_target(menubar.win.hwnd_isize(), WM_APP_WAKE);
 
@@ -440,6 +446,8 @@ fn run() -> anyhow::Result<()> {
     let mut last_os_env_refresh: Option<Instant> = None;
     let mut last_pinned_tray_sync = Instant::now();
     let mut devices_refresh_due: Option<Instant> = None;
+    let mut devices_refresh_followup: Option<Instant> = None;
+    let mut last_wake_peripheral_refresh: Option<Instant> = None;
     let mut alerted_low_battery: HashSet<String> = HashSet::new();
     let sync_pinned_gpu_keys = |gpu: &mut GpuDevice,
                                 cfg: &macdesk_core::config::MacDeskConfig,
@@ -1202,6 +1210,21 @@ fn run() -> anyhow::Result<()> {
         // with no popovers/animations active), coalesce to 60Hz (16ms) to slash idle CPU wakeups by >90%,
         // while keeping screen edges, clicks, hover & animations at zero-latency 180Hz!
         let (raw_mouse_ev, raw_click) = take_raw_mouse_flags();
+        // Zero-cost wake-on-mouse-activity: if any plugged-in 2.4G wireless mouse was asleep on
+        // the last scan, schedule ONE debounced re-poll ~900ms after the user moves/clicks so we
+        // catch the fresh battery reading while its RF radio is actively awake!
+        if (raw_mouse_ev || raw_click)
+            && !is_test_run
+            && !session_locked
+            && !snap.fullscreen_active
+            && devices_refresh_due.is_none()
+            && has_sleeping_hid_peripherals()
+            && last_wake_peripheral_refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(18))
+        {
+            last_wake_peripheral_refresh = Some(Instant::now());
+            devices_refresh_due = Some(Instant::now() + Duration::from_millis(900));
+        }
         let in_quiet_mid = last_cursor_in_mid
             && popovers.active.is_none()
             && overlays.active == ActiveOverlay::None
@@ -1456,7 +1479,13 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::ToggleAiQuotaPopover(ax) => {
-                    popovers.toggle(ActivePopover::AiQuota { anchor_x: ax });
+                    let anchor_x = if ax <= 1.0 {
+                        let dpi_s = menubar.win.dpi_scale.max(0.5);
+                        (screen_w as f32 / dpi_s - 220.0).max(200.0)
+                    } else {
+                        ax
+                    };
+                    popovers.toggle(ActivePopover::AiQuota { anchor_x });
                 }
                 AppAction::ToggleDownloadsPopover(ax) => {
                     popovers.toggle(ActivePopover::Downloads { anchor_x: ax });
@@ -1494,6 +1523,17 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::ShowDockContextMenu { anchor_x, entry } => {
                     popovers.toggle(ActivePopover::DockContextMenu { anchor_x, entry });
+                }
+                AppAction::ShowWidgetContextMenu {
+                    widget_id,
+                    anchor_x_phys,
+                    anchor_y_phys,
+                } => {
+                    popovers.toggle(ActivePopover::WidgetContextMenu {
+                        widget_id,
+                        anchor_x_phys,
+                        anchor_y_phys,
+                    });
                 }
                 AppAction::ClosePopovers => popovers.close(),
                 AppAction::TrayClick { item, right_click } => {
@@ -1810,6 +1850,9 @@ fn run() -> anyhow::Result<()> {
                         });
                     }
                     widgets.mark_all_dirty();
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
+                    }
                     settings.dirty = true;
                 }
                 AppAction::WidgetUpdateContent {
@@ -1853,6 +1896,9 @@ fn run() -> anyhow::Result<()> {
                     cfg_store.data.widgets.items.retain(|w| w.id != id);
                     queue_save_cfg(&bg, &cfg_store);
                     widgets.mark_all_dirty();
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
+                    }
                     settings.dirty = true;
                 }
                 AppAction::WidgetMove { id, delta } => {
@@ -1873,20 +1919,77 @@ fn run() -> anyhow::Result<()> {
                 AppAction::WidgetToggleSize(id) => {
                     if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
                         item.size = next_widget_size(&item.size).into();
+                        widgets.relocate_if_overlapping(
+                            &mut cfg_store.data,
+                            &id,
+                            menubar.win.dpi_scale,
+                        );
                         queue_save_cfg(&bg, &cfg_store);
-                        widgets.mark_all_dirty();
-                        settings.dirty = true;
+                        if matches!(popovers.active, ActivePopover::WidgetContextMenu { .. }) {
+                            popovers.dirty = true;
+                        }
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
+                    }
+                }
+                AppAction::WidgetSetSize { id, size } => {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                        if item.size != size {
+                            item.size = size;
+                            widgets.relocate_if_overlapping(
+                                &mut cfg_store.data,
+                                &id,
+                                menubar.win.dpi_scale,
+                            );
+                            queue_save_cfg(&bg, &cfg_store);
+                            if matches!(popovers.active, ActivePopover::WidgetContextMenu { .. }) {
+                                popovers.dirty = true;
+                            }
+                            if settings.open && !settings.minimized {
+                                settings.dirty = true;
+                            }
+                        }
                     }
                 }
                 AppAction::WidgetCycleAccent(id) => {
                     if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
                         item.accent = next_widget_accent(&item.accent).into();
                         queue_save_cfg(&bg, &cfg_store);
-                        widgets.mark_all_dirty();
+                        widgets.mark_id_dirty(&id);
+                        if matches!(popovers.active, ActivePopover::WidgetContextMenu { .. }) {
+                            popovers.dirty = true;
+                        }
                         if settings.open && !settings.minimized {
                             settings.dirty = true;
                         }
                     }
+                }
+                AppAction::WidgetSetAccent { id, accent } => {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                        if item.accent != accent {
+                            item.accent = accent;
+                            queue_save_cfg(&bg, &cfg_store);
+                            widgets.mark_id_dirty(&id);
+                            if matches!(popovers.active, ActivePopover::WidgetContextMenu { .. }) {
+                                popovers.dirty = true;
+                            }
+                            if settings.open && !settings.minimized {
+                                settings.dirty = true;
+                            }
+                        }
+                    }
+                }
+                AppAction::WidgetToggleLock => {
+                    cfg_store.data.widgets.locked = !cfg_store.data.widgets.locked;
+                    queue_save_cfg(&bg, &cfg_store);
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::WidgetSaveLayoutOnly => {
+                    // Silent disk persistence after dragging a single widget — zero repaint flash!
+                    queue_save_cfg(&bg, &cfg_store);
                 }
                 AppAction::WidgetToggleTodo { id, bit } => {
                     if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
@@ -2840,8 +2943,12 @@ fn run() -> anyhow::Result<()> {
                     bg.send(WorkerCommand::RefreshNow);
                 }
                 AppAction::DevicesChanged => {
-                    // Debounce WM_DEVICECHANGE bursts (Bluetooth pairing fires 3-6 devnode events in 500ms!)
-                    devices_refresh_due = Some(Instant::now() + Duration::from_millis(1200));
+                    // Two-stage debounced refresh (+1.2s and +3.6s): Windows PnP / Bluetooth / 2.4G
+                    // HID enumeration often finishes 2-3.5s after plug-in, so the follow-up scan
+                    // catches slower devices immediately without waiting for the 30s background poll!
+                    let now_dev = Instant::now();
+                    devices_refresh_due = Some(now_dev + Duration::from_millis(1200));
+                    devices_refresh_followup = Some(now_dev + Duration::from_millis(3600));
                 }
                 AppAction::RefreshPeripherals => {
                     bg.send(WorkerCommand::RefreshPeripherals);
@@ -3058,6 +3165,7 @@ fn run() -> anyhow::Result<()> {
         any_animating |= menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open());
         any_animating |= dock.tick(dt, &cfg_store.data, &mut actions);
         popovers.tick();
+        widget_gallery.tick();
         any_animating |= island.tick(dt, &cfg_store.data, &snap);
         any_animating |= overlays.tick();
         prev_any_animating = any_animating;
@@ -3118,7 +3226,7 @@ fn run() -> anyhow::Result<()> {
             rendered_any = true;
         }
         if widget_gallery.dirty {
-            widget_gallery.render(&gpu, &snap, &theme);
+            widget_gallery.render(&gpu, &cfg_store.data, &snap, &theme);
             rendered_any = true;
         }
         if settings.dirty {
@@ -3282,6 +3390,12 @@ fn run() -> anyhow::Result<()> {
                 bg.send(WorkerCommand::RefreshPeripherals);
             }
         }
+        if devices_refresh_followup.is_some_and(|t| now >= t) {
+            devices_refresh_followup = None;
+            if !is_test_run {
+                bg.send(WorkerCommand::RefreshPeripherals);
+            }
+        }
 
         // Automated 180Hz Dock Benchmark (--bench-dock)
         if bench_dock && !bench_done && boot_at.elapsed() >= Duration::from_millis(1200) {
@@ -3392,6 +3506,10 @@ fn run() -> anyhow::Result<()> {
                         let rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
                         ms = ms.min(rem.clamp(20, 2000));
                     }
+                    if let Some(due) = devices_refresh_followup {
+                        let rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
+                        ms = ms.min(rem.clamp(20, 4000));
+                    }
                     if let Some(d) = island.next_deadline_ms() {
                         ms = ms.min(d);
                     }
@@ -3399,6 +3517,9 @@ fn run() -> anyhow::Result<()> {
                         ms = ms.min(d);
                     }
                     if let Some(d) = popovers.next_deadline_ms() {
+                        ms = ms.min(d);
+                    }
+                    if let Some(d) = widget_gallery.next_deadline_ms() {
                         ms = ms.min(d);
                     }
                     if let Some(d) = overlays.next_deadline_ms() {

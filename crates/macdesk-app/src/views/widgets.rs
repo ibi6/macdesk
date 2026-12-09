@@ -91,7 +91,6 @@ pub fn todo_clear_done(subtitle: &str, checked_mask: u32) -> (String, u32) {
 
 #[derive(Clone)]
 pub enum WidgetHit {
-    OpenGallery,
     Action(AppAction),
 }
 
@@ -201,6 +200,72 @@ pub fn find_free_widget_slot(
     (fx, fy)
 }
 
+/// Snaps a dragged widget card's logical `(card_x, card_y)` to neighboring widgets' edges
+/// (flush left/right/top/bottom or exact `GRID_GAP` = 12px spacing within a 14px magnetic zone),
+/// falling back to a gentle 12px desktop grid when far from other widgets.
+pub fn snap_card_to_neighbors_or_grid(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    neighbors: &[(f32, f32, f32, f32)],
+) -> (f32, f32) {
+    const THRESH: f32 = 14.0;
+    let mut best_x = x;
+    let mut best_dx = THRESH + 1.0;
+    let mut best_y = y;
+    let mut best_dy = THRESH + 1.0;
+
+    for &(nx, ny, nw, nh) in neighbors {
+        let near_y = y < ny + nh + 48.0 && y + h > ny - 48.0;
+        let near_x = x < nx + nw + 48.0 && x + w > nx - 48.0;
+
+        // Flush left/right makes sense when vertically aligned; exact 12px side gap only when vertically adjacent
+        let mut x_cands = [f32::INFINITY; 4];
+        x_cands[0] = nx;
+        x_cands[1] = nx + nw - w;
+        if near_y {
+            x_cands[2] = nx + nw + GRID_GAP;
+            x_cands[3] = nx - GRID_GAP - w;
+        }
+        for cx in x_cands {
+            let d = (x - cx).abs();
+            if d < best_dx {
+                best_dx = d;
+                best_x = cx;
+            }
+        }
+
+        // Flush top/bottom makes sense when horizontally aligned; exact 12px vertical gap only when horizontally adjacent
+        let mut y_cands = [f32::INFINITY; 4];
+        y_cands[0] = ny;
+        y_cands[1] = ny + nh - h;
+        if near_x {
+            y_cands[2] = ny + nh + GRID_GAP;
+            y_cands[3] = ny - GRID_GAP - h;
+        }
+        for cy in y_cands {
+            let d = (y - cy).abs();
+            if d < best_dy {
+                best_dy = d;
+                best_y = cy;
+            }
+        }
+    }
+
+    let final_x = if best_dx <= THRESH {
+        best_x
+    } else {
+        (x / GRID_GAP).round() * GRID_GAP
+    };
+    let final_y = if best_dy <= THRESH {
+        best_y
+    } else {
+        (y / GRID_GAP).round() * GRID_GAP
+    };
+    (final_x, final_y)
+}
+
 struct WidgetSlot {
     id: String,
     kind: String,
@@ -212,7 +277,7 @@ struct WidgetSlot {
     press_start_screen: Option<(i32, i32)>,
     drag_offset: (f32, f32),
     dragging: bool,
-    pending_click: Option<AppAction>,
+    last_click_at: Option<Instant>,
     last_drag_paint: Instant,
     hits: Vec<(RectF, WidgetHit)>,
     dirty: bool,
@@ -301,6 +366,80 @@ impl WidgetsView {
             item.y = None;
         }
         self.mark_all_dirty();
+    }
+
+    pub fn mark_id_dirty(&mut self, id: &str) {
+        for s in &mut self.slots {
+            if s.id == id {
+                s.dirty = true;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// After resizing a widget (e.g. `1x1` -> `2x2`), clamps it inside the primary desktop
+    /// and relocates it to the nearest clean non-overlapping slot if it would now cover a neighbor!
+    pub fn relocate_if_overlapping(&mut self, cfg: &mut MacDeskConfig, id: &str, dpi_hint: f32) {
+        let dpi = self
+            .slots
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.win.dpi_scale.max(0.5))
+            .unwrap_or_else(|| dpi_hint.max(0.5));
+        let Some(target_idx) = cfg.widgets.items.iter().position(|w| w.id == id) else {
+            return;
+        };
+        let target_size = cfg.widgets.items[target_idx].size.clone();
+        let (win_w, win_h) = widget_win_dims(&target_size);
+        let (cw, ch) = widget_card_dims(&target_size);
+        let (cur_px, cur_py) = match (
+            cfg.widgets.items[target_idx].x,
+            cfg.widgets.items[target_idx].y,
+        ) {
+            (Some(px), Some(py)) => self.clamp_phys_pos(dpi, win_w, win_h, px, py),
+            _ => return,
+        };
+        let cur_rect = (
+            cur_px as f32 / dpi + CARD_PAD,
+            cur_py as f32 / dpi + CARD_PAD,
+            cw,
+            ch,
+        );
+
+        let mut neighbors: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for (i, other) in cfg.widgets.items.iter().enumerate() {
+            if i == target_idx {
+                continue;
+            }
+            if let (Some(ox), Some(oy)) = (other.x, other.y) {
+                let (ow, oh) = widget_card_dims(&other.size);
+                neighbors.push((
+                    ox as f32 / dpi + CARD_PAD,
+                    oy as f32 / dpi + CARD_PAD,
+                    ow,
+                    oh,
+                ));
+            }
+        }
+
+        if neighbors.iter().any(|&o| rects_overlap(cur_rect, o, 4.0)) {
+            let log_screen_w = self.screen_w as f32 / dpi;
+            let log_screen_h = self.screen_h as f32 / dpi;
+            let (lx, ly) = find_free_widget_slot(&target_size, log_screen_w, log_screen_h, &neighbors);
+            let (nx, ny) = self.clamp_phys_pos(
+                dpi,
+                win_w,
+                win_h,
+                ((lx - CARD_PAD) * dpi).round() as i32,
+                ((ly - CARD_PAD) * dpi).round() as i32,
+            );
+            cfg.widgets.items[target_idx].x = Some(nx);
+            cfg.widgets.items[target_idx].y = Some(ny);
+        } else {
+            cfg.widgets.items[target_idx].x = Some(cur_px);
+            cfg.widgets.items[target_idx].y = Some(cur_py);
+        }
+        self.mark_id_dirty(id);
     }
 
     fn clamp_phys_pos(&self, dpi: f32, win_w: i32, win_h: i32, x: i32, y: i32) -> (i32, i32) {
@@ -434,7 +573,7 @@ impl WidgetsView {
                     press_start_screen: None,
                     drag_offset: (0.0, 0.0),
                     dragging: false,
-                    pending_click: None,
+                    last_click_at: None,
                     last_drag_paint: Instant::now() - Duration::from_secs(1),
                     hits: Vec::new(),
                     dirty: true,
@@ -445,6 +584,7 @@ impl WidgetsView {
     }
 
     pub fn handle_events(&mut self, cfg: &mut MacDeskConfig, actions: &mut Vec<AppAction>) {
+        let locked = cfg.widgets.locked;
         for slot in &mut self.slots {
             for ev in slot.win.drain_events() {
                 match ev {
@@ -455,50 +595,52 @@ impl WidgetsView {
                             slot.dirty = true;
                             self.dirty = true;
                         }
-                        if let Some((sx, sy)) = slot.press_start_screen {
-                            let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
-                            if !slot.dragging && ((gx - sx).abs() >= 5 || (gy - sy).abs() >= 5) {
-                                slot.dragging = true;
-                                slot.pending_click = None;
-                                slot.dirty = true;
-                                self.dirty = true;
-                            }
-                            if slot.dragging {
-                                let (mon, _) = macdesk_win32::windows::get_primary_monitor_rects();
-                                let scale = slot.win.dpi_scale.max(0.5);
-                                let phys_w = (slot.win.width as f32 * scale).round() as i32;
-                                let phys_h = (slot.win.height as f32 * scale).round() as i32;
-                                let min_x = mon.left + 4;
-                                let max_x = (mon.right - phys_w - 4).max(min_x);
-                                let min_y = mon.top + (34.0 * scale).round() as i32;
-                                let max_y = (mon.bottom - phys_h - (8.0 * scale).round() as i32)
-                                    .max(min_y);
-                                let nx = (gx - (slot.drag_offset.0 * scale).round() as i32)
-                                    .clamp(min_x, max_x);
-                                let ny = (gy - (slot.drag_offset.1 * scale).round() as i32)
-                                    .clamp(min_y, max_y);
-                                if nx != slot.win.x || ny != slot.win.y {
-                                    slot.win.set_bounds(nx, ny, slot.win.width, slot.win.height);
-                                    if let Some(item) =
-                                        cfg.widgets.items.iter_mut().find(|w| w.id == slot.id)
-                                    {
-                                        item.x = Some(nx);
-                                        item.y = Some(ny);
-                                    }
-                                    if slot.last_drag_paint.elapsed() >= Duration::from_millis(16) {
-                                        slot.last_drag_paint = Instant::now();
-                                        slot.dirty = true;
-                                        self.dirty = true;
+                        if !locked {
+                            if let Some((sx, sy)) = slot.press_start_screen {
+                                let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
+                                if !slot.dragging && ((gx - sx).abs() >= 6 || (gy - sy).abs() >= 6) {
+                                    slot.dragging = true;
+                                    slot.last_click_at = None;
+                                    slot.dirty = true;
+                                    self.dirty = true;
+                                }
+                                if slot.dragging {
+                                    let (mon, _) = macdesk_win32::windows::get_primary_monitor_rects();
+                                    let scale = slot.win.dpi_scale.max(0.5);
+                                    let phys_w = (slot.win.width as f32 * scale).round() as i32;
+                                    let phys_h = (slot.win.height as f32 * scale).round() as i32;
+                                    let min_x = mon.left + 4;
+                                    let max_x = (mon.right - phys_w - 4).max(min_x);
+                                    let min_y = mon.top + (34.0 * scale).round() as i32;
+                                    let max_y = (mon.bottom - phys_h - (8.0 * scale).round() as i32)
+                                        .max(min_y);
+                                    let nx = (gx - (slot.drag_offset.0 * scale).round() as i32)
+                                        .clamp(min_x, max_x);
+                                    let ny = (gy - (slot.drag_offset.1 * scale).round() as i32)
+                                        .clamp(min_y, max_y);
+                                    if nx != slot.win.x || ny != slot.win.y {
+                                        slot.win.set_bounds(nx, ny, slot.win.width, slot.win.height);
+                                        if let Some(item) =
+                                            cfg.widgets.items.iter_mut().find(|w| w.id == slot.id)
+                                        {
+                                            item.x = Some(nx);
+                                            item.y = Some(ny);
+                                        }
+                                        if slot.last_drag_paint.elapsed() >= Duration::from_millis(16) {
+                                            slot.last_drag_paint = Instant::now();
+                                            slot.dirty = true;
+                                            self.dirty = true;
+                                        }
                                     }
                                 }
+                                continue;
                             }
-                        } else {
-                            let next = slot.hits.iter().rposition(|(r, _)| r.contains(x, y));
-                            if next != slot.last_hover_idx {
-                                slot.last_hover_idx = next;
-                                slot.dirty = true;
-                                self.dirty = true;
-                            }
+                        }
+                        let next = slot.hits.iter().rposition(|(r, _)| r.contains(x, y));
+                        if next != slot.last_hover_idx {
+                            slot.last_hover_idx = next;
+                            slot.dirty = true;
+                            self.dirty = true;
                         }
                     }
                     WindowEvent::PointerLeave => {
@@ -519,57 +661,63 @@ impl WidgetsView {
                             slot.hits.iter().rev().find(|(r, _)| r.contains(x, y)).cloned()
                         {
                             match hit {
-                                WidgetHit::OpenGallery => {
-                                    actions.push(AppAction::OpenWidgetGallery);
-                                }
                                 WidgetHit::Action(act) => actions.push(act),
                             }
                         } else {
-                            // Drag ANY widget freely anywhere on desktop; if released within <5px,
-                            // treat as a clean click for editable / AI cards!
                             let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
                             slot.press_start_screen = Some((gx, gy));
                             slot.drag_offset = (x, y);
                             slot.dragging = false;
-                            slot.pending_click = match slot.kind.as_str() {
-                                "note" | "weather" | "countdown" => {
-                                    Some(AppAction::OpenWidgetEditor(slot.id.clone()))
-                                }
-                                "ai_quota" => {
-                                    let scale = slot.win.dpi_scale.max(0.5);
-                                    let ax = (slot.win.x as f32 / scale) + slot.win.width as f32 * 0.5;
-                                    Some(AppAction::ToggleAiQuotaPopover(ax))
-                                }
-                                "battery" => {
-                                    let scale = slot.win.dpi_scale.max(0.5);
-                                    let ax = (slot.win.x as f32 / scale) + slot.win.width as f32 * 0.5;
-                                    Some(AppAction::ToggleBatteryPopover(ax))
-                                }
-                                _ => None,
-                            };
-                            slot.win.set_capture();
+                            if !locked {
+                                slot.win.set_capture();
+                            }
                         }
                     }
                     WindowEvent::PointerDown {
                         button: MouseButton::Right,
                         ..
                     } => {
-                        actions.push(AppAction::OpenWidgetGallery);
+                        let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
+                        actions.push(AppAction::ShowWidgetContextMenu {
+                            widget_id: slot.id.clone(),
+                            anchor_x_phys: gx,
+                            anchor_y_phys: gy,
+                        });
                     }
                     WindowEvent::PointerUp {
                         button: MouseButton::Left,
                         ..
                     } => {
                         let was_pressed = slot.press_start_screen.take().is_some();
-                        if was_pressed {
+                        if was_pressed && !locked {
                             slot.win.release_capture();
                         }
                         if slot.dragging {
                             slot.dragging = false;
-                            // Gentle 12px magnetic grid snap on drop so widgets line up effortlessly!
+                            // Smart magnetic edge snap to neighboring widgets (flush or exact 12px gap!)
                             let (mon, _) = macdesk_win32::windows::get_primary_monitor_rects();
                             let scale = slot.win.dpi_scale.max(0.5);
-                            let snap_px = (12.0 * scale).round().max(8.0);
+                            let (cw, ch) = widget_card_dims(&slot.size);
+                            let cur_lx = (slot.win.x - mon.left) as f32 / scale + CARD_PAD;
+                            let cur_ly = (slot.win.y - mon.top) as f32 / scale + CARD_PAD;
+
+                            let mut neighbors: Vec<(f32, f32, f32, f32)> = Vec::new();
+                            for other in &cfg.widgets.items {
+                                if other.id == slot.id {
+                                    continue;
+                                }
+                                if let (Some(ox), Some(oy)) = (other.x, other.y) {
+                                    let (ow, oh) = widget_card_dims(&other.size);
+                                    neighbors.push((
+                                        (ox - mon.left) as f32 / scale + CARD_PAD,
+                                        (oy - mon.top) as f32 / scale + CARD_PAD,
+                                        ow,
+                                        oh,
+                                    ));
+                                }
+                            }
+                            let (snap_lx, snap_ly) =
+                                snap_card_to_neighbors_or_grid(cur_lx, cur_ly, cw, ch, &neighbors);
                             let phys_w = (slot.win.width as f32 * scale).round() as i32;
                             let phys_h = (slot.win.height as f32 * scale).round() as i32;
                             let min_x = mon.left + 4;
@@ -577,14 +725,10 @@ impl WidgetsView {
                             let min_y = mon.top + (34.0 * scale).round() as i32;
                             let max_y =
                                 (mon.bottom - phys_h - (8.0 * scale).round() as i32).max(min_y);
-                            let sx = (((slot.win.x - mon.left) as f32 / snap_px).round() * snap_px)
-                                .round() as i32
-                                + mon.left;
-                            let sy = (((slot.win.y - mon.top) as f32 / snap_px).round() * snap_px)
-                                .round() as i32
-                                + mon.top;
-                            let fx = sx.clamp(min_x, max_x);
-                            let fy = sy.clamp(min_y, max_y);
+                            let fx = (mon.left + ((snap_lx - CARD_PAD) * scale).round() as i32)
+                                .clamp(min_x, max_x);
+                            let fy = (mon.top + ((snap_ly - CARD_PAD) * scale).round() as i32)
+                                .clamp(min_y, max_y);
                             slot.win.set_bounds(fx, fy, slot.win.width, slot.win.height);
                             if let Some(item) =
                                 cfg.widgets.items.iter_mut().find(|w| w.id == slot.id)
@@ -594,9 +738,41 @@ impl WidgetsView {
                             }
                             slot.dirty = true;
                             self.dirty = true;
-                            actions.push(AppAction::SaveConfig);
-                        } else if let Some(act) = slot.pending_click.take() {
-                            actions.push(act);
+                            // Silent disk save ONLY (zero repaint flash on MenuBar/Dock/other widgets!)
+                            actions.push(AppAction::WidgetSaveLayoutOnly);
+                        } else if was_pressed {
+                            let is_double = slot
+                                .last_click_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(420));
+                            if is_double {
+                                slot.last_click_at = None;
+                                match slot.kind.as_str() {
+                                    "note" | "todo" | "weather" | "countdown" => {
+                                        actions.push(AppAction::OpenWidgetEditor(slot.id.clone()));
+                                    }
+                                    "ai_quota" => {
+                                        actions.push(AppAction::ToggleAiQuotaPopover(0.0));
+                                    }
+                                    "battery" => {
+                                        actions.push(AppAction::RefreshPeripherals);
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                slot.last_click_at = Some(Instant::now());
+                                if slot.kind == "battery" {
+                                    // Gentle in-place refresh without flying a popover from the top MenuBar!
+                                    actions.push(AppAction::RefreshPeripherals);
+                                }
+                            }
+                        }
+                    }
+                    WindowEvent::CaptureLost => {
+                        slot.press_start_screen = None;
+                        if slot.dragging {
+                            slot.dragging = false;
+                            slot.dirty = true;
+                            self.dirty = true;
                         }
                     }
                     WindowEvent::Deactivated => {
@@ -662,89 +838,22 @@ impl WidgetsView {
             let _ = slot.win.render(gpu, |c: &mut GlassCanvas<'_>| {
                 render_widget_card(c, item, card, snap, theme, false, hover_pos, &mut hits);
 
-                // Tactile border highlight while dragging
+                // Calm macOS Sonoma glass hover & drag feedback (NO intrusive dark hover bar!)
+                // Right-click ANY widget for its native context menu (size, tint, edit, lock, remove).
                 if dragging {
-                    c.stroke_rounded_rect(card.inset(0.5, 0.5), 22.0, theme.accent.with_alpha(0.88), 2.0);
-                }
-
-                // Per-widget hover floating action toolbar (zero clutter when not hovered!)
-                if hovered && !dragging {
-                    let editable = matches!(item.kind.as_str(), "note" | "todo" | "weather" | "countdown");
-                    let sz_lbl = match item.size.as_str() {
-                        "wide" => "2×1",
-                        "large" => "2×2",
-                        _ => "1×1",
-                    };
-                    let bar_w = if editable { 140.0 } else { 114.0 };
-                    let bar = RectF::new(card.right() - bar_w - 6.0, card.y + 6.0, bar_w, 22.0);
-                    let bar_bg = Color::rgb_u8(16, 20, 30, 0.80);
-                    let white = Color::rgba(1.0, 1.0, 1.0, 0.96);
-                    c.fill_rounded_rect(bar, 11.0, bar_bg);
-                    c.stroke_rounded_rect(bar, 11.0, Color::rgba(1.0, 1.0, 1.0, 0.22), 0.75);
-
-                    let mut bx = bar.x + 4.0;
-                    if editable {
-                        let ed_r = RectF::new(bx, bar.y + 2.0, 24.0, 18.0);
-                        let hov = hover_pos.is_some_and(|(hx, hy)| ed_r.contains(hx, hy));
-                        if hov {
-                            c.fill_rounded_rect(ed_r, 9.0, theme.accent);
-                        }
-                        c.draw_text("✎", ed_r, 10.5, TextWeight::Bold, white, TextAlign::Center);
-                        hits.push((ed_r, WidgetHit::Action(AppAction::OpenWidgetEditor(item.id.clone()))));
-                        bx += 26.0;
-                    }
-
-                    // Size cycle button (1x1 -> 2x1 -> 2x2)
-                    let sz_r = RectF::new(bx, bar.y + 2.0, 32.0, 18.0);
-                    let hov_sz = hover_pos.is_some_and(|(hx, hy)| sz_r.contains(hx, hy));
-                    c.fill_rounded_rect(
-                        sz_r,
-                        9.0,
-                        if hov_sz { theme.accent } else { Color::rgba(1.0, 1.0, 1.0, 0.14) },
-                    );
-                    c.draw_text(sz_lbl, sz_r, 9.2, TextWeight::SemiBold, white, TextAlign::Center);
-                    hits.push((sz_r, WidgetHit::Action(AppAction::WidgetToggleSize(item.id.clone()))));
-                    bx += 35.0;
-
-                    // Accent tint cycle dot
-                    let col_r = RectF::new(bx, bar.y + 2.0, 20.0, 18.0);
-                    let dot_c = accent_color_opt(&item.accent, theme)
-                        .unwrap_or_else(|| Color::rgba(1.0, 1.0, 1.0, 0.78));
-                    let hov_c = hover_pos.is_some_and(|(hx, hy)| col_r.contains(hx, hy));
-                    if hov_c {
-                        c.fill_circle(col_r.cx(), col_r.cy(), 8.5, Color::rgba(1.0, 1.0, 1.0, 0.22));
-                    }
-                    c.fill_circle(col_r.cx(), col_r.cy(), 5.5, dot_c);
                     c.stroke_rounded_rect(
-                        RectF::new(col_r.cx() - 5.5, col_r.cy() - 5.5, 11.0, 11.0),
-                        5.5,
-                        Color::rgba(1.0, 1.0, 1.0, 0.85),
-                        0.9,
+                        card.inset(0.5, 0.5),
+                        22.0,
+                        theme.accent.with_alpha(0.90),
+                        2.0,
                     );
-                    hits.push((col_r, WidgetHit::Action(AppAction::WidgetCycleAccent(item.id.clone()))));
-                    bx += 23.0;
-
-                    // + Open Widget Gallery
-                    let add_r = RectF::new(bx, bar.y + 2.0, 20.0, 18.0);
-                    let hov_a = hover_pos.is_some_and(|(hx, hy)| add_r.contains(hx, hy));
-                    if hov_a {
-                        c.fill_circle(add_r.cx(), add_r.cy(), 8.5, theme.accent);
-                    }
-                    c.draw_text("+", add_r, 12.0, TextWeight::Bold, white, TextAlign::Center);
-                    hits.push((add_r, WidgetHit::OpenGallery));
-                    bx += 22.0;
-
-                    // × Remove this widget
-                    let del_r = RectF::new(bx, bar.y + 2.0, 20.0, 18.0);
-                    let hov_d = hover_pos.is_some_and(|(hx, hy)| del_r.contains(hx, hy));
-                    c.fill_circle(
-                        del_r.cx(),
-                        del_r.cy(),
-                        8.0,
-                        if hov_d { theme.danger } else { theme.danger.with_alpha(0.76) },
+                } else if hovered {
+                    c.stroke_rounded_rect(
+                        card.inset(0.6, 0.6),
+                        21.6,
+                        Color::rgba(1.0, 1.0, 1.0, if theme.dark { 0.28 } else { 0.52 }),
+                        1.0,
                     );
-                    c.draw_text("×", del_r, 11.0, TextWeight::Bold, white, TextAlign::Center);
-                    hits.push((del_r, WidgetHit::Action(AppAction::WidgetRemove(item.id.clone()))));
                 }
             });
 
@@ -1492,8 +1601,8 @@ pub fn render_widget_card(
             let all_done = total > 0 && done_cnt == total;
             let acc = accent_color_opt(&item.accent, theme).unwrap_or(theme.success);
 
-            // Clean Reminders Header + Adaptive Progress Pill (never crowds 1x1 title!)
-            let show_badge = total > 0 && hover_pos.is_none();
+            // Clean Reminders Header + Adaptive Progress Pill (always visible, never obscured!)
+            let show_badge = total > 0;
             let badge_txt = if all_done {
                 "✓ 全完".to_string()
             } else {
@@ -1812,7 +1921,7 @@ pub fn render_widget_card(
             }
 
             let body = if item.subtitle.is_empty() {
-                "点击便签自由编辑内容\n拖拽可放置到桌面任意位置"
+                "双击便签自由编辑内容\n右键卡片可改尺寸、配色或锁定位置"
             } else {
                 &item.subtitle
             };
@@ -1839,7 +1948,7 @@ pub fn render_widget_card(
                 theme.text_muted,
                 TextAlign::Left,
             );
-            if hover_pos.is_none() && conn_cnt > 0 {
+            if conn_cnt > 0 {
                 c.draw_text(
                     &format!("{conn_cnt} 台在线"),
                     RectF::new(card.right() - 84.0, card.y + 11.0, 70.0, 18.0),
@@ -1898,12 +2007,15 @@ pub fn render_widget_card(
                         let glyph_col = if dev.connected { theme.text } else { theme.text_tertiary };
                         draw_peripheral_glyph(c, cx, ring_cy, dev.kind, glyph_col);
                         if dev.charging {
+                            let bx = cx + ring_r * 0.72;
+                            let by = ring_cy - ring_r * 0.72;
+                            c.fill_circle(bx, by, 6.2, theme.success);
                             c.draw_text(
                                 "⚡",
-                                RectF::new(cx + ring_r - 12.0, ring_cy - ring_r - 2.0, 14.0, 14.0),
-                                9.5,
+                                RectF::new(bx - 6.0, by - 6.5, 12.0, 13.0),
+                                8.2,
                                 TextWeight::Bold,
-                                theme.success,
+                                Color::rgba(1.0, 1.0, 1.0, 0.98),
                                 TextAlign::Center,
                             );
                         }
@@ -1917,6 +2029,8 @@ pub fn render_widget_card(
                         );
                         let sub = if dev.connected {
                             dev.name.as_str()
+                        } else if dev.source == "休眠" {
+                            "休眠中"
                         } else {
                             "未连接"
                         };
@@ -1952,6 +2066,8 @@ pub fn render_widget_card(
                         let col = battery_level_color(dev.percent, dev.charging, dev.connected, theme);
                         let tag = if dev.connected {
                             dev.source.as_str()
+                        } else if dev.source == "休眠" {
+                            "休眠中"
                         } else {
                             "未连接"
                         };
@@ -2004,6 +2120,8 @@ pub fn render_widget_card(
                 );
                 let footer = if dev.connected {
                     dev.name.clone()
+                } else if dev.source == "休眠" {
+                    format!("{} (休眠中)", dev.name)
                 } else {
                     format!("{} (未连接)", dev.name)
                 };
@@ -2255,9 +2373,11 @@ pub fn draw_peripheral_glyph(
             c.draw_line(cx - 3.5, cy + 1.8, cx + 3.5, cy + 1.8, col, 1.2);
         }
         PeripheralKind::Headphones => {
-            c.draw_arc_ring(cx, cy + 1.0, 5.8, 1.4, 0.5, Color::rgba(0.0, 0.0, 0.0, 0.0), col);
-            c.fill_rounded_rect(RectF::new(cx - 7.2, cy - 0.5, 3.0, 6.2), 1.4, col);
-            c.fill_rounded_rect(RectF::new(cx + 4.2, cy - 0.5, 3.0, 6.2), 1.4, col);
+            c.push_clip(RectF::new(cx - 8.5, cy - 8.0, 17.0, 8.8));
+            c.stroke_circle(cx, cy + 0.8, 5.8, col, 1.45);
+            c.pop_clip();
+            c.fill_rounded_rect(RectF::new(cx - 7.4, cy - 0.5, 3.0, 6.2), 1.4, col);
+            c.fill_rounded_rect(RectF::new(cx + 4.4, cy - 0.5, 3.0, 6.2), 1.4, col);
         }
         PeripheralKind::Speaker => {
             c.stroke_rounded_rect(RectF::new(cx - 4.6, cy - 6.6, 9.2, 13.2), 2.0, col, 1.3);
@@ -2345,5 +2465,25 @@ mod tests {
         assert_eq!(p3.len(), 1);
         assert_eq!(p3[0].text, "回复用户评论");
         assert_eq!(mask3, 0);
+    }
+
+    #[test]
+    fn magnetic_edge_snap_aligns_flush_and_exact_gap_with_neighbors() {
+        let neighbor = (1560.0f32, 46.0f32, WIDE_W, WIDE_H);
+        // Dragging a small card slightly off neighbor's left edge & right below it -> snaps flush left + 12px gap!
+        let (sx, sy) = snap_card_to_neighbors_or_grid(
+            1567.0,
+            46.0 + WIDE_H + GRID_GAP + 5.0,
+            SMALL_W,
+            SMALL_H,
+            &[neighbor],
+        );
+        assert!((sx - 1560.0).abs() < 0.01);
+        assert!((sy - (46.0 + WIDE_H + GRID_GAP)).abs() < 0.01);
+
+        // Far from any neighbor -> falls back to 12px grid
+        let (gx, gy) = snap_card_to_neighbors_or_grid(103.0, 211.0, SMALL_W, SMALL_H, &[neighbor]);
+        assert!((gx % GRID_GAP).abs() < 0.01);
+        assert!((gy % GRID_GAP).abs() < 0.01);
     }
 }

@@ -1,3 +1,6 @@
+pub use crate::hid_battery::{
+    has_sleeping_hid_peripherals, register_hid_device_notifications, HidNotifyGuard,
+};
 use crate::util::{from_wide_slice, to_wide};
 use macdesk_core::state::{PeripheralBattery, PeripheralKind};
 use std::collections::HashMap;
@@ -569,11 +572,21 @@ fn query_xinput_gamepad_batteries() -> Vec<PeripheralBattery> {
 }
 
 /// Queries all native Windows peripheral battery readings (Bluetooth Classic HFP, BLE GATT Battery
-/// Service via Windows PnP cache, and wireless XInput gamepads) with ZERO exclusive HID locks and
-/// ZERO polling drain on sleeping devices.
+/// Service via Windows PnP cache, mainstream 2.4G USB HID mice/keyboards/gamepads, and wireless
+/// XInput gamepads) with shared non-blocking handles and sleep-resilient caching.
 pub fn query_peripheral_batteries() -> Vec<PeripheralBattery> {
     let mut all = query_bluetooth_pnp_batteries();
     all.extend(query_xinput_gamepad_batteries());
+    let existing_names: std::collections::HashSet<String> = all
+        .iter()
+        .map(|d| d.name.trim().to_ascii_lowercase())
+        .collect();
+    for hid_dev in crate::hid_battery::query_hid_peripheral_batteries() {
+        let key = hid_dev.name.trim().to_ascii_lowercase();
+        if !existing_names.contains(&key) {
+            all.push(hid_dev);
+        }
+    }
     // Connected devices first, then lowest battery first (highlights devices needing charge!)
     all.sort_by(|a, b| {
         b.connected

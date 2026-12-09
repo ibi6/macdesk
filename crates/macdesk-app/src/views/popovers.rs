@@ -1,5 +1,5 @@
 use crate::actions::AppAction;
-use crate::views::widgets::{battery_level_color, draw_peripheral_glyph};
+use crate::views::widgets::{accent_color_opt, battery_level_color, draw_peripheral_glyph};
 use chrono::{Datelike, Local, NaiveDate};
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::ScreenRect;
@@ -38,6 +38,11 @@ pub enum ActivePopover {
     DockContextMenu {
         anchor_x: f32,
         entry: Option<DockAppEntry>,
+    },
+    WidgetContextMenu {
+        widget_id: String,
+        anchor_x_phys: i32,
+        anchor_y_phys: i32,
     },
     DockPreview {
         source_uid: String,
@@ -177,7 +182,9 @@ impl PopoverHost {
         if same_kind
             && !matches!(
                 next,
-                ActivePopover::DockPreview { .. } | ActivePopover::DockContextMenu { .. }
+                ActivePopover::DockPreview { .. }
+                    | ActivePopover::DockContextMenu { .. }
+                    | ActivePopover::WidgetContextMenu { .. }
             )
         {
             self.close();
@@ -656,6 +663,11 @@ impl PopoverHost {
                                 | AppAction::OpenRecycleBin
                                 | AppAction::EmptyRecycleBin
                                 | AppAction::OpenWidgetGallery
+                                | AppAction::OpenWidgetEditor(_)
+                                | AppAction::WidgetRemove(_)
+                                | AppAction::WidgetResetPosition
+                                | AppAction::WidgetToggleLock
+                                | AppAction::RefreshPeripherals
                                 | AppAction::OpenRelayEditor(_)
                                 | AppAction::ToggleLaunchpad
                                 | AppAction::ToggleStageWall
@@ -680,6 +692,8 @@ impl PopoverHost {
                             AppAction::ToggleControlCenter(_)
                                 | AppAction::ToggleNotifications(_)
                                 | AppAction::ToggleDownloadsPopover(_)
+                                | AppAction::ToggleAiQuotaPopover(_)
+                                | AppAction::ToggleBatteryPopover(_)
                         );
                         // Close popover BEFORE emitting FocusWindow so hiding our topmost popover never steals focus back!
                         if should_close && !is_popover_switch {
@@ -1197,6 +1211,37 @@ impl PopoverHost {
                 let w = 236;
                 let h = (content_h.ceil() as i32).clamp(90, 420);
                 (w, h, anchor_px(*anchor_x, w), bottom_py(h, 84.0))
+            }
+            ActivePopover::WidgetContextMenu {
+                widget_id,
+                anchor_x_phys,
+                anchor_y_phys,
+            } => {
+                let item_opt = cfg.widgets.items.iter().find(|w| w.id == *widget_id);
+                let has_primary = item_opt.is_some_and(|it| {
+                    matches!(
+                        it.kind.as_str(),
+                        "note" | "todo" | "weather" | "countdown" | "battery" | "ai_quota"
+                    )
+                });
+                let w = 242;
+                let h = if has_primary { 334 } else { 296 };
+                let pw = (w as f32 * scale).round() as i32;
+                let ph = (h as f32 * scale).round() as i32;
+                let margin = (8.0 * scale).round() as i32;
+                let max_x = (self.screen_w - pw - margin).max(margin);
+                let max_y = (self.screen_h - self.taskbar_lift_px - ph - margin).max(top_y);
+                let px = if *anchor_x_phys + pw + margin <= self.screen_w {
+                    (*anchor_x_phys).clamp(margin, max_x)
+                } else {
+                    (*anchor_x_phys - pw).clamp(margin, max_x)
+                };
+                let py = if *anchor_y_phys + ph + margin <= self.screen_h - self.taskbar_lift_px {
+                    (*anchor_y_phys).clamp(top_y, max_y)
+                } else {
+                    (*anchor_y_phys - ph).clamp(top_y, max_y)
+                };
+                (w, h, px, py)
             }
             ActivePopover::DockPreview { anchor_x, hwnds, .. } => {
                 let count = hwnds.len().clamp(1, 5) as i32;
@@ -2376,7 +2421,7 @@ impl PopoverHost {
                             TextAlign::Center,
                         );
                         c.draw_text_ex(
-                            "连接蓝牙鼠标、键盘、耳机或无线手柄后将自动显示",
+                            "连接蓝牙、2.4G 无线键鼠、耳机或手柄后将自动显示",
                             RectF::new(empty_r.x + 12.0, empty_r.y + 38.0, empty_r.w - 24.0, 20.0),
                             10.6,
                             TextWeight::Normal,
@@ -2448,7 +2493,7 @@ impl PopoverHost {
                         }
                         if !offline.is_empty() {
                             c.draw_text(
-                                &format!("已配对 / 未连接（上次记录电量）"),
+                                "休眠 / 未连接（上次记录电量）",
                                 RectF::new(inner.x + 2.0, ry + 2.0, inner.w - 4.0, 16.0),
                                 10.2,
                                 TextWeight::SemiBold,
@@ -3164,6 +3209,295 @@ impl PopoverHost {
                             }
                         }
                     }
+                }
+                ActivePopover::WidgetContextMenu { widget_id, .. } => {
+                    let inner = panel.inset(10.0, 10.0);
+                    let Some(item) = cfg.widgets.items.iter().find(|w| w.id == *widget_id) else {
+                        c.draw_text(
+                            "小组件已移除",
+                            inner,
+                            12.0,
+                            TextWeight::Medium,
+                            theme.text_muted,
+                            TextAlign::Center,
+                        );
+                        return;
+                    };
+                    let kind_label = match item.kind.as_str() {
+                        "clock" => "数字时钟",
+                        "calendar" => "农历日历",
+                        "stats" => "性能监测环",
+                        "media" => "媒体播放卡",
+                        "ai_quota" => "AI 额度监控",
+                        "countdown" => "倒数日",
+                        "todo" => "待办清单",
+                        "note" => "桌面备忘录",
+                        "weather" => "实时天气",
+                        "battery" => "电池与外设",
+                        _ => "桌面小组件",
+                    };
+                    let mut ry = inner.y;
+
+                    // Header title
+                    c.draw_text_ex(
+                        kind_label,
+                        RectF::new(inner.x + 8.0, ry + 1.0, inner.w - 16.0, 20.0),
+                        11.2,
+                        TextWeight::SemiBold,
+                        theme.text_tertiary,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    ry += 23.0;
+
+                    // Helper closure for crisp macOS context menu rows
+                    let draw_row = |c: &GlassCanvas<'_>,
+                                    hits: &mut Vec<Hit>,
+                                    y: f32,
+                                    label: &str,
+                                    danger: bool,
+                                    action: AppAction|
+                     -> f32 {
+                        let r = RectF::new(inner.x, y, inner.w, 28.0);
+                        let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
+                        if hov {
+                            c.fill_rounded_rect(
+                                r,
+                                7.5,
+                                if danger { theme.danger } else { theme.accent },
+                            );
+                        }
+                        let fg = if hov {
+                            Color::rgba(1.0, 1.0, 1.0, 0.98)
+                        } else if danger {
+                            theme.danger
+                        } else {
+                            theme.text
+                        };
+                        c.draw_text_ex(
+                            label,
+                            r.inset(10.0, 0.0),
+                            12.2,
+                            TextWeight::Medium,
+                            fg,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        hits.push(Hit { rect: r, action });
+                        y + 30.0
+                    };
+
+                    // Primary contextual action (Edit / Refresh / Detail)
+                    match item.kind.as_str() {
+                        "note" | "todo" | "weather" | "countdown" => {
+                            let lbl = match item.kind.as_str() {
+                                "weather" => "✎ 切换城市...",
+                                "todo" => "✎ 编辑待办清单...",
+                                "countdown" => "✎ 编辑倒数日...",
+                                _ => "✎ 编辑备忘录内容...",
+                            };
+                            ry = draw_row(
+                                c,
+                                &mut hits,
+                                ry,
+                                lbl,
+                                false,
+                                AppAction::OpenWidgetEditor(item.id.clone()),
+                            );
+                            c.draw_line(
+                                inner.x + 8.0,
+                                ry + 3.5,
+                                inner.right() - 8.0,
+                                ry + 3.5,
+                                theme.glass_divider.with_alpha(0.6),
+                                0.7,
+                            );
+                            ry += 8.0;
+                        }
+                        "battery" => {
+                            ry = draw_row(
+                                c,
+                                &mut hits,
+                                ry,
+                                "↻ 立即刷新外设电量",
+                                false,
+                                AppAction::RefreshPeripherals,
+                            );
+                            c.draw_line(
+                                inner.x + 8.0,
+                                ry + 3.5,
+                                inner.right() - 8.0,
+                                ry + 3.5,
+                                theme.glass_divider.with_alpha(0.6),
+                                0.7,
+                            );
+                            ry += 8.0;
+                        }
+                        "ai_quota" => {
+                            ry = draw_row(
+                                c,
+                                &mut hits,
+                                ry,
+                                "✦ 打开 AI 额度面板",
+                                false,
+                                AppAction::ToggleAiQuotaPopover(0.0),
+                            );
+                            c.draw_line(
+                                inner.x + 8.0,
+                                ry + 3.5,
+                                inner.right() - 8.0,
+                                ry + 3.5,
+                                theme.glass_divider.with_alpha(0.6),
+                                0.7,
+                            );
+                            ry += 8.0;
+                        }
+                        _ => {}
+                    }
+
+                    // Direct 3-size segmented picker (NO blind cycling!)
+                    c.draw_text(
+                        "卡片尺寸",
+                        RectF::new(inner.x + 8.0, ry, inner.w - 16.0, 16.0),
+                        10.2,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    ry += 18.0;
+                    let sz_gap = 6.0f32;
+                    let sz_w = (inner.w - 8.0 - sz_gap * 2.0) / 3.0;
+                    for (idx, (lbl, val)) in
+                        [("小号 1×1", "small"), ("宽幅 2×1", "wide"), ("大号 2×2", "large")]
+                            .iter()
+                            .enumerate()
+                    {
+                        let br = RectF::new(
+                            inner.x + 4.0 + idx as f32 * (sz_w + sz_gap),
+                            ry,
+                            sz_w,
+                            26.0,
+                        );
+                        draw_pill_button(
+                            c,
+                            br,
+                            lbl,
+                            item.size == *val,
+                            hover_pos.is_some_and(|(hx, hy)| br.contains(hx, hy)),
+                            theme,
+                        );
+                        hits.push(Hit {
+                            rect: br,
+                            action: AppAction::WidgetSetSize {
+                                id: item.id.clone(),
+                                size: (*val).into(),
+                            },
+                        });
+                    }
+                    ry += 34.0;
+
+                    // Direct 7-swatch glass tint picker (NO blind cycling!)
+                    c.draw_text(
+                        "玻璃配色",
+                        RectF::new(inner.x + 8.0, ry, inner.w - 16.0, 16.0),
+                        10.2,
+                        TextWeight::SemiBold,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    ry += 18.0;
+                    let swatches: &[&str] = &["", "blue", "purple", "green", "amber", "rose", "teal"];
+                    let sw_step = (inner.w - 16.0) / swatches.len() as f32;
+                    for (idx, &code) in swatches.iter().enumerate() {
+                        let cx = inner.x + 8.0 + sw_step * (idx as f32 + 0.5);
+                        let cy = ry + 11.0;
+                        let hit_r = RectF::new(cx - 12.0, cy - 12.0, 24.0, 24.0);
+                        let selected = item.accent == code;
+                        let hov = hover_pos.is_some_and(|(hx, hy)| hit_r.contains(hx, hy));
+                        let dot_col = accent_color_opt(code, theme).unwrap_or_else(|| {
+                            if theme.dark {
+                                Color::rgba(0.86, 0.90, 0.96, 0.80)
+                            } else {
+                                Color::rgba(0.75, 0.80, 0.88, 0.92)
+                            }
+                        });
+                        if selected {
+                            c.stroke_circle(cx, cy, 10.5, theme.accent, 1.8);
+                        } else if hov {
+                            c.fill_circle(cx, cy, 10.5, theme.glass_hover);
+                        }
+                        c.fill_circle(cx, cy, 7.2, dot_col);
+                        c.stroke_circle(
+                            cx,
+                            cy,
+                            7.2,
+                            Color::rgba(1.0, 1.0, 1.0, if theme.dark { 0.45 } else { 0.78 }),
+                            0.85,
+                        );
+                        hits.push(Hit {
+                            rect: hit_r,
+                            action: AppAction::WidgetSetAccent {
+                                id: item.id.clone(),
+                                accent: code.into(),
+                            },
+                        });
+                    }
+                    ry += 28.0;
+
+                    c.draw_line(
+                        inner.x + 8.0,
+                        ry + 3.5,
+                        inner.right() - 8.0,
+                        ry + 3.5,
+                        theme.glass_divider.with_alpha(0.6),
+                        0.7,
+                    );
+                    ry += 8.0;
+
+                    // Layout & lock controls
+                    let lock_lbl = if cfg.widgets.locked {
+                        "✓ 已锁定小组件位置（点击解锁）"
+                    } else {
+                        "锁定全部小组件位置（防误拖）"
+                    };
+                    ry = draw_row(c, &mut hits, ry, lock_lbl, false, AppAction::WidgetToggleLock);
+                    ry = draw_row(
+                        c,
+                        &mut hits,
+                        ry,
+                        "⊞ 一键整齐排布全部小组件",
+                        false,
+                        AppAction::WidgetResetPosition,
+                    );
+                    ry = draw_row(
+                        c,
+                        &mut hits,
+                        ry,
+                        "+ 添加更多小组件...",
+                        false,
+                        AppAction::OpenWidgetGallery,
+                    );
+
+                    c.draw_line(
+                        inner.x + 8.0,
+                        ry + 3.5,
+                        inner.right() - 8.0,
+                        ry + 3.5,
+                        theme.glass_divider.with_alpha(0.6),
+                        0.7,
+                    );
+                    ry += 8.0;
+
+                    let _ = draw_row(
+                        c,
+                        &mut hits,
+                        ry,
+                        "× 移除此小组件",
+                        true,
+                        AppAction::WidgetRemove(item.id.clone()),
+                    );
                 }
                 ActivePopover::DockPreview { app_name, hwnds, .. } => {
                     c.draw_text_ex(
