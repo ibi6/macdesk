@@ -582,7 +582,8 @@ impl DockView {
                     button: MouseButton::Right,
                 } => {
                     // Never delete immediately on right-click! Always open a rich macOS context menu!
-                    if let Some(it) = self.layout.iter().find(|it| it.rect.inset(-4.0, -8.0).contains(x, y)) {
+                    // Keep exact horizontal icon bounds so right-clicking dividers/margins opens the Dock system menu.
+                    if let Some(it) = self.layout.iter().find(|it| it.rect.inset(0.0, -6.0).contains(x, y)) {
                         actions.push(AppAction::ShowDockContextMenu {
                             anchor_x: it.rect.cx() + self.win_log_x,
                             entry: Some(it.entry.clone()),

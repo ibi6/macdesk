@@ -3,7 +3,7 @@
   <h1>MacDesk</h1>
   <p><strong>纯 Rust + DirectComposition 180Hz 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.7.1-007aff?style=flat-square" alt="Version v1.7.1" />
+    <img src="https://img.shields.io/badge/Version-v1.7.2-007aff?style=flat-square" alt="Version v1.7.2" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
     <img src="https://img.shields.io/badge/Binary-~1.6%20MB-34c759?style=flat-square" alt="Binary ~1.6 MB" />
@@ -43,13 +43,13 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + 原生 GPU 渲染管线（
 
 | 模块 | 简介 |
 | :--- | :--- |
-| **程序坞 (Dock)** | 180Hz 高斯波浪弹簧放大、纯 Rust 高清圆角图标规整、标准 macOS 三区隔离（固定应用 \| 临时运行 \| 系统工具）、程序坞直接拖拽排序、全盘推荐应用一键补全、可靠跨进程前台置顶聚焦、多窗口角标与 DWM 实时缩略图预览、完整 macOS 右键上下文菜单与全屏游戏自动避让。 |
+| **程序坞 (Dock)** | 180Hz 高斯波浪弹簧放大、纯 Rust 高清圆角图标规整、标准 macOS 三区隔离（固定应用 \| 临时运行 \| 系统工具）、程序坞直接拖拽排序、全盘推荐应用一键补全、可靠跨进程前台置顶聚焦、多窗口角标与 DWM 实时缩略图预览、完整 macOS 右键上下文菜单（支持一键直达任务管理器 / 终端 / 显示桌面 / Windows 设置 / 临时任务栏）与全屏游戏自动避让。 |
 | **灵动岛 (Dynamic Island)** | 分翼悬浮 / 顶栏下方 / 顶部刘海三种形态；内置 SMTC 媒体播放控制、番茄专注钟、文件暂存架（支持 OLE 拖出至微信/QQ/桌面）、通知角标与麦克风/摄像头隐私指示灯、音量/亮度 OSD 接管（同时彻底屏蔽 Win10 原生黑框 OSD）。 |
 | **顶部菜单栏与控制中心** | 分翼悬浮玻璃顶栏 + 顶/底安全工作区预留（最大化窗口完整露出标题栏与关闭按钮，退出/崩溃自动还原）、实时 CPU/内存/网速/电量/代理延迟/AI 额度显示、控制中心矢量图标快捷磁贴、CoreAudio 主音量与独立应用混音器（滚轮微调 + 百分比显示）、笔记本原生 `\\.\LCD` <1ms 硬件亮度 + 外接屏 DDC/CI、护眼夜览与 Win10 任务栏彻底隐藏。 |
 | **系统后台托盘** | 直接读取 Explorer 通知区与溢出区真实 `HICON` 图标（黑白双底精准 Alpha 抠图），自动过滤冗余系统图标；支持**列表 / 网格双视图**、滚轮翻页、**左键唤起窗口 + 右键呼出应用原生托盘菜单**。 |
 | **液态玻璃悬浮启动台** | `Alt + F1` 呼出悬停在程序坞正上方的深色液态玻璃面板，不遮黑全屏、底部程序坞完整可见；内置中英文/程序名实时搜索、`Enter` 首项启动、右侧 `+` 添加自定义应用、右键图标固定到程序坞与 `‹ 1 / N ›` 滚轮分页。 |
 | **Win 键极简电源菜单** | 单按 `Win` 键在程序坞正上方弹出极简电源卡片（锁屏 `L` / 睡眠 `S` / 重启与关机二次防误触确认 + 偏好设置 / 换壁纸 / 台前调度 / 显示桌面），原生 `Win+D / Win+E / Win+Shift+S` 等组合键 100% 透传不受影响。 |
-| **台前驾驶舱 (Stage Wall)** | `Alt + Space` 全屏星空多窗指挥舱，支持 **空间 / 聚焦 / 连排** 与 **实景画面 / 原生会话流** 切换、实时 DWM 硬件缩略图、自定景框、`真窗` 置顶嵌入交互、以及每张卡片底部直接输入快捷回复；顶部实时展示本地 AI 额度与 Clash/Mihomo 代理延迟。 |
+| **台前驾驶舱 (Stage Wall)** | `Alt + Space` 全屏星空多窗指挥舱，支持 **空间 / 聚焦（左主右列） / 连排** 三大视图、真实窗口实时嵌入互动（含金框防越界移动与缩放约束）、微信/QQ 等托盘隐藏窗口自动发现与一键唤出、退出 100% 无损还原原始桌面布局；顶部实时展示本地 AI 额度与 Clash/Mihomo 代理延迟。 |
 | **AI 额度监控套件** | 自动读取本机 Claude Code、Codex CLI、Antigravity、OMP 会话与额度数据，顶栏紧凑状态条 + 详情监控浮窗 + 桌面小组件联动展示。 |
 | **电池与无线外设电量** | 纯 MIT 零驱动冲突原生电量引擎：覆盖本机电池、蓝牙/BLE 键鼠耳机、Xbox/PS5/PS4 手柄及主流 2.4G 接收器外设；支持顶部菜单栏外设胶囊与专属详情面板、macOS 四环「电池与外设」桌面小组件、低于 15% 灵动岛自动低电提醒，以及 2.4G 鼠标浅休眠防闪烁宽限与移动即时唤醒补刷。 |
 | **自定义桌面小组件 & 壁纸中心** | 10 款壁纸层（`HWND_BOTTOM`）纯净玻璃桌面小组件（时钟、农历日历、性能环、媒体卡、AI 额度、倒数日、可勾选待办、备忘录、天气、电池与外设）；每张卡片独立右键菜单直选 `1×1 / 2×1 / 2×2` 尺寸、7 色玻璃配色、编辑与锁定防误拖，拖动自动相邻边缘磁吸对齐，小组件库支持连续添加并实时显示桌面数量；内置「壁纸与桌面」画廊，支持本地选图、一键还原与隐藏桌面图标。 |
@@ -79,7 +79,7 @@ MacDesk 内置纯 MIT 原生外设电量引擎（无需安装厂商驱动、零�
 
 ### 直接下载便携版（推荐）
 
-前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.7.1-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
+前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.7.2-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
 
 1. 解压压缩包，双击运行 **`macdesk.exe`** 即可启动。
 2. 正常退出时自动完整恢复 Windows 原生任务栏与色温；若遇到异常退出，`macdesk-guard.exe` 会在毫秒内自动复原，也可随时双击同目录的 **`恢复Windows任务栏.bat`** 手动还原。

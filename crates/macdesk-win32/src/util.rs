@@ -90,6 +90,30 @@ pub fn open_recycle_bin() {
     shell_open("explorer.exe", "shell:RecycleBinFolder");
 }
 
+/// Launches common Windows taskbar/system tools cleanly on an STA COM thread:
+/// `"taskmgr"` (Task Manager), `"terminal"` (Windows Terminal -> PowerShell fallback),
+/// `"settings"` (Windows Settings), `"control"` (Control Panel), `"devmgmt"` (Device Manager).
+pub fn launch_system_tool(tool: &str) {
+    match tool {
+        "taskmgr" => shell_open("taskmgr.exe", ""),
+        "settings" => shell_open("ms-settings:", ""),
+        "control" => shell_open("control.exe", ""),
+        "devmgmt" => shell_open("devmgmt.msc", ""),
+        "terminal" => {
+            // Prefer Windows Terminal (`wt.exe`) if installed; gracefully fall back to PowerShell.
+            let has_wt = std::env::var_os("LOCALAPPDATA")
+                .map(|p| Path::new(&p).join("Microsoft\\WindowsApps\\wt.exe").exists())
+                .unwrap_or(false);
+            if has_wt {
+                shell_open("wt.exe", "");
+            } else {
+                shell_open("powershell.exe", "");
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn show_in_folder(path: &str) {
     shell_open("explorer.exe", &format!("/select,\"{path}\""));
 }

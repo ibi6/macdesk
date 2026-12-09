@@ -930,7 +930,9 @@ impl OverlayHost {
                         self.close();
                         continue;
                     }
-                    // If the in-Launchpad app context menu is open, clicks outside its rect dismiss ONLY the menu!
+                    // If the in-Launchpad app context menu is open, clicks outside its rect dismiss ONLY the menu,
+                    // and clicks inside its rect NEVER pass through padding/dividers to app icons underneath!
+                    let menu_open = self.app_ctx_menu.is_some();
                     if let Some(menu) = &self.app_ctx_menu {
                         if !menu.rect.contains(x, y) {
                             self.app_ctx_menu = None;
@@ -938,7 +940,22 @@ impl OverlayHost {
                             continue;
                         }
                     }
-                    if let Some(hit) = self.hits.iter().rev().find(|h| h.rect.contains(x, y)).map(|h| h.kind.clone()) {
+                    let matched_hit = self
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|h| {
+                            h.rect.contains(x, y)
+                                && (!menu_open
+                                    || matches!(
+                                        h.kind,
+                                        OverlayHitKind::MenuPinToDock { .. }
+                                            | OverlayHitKind::MenuToggleAppCategory { .. }
+                                            | OverlayHitKind::MenuStartCreateCategory
+                                    ))
+                        })
+                        .map(|h| h.kind.clone());
+                    if let Some(hit) = matched_hit {
                         match hit {
                             OverlayHitKind::ActionAndClose(act) => {
                                 actions.push(act);
@@ -1036,6 +1053,7 @@ impl OverlayHost {
                                     cat_id,
                                     app_path,
                                 });
+                                self.app_ctx_menu = None;
                                 self.status_toast = Some((
                                     if currently_in {
                                         format!("已将「{app_name}」移出「{cat_name}」")

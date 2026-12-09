@@ -41,8 +41,8 @@ use macdesk_win32::wallpapers::{
 };
 use macdesk_win32::weather::{fetch_weather_for_city, normalize_weather_city_key};
 use macdesk_win32::windows::{
-    get_desktop_icons_visible, get_primary_monitor_rects, scan_desktop_windows,
-    send_reply_to_window, set_desktop_icons_visible, spawn_desktop_window_event_hook,
+    foreground_window_geom_sig, get_desktop_icons_visible, get_primary_monitor_rects,
+    scan_desktop_windows, set_desktop_icons_visible, spawn_desktop_window_event_hook,
     stop_desktop_window_event_hook, WindowScanResult,
 };
 use parking_lot::Mutex;
@@ -176,7 +176,6 @@ pub enum WorkerCommand {
     SetTempTaskbarVisible(bool),
     CheckUpdate { current_version: String, mirror: String },
     DownloadUpdate { url: String, name: String, mirror: String },
-    SendWindowReply { hwnd: isize, text: String, restore_hwnd: Option<isize> },
     SaveConfigDisk { dir: PathBuf, cfg: Box<MacDeskConfig> },
     UpdateConfig(Box<MacDeskConfig>),
     RebuildBackdrop(u8),
@@ -965,13 +964,6 @@ impl BackgroundRuntime {
                                         notify2();
                                     });
                                 }
-                                WorkerCommand::SendWindowReply {
-                                    hwnd,
-                                    text,
-                                    restore_hwnd,
-                                } => {
-                                    send_reply_to_window(hwnd, &text, restore_hwnd);
-                                }
                                 WorkerCommand::SaveConfigDisk { dir, cfg } => {
                                     let _ = ConfigStore::save_config_to_dir(&dir, &cfg);
                                 }
@@ -1154,6 +1146,7 @@ impl BackgroundRuntime {
                     // extraction storm on every window title/focus event!
                     let mut icon_fail_retries: HashMap<String, (u8, Instant)> = HashMap::new();
                     let mut last_win_sig: u64 = 0;
+                    let mut last_fg_geom = foreground_window_geom_sig();
                     let mut win_dirty = true;
                     let mut win_dirty_since = Instant::now() - Duration::from_secs(1);
                     let mut notif_dirty = false;
@@ -1527,6 +1520,13 @@ impl BackgroundRuntime {
                             && last_stats_at.elapsed() >= Duration::from_millis(stats_interval_ms)
                         {
                             last_stats_at = Instant::now();
+                            // 2us foreground fullscreen/maximize check (replaces noisy 1000Hz global LOCATIONCHANGE hook!)
+                            let fg_geom = foreground_window_geom_sig();
+                            if fg_geom != last_fg_geom {
+                                last_fg_geom = fg_geom;
+                                win_dirty = true;
+                                win_dirty_since = Instant::now();
+                            }
                             // Slowly refresh recycle bin count once per 60s (instead of 1.2s!)
                             if !is_fullscreen && last_recycle_at.elapsed() >= Duration::from_secs(60)
                             {

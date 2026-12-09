@@ -805,6 +805,12 @@ impl PopoverHost {
                     }
                     rows.push(CtxRow::Divider);
                     rows.push(CtxRow::Item {
+                        label: "任务管理器".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::LaunchSystemTool("taskmgr"),
+                    });
+                    rows.push(CtxRow::Item {
                         label: "程序坞偏好设置...".into(),
                         danger: false,
                         active_dot: false,
@@ -812,12 +818,24 @@ impl PopoverHost {
                     });
                 }
                 DockEntryKind::Finder => {
-                    rows.push(CtxRow::Header("访达 · 文件资源管理器".into()));
+                    rows.push(CtxRow::Header("访达 - 文件资源管理器".into()));
                     rows.push(CtxRow::Item {
                         label: "新建资源管理器窗口".into(),
                         danger: false,
                         active_dot: false,
                         action: AppAction::OpenFinder,
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "打开终端 / PowerShell".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::LaunchSystemTool("terminal"),
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "任务管理器".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::LaunchSystemTool("taskmgr"),
                     });
                     rows.push(CtxRow::Item {
                         label: "显示桌面".into(),
@@ -959,6 +977,18 @@ impl PopoverHost {
                         action: AppAction::OpenSettings(0),
                     });
                     rows.push(CtxRow::Item {
+                        label: "任务管理器".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::LaunchSystemTool("taskmgr"),
+                    });
+                    rows.push(CtxRow::Item {
+                        label: "Windows 系统设置".into(),
+                        danger: false,
+                        active_dot: false,
+                        action: AppAction::LaunchSystemTool("settings"),
+                    });
+                    rows.push(CtxRow::Item {
                         label: "打开桌面小组件库...".into(),
                         danger: false,
                         active_dot: false,
@@ -992,6 +1022,38 @@ impl PopoverHost {
                 }
             },
             None => {
+                rows.push(CtxRow::Header("系统快捷工具".into()));
+                rows.push(CtxRow::Item {
+                    label: "任务管理器".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::LaunchSystemTool("taskmgr"),
+                });
+                rows.push(CtxRow::Item {
+                    label: "终端 / PowerShell".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::LaunchSystemTool("terminal"),
+                });
+                rows.push(CtxRow::Item {
+                    label: "显示桌面".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::ShowDesktop,
+                });
+                rows.push(CtxRow::Item {
+                    label: "Windows 系统设置".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::LaunchSystemTool("settings"),
+                });
+                rows.push(CtxRow::Item {
+                    label: "临时显示 / 隐藏原生任务栏".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::ToggleTaskbarTemp,
+                });
+                rows.push(CtxRow::Divider);
                 rows.push(CtxRow::Header("程序坞选项".into()));
                 rows.push(CtxRow::Item {
                     label: if cfg.dock.hide_mode == "always" {
@@ -1015,12 +1077,6 @@ impl PopoverHost {
                     active_dot: false,
                     action: AppAction::PickFolderBoxForDock,
                 });
-                rows.push(CtxRow::Item {
-                    label: "自动补全推荐常用应用".into(),
-                    danger: false,
-                    active_dot: false,
-                    action: AppAction::RestoreRecommendedPins,
-                });
                 let cur_glass = macdesk_gfx::GlassStyle::from_config_str(&cfg.glass_style);
                 let next_glass = cur_glass.next();
                 rows.push(CtxRow::Item {
@@ -1028,18 +1084,6 @@ impl PopoverHost {
                     danger: false,
                     active_dot: false,
                     action: AppAction::ToggleGlassStyle,
-                });
-                rows.push(CtxRow::Item {
-                    label: "程序坞偏好设置...".into(),
-                    danger: false,
-                    active_dot: false,
-                    action: AppAction::OpenSettings(2),
-                });
-                rows.push(CtxRow::Item {
-                    label: "更换桌面壁纸...".into(),
-                    danger: false,
-                    active_dot: false,
-                    action: AppAction::OpenSettings(1),
                 });
                 rows.push(CtxRow::Item {
                     label: "打开桌面小组件库...".into(),
@@ -1052,6 +1096,12 @@ impl PopoverHost {
                     danger: false,
                     active_dot: false,
                     action: AppAction::ToggleStageWall,
+                });
+                rows.push(CtxRow::Item {
+                    label: "程序坞偏好设置...".into(),
+                    danger: false,
+                    active_dot: false,
+                    action: AppAction::OpenSettings(2),
                 });
                 rows.push(CtxRow::Divider);
                 rows.push(CtxRow::Item {
@@ -1208,8 +1258,8 @@ impl PopoverHost {
                         CtxRow::Item { .. } => 29.0,
                     };
                 }
-                let w = 236;
-                let h = (content_h.ceil() as i32).clamp(90, 420);
+                let w = 238;
+                let h = (content_h.ceil() as i32).clamp(90, 560);
                 (w, h, anchor_px(*anchor_x, w), bottom_py(h, 84.0))
             }
             ActivePopover::WidgetContextMenu {

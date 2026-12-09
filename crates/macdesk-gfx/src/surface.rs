@@ -40,6 +40,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_ENDSESSION: u32 = 0x0016;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_NOACTIVATE: isize = 3;
 const WM_INPUTLANGCHANGE: u32 = 0x0051;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
@@ -406,6 +408,7 @@ struct WindowSink {
     dpi_scale: Cell<f32>,
     tracking_leave: Cell<bool>,
     click_through: Cell<bool>,
+    no_raise_on_click: Cell<bool>,
     no_activate: bool,
     ime_caret_phys: Cell<Option<(i32, i32, i32)>>,
     ime_composing: Cell<bool>,
@@ -494,6 +497,11 @@ unsafe extern "system" fn wnd_proc(
                         return LRESULT(HTTRANSPARENT);
                     }
                 }
+                WM_MOUSEACTIVATE => {
+                    if sink.no_raise_on_click.get() {
+                        return LRESULT(MA_NOACTIVATE);
+                    }
+                }
                 WM_MOUSEMOVE => {
                     if !sink.tracking_leave.get() {
                         let mut tme = TRACKMOUSEEVENT {
@@ -516,7 +524,11 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 WM_LBUTTONDOWN => {
-                    if !sink.no_activate && !sink.click_through.get() && GetFocus() != hwnd {
+                    if !sink.no_activate
+                        && !sink.no_raise_on_click.get()
+                        && !sink.click_through.get()
+                        && GetFocus() != hwnd
+                    {
                         let _ = SetFocus(Some(hwnd));
                     }
                     let x = low_word_i16(lparam.0) as f32 / scale;
@@ -917,6 +929,7 @@ impl ComposedWindow {
             dpi_scale: Cell::new(dpi_scale),
             tracking_leave: Cell::new(false),
             click_through: Cell::new(false),
+            no_raise_on_click: Cell::new(false),
             no_activate: spec.no_activate,
             ime_caret_phys: Cell::new(None),
             ime_composing: Cell::new(false),
@@ -989,6 +1002,25 @@ impl ComposedWindow {
     pub fn release_capture(&self) {
         unsafe {
             let _ = ReleaseCapture();
+        }
+    }
+
+    /// Prevents mouse clicks on this window from activating or raising it in Z-order
+    /// (`WM_MOUSEACTIVATE => MA_NOACTIVATE`), while still delivering `PointerDown`/`PointerUp`
+    /// normally! Eliminates 1-frame Z-order flashes when clicking HUD controls behind mounted real windows.
+    pub fn set_no_raise_on_click(&self, enabled: bool) {
+        unsafe {
+            if !self.sink_ptr.is_null() {
+                (*self.sink_ptr).no_raise_on_click.set(enabled);
+            }
+        }
+    }
+
+    /// Explicitly claims keyboard focus for inline typing (e.g. clicking Stage Wall's search bar).
+    pub fn focus_for_typing(&self) {
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
         }
     }
 

@@ -46,7 +46,8 @@ use macdesk_win32::osd_suppress::{
 use macdesk_win32::peripherals::{has_sleeping_hid_peripherals, register_hid_device_notifications};
 use macdesk_win32::traybridge::OwnTrayIcon;
 use macdesk_win32::util::{
-    friendly_app_name, open_explorer, open_recycle_bin, shell_open, show_in_folder, to_wide,
+    friendly_app_name, launch_system_tool, open_explorer, open_recycle_bin, shell_open,
+    show_in_folder, to_wide,
 };
 use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
 use macdesk_win32::windows::{
@@ -419,6 +420,7 @@ fn run() -> anyhow::Result<()> {
     let mut last_mid_cursor_at = Instant::now() - Duration::from_secs(1);
     let mut last_edge_cursor_at = Instant::now() - Duration::from_secs(1);
     let mut last_non_anim_commit_at = Instant::now() - Duration::from_secs(1);
+    let mut last_warp_anim_at = Instant::now() - Duration::from_secs(1);
     let mut last_display_metrics = (screen_w, screen_h, (init_dpi * 100.0).round() as i32);
     let mut last_cursor_in_mid = false;
     let mut last_corner_trigger = Instant::now() - Duration::from_secs(5);
@@ -432,6 +434,8 @@ fn run() -> anyhow::Result<()> {
     let mut relaunching = false;
     let mut end_session_restored = false;
     let mut was_heavy_open = false;
+    let mut prev_stage_open = false;
+    let mut last_stage_stats_paint = Instant::now() - Duration::from_secs(10);
     let mut trim_due_at: Option<Instant> = None;
     let mut last_wa_check = Instant::now();
     let mut post_boot_wa_done = false;
@@ -534,6 +538,24 @@ fn run() -> anyhow::Result<()> {
                             .iter()
                             .zip(snap.windows.iter())
                             .any(|(a, b)| a.hwnd != b.hwnd || a.minimized != b.minimized || a.is_active != b.is_active);
+                    let stage_windows_changed = stage_wall.open && {
+                        if s.windows.len() != snap.windows.len() {
+                            true
+                        } else {
+                            // Ignore pure EnumWindows Z-order permutations when switching focus
+                            // between mounted real windows! Repaint only if set/titles/minimized changed.
+                            s.windows.iter().any(|nw| {
+                                match snap.windows.iter().find(|ow| ow.hwnd == nw.hwnd) {
+                                    Some(ow) => {
+                                        ow.title != nw.title
+                                            || ow.app_name != nw.app_name
+                                            || ow.minimized != nw.minimized
+                                    }
+                                    None => true,
+                                }
+                            })
+                        }
+                    };
                     let island_changed = fs_changed;
 
                     snap.active_hwnd = s.active_hwnd;
@@ -548,7 +570,7 @@ fn run() -> anyhow::Result<()> {
                         bg.set_fullscreen_active(next_fs);
                         set_fullscreen_bypass(session_locked || next_fs);
                         if !is_test_run {
-                            if next_fs {
+                            if next_fs || stage_wall.open {
                                 let _ = unregister_raw_mouse_sink();
                             } else if !session_locked && !is_raw_mouse_sink_active() {
                                 raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
@@ -574,7 +596,7 @@ fn run() -> anyhow::Result<()> {
                     if island_changed {
                         island.mark_state_dirty();
                     }
-                    if stage_wall.open {
+                    if stage_windows_changed {
                         stage_wall.dirty = true;
                     }
                     if matches!(overlays.active, ActiveOverlay::Switcher { .. }) {
@@ -612,6 +634,9 @@ fn run() -> anyhow::Result<()> {
                     let bat_changed = next.battery_pct != snap.stats.battery_pct
                         || next.battery_charging != snap.stats.battery_charging
                         || next.has_battery != snap.stats.has_battery;
+                    let stage_cpu_ram_changed = (next.cpu_pct.abs_diff(snap.stats.cpu_pct) >= 5
+                        || (next.ram_used_gb - snap.stats.ram_used_gb).abs() >= 0.5)
+                        && last_stage_stats_paint.elapsed() >= Duration::from_secs(4);
                     let mem_changed = (next.process_mem_mb - snap.stats.process_mem_mb).abs() >= 0.5;
 
                     snap.stats = next;
@@ -633,7 +658,8 @@ fn run() -> anyhow::Result<()> {
                     if bat_changed && matches!(popovers.active, ActivePopover::Battery { .. }) {
                         popovers.dirty = true;
                     }
-                    if stage_wall.open && (cpu_ram_bat_changed || net_text_changed) {
+                    if stage_wall.open && stage_cpu_ram_changed {
+                        last_stage_stats_paint = Instant::now();
                         stage_wall.dirty = true;
                     }
                     if settings.open && !settings.minimized && settings.active_tab == 8 && mem_changed {
@@ -779,26 +805,32 @@ fn run() -> anyhow::Result<()> {
                     if matches!(popovers.active, ActivePopover::AiQuota { .. }) {
                         popovers.dirty = true;
                     }
-                    if stage_wall.open {
+                    if stage_wall.open && changed {
                         stage_wall.dirty = true;
                     }
                 }
                 WorkerEvent::RelaysUpdated(relays) => {
                     latest_relay_providers = relays;
-                    snap.ai_quota = merge_ai_quota_providers(
+                    let merged = merge_ai_quota_providers(
                         &cfg_store.data.ai_quota,
                         latest_local_ai_providers.clone(),
                         latest_relay_providers.clone(),
                     );
-                    menubar.dirty = true;
-                    island.mark_state_dirty();
-                    if cfg_store.data.widgets.enabled {
-                        widgets.mark_kind_dirty("ai_quota");
+                    let changed = merged.compact_text != snap.ai_quota.compact_text
+                        || merged.is_low != snap.ai_quota.is_low
+                        || merged.providers.len() != snap.ai_quota.providers.len();
+                    snap.ai_quota = merged;
+                    if changed {
+                        menubar.dirty = true;
+                        island.mark_state_dirty();
+                        if cfg_store.data.widgets.enabled {
+                            widgets.mark_kind_dirty("ai_quota");
+                        }
                     }
                     if matches!(popovers.active, ActivePopover::AiQuota { .. }) {
                         popovers.dirty = true;
                     }
-                    if stage_wall.open {
+                    if stage_wall.open && changed {
                         stage_wall.dirty = true;
                     }
                 }
@@ -833,11 +865,12 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 WorkerEvent::DownloadsUpdated(items) => {
+                    let top_changed = items.first() != snap.downloads.first();
                     snap.downloads = items;
                     if matches!(popovers.active, ActivePopover::Downloads { .. }) {
                         popovers.dirty = true;
                     }
-                    if stage_wall.open {
+                    if stage_wall.open && top_changed {
                         stage_wall.dirty = true;
                     }
                 }
@@ -1052,7 +1085,7 @@ fn run() -> anyhow::Result<()> {
                     if overlays.active != ActiveOverlay::None && !is_tray && !is_wall {
                         overlays.dirty = true;
                     }
-                    if stage_wall.open && !is_tray && !is_wall {
+                    if stage_wall.open && !is_tray && !is_wall && stage_wall.wants_icon(&path) {
                         stage_wall.dirty = true;
                     }
                     if settings.open
@@ -1253,9 +1286,7 @@ fn run() -> anyhow::Result<()> {
             && actions.is_empty()
             && !hot_corner_pending
             && !has_any_window_event()
-            && !menubar.dirty
-            && !dock.dirty
-            && !island.dirty
+            && (stage_wall.open || (!menubar.dirty && !dock.dirty && !island.dirty))
             && !widgets.dirty
             && !popovers.dirty
             && !overlays.dirty
@@ -1282,12 +1313,13 @@ fn run() -> anyhow::Result<()> {
             continue;
         }
 
-        if (!can_throttle_cursor && raw_mouse_ev)
-            || raw_click
-            || first_cursor_sync
-            || prev_any_animating
-            || hot_corner_pending
-            || (!raw_sink_ok && !session_locked && !snap.fullscreen_active)
+        if !stage_wall.open
+            && ((!can_throttle_cursor && raw_mouse_ev)
+                || raw_click
+                || first_cursor_sync
+                || prev_any_animating
+                || hot_corner_pending
+                || (!raw_sink_ok && !session_locked && !snap.fullscreen_active))
         {
             first_cursor_sync = false;
             let now_cursor = Instant::now();
@@ -2596,17 +2628,7 @@ fn run() -> anyhow::Result<()> {
                     let _ = toggle_pin_top(0);
                 }
                 AppAction::PowerAction(act) => power_action(act),
-                AppAction::StageSendReply {
-                    hwnd,
-                    text,
-                    restore_hwnd,
-                } => {
-                    bg.send(WorkerCommand::SendWindowReply {
-                        hwnd,
-                        text,
-                        restore_hwnd,
-                    });
-                }
+                AppAction::LaunchSystemTool(tool) => launch_system_tool(tool),
                 AppAction::IslandTimerToggle => {
                     island.timer_running = !island.timer_running;
                     island.mark_state_dirty();
@@ -2910,6 +2932,9 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::SessionLocked(locked) => {
                     session_locked = locked;
+                    if locked && stage_wall.open {
+                        stage_wall.close();
+                    }
                     bg.set_session_locked(locked);
                     set_fullscreen_bypass(locked || snap.fullscreen_active);
                     logger.debug("lifecycle", if locked { "系统已锁屏，暂停后台采样与输入监听" } else { "系统已解锁，恢复桌面服务" });
@@ -3161,12 +3186,17 @@ fn run() -> anyhow::Result<()> {
         }
 
         let mut any_animating = false;
-        dock.active_preview_uid = popovers.dock_preview_source_uid().map(str::to_string);
-        any_animating |= menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open());
-        any_animating |= dock.tick(dt, &cfg_store.data, &mut actions);
+        if !stage_wall.open {
+            dock.active_preview_uid = popovers.dock_preview_source_uid().map(str::to_string);
+            any_animating |=
+                menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open());
+            any_animating |= dock.tick(dt, &cfg_store.data, &mut actions);
+            any_animating |= island.tick(dt, &cfg_store.data, &snap);
+        } else {
+            stage_wall.tick();
+        }
         popovers.tick();
         widget_gallery.tick();
-        any_animating |= island.tick(dt, &cfg_store.data, &snap);
         any_animating |= overlays.tick();
         prev_any_animating = any_animating;
 
@@ -3184,9 +3214,32 @@ fn run() -> anyhow::Result<()> {
             cfg_store.data.glass_opacity,
         );
 
+        // Suppress MenuBar / Dock / Island + Raw Input mouse sink while full-screen Cosmic Stage Wall
+        // is open so MenuBar never overlaps HUD and 1000Hz gaming mice generate ZERO wakeups while
+        // interacting with mounted real windows; restore instantaneously on close!
+        if stage_wall.open != prev_stage_open {
+            prev_stage_open = stage_wall.open;
+            if stage_wall.open {
+                menubar.win.hide_and_release();
+                dock.win.hide_and_release();
+                island.win.hide_and_release();
+                if !is_test_run {
+                    let _ = unregister_raw_mouse_sink();
+                }
+            } else {
+                if !is_test_run && !session_locked && !snap.fullscreen_active && !is_raw_mouse_sink_active() {
+                    raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
+                }
+                first_cursor_sync = true;
+                menubar.dirty = true;
+                dock.dirty = true;
+                island.mark_state_dirty();
+            }
+        }
+
         // Render ONLY dirty windows, then commit DirectComposition atomically in ONE frame!
         let mut rendered_any = false;
-        if menubar.dirty {
+        if menubar.dirty && !stage_wall.open {
             menubar.render(&gpu, &cfg_store.data, &snap, &theme);
             rendered_any = true;
         }
@@ -3194,11 +3247,11 @@ fn run() -> anyhow::Result<()> {
             dock.settings_running = settings.open;
             dock.dirty = true;
         }
-        if dock.dirty {
+        if dock.dirty && !stage_wall.open {
             dock.render(&gpu, &cfg_store.data, &snap, &theme);
             rendered_any = true;
         }
-        if island.dirty {
+        if island.dirty && !stage_wall.open {
             island.render(&gpu, &cfg_store.data, &snap, &theme);
             rendered_any = true;
         }
@@ -3222,7 +3275,7 @@ fn run() -> anyhow::Result<()> {
             rendered_any = true;
         }
         if stage_wall.dirty {
-            stage_wall.render(&gpu, &cfg_store.data, &snap, &theme);
+            stage_wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
             rendered_any = true;
         }
         if widget_gallery.dirty {
@@ -3317,6 +3370,7 @@ fn run() -> anyhow::Result<()> {
         } else if post_boot_wa_done
             && !is_test_run
             && !snap.fullscreen_active
+            && !stage_wall.open
             && !temp_taskbar_visible
             && last_wa_check.elapsed() >= Duration::from_secs(10)
         {
@@ -3378,6 +3432,7 @@ fn run() -> anyhow::Result<()> {
         if !cfg_store.data.tray.pinned_apps.is_empty()
             && !is_test_run
             && !snap.fullscreen_active
+            && !stage_wall.open
             && !session_locked
             && last_pinned_tray_sync.elapsed() >= Duration::from_secs(12)
         {
@@ -3477,6 +3532,17 @@ fn run() -> anyhow::Result<()> {
                 // Immediately dispatch newly queued actions (e.g. hover preview timer firing) without sleeping!
                 woke_from_sleep = false;
             } else if any_animating || pace_non_anim_burst {
+                // On 180Hz/240Hz monitors with software WARP, pace continuous spring animations
+                // smoothly to ~90Hz (~11ms) so 16 WARP CPU threads never thrash while Hardware GPU
+                // runs at full native 180Hz+ VSync!
+                if renderer_mode == RendererMode::Warp && any_animating {
+                    let elapsed = last_warp_anim_at.elapsed();
+                    if elapsed < Duration::from_millis(10) {
+                        let rem = (Duration::from_millis(10) - elapsed).as_millis().clamp(1, 10) as u32;
+                        MsgWaitForMultipleObjectsEx(None, rem, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    }
+                    last_warp_anim_at = Instant::now();
+                }
                 let _ = DwmFlush();
                 woke_from_sleep = false;
             } else {
@@ -3489,18 +3555,26 @@ fn run() -> anyhow::Result<()> {
                     let approx_unix_ms =
                         clock_anchor_unix_ms + clock_anchor_instant.elapsed().as_millis() as i64;
                     let sub_ms = (approx_unix_ms.rem_euclid(1000) as u32).min(999);
-                    let mut ms: u32 = if cfg_store.data.menubar.show_seconds {
+                    let mut ms: u32 = if cfg_store.data.menubar.show_seconds && !stage_wall.open {
                         1000u32.saturating_sub(sub_ms).max(20)
                     } else {
                         let rem_sec =
                             59u32.saturating_sub(((approx_unix_ms / 1000).rem_euclid(60)) as u32);
                         (rem_sec * 1000 + 1000u32.saturating_sub(sub_ms)).clamp(50, 60_000)
                     };
-                    if let Some(d) = menubar.next_deadline_ms() {
-                        ms = ms.min(d);
-                    }
-                    if !cfg_store.data.tray.pinned_apps.is_empty() {
-                        ms = ms.min(12_000);
+                    if !stage_wall.open {
+                        if let Some(d) = menubar.next_deadline_ms() {
+                            ms = ms.min(d);
+                        }
+                        if !cfg_store.data.tray.pinned_apps.is_empty() {
+                            ms = ms.min(12_000);
+                        }
+                        if let Some(d) = island.next_deadline_ms() {
+                            ms = ms.min(d);
+                        }
+                        if let Some(d) = dock.next_deadline_ms(cfg_store.data.dock.show_preview) {
+                            ms = ms.min(d);
+                        }
                     }
                     if let Some(due) = devices_refresh_due {
                         let rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
@@ -3510,12 +3584,6 @@ fn run() -> anyhow::Result<()> {
                         let rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
                         ms = ms.min(rem.clamp(20, 4000));
                     }
-                    if let Some(d) = island.next_deadline_ms() {
-                        ms = ms.min(d);
-                    }
-                    if let Some(d) = dock.next_deadline_ms(cfg_store.data.dock.show_preview) {
-                        ms = ms.min(d);
-                    }
                     if let Some(d) = popovers.next_deadline_ms() {
                         ms = ms.min(d);
                     }
@@ -3523,6 +3591,9 @@ fn run() -> anyhow::Result<()> {
                         ms = ms.min(d);
                     }
                     if let Some(d) = overlays.next_deadline_ms() {
+                        ms = ms.min(d);
+                    }
+                    if let Some(d) = stage_wall.next_deadline_ms() {
                         ms = ms.min(d);
                     }
                     if let Some((_, since, false)) = hot_corner_dwell {

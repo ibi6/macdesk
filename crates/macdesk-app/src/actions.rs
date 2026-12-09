@@ -126,7 +126,7 @@ pub enum AppAction {
     SnapWindow(SnapLayout),
     PinActiveTop,
     PowerAction(&'static str),
-    StageSendReply { hwnd: isize, text: String, restore_hwnd: Option<isize> },
+    LaunchSystemTool(&'static str),
 
     // Island features
     IslandTimerToggle,

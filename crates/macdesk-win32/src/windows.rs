@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -25,6 +27,7 @@ use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     SetSuspendState, SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
     ES_SYSTEM_REQUIRED,
@@ -48,24 +51,28 @@ use windows::Win32::UI::Shell::{
     APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, DispatchMessageW, EnumWindows, FindWindowExW,
+    AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
+    DeregisterShellHookWindow, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
     FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup,
-    GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, OpenIcon, PostMessageW, PostThreadMessageW,
-    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SwitchToThisWindow, SystemParametersInfoW, TranslateMessage, ASFW_ANY, EVENT_OBJECT_CREATE,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG, SC_RESTORE, SMTO_ABORTIFHUNG,
-    SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_QUIT, WM_SETTINGCHANGE, WM_SYSCOMMAND,
-    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
+    GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, OpenIcon, PostMessageW, PostThreadMessageW,
+    RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
+    SwitchToThisWindow, SystemParametersInfoW, TranslateMessage, ASFW_ANY,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOTOWNER,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HSHELL_REDRAW,
+    HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG,
+    SC_RESTORE, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
+    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_QUIT,
+    WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_USER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +184,224 @@ fn query_exe_path(pid: u32) -> String {
 
 static DESKTOP_WIN_EVENT_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static WIN_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static STAGE_CONFINEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHELLHOOK_MSG_ID: AtomicU32 = AtomicU32::new(0);
+const WM_APP_SYNC_STAGE_HOOKS: u32 = WM_USER + 0x55;
+const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004; // HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT
+
+fn notify_stage_hook_thread() {
+    let tid = WIN_HOOK_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_APP_SYNC_STAGE_HOOKS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Ultra-lightweight (`~2us`) geometry signature of the single current foreground window so the
+/// 1Hz hub loop detects F11 fullscreen video / maximize transitions WITHOUT installing a global
+/// `EVENT_OBJECT_LOCATIONCHANGE` hook (which floods `win32kfull.sys` at 1000Hz on every mouse move!).
+pub fn foreground_window_geom_sig() -> (isize, i32, i32, i32, i32, bool) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return (0, 0, 0, 0, 0, false);
+        }
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(fg, &mut rc);
+        (
+            hwnd_to_isize(fg),
+            rc.left,
+            rc.top,
+            rc.right,
+            rc.bottom,
+            IsZoomed(fg).as_bool(),
+        )
+    }
+}
+
+struct StageConfinementState {
+    /// Mounted HWND -> allowed physical visible slot (`ScreenRect`) inside Stage Wall's golden frame
+    slots: HashMap<isize, ScreenRect>,
+    /// HWNDs currently inside an interactive Win32 mouse drag/resize (`MOVESIZESTART..MOVESIZEEND`)
+    in_movesize: HashSet<isize>,
+    /// Anti-oscillation cache `(last_observed_vis, slot)` so apps with `ptMinTrackSize > slot` never loop
+    last_enforced: HashMap<isize, (ScreenRect, ScreenRect)>,
+}
+
+fn stage_confinement() -> &'static Mutex<StageConfinementState> {
+    static STATE: OnceLock<Mutex<StageConfinementState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(StageConfinementState {
+            slots: HashMap::new(),
+            in_movesize: HashSet::new(),
+            last_enforced: HashMap::new(),
+        })
+    })
+}
+
+/// Pure geometry helper: keeps a window's visible rectangle strictly inside its golden Stage Wall
+/// slot. Windows already smaller & inside `slot` keep their exact position/size (so users can
+/// freely move/resize inside the box); oversized or out-of-bounds edges clamp flush to `slot`!
+pub fn clamp_rect_inside_slot(vis: ScreenRect, slot: ScreenRect) -> ScreenRect {
+    let slot_w = slot.width().max(160);
+    let slot_h = slot.height().max(120);
+    let cw = vis.width().clamp(160.min(slot_w), slot_w);
+    let ch = vis.height().clamp(120.min(slot_h), slot_h);
+    let max_left = (slot.right - cw).max(slot.left);
+    let max_top = (slot.bottom - ch).max(slot.top);
+    let cx = vis.left.clamp(slot.left, max_left);
+    let cy = vis.top.clamp(slot.top, max_top);
+    ScreenRect {
+        left: cx,
+        top: cy,
+        right: cx + cw,
+        bottom: cy + ch,
+    }
+}
+
+/// Returns true if `vis` escapes outside `slot` by more than `tol` physical pixels on any edge.
+pub fn rect_escapes_slot(vis: ScreenRect, slot: ScreenRect, tol: i32) -> bool {
+    vis.left < slot.left - tol
+        || vis.top < slot.top - tol
+        || vis.right > slot.right + tol
+        || vis.bottom > slot.bottom + tol
+}
+
+/// Updates the active Stage Wall real-window confinement map (`mounted_hwnd -> physical slot`)
+/// and notifies `macdesk-win-hook` to attach/detach per-PID `EVENT_OBJECT_LOCATIONCHANGE` hooks!
+pub fn set_stage_confined_slots(mounted: &HashMap<isize, ScreenRect>) {
+    let mut st = stage_confinement().lock();
+    let StageConfinementState {
+        slots,
+        in_movesize,
+        last_enforced,
+    } = &mut *st;
+    slots.clear();
+    slots.extend(mounted.iter().map(|(&h, &r)| (h, r)));
+    in_movesize.retain(|h| slots.contains_key(h));
+    last_enforced.retain(|h, (_, prev_slot)| slots.get(h) == Some(prev_slot));
+    STAGE_CONFINEMENT_ACTIVE.store(!slots.is_empty(), Ordering::Release);
+    drop(st);
+    notify_stage_hook_thread();
+}
+
+/// Removes a single HWND from confinement BEFORE restoring its desktop `WINDOWPLACEMENT`.
+pub fn remove_stage_confined_slot(hwnd_id: isize) {
+    let mut st = stage_confinement().lock();
+    st.slots.remove(&hwnd_id);
+    st.in_movesize.remove(&hwnd_id);
+    st.last_enforced.remove(&hwnd_id);
+    STAGE_CONFINEMENT_ACTIVE.store(!st.slots.is_empty(), Ordering::Release);
+    drop(st);
+    notify_stage_hook_thread();
+}
+
+/// Clears all Stage Wall confinement slots BEFORE restoring windows on cockpit exit/drop.
+pub fn clear_stage_confined_slots() {
+    STAGE_CONFINEMENT_ACTIVE.store(false, Ordering::Release);
+    {
+        let mut st = stage_confinement().lock();
+        st.slots.clear();
+        st.in_movesize.clear();
+        st.last_enforced.clear();
+    }
+    notify_stage_hook_thread();
+}
+
+unsafe fn query_visible_window_rect(hwnd: HWND) -> Option<ScreenRect> {
+    unsafe {
+        let mut frame = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && frame.right > frame.left
+            && frame.bottom > frame.top
+        {
+            return Some(ScreenRect {
+                left: frame.left,
+                top: frame.top,
+                right: frame.right,
+                bottom: frame.bottom,
+            });
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_ok() && wr.right > wr.left && wr.bottom > wr.top {
+            return Some(ScreenRect {
+                left: wr.left,
+                top: wr.top,
+                right: wr.right,
+                bottom: wr.bottom,
+            });
+        }
+        None
+    }
+}
+
+/// Enforces that a Stage Wall mounted real window stays strictly inside its golden card `slot`:
+/// - Clicking Maximize (`□`) or double-clicking titlebar un-maximizes and fills `slot` flush!
+/// - Dragging/resizing outside `slot` clamps cleanly back inside `slot` without fighting in-slot movement!
+fn confine_real_window_to_slot(hwnd_id: isize, slot: ScreenRect) {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+        {
+            return;
+        }
+        let zoomed = IsZoomed(hwnd).as_bool();
+        if zoomed {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let (pl, pt, pr, pb) = dwm_invisible_border_insets(hwnd);
+            let x = slot.left - pl;
+            let y = slot.top - pt;
+            let w = (slot.width() + pl + pr).max(160);
+            let h = (slot.height() + pt + pb).max(120);
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if let Some(after) = query_visible_window_rect(hwnd) {
+                stage_confinement()
+                    .lock()
+                    .last_enforced
+                    .insert(hwnd_id, (after, slot));
+            }
+            return;
+        }
+
+        let Some(vis) = query_visible_window_rect(hwnd) else {
+            return;
+        };
+        if !rect_escapes_slot(vis, slot, 2) {
+            stage_confinement().lock().last_enforced.remove(&hwnd_id);
+            return;
+        }
+        {
+            let st = stage_confinement().lock();
+            if st.last_enforced.get(&hwnd_id) == Some(&(vis, slot)) {
+                return;
+            }
+        }
+
+        let clamped = clamp_rect_inside_slot(vis, slot);
+        let (pl, pt, pr, pb) = dwm_invisible_border_insets(hwnd);
+        let x = clamped.left - pl;
+        let y = clamped.top - pt;
+        let w = (clamped.width() + pl + pr).max(160);
+        let h = (clamped.height() + pt + pb).max(120);
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        if let Some(after) = query_visible_window_rect(hwnd) {
+            stage_confinement()
+                .lock()
+                .last_enforced
+                .insert(hwnd_id, (after, slot));
+        }
+    }
+}
 
 unsafe extern "system" fn desktop_winevent_proc(
     _hook: HWINEVENTHOOK,
@@ -190,36 +415,63 @@ unsafe extern "system" fn desktop_winevent_proc(
     if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
-    let relevant = if event == EVENT_OBJECT_LOCATIONCHANGE {
-        // Detect programmatic fullscreen (F11 / Douyin / Bilibili / YouTube) and maximize/restore
-        // transitions immediately while keeping background/off-focus location chatter at 0 wakeups!
-        unsafe { hwnd == GetForegroundWindow() }
-    } else {
-        matches!(
-            event,
-            EVENT_SYSTEM_FOREGROUND
-                | EVENT_SYSTEM_MOVESIZEEND
-                | EVENT_SYSTEM_MINIMIZESTART
-                | EVENT_SYSTEM_MINIMIZEEND
-                | EVENT_OBJECT_CREATE
-                | EVENT_OBJECT_DESTROY
-                | EVENT_OBJECT_SHOW
-                | EVENT_OBJECT_HIDE
-                | EVENT_OBJECT_NAMECHANGE
-        )
-    };
-    if !relevant {
+    // Instant zero-polling confinement for Stage Wall mounted real windows:
+    // - Clicking Maximize (□) fills the golden card slot instead of overflowing full-screen!
+    // - Dragging/resizing outside the golden card snaps cleanly back inside on release (zero drag jitter)!
+    if STAGE_CONFINEMENT_ACTIVE.load(Ordering::Acquire) {
+        let hid = hwnd_to_isize(hwnd);
+        match event {
+            EVENT_SYSTEM_MOVESIZESTART => {
+                let mut st = stage_confinement().lock();
+                if st.slots.contains_key(&hid) {
+                    st.in_movesize.insert(hid);
+                    st.last_enforced.remove(&hid);
+                    return;
+                }
+            }
+            EVENT_SYSTEM_MOVESIZEEND => {
+                let slot = {
+                    let mut st = stage_confinement().lock();
+                    st.in_movesize.remove(&hid);
+                    st.last_enforced.remove(&hid);
+                    st.slots.get(&hid).copied()
+                };
+                if let Some(s) = slot {
+                    confine_real_window_to_slot(hid, s);
+                    return;
+                }
+            }
+            EVENT_OBJECT_LOCATIONCHANGE => {
+                let (slot, dragging) = {
+                    let st = stage_confinement().lock();
+                    (st.slots.get(&hid).copied(), st.in_movesize.contains(&hid))
+                };
+                if let Some(s) = slot {
+                    let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+                    if zoomed {
+                        stage_confinement().lock().in_movesize.remove(&hid);
+                        confine_real_window_to_slot(hid, s);
+                    } else if !dragging {
+                        confine_real_window_to_slot(hid, s);
+                    }
+                    // Suppress redundant full desktop window rescans for in-cockpit window moves!
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+    if event == EVENT_SYSTEM_MOVESIZESTART || event == EVENT_OBJECT_LOCATIONCHANGE {
         return;
     }
-    // Reject child-control window churn (browsers/Electron/VSCode fire thousands of child
-    // SHOW/HIDE/NAMECHANGE events that never affect top-level desktop windows).
-    if event != EVENT_OBJECT_DESTROY {
-        unsafe {
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            if (style & WS_CHILD.0) != 0 || GetAncestor(hwnd, GA_ROOT) != hwnd {
-                return;
-            }
-        }
+    if !matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_MOVESIZEEND
+            | EVENT_SYSTEM_MINIMIZESTART
+            | EVENT_SYSTEM_MINIMIZEEND
+    ) {
+        return;
     }
     let raw = DESKTOP_WIN_EVENT_HANDLE.load(Ordering::Relaxed);
     if raw != 0 {
@@ -229,8 +481,39 @@ unsafe extern "system" fn desktop_winevent_proc(
     }
 }
 
-/// Spawns a zero-CPU OS `SetWinEventHook` listener that signals `wake_event` ONLY when a top-level
-/// desktop window changes foreground/visibility/title/size/lifecycle (replaces 450ms `EnumWindows` polling!).
+unsafe extern "system" fn shell_hook_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let sh_msg = SHELLHOOK_MSG_ID.load(Ordering::Relaxed);
+    if sh_msg != 0 && msg == sh_msg {
+        let code = (wparam.0 & 0xFFFF) as u32;
+        if matches!(
+            code,
+            HSHELL_WINDOWCREATED
+                | HSHELL_WINDOWDESTROYED
+                | HSHELL_WINDOWACTIVATED
+                | HSHELL_RUDEAPPACTIVATED
+                | HSHELL_REDRAW
+        ) {
+            let raw = DESKTOP_WIN_EVENT_HANDLE.load(Ordering::Relaxed);
+            if raw != 0 {
+                unsafe {
+                    let _ = SetEvent(HANDLE(raw as *mut _));
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Spawns a zero-noise OS window lifecycle listener using native `RegisterShellHookWindow`
+/// (top-level windows ONLY — zero child/DOM/cursor/caret `EVENT_OBJECT_*` kernel storms!)
+/// + 3 lightweight `EVENT_SYSTEM_*` hooks + dynamic per-PID `EVENT_OBJECT_LOCATIONCHANGE` hooks
+/// attached ONLY to active Stage Wall mounted PIDs and immediately unhooked on cockpit exit!
 pub fn spawn_desktop_window_event_hook(wake_event: HANDLE) -> Option<std::thread::JoinHandle<()>> {
     DESKTOP_WIN_EVENT_HANDLE.store(wake_event.0 as isize, Ordering::SeqCst);
     std::thread::Builder::new()
@@ -238,8 +521,45 @@ pub fn spawn_desktop_window_event_hook(wake_event: HANDLE) -> Option<std::thread
         .spawn(move || unsafe {
             WIN_HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-            // Narrow event ranges to avoid subscribing to high-frequency accessibility chatter
-            // (EVENT_OBJECT_REORDER/FOCUS/SELECTION/STATECHANGE/VALUECHANGE in browsers & IDEs).
+
+            // 1. Native Windows Shell Hook (exact same zero-chatter mechanism Explorer Taskbar uses!)
+            let mut shell_hwnd = HWND::default();
+            let mut shell_registered = false;
+            let sh_name = to_wide("SHELLHOOK");
+            let sh_msg = RegisterWindowMessageW(PCWSTR(sh_name.as_ptr()));
+            if sh_msg != 0 {
+                SHELLHOOK_MSG_ID.store(sh_msg, Ordering::Release);
+                let cls_name = to_wide("MacDeskRS_ShellHookSink");
+                let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(shell_hook_wnd_proc),
+                    hInstance: hinst,
+                    lpszClassName: PCWSTR(cls_name.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                // RegisterShellHookWindow requires a top-level hidden window (NOT HWND_MESSAGE)
+                if let Ok(h) = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(cls_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                ) {
+                    shell_hwnd = h;
+                    shell_registered = RegisterShellHookWindow(h).as_bool();
+                }
+            }
+
+            // 2. Only 3 ultra-clean EVENT_SYSTEM_* hooks (NEVER global EVENT_OBJECT_LOCATIONCHANGE
+            //    which fires 1000Hz OBJID_CURSOR kernel IPC on every mouse move system-wide!)
             let hooks = [
                 SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
@@ -251,7 +571,7 @@ pub fn spawn_desktop_window_event_hook(wake_event: HANDLE) -> Option<std::thread
                     flags,
                 ),
                 SetWinEventHook(
-                    EVENT_SYSTEM_MOVESIZEEND,
+                    EVENT_SYSTEM_MOVESIZESTART,
                     EVENT_SYSTEM_MOVESIZEEND,
                     None,
                     Some(desktop_winevent_proc),
@@ -268,34 +588,74 @@ pub fn spawn_desktop_window_event_hook(wake_event: HANDLE) -> Option<std::thread
                     0,
                     flags,
                 ),
-                SetWinEventHook(
-                    EVENT_OBJECT_CREATE,
-                    EVENT_OBJECT_HIDE,
-                    None,
-                    Some(desktop_winevent_proc),
-                    0,
-                    0,
-                    flags,
-                ),
-                SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_NAMECHANGE,
-                    None,
-                    Some(desktop_winevent_proc),
-                    0,
-                    0,
-                    flags,
-                ),
             ];
+
+            // 3. Dynamic per-PID EVENT_OBJECT_LOCATIONCHANGE hooks for Stage Wall mounted apps ONLY!
+            let mut stage_pid_hooks: HashMap<u32, HWINEVENTHOOK> = HashMap::new();
+            let sync_stage_hooks = |map: &mut HashMap<u32, HWINEVENTHOOK>| {
+                let mut desired_pids: HashSet<u32> = HashSet::new();
+                if STAGE_CONFINEMENT_ACTIVE.load(Ordering::Acquire) {
+                    let st = stage_confinement().lock();
+                    for &hid in st.slots.keys() {
+                        let h = hwnd_from_isize(hid);
+                        if IsWindow(Some(h)).as_bool() {
+                            let mut pid = 0u32;
+                            GetWindowThreadProcessId(h, Some(&mut pid));
+                            if pid != 0 {
+                                desired_pids.insert(pid);
+                            }
+                        }
+                    }
+                }
+                map.retain(|pid, hk| {
+                    if !desired_pids.contains(pid) {
+                        if !hk.is_invalid() {
+                            let _ = UnhookWinEvent(*hk);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for pid in desired_pids {
+                    map.entry(pid).or_insert_with(|| {
+                        SetWinEventHook(
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            None,
+                            Some(desktop_winevent_proc),
+                            pid,
+                            0,
+                            flags,
+                        )
+                    });
+                }
+            };
+
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_APP_SYNC_STAGE_HOOKS {
+                    sync_stage_hooks(&mut stage_pid_hooks);
+                    continue;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            for (_, hk) in stage_pid_hooks.drain() {
+                if !hk.is_invalid() {
+                    let _ = UnhookWinEvent(hk);
+                }
             }
             for h in hooks {
                 if !h.is_invalid() {
                     let _ = UnhookWinEvent(h);
                 }
+            }
+            if shell_registered && !shell_hwnd.0.is_null() {
+                let _ = DeregisterShellHookWindow(shell_hwnd);
+            }
+            if !shell_hwnd.0.is_null() {
+                let _ = DestroyWindow(shell_hwnd);
             }
             WIN_HOOK_THREAD_ID.store(0, Ordering::SeqCst);
         })
@@ -352,6 +712,45 @@ fn is_cloaked(hwnd: HWND) -> bool {
         )
         .is_ok()
             && cloaked != 0
+    }
+}
+
+/// Recognizes well-known native main/chat window classes (WeChat 3.x/4.0, QQ NT/Classic, DingTalk,
+/// Electron/Chromium, Qt) that often run frameless or use hidden framework owner windows.
+pub fn is_known_main_app_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "WeChatMainWndForPC"
+            | "ChatWnd"
+            | "WeChatLoginWndForPC"
+            | "mmui::MainWindow"
+            | "TXGuiFoundation"
+            | "Chrome_WidgetWin_1"
+            | "StandardFrame_DingTalk"
+            | "OrpheusBrowserHost"
+    ) || cls.ends_with("QWindowIcon")
+        || cls.ends_with("QWindowOwnDCIcon")
+}
+
+/// Maps known tray-resident IM / chat executable stems to a canonical app group key so Stage Wall
+/// can surface running background WeChat / QQ / DingTalk / Feishu windows without duplicating visible ones.
+pub fn tray_chat_group_for_exe_path(exe_path: &str) -> Option<&'static str> {
+    let stem = std::path::Path::new(exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())?
+        .trim()
+        .to_ascii_lowercase();
+    match stem.as_str() {
+        "weixin" | "wechat" => Some("wechat"),
+        "qq" | "qqnt" => Some("qq"),
+        "tim" => Some("tim"),
+        "dingtalk" => Some("dingtalk"),
+        "feishu" | "lark" => Some("feishu"),
+        "wxwork" => Some("wxwork"),
+        "telegram" => Some("telegram"),
+        "discord" => Some("discord"),
+        "slack" => Some("slack"),
+        _ => None,
     }
 }
 
@@ -427,23 +826,45 @@ pub fn scan_desktop_windows(
                     return BOOL(1);
                 }
             }
+            let cls = get_window_class(hwnd);
+            let known_app_cls = is_known_main_app_class(&cls);
             // Filter borderless topmost desktop HUD widgets without caption or resize frame
-            // (GamePP hardware monitor bar, RTSS OSD, floating desktop balls/lyrics)
+            // (GamePP hardware monitor bar, RTSS OSD, floating desktop balls/lyrics),
+            // while NEVER dropping pinned frameless main windows like WeChat 4.0 / QQ NT!
             if (ex & WS_EX_TOPMOST.0) != 0
                 && (style & WS_CAPTION.0) == 0
                 && (style & WS_THICKFRAME.0) == 0
                 && (ex & WS_EX_APPWINDOW.0) == 0
+                && !known_app_cls
             {
-                return BOOL(1);
+                let mut tmp_rc = RECT::default();
+                let large_main_win = GetWindowRect(hwnd, &mut tmp_rc).is_ok()
+                    && (tmp_rc.right - tmp_rc.left) >= 360
+                    && (tmp_rc.bottom - tmp_rc.top) >= 260;
+                if !large_main_win {
+                    return BOOL(1);
+                }
             }
             if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
                 if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
-                    // Delphi VCL apps (e.g. AIDA64, Total Commander) own their main TForm via a
-                    // hidden 0x0 TApplication window; keep the main TForm listed while open!
+                    // Keep Delphi VCL main TForms (AIDA64/Total Commander) AND Qt/IM chat
+                    // windows (WeChat 4.0 `Weixin.exe`, WeChat 3.x, QQ classic, DingTalk) whose
+                    // framework owner is hidden — NEVER generic Chromium/Electron sub-popups!
                     let delphi_main = get_window_class(owner) == "TApplication"
                         && !IsIconic(owner).as_bool()
                         && (style & WS_CAPTION.0) != 0;
-                    if !delphi_main {
+                    let im_framework_main = (matches!(
+                        cls.as_str(),
+                        "WeChatMainWndForPC"
+                            | "ChatWnd"
+                            | "WeChatLoginWndForPC"
+                            | "mmui::MainWindow"
+                            | "TXGuiFoundation"
+                            | "StandardFrame_DingTalk"
+                    ) || cls.ends_with("QWindowIcon")
+                        || cls.ends_with("QWindowOwnDCIcon"))
+                        && !IsWindowVisible(owner).as_bool();
+                    if !delphi_main && !im_framework_main {
                         return BOOL(1);
                     }
                 }
@@ -452,7 +873,6 @@ pub fn scan_desktop_windows(
                 return BOOL(1);
             }
 
-            let cls = get_window_class(hwnd);
             if matches!(
                 cls.as_str(),
                 "Progman"
@@ -609,6 +1029,153 @@ pub fn scan_desktop_windows(
         primary_has_maximized: ctx.primary_has_maximized,
         dock_overlapped: ctx.dock_overlapped,
     }
+}
+
+/// Discovers running background tray-hidden (`SW_HIDE`) main windows for IM / chat apps
+/// (WeChat 3.x / Weixin 4.0, QQ NT, TIM, DingTalk, Feishu, WXWork, Telegram, Discord, Slack)
+/// that are NOT already represented in `visible_windows`, so Stage Wall can display and wake them
+/// into live interactive real windows on click without cluttering the desktop or Dock!
+pub fn scan_tray_hidden_stage_windows(visible_windows: &[WindowInfo]) -> Vec<WindowInfo> {
+    let mut visible_groups: HashSet<&'static str> = HashSet::new();
+    for w in visible_windows {
+        if let Some(g) = tray_chat_group_for_exe_path(&w.exe_path) {
+            visible_groups.insert(g);
+        }
+    }
+
+    struct Ctx {
+        self_pid: u32,
+        visible_groups: HashSet<&'static str>,
+        pid_exe_cache: HashMap<u32, String>,
+        best_by_group: HashMap<&'static str, (i32, WindowInfo)>,
+    }
+
+    unsafe extern "system" fn enum_hidden_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lp.0 as *mut Ctx);
+            if IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CHILD.0) != 0 {
+                return BOOL(1);
+            }
+            // Fast pre-filter BEFORE any OpenProcess / QueryFullProcessImageNameW syscall!
+            // 98% of hidden HWNDs are 0x0 message-only/COM/IME helpers -> rejected in <1us!
+            let iconic = IsIconic(hwnd).as_bool();
+            let mut rc = RECT::default();
+            let (rw, rh) = if GetWindowRect(hwnd, &mut rc).is_ok() {
+                ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+            } else {
+                (0, 0)
+            };
+            if !iconic && (rw < 240 || rh < 160) {
+                return BOOL(1);
+            }
+
+            let cls = get_window_class(hwnd);
+            let cls_low = cls.to_ascii_lowercase();
+            if cls_low.contains("trayicon")
+                || cls_low.contains("messageonly")
+                || cls_low.contains("tooltip")
+                || cls_low == "ime"
+                || cls_low == "msctfime ui"
+                || cls_low == "gdi+ hook window class"
+            {
+                return BOOL(1);
+            }
+
+            let known_cls = is_known_main_app_class(&cls);
+            let has_cap = (style & WS_CAPTION.0) == WS_CAPTION.0;
+            let has_sysmenu = (style & WS_SYSMENU.0) != 0;
+            if !known_cls && !(has_cap && has_sysmenu) {
+                return BOOL(1);
+            }
+
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            let exe = ctx
+                .pid_exe_cache
+                .entry(pid)
+                .or_insert_with(|| query_exe_path(pid))
+                .clone();
+            let Some(group) = tray_chat_group_for_exe_path(&exe) else {
+                return BOOL(1);
+            };
+            if ctx.visible_groups.contains(group) {
+                return BOOL(1);
+            }
+
+            let title = get_window_title(hwnd);
+            if matches!(
+                title.as_str(),
+                "Default IME" | "MSCTFIME UI" | "GDI+ Window" | "Program Manager"
+            ) {
+                return BOOL(1);
+            }
+            if title.is_empty() && !known_cls {
+                return BOOL(1);
+            }
+
+            let mut score = 100i32;
+            if known_cls {
+                score += 3_000;
+            }
+            if !title.is_empty() {
+                score += 800;
+            }
+            if has_cap && has_sysmenu {
+                score += 700;
+            }
+            if matches!(cls.as_str(), "WeChatMainWndForPC" | "mmui::MainWindow") {
+                score += 1_500;
+            }
+            let area_bonus = ((rw as i64 * rh as i64).min(2_000_000) / 2_000) as i32;
+            score += area_bonus;
+
+            let app_name = friendly_app_name(&exe, &title);
+            let display_title = if title.is_empty() {
+                format!("{app_name} (后台托盘)")
+            } else {
+                title
+            };
+            let info = WindowInfo {
+                hwnd: hwnd_to_isize(hwnd),
+                pid,
+                title: display_title,
+                exe_path: exe,
+                app_name,
+                minimized: true,
+                maximized: false,
+                rect: None,
+                is_active: false,
+            };
+            let replace = ctx
+                .best_by_group
+                .get(group)
+                .is_none_or(|(best_s, _)| score > *best_s);
+            if replace {
+                ctx.best_by_group.insert(group, (score, info));
+            }
+            BOOL(1)
+        }
+    }
+
+    let mut ctx = Ctx {
+        self_pid: unsafe { GetCurrentProcessId() },
+        visible_groups,
+        pid_exe_cache: HashMap::new(),
+        best_by_group: HashMap::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_hidden_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    let mut out: Vec<WindowInfo> = ctx.best_by_group.into_values().map(|(_, w)| w).collect();
+    out.sort_by(|a, b| a.app_name.cmp(&b.app_name));
+    out
 }
 
 pub fn is_window_foreground(hwnd_id: isize) -> bool {
@@ -2132,6 +2699,267 @@ pub fn read_wide_to_str(buf: &[u16]) -> String {
     from_wide_slice(buf)
 }
 
+/// Full pre-cockpit placement snapshot of a real native window (`WINDOWPLACEMENT` + topmost state)
+/// so mounting a live interactive window inside Stage Wall NEVER alters the user's desktop layout
+/// once the window is released or the cockpit closes!
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RealWindowSnapshot {
+    pub hwnd: isize,
+    pub normal_rect: ScreenRect,
+    pub flags: u32,
+    pub was_topmost: bool,
+    pub was_iconic: bool,
+    pub was_zoomed: bool,
+    pub was_hidden: bool,
+}
+
+/// Captures a window's complete `WINDOWPLACEMENT`, visibility & topmost Z-order before temporary cockpit mounting.
+pub fn snapshot_real_window(hwnd_id: isize) -> Option<RealWindowSnapshot> {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut wp).is_err() {
+            return None;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let was_topmost = (ex & WS_EX_TOPMOST.0 as isize) != 0;
+        let was_iconic = IsIconic(hwnd).as_bool();
+        let was_zoomed = IsZoomed(hwnd).as_bool();
+        let was_hidden = !IsWindowVisible(hwnd).as_bool();
+        Some(RealWindowSnapshot {
+            hwnd: hwnd_id,
+            normal_rect: ScreenRect {
+                left: wp.rcNormalPosition.left,
+                top: wp.rcNormalPosition.top,
+                right: wp.rcNormalPosition.right,
+                bottom: wp.rcNormalPosition.bottom,
+            },
+            flags: wp.flags.0,
+            was_topmost,
+            was_iconic,
+            was_zoomed,
+            was_hidden,
+        })
+    }
+}
+
+/// Computes Windows 10/11 invisible DWM resize-shadow border padding `(left, top, right, bottom)`
+/// so a mounted real window's VISIBLE border aligns pixel-perfect flush inside a cockpit card!
+fn dwm_invisible_border_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
+    unsafe {
+        let mut wr = RECT::default();
+        let mut frame = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_ok()
+            && DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut frame as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+        {
+            (
+                (frame.left - wr.left).clamp(0, 16),
+                (frame.top - wr.top).clamp(0, 16),
+                (wr.right - frame.right).clamp(0, 16),
+                (wr.bottom - frame.bottom).clamp(0, 16),
+            )
+        } else {
+            (0, 0, 0, 0)
+        }
+    }
+}
+
+/// Mounts a real interactive native window (`真窗`) directly above the Stage Wall Cockpit at exact
+/// visible coordinates `target`, compensating DWM invisible shadow borders cleanly.
+/// Returns `true` if the window is still valid and mounted.
+pub fn mount_real_window_in_stage(
+    hwnd_id: isize,
+    target: ScreenRect,
+    activate: bool,
+) -> bool {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(
+                hwnd,
+                if activate {
+                    SW_SHOWNORMAL
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
+            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+        let (pl, pt, pr, pb) = dwm_invisible_border_insets(hwnd);
+        let x = target.left - pl;
+        let y = target.top - pt;
+        let w = (target.width() + pl + pr).max(160);
+        let h = (target.height() + pt + pb).max(120);
+        let mut flags = if IsWindowVisible(hwnd).as_bool() {
+            windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+        } else {
+            SWP_SHOWWINDOW
+        };
+        if !activate {
+            flags |= SWP_NOACTIVATE;
+        }
+        if SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags).is_err() {
+            return false;
+        }
+        if activate {
+            let _ = focus_window(hwnd_id);
+        }
+        true
+    }
+}
+
+/// Keeps the Stage Wall backdrop strictly BELOW ALL currently mounted real windows (and ABOVE the
+/// desktop/unmounted apps) with ZERO redundant third-party `SetWindowPos` calls:
+/// 1) Only promotes a mounted window if it lacks `WS_EX_TOPMOST`.
+/// 2) Walks `GW_HWNDNEXT` downward from `stage_hwnd` within the topmost band.
+/// 3) If NO mounted window is below `stage_hwnd`, does NOTHING (0 Win32 calls, 0 flicker!).
+/// 4) Otherwise moves ONLY our own `stage_hwnd` directly after the lowest mounted window in 1 call!
+pub fn sync_stage_below_real_windows(stage_hwnd_id: isize, mounted_hwnds: &[isize]) {
+    unsafe {
+        let stage_hwnd = hwnd_from_isize(stage_hwnd_id);
+        if !IsWindow(Some(stage_hwnd)).as_bool() || mounted_hwnds.is_empty() {
+            return;
+        }
+        // Ensure our own backdrop stays in the topmost band
+        if (GetWindowLongPtrW(stage_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0 {
+            let _ = SetWindowPos(
+                stage_hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+
+        // Only promote mounted windows that actually lost WS_EX_TOPMOST; skip UIPI windows cleanly
+        let mut topmost_mounted: HashSet<isize> = HashSet::with_capacity(mounted_hwnds.len());
+        for &h_id in mounted_hwnds {
+            let h = hwnd_from_isize(h_id);
+            if !IsWindow(Some(h)).as_bool() {
+                continue;
+            }
+            if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0 {
+                if SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+            }
+            topmost_mounted.insert(h_id);
+        }
+        if topmost_mounted.is_empty() {
+            return;
+        }
+
+        // Walk downward from stage_hwnd within the topmost band: if no mounted window sits below
+        // stage_hwnd, Z-order is already 100% valid — perform ZERO SetWindowPos calls!
+        let mut lowest_below: Option<HWND> = None;
+        let mut cur = stage_hwnd;
+        for _ in 0..512 {
+            let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            if (GetWindowLongPtrW(next, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0 {
+                break;
+            }
+            if topmost_mounted.contains(&hwnd_to_isize(next)) {
+                lowest_below = Some(next);
+            }
+            cur = next;
+        }
+
+        if let Some(after_all) = lowest_below {
+            let _ = SetWindowPos(
+                stage_hwnd,
+                Some(after_all),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// Atomically restores a real window to its exact pre-cockpit desktop `WINDOWPLACEMENT` (normal
+/// rect + maximized/minimized state) and original topmost Z-order — 0% desktop layout mutation!
+pub fn restore_real_window_snapshot(snap: RealWindowSnapshot) {
+    unsafe {
+        let hwnd = hwnd_from_isize(snap.hwnd);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let z = if snap.was_topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(z),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            flags: windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT_FLAGS(snap.flags),
+            showCmd: if snap.was_iconic {
+                SW_SHOWMINNOACTIVE.0 as u32
+            } else if snap.was_zoomed {
+                SW_SHOWMAXIMIZED.0 as u32
+            } else {
+                SW_SHOWNOACTIVATE.0 as u32
+            },
+            ptMinPosition: POINT { x: -1, y: -1 },
+            ptMaxPosition: POINT { x: -1, y: -1 },
+            rcNormalPosition: RECT {
+                left: snap.normal_rect.left,
+                top: snap.normal_rect.top,
+                right: snap.normal_rect.right,
+                bottom: snap.normal_rect.bottom,
+            },
+        };
+        let _ = SetWindowPlacement(hwnd, &wp);
+        if snap.was_hidden {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
 /// Captures a window's current ScreenRect so Cockpit `真窗` docking can restore it cleanly later.
 pub fn get_window_screen_rect(hwnd_id: isize) -> Option<ScreenRect> {
     unsafe {
@@ -2381,5 +3209,80 @@ mod tests {
         assert_eq!(compute_bottom_taskbar_lift_px(1080, 1040, 1080, false, false), 0);
         // Top-docked taskbar -> zero bottom lift
         assert_eq!(compute_bottom_taskbar_lift_px(1080, 0, 40, true, false), 0);
+    }
+
+    #[test]
+    fn wechat_and_qq_main_classes_and_tray_groups_are_recognized() {
+        assert!(is_known_main_app_class("WeChatMainWndForPC"));
+        assert!(is_known_main_app_class("mmui::MainWindow"));
+        assert!(is_known_main_app_class("Qt51514QWindowIcon"));
+        assert!(is_known_main_app_class("Chrome_WidgetWin_1"));
+        assert!(is_known_main_app_class("TXGuiFoundation"));
+        assert!(!is_known_main_app_class("GamePPOverlayWnd"));
+
+        assert_eq!(
+            tray_chat_group_for_exe_path(r"D:\Tencent\Weixin\Weixin.exe"),
+            Some("wechat")
+        );
+        assert_eq!(
+            tray_chat_group_for_exe_path(r"C:\Program Files\Tencent\WeChat\WeChat.exe"),
+            Some("wechat")
+        );
+        assert_eq!(
+            tray_chat_group_for_exe_path(r"D:\qq\QQ.exe"),
+            Some("qq")
+        );
+        // Must NOT match sub-helpers like WeChatAppEx / QQEX
+        assert_eq!(
+            tray_chat_group_for_exe_path(r"D:\Tencent\WeChat\WeChatAppEx.exe"),
+            None
+        );
+        assert_eq!(
+            tray_chat_group_for_exe_path(r"D:\qq\QQEX.exe"),
+            None
+        );
+    }
+
+    #[test]
+    fn stage_slot_confinement_allows_in_box_movement_and_clamps_overflow() {
+        let slot = ScreenRect {
+            left: 24,
+            top: 140,
+            right: 1320,
+            bottom: 1050,
+        };
+        // Smaller window moved strictly inside slot -> stays untouched!
+        let inside = ScreenRect {
+            left: 100,
+            top: 200,
+            right: 900,
+            bottom: 800,
+        };
+        assert!(!rect_escapes_slot(inside, slot, 2));
+        assert_eq!(clamp_rect_inside_slot(inside, slot), inside);
+
+        // Dragged past right & top edge -> pulled cleanly flush back inside slot preserving size!
+        let dragged_out = ScreenRect {
+            left: 900,
+            top: 40,
+            right: 1700,
+            bottom: 640,
+        };
+        assert!(rect_escapes_slot(dragged_out, slot, 2));
+        let c1 = clamp_rect_inside_slot(dragged_out, slot);
+        assert_eq!(c1.width(), 800);
+        assert_eq!(c1.height(), 600);
+        assert_eq!(c1.right, slot.right);
+        assert_eq!(c1.top, slot.top);
+
+        // Maximized / stretched larger than slot -> clamped strictly to slot dimensions!
+        let oversized = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(rect_escapes_slot(oversized, slot, 2));
+        assert_eq!(clamp_rect_inside_slot(oversized, slot), slot);
     }
 }
