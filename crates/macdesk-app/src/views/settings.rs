@@ -392,6 +392,20 @@ impl SettingsView {
             "dock.magnifySize" => cfg.dock.magnify_size = val.round().clamp(56.0, 112.0),
             "dock.magnifyRange" => cfg.dock.magnify_range = (val * 10.0).round() / 10.0,
             "dock.iconGap" => cfg.dock.icon_gap = val.round().clamp(2.0, 16.0),
+            "glass.blur" => {
+                let b = val.round().clamp(0.0, 100.0) as u8;
+                if cfg.glass_blur != b {
+                    cfg.glass_blur = b;
+                    actions.push(AppAction::SetGlassBlur(b));
+                }
+            }
+            "glass.opacity" => {
+                let o = val.round().clamp(20.0, 100.0) as u8;
+                if cfg.glass_opacity != o {
+                    cfg.glass_opacity = o;
+                    actions.push(AppAction::SetGlassOpacity(o));
+                }
+            }
             "nightShift.warmth" => {
                 let w = val.round().clamp(10.0, 90.0) as u8;
                 cfg.night_shift.warmth = w;
@@ -746,7 +760,8 @@ impl SettingsView {
                     draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
                     self.c.draw_text(title, RectF::new(card.x + 16.0, card.y, 170.0, card.h), 13.5, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
                     let n = opts.len() as f32;
-                    let area_w = (card.w - 200.0).min(340.0);
+                    let max_area = if opts.len() >= 4 { 384.0 } else { 340.0 };
+                    let area_w = (card.w - 180.0).min(max_area);
                     let bw = (area_w - (n - 1.0) * 6.0) / n;
                     let start_x = card.right() - area_w - 14.0;
                     for (i, (lbl, val)) in opts.iter().enumerate() {
@@ -755,6 +770,23 @@ impl SettingsView {
                         self.hits.push((r, SettingHit::Choice(key, (*val).into())));
                     }
                     self.row_y += 66.0;
+                }
+
+                fn add_compact_choices(&mut self, title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]) {
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 46.0);
+                    draw_settings_card(self.c, card, 12.0, self.theme, 1.0);
+                    self.c.draw_text(title, RectF::new(card.x + 14.0, card.y, 168.0, card.h), 12.8, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
+                    let n = opts.len() as f32;
+                    let max_area = if opts.len() >= 4 { 378.0 } else { 340.0 };
+                    let area_w = (card.w - 180.0).min(max_area);
+                    let bw = (area_w - (n - 1.0) * 6.0) / n;
+                    let start_x = card.right() - area_w - 12.0;
+                    for (i, (lbl, val)) in opts.iter().enumerate() {
+                        let r = RectF::new(start_x + i as f32 * (bw + 6.0), card.cy() - 13.0, bw, 26.0);
+                        draw_pill_button(self.c, r, lbl, cur == *val, self.hover_pos.is_some_and(|(x, y)| r.contains(x, y)), self.theme);
+                        self.hits.push((r, SettingHit::Choice(key, (*val).into())));
+                    }
+                    self.row_y += 52.0;
                 }
 
                 fn add_slider(&mut self, title: &str, cur_val: f32, min: f32, max: f32, unit: &str, key: &'static str) {
@@ -788,13 +820,90 @@ impl SettingsView {
 
             match active_tab {
                 0 => {
-                    fb.add_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色模式", "light"), ("深色模式", "dark")]);
-                    fb.add_choices("界面材质风格", &cfg.glass_style, "glassStyle", &[("经典磨砂", "frosted"), ("液态玻璃", "liquid")]);
-                    fb.add_choices("图形渲染引擎", &cfg.renderer, "renderer", &[("软件省电 (WARP)", "warp"), ("硬件 GPU (重启生效)", "hw")]);
-                    fb.add_choices("Windows 原生任务栏", &cfg.taskbar.mode, "taskbar.mode", &[("保持显示", "normal"), ("自动隐藏", "autohide"), ("完全隐藏", "hidden")]);
-                    fb.add_toggle("开机自动启动", "登录 Windows 时自动拉起纯 Rust 原生桌面壳", cfg.launch_at_login, "launchAtLogin");
-                    fb.add_toggle("护眼夜览 (Night Shift)", "硬件 Gamma 色温柔化，保护夜间视力", cfg.night_shift.enabled, "nightShift.enabled");
+                    fb.add_compact_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色模式", "light"), ("深色模式", "dark")]);
+                    fb.add_compact_choices(
+                        "界面材质风格",
+                        &cfg.glass_style,
+                        "glassStyle",
+                        &[("经典磨砂", "frosted"), ("液态玻璃", "liquid"), ("亚克力", "acrylic"), ("云母", "mica")],
+                    );
+
+                    // Side-by-side live Glass Blur & Glass Opacity Sliders
+                    let g_card = RectF::new(content.x, fb.row_y, content.w, 56.0);
+                    draw_settings_card(c, g_card, 12.0, theme, 1.0);
+                    let half = (g_card.w - 36.0) * 0.5;
+                    let draw_glass_slider = |x: f32, lbl: &str, val: f32, min: f32, max: f32, key: &'static str, sliders: &mut Vec<SliderHit>| {
+                        c.draw_text(lbl, RectF::new(x, g_card.y + 6.0, half - 46.0, 18.0), 11.8, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        c.draw_text(&format!("{}%", val.round() as i32), RectF::new(x + half - 46.0, g_card.y + 6.0, 46.0, 18.0), 11.8, TextWeight::Bold, theme.accent, TextAlign::Right);
+                        let tr = RectF::new(x, g_card.y + 33.0, half, 12.0);
+                        let pct = (((val - min) / (max - min).max(0.001)).clamp(0.0, 1.0) * 100.0).round();
+                        draw_mac_slider(c, tr, pct, theme.accent, theme);
+                        sliders.push(SliderHit { rect: tr, key, min, max });
+                    };
+                    draw_glass_slider(g_card.x + 14.0, "面板模糊强度", cfg.glass_blur as f32, 0.0, 100.0, "glass.blur", fb.sliders);
+                    draw_glass_slider(g_card.x + 22.0 + half, "面板不透明度", cfg.glass_opacity as f32, 20.0, 100.0, "glass.opacity", fb.sliders);
+                    fb.row_y += 62.0;
+
+                    fb.add_compact_choices("图形渲染引擎", &cfg.renderer, "renderer", &[("软件省电 (WARP)", "warp"), ("硬件 GPU (重启生效)", "hw")]);
+                    fb.add_compact_choices("Windows 原生任务栏", &cfg.taskbar.mode, "taskbar.mode", &[("保持显示", "normal"), ("自动隐藏", "autohide"), ("完全隐藏", "hidden")]);
+
+                    // Compact dual toggle card: Launch at Login + Night Shift
+                    let sw_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    draw_settings_card(c, sw_card, 12.0, theme, 1.0);
+                    let seg_w = (sw_card.w - 28.0) * 0.5;
+                    for (i, (lbl, on, key)) in [
+                        ("开机自动启动", cfg.launch_at_login, "launchAtLogin"),
+                        ("护眼夜览 (Night Shift)", cfg.night_shift.enabled, "nightShift.enabled"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let sx = sw_card.x + 14.0 + i as f32 * (seg_w + 8.0);
+                        c.draw_text(lbl, RectF::new(sx, sw_card.y, seg_w - 50.0, sw_card.h), 12.5, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        let sw = RectF::new(sx + seg_w - 46.0, sw_card.cy() - 10.5, 38.0, 21.0);
+                        draw_mac_switch(c, sw, *on, theme);
+                        fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle(key)));
+                    }
+                    fb.row_y += 52.0;
+
                     fb.add_slider("夜览暖色强度", cfg.night_shift.warmth as f32, 10.0, 90.0, "%", "nightShift.warmth");
+
+                    // Administrator privilege status + 1-click UAC restart for controlling elevated windows (e.g. AIDA64)
+                    let elev_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
+                    draw_settings_card(c, elev_card, 13.0, theme, 1.0);
+                    let is_admin = macdesk_win32::windows::is_current_process_elevated();
+                    c.draw_text(
+                        if is_admin { "运行权限：管理员模式" } else { "运行权限：标准用户" },
+                        RectF::new(elev_card.x + 14.0, elev_card.y + 8.0, elev_card.w - 170.0, 19.0),
+                        12.8,
+                        TextWeight::SemiBold,
+                        if is_admin { theme.success } else { theme.text },
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        if is_admin {
+                            "已启用管理员权限，可正常恢复和控制 AIDA64 / 任务管理器等高权限窗口"
+                        } else {
+                            "如 AIDA64 等管理员权限窗口最小化后被系统限制无法恢复，可点右侧提权重启"
+                        },
+                        RectF::new(elev_card.x + 14.0, elev_card.y + 28.0, elev_card.w - 170.0, 16.0),
+                        10.6,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    if !is_admin {
+                        let btn = RectF::new(elev_card.right() - 146.0, elev_card.cy() - 14.0, 132.0, 28.0);
+                        draw_pill_button(
+                            c,
+                            btn,
+                            "以管理员身份重启",
+                            true,
+                            hover_pos.is_some_and(|(x, y)| btn.contains(x, y)),
+                            theme,
+                        );
+                        fb.hits.push((btn, SettingHit::Action(AppAction::RestartAsAdmin)));
+                    }
                 }
                 1 => {
                     // ---- Wallpaper & Desktop Studio ----

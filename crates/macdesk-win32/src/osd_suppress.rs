@@ -201,6 +201,13 @@ fn restore_all_native_osd() {
     }
 }
 
+/// Only the primary monitor's native taskbar (`Shell_TrayWnd`) is replaced by MacDesk Dock;
+/// secondary monitors (`Shell_SecondaryTrayWnd`) MUST keep their native taskbars visible so
+/// multi-monitor setups never end up with a missing bottom taskbar strip (Issue #10).
+pub fn should_hide_taskbar_class(cls: &str) -> bool {
+    cls == "Shell_TrayWnd"
+}
+
 unsafe extern "system" fn osd_winevent_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -223,7 +230,7 @@ unsafe extern "system" fn osd_winevent_proc(
     }
     let exp_pid = EXPLORER_PID.load(Ordering::Relaxed);
     let cls = get_class_name(hwnd);
-    if hide_tb && (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") {
+    if hide_tb && should_hide_taskbar_class(&cls) {
         unsafe {
             let empty_rgn = CreateRectRgn(0, 0, 0, 0);
             if !empty_rgn.is_invalid() {
@@ -360,5 +367,17 @@ impl CrashGuardHandle {
 impl Drop for CrashGuardHandle {
     fn drop(&mut self) {
         self.signal_clean_exit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taskbar_guard_only_hides_primary_shell_tray_wnd() {
+        assert!(should_hide_taskbar_class("Shell_TrayWnd"));
+        assert!(!should_hide_taskbar_class("Shell_SecondaryTrayWnd"));
+        assert!(!should_hide_taskbar_class("Progman"));
     }
 }

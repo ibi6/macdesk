@@ -44,6 +44,10 @@ pub enum AppAction {
     RemoveDockBox(String),
     ToggleDockSystemIcon(&'static str),
     RequestCatalogIcons(Vec<String>),
+    LaunchpadCreateCategory(String),
+    LaunchpadDeleteCategory(String),
+    LaunchpadRenameCategory { id: String, name: String },
+    LaunchpadToggleAppCategory { cat_id: String, app_path: String },
 
     // Customizable Desktop Widgets
     OpenWidgetGallery,
@@ -89,6 +93,9 @@ pub enum AppAction {
     ToggleDarkMode,
     SetThemeMode(String),
     ToggleGlassStyle,
+    SetGlassBlur(u8),
+    SetGlassOpacity(u8),
+    RestartAsAdmin,
     ToggleNightShift,
     SetNightShiftWarmth(u8),
     ToggleKeepAwake,

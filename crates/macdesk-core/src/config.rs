@@ -9,7 +9,9 @@ pub struct MacDeskConfig {
     pub version: u32,
     pub first_run: bool,
     pub theme: String,       // auto | light | dark
-    pub glass_style: String, // frosted | liquid
+    pub glass_style: String, // frosted | liquid | acrylic | mica
+    pub glass_blur: u8,      // 0..=100 (frosted backdrop Gaussian blur intensity)
+    pub glass_opacity: u8,   // 20..=100 (glass surface body opacity)
     pub brand_style: String, // clean | classic
     pub renderer: String,    // warp | hw
     pub launch_at_login: bool,
@@ -43,6 +45,8 @@ impl Default for MacDeskConfig {
             first_run: true,
             theme: "auto".into(),
             glass_style: "frosted".into(),
+            glass_blur: 60,
+            glass_opacity: 76,
             brand_style: "clean".into(),
             renderer: "warp".into(),
             launch_at_login: false,
@@ -257,9 +261,28 @@ impl Default for TrayConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
+pub struct LaunchpadCategory {
+    pub id: String,
+    pub name: String,
+    pub app_paths: Vec<String>,
+}
+
+impl Default for LaunchpadCategory {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            app_paths: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct LaunchpadConfig {
     pub hotkey: String,
     pub hide_app_names: bool,
+    pub categories: Vec<LaunchpadCategory>,
 }
 
 impl Default for LaunchpadConfig {
@@ -267,6 +290,7 @@ impl Default for LaunchpadConfig {
         Self {
             hotkey: "Alt+F1".into(),
             hide_app_names: false,
+            categories: Vec::new(),
         }
     }
 }
@@ -1066,6 +1090,16 @@ impl ConfigStore {
             data.widgets.items = default_widget_items();
         }
 
+        // Sanitize glass tuning bounds & Launchpad custom categories (guards against corrupted manual edits)
+        data.glass_blur = data.glass_blur.min(100);
+        data.glass_opacity = data.glass_opacity.clamp(20, 100);
+        data.launchpad
+            .categories
+            .retain(|c| !c.id.trim().is_empty() && !c.name.trim().is_empty());
+        if data.launchpad.categories.len() > 8 {
+            data.launchpad.categories.truncate(8);
+        }
+
         // Normalize dock hideMode / autoHide coherence
         match data.dock.hide_mode.as_str() {
             "always" => data.dock.auto_hide = true,
@@ -1234,5 +1268,33 @@ mod tests {
             format_hotkey_combo(false, false, false, 0x78).as_deref(),
             Some("F9")
         );
+    }
+
+    #[test]
+    fn glass_tuning_and_launchpad_categories_serde_roundtrip() {
+        // Legacy JSON without new fields deserializes cleanly with defaults
+        let legacy: MacDeskConfig = serde_json::from_str(r#"{"theme":"dark","glassStyle":"liquid"}"#).unwrap();
+        assert_eq!(legacy.glass_blur, 60);
+        assert_eq!(legacy.glass_opacity, 76);
+        assert!(legacy.launchpad.categories.is_empty());
+
+        // New materials + custom launchpad categories roundtrip cleanly
+        let mut cfg = MacDeskConfig::default();
+        cfg.glass_style = "acrylic".into();
+        cfg.glass_blur = 85;
+        cfg.glass_opacity = 52;
+        cfg.launchpad.categories.push(LaunchpadCategory {
+            id: "cat-1".into(),
+            name: "开发工具".into(),
+            app_paths: vec!["C:\\Tools\\Code.exe".into()],
+        });
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: MacDeskConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.glass_style, "acrylic");
+        assert_eq!(parsed.glass_blur, 85);
+        assert_eq!(parsed.glass_opacity, 52);
+        assert_eq!(parsed.launchpad.categories.len(), 1);
+        assert_eq!(parsed.launchpad.categories[0].name, "开发工具");
+        assert_eq!(parsed.launchpad.categories[0].app_paths, vec!["C:\\Tools\\Code.exe"]);
     }
 }

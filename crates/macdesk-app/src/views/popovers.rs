@@ -962,12 +962,10 @@ impl PopoverHost {
                     active_dot: false,
                     action: AppAction::RestoreRecommendedPins,
                 });
+                let cur_glass = macdesk_gfx::GlassStyle::from_config_str(&cfg.glass_style);
+                let next_glass = cur_glass.next();
                 rows.push(CtxRow::Item {
-                    label: if cfg.glass_style == "liquid" {
-                        "材质：切换为经典磨砂".into()
-                    } else {
-                        "材质：切换为液态玻璃".into()
-                    },
+                    label: format!("材质：{} → 切换为{}", cur_glass.display_name_zh(), next_glass.display_name_zh()),
                     danger: false,
                     active_dot: false,
                     action: AppAction::ToggleGlassStyle,

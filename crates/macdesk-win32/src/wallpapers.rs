@@ -1,9 +1,11 @@
 use crate::icons::IconBitmap;
 use crate::util::{get_current_wallpaper_path, to_wide};
 use macdesk_core::state::WallpaperItem;
+use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GENERIC_READ, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -598,14 +600,43 @@ pub(crate) fn blur_and_boost_vibrancy_bgra(
     }
 }
 
-/// Builds a compact (~500 KB), monitor-aspect-aligned, creamy Gaussian-blurred vibrant wallpaper
-/// bitmap for authentic macOS frosted glass & acrylic refraction across all MacDesk windows.
+#[derive(Clone)]
+struct CachedBaseWallpaper {
+    key: (String, u64, u64, u32, u32),
+    pixels: Vec<u8>,
+}
+
+static BASE_WALLPAPER_CACHE: OnceLock<Mutex<Option<CachedBaseWallpaper>>> = OnceLock::new();
+
+fn wallpaper_file_stamp(path: &str) -> (String, u64, u64) {
+    let low = path.to_ascii_lowercase();
+    let (mtime_ns, len) = fs::metadata(path)
+        .ok()
+        .map(|m| {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            (ns, m.len())
+        })
+        .unwrap_or((0, 0));
+    (low, mtime_ns, len)
+}
+
+/// Builds a compact (~500 KB), monitor-aspect-aligned, Gaussian-blurred vibrant wallpaper
+/// bitmap for authentic macOS frosted glass, Liquid Glass, Fluent Acrylic & Mica across all windows.
+/// `blur_pct` in `0..=100` scales the 3-pass separable box blur radius cleanly (`0` = crystal clear,
+/// `60` = classic creamy macOS blur, `100` = ultra-soft deep blur).
+/// Caches the decoded 480p base pixels in RAM so live blur-slider drags perform ZERO disk I/O or WIC decode!
 /// Automatically falls back to Windows' active `%APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper`
 /// if the configured wallpaper path was moved or deleted!
-pub fn build_frosted_wallpaper_bgra(
+pub fn build_frosted_wallpaper_bgra_with_blur(
     path: &str,
     screen_w: i32,
     screen_h: i32,
+    blur_pct: u8,
 ) -> Option<IconBitmap> {
     let sw = screen_w.max(320) as f32;
     let sh = screen_h.max(240) as f32;
@@ -617,16 +648,57 @@ pub fn build_frosted_wallpaper_bgra(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    let mut pixels = decode_wallpaper_fill_wic(path, dst_w, dst_h)
-        .or_else(|| decode_wallpaper_fill_wic(&transcoded, dst_w, dst_h))?;
+    let effective_path = if !path.is_empty() && Path::new(path).exists() {
+        path
+    } else {
+        transcoded.as_str()
+    };
+    let (low, mtime_ns, len) = wallpaper_file_stamp(effective_path);
+    let cache_key = (low, mtime_ns, len, dst_w, dst_h);
 
-    blur_and_boost_vibrancy_bgra(&mut pixels, dst_w as usize, dst_h as usize, 12, 1.38);
+    let cache = BASE_WALLPAPER_CACHE.get_or_init(|| Mutex::new(None));
+    let mut pixels = {
+        let guard = cache.lock();
+        if let Some(ref hit) = *guard {
+            if hit.key == cache_key {
+                Some(hit.pixels.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+    .or_else(|| {
+        let decoded = decode_wallpaper_fill_wic(path, dst_w, dst_h)
+            .or_else(|| decode_wallpaper_fill_wic(&transcoded, dst_w, dst_h))?;
+        *cache.lock() = Some(CachedBaseWallpaper {
+            key: cache_key,
+            pixels: decoded.clone(),
+        });
+        Some(decoded)
+    })?;
+
+    let pct = blur_pct.min(100);
+    if pct > 2 {
+        let radius = ((pct as f32 / 100.0) * 22.0).round().clamp(1.0, 24.0) as usize;
+        let saturation = 1.12 + 0.30 * (pct as f32 / 100.0);
+        blur_and_boost_vibrancy_bgra(&mut pixels, dst_w as usize, dst_h as usize, radius, saturation);
+    }
 
     Some(IconBitmap {
         width: dst_w,
         height: dst_h,
         pixels,
     })
+}
+
+pub fn build_frosted_wallpaper_bgra(
+    path: &str,
+    screen_w: i32,
+    screen_h: i32,
+) -> Option<IconBitmap> {
+    build_frosted_wallpaper_bgra_with_blur(path, screen_w, screen_h, 60)
 }
 
 #[cfg(test)]

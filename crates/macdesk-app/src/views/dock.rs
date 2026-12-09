@@ -233,7 +233,9 @@ impl DockView {
         }
 
         let scale = self.win.dpi_scale.max(0.5);
+        let log_screen_w = self.screen_w as f32 / scale;
         let log_screen_h = self.screen_h as f32 / scale;
+        let on_primary = gx >= -1.0 && gx <= log_screen_w + 1.0 && gy >= -1.0 && gy <= log_screen_h + 1.0;
         let win_log_x = self.win.x as f32 / scale;
         let win_log_y = self.win.y as f32 / scale;
         let local_x = gx - win_log_x;
@@ -256,7 +258,8 @@ impl DockView {
             self.win_h as f32 - rest_top,
         );
         let dock_is_up_or_rising = self.hide_spring.target < 0.5;
-        let in_aura = dock_is_up_or_rising
+        let in_aura = on_primary
+            && dock_is_up_or_rising
             && (span_r - span_l) > 10.0
             && rest_aura.contains(local_x, local_y);
 
@@ -284,7 +287,9 @@ impl DockView {
             let in_horiz_span = (span_r - span_l) > 10.0
                 && local_x >= (span_l - pad_x)
                 && local_x <= (span_r + pad_x);
-            let at_bottom_edge = gy >= (log_screen_h - edge_margin)
+            let at_bottom_edge = on_primary
+                && gy >= (log_screen_h - edge_margin)
+                && gy <= (log_screen_h + 1.0)
                 && in_horiz_span
                 && !is_any_mouse_button_down();
             if at_bottom_edge {

@@ -16,8 +16,10 @@ use crate::views::widget_gallery::WidgetGalleryView;
 use crate::views::widgets::WidgetsView;
 use crate::worker::{BackgroundRuntime, WorkerCommand, WorkerEvent};
 use crossbeam_channel::unbounded;
-use macdesk_core::config::{ConfigStore, DockPin, WidgetItemConfig};
-use macdesk_core::dock_metrics::should_reserve_dock_work_area;
+use macdesk_core::config::{
+    ConfigStore, DockPin, HotCornersConfig, LaunchpadCategory, WidgetItemConfig,
+};
+use macdesk_core::dock_metrics::{should_reserve_dock_work_area, ScreenRect};
 use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
 use macdesk_core::state::AppSnapshot;
@@ -40,17 +42,18 @@ use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, focus_window, get_cursor_pos, get_primary_monitor_rects,
     get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
     open_native_system_tray, power_action, refit_maximized_windows_to_work_area,
-    restore_default_work_area, restore_original_system_state, set_desktop_icons_visible,
-    set_gamma_brightness, set_keep_awake, set_night_shift, set_primary_work_area_insets,
-    set_taskbar_mode, set_taskbar_mode_explicit, show_desktop, snap_foreground_window,
-    snapshot_original_system_state, toggle_pin_top, unregister_appbar, SnapLayout,
+    relaunch_as_admin, restore_default_work_area, restore_original_system_state,
+    set_desktop_icons_visible, set_gamma_brightness, set_keep_awake, set_night_shift,
+    set_primary_work_area_insets, set_taskbar_mode, set_taskbar_mode_explicit, show_desktop,
+    snap_foreground_window, snapshot_original_system_state, toggle_pin_top, unregister_appbar,
+    SnapLayout,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -90,6 +93,7 @@ fn run() -> anyhow::Result<()> {
                 .and_then(|w| RendererMode::from_str_opt(&w[1]))
         });
     let open_settings_on_start = args.iter().any(|a| a == "--settings");
+    let wait_relaunch = args.iter().any(|a| a == "--relaunch");
     let is_test_run = smoke_test_secs.is_some() || bench_dock;
 
     // 2. Single-instance OS mutex (isolated for automated benchmark / smoke runs so live shell stays untouched!)
@@ -100,11 +104,23 @@ fn run() -> anyhow::Result<()> {
     };
     let mutex_name = to_wide(&mutex_str);
     let _instance_mutex = unsafe {
-        let h = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            return Ok(());
+        let mut acquired = None;
+        let max_attempts = if wait_relaunch { 30 } else { 1 };
+        for _ in 0..max_attempts {
+            let h = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()))?;
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                acquired = Some(h);
+                break;
+            }
+            let _ = CloseHandle(h);
+            if wait_relaunch {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
-        h
+        match acquired {
+            Some(h) => h,
+            None => return Ok(()),
+        }
     };
 
     // 3. Load config + write-once original Windows state snapshot
@@ -113,6 +129,27 @@ fn run() -> anyhow::Result<()> {
         cfg_store.data_dir().join("logs"),
         cfg_store.data.logging.debug,
     ));
+
+    // Crash-safe panic hook: logs full panic location to disk and immediately un-hides the
+    // native Windows taskbar before aborting (double safety net alongside macdesk-guard.exe!)
+    if !is_test_run {
+        let panic_logger = logger.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into());
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+                .unwrap_or("panic");
+            panic_logger.error("panic", format!("Fatal panic at {loc}: {payload}"));
+            set_taskbar_guard_hidden(false);
+            set_taskbar_mode_explicit("normal", false);
+        }));
+    }
 
     if cfg_store.data.original.is_none() {
         let orig = snapshot_original_system_state();
@@ -151,7 +188,7 @@ fn run() -> anyhow::Result<()> {
             GITHUB_URL
         ),
     );
-    let (mon_rect, _) = get_primary_monitor_rects();
+    let (mut mon_rect, _) = get_primary_monitor_rects();
     let mut screen_w = mon_rect.width().max(1280);
     let mut screen_h = mon_rect.height().max(720);
 
@@ -307,11 +344,13 @@ fn run() -> anyhow::Result<()> {
     let mut last_display_metrics = (screen_w, screen_h, (init_dpi * 100.0).round() as i32);
     let mut last_cursor_in_mid = false;
     let mut last_corner_trigger = Instant::now() - Duration::from_secs(5);
+    let mut hot_corner_dwell: Option<(&'static str, Instant, bool)> = None;
     let mut keep_awake = false;
     let mut temp_taskbar_visible = false;
     let mut prev_mouse_down = false;
     let mut smoothed_fps = 180.0f32;
     let mut running = true;
+    let mut relaunching = false;
     let mut was_heavy_open = false;
     let mut trim_due_at: Option<Instant> = None;
     let mut last_wa_check = Instant::now();
@@ -863,10 +902,12 @@ fn run() -> anyhow::Result<()> {
                 // — faster than 180Hz VSync (5.55ms), zero latency penalty, 5x–40x fewer wakeups!
                 last_edge_cursor_at.elapsed() < Duration::from_millis(5)
             };
+        let hot_corner_pending = matches!(hot_corner_dwell, Some((_, _, false)));
         if (!can_throttle_cursor && raw_mouse_ev)
             || raw_click
             || first_cursor_sync
             || prev_any_animating
+            || hot_corner_pending
             || !raw_sink_ok
         {
             first_cursor_sync = false;
@@ -936,39 +977,55 @@ fn run() -> anyhow::Result<()> {
                 }
             }
 
-            // Hot Corners detection
+            // Hot Corners detection (strictly bounded to the primary monitor's exact physical rect
+            // + 220ms intentional dwell + leave-to-rearm so secondary monitors NEVER trigger Win+D! Issues #9/#10)
             if cfg_store.data.hot_corners.enabled
                 && !snap.fullscreen_active
-                && last_corner_trigger.elapsed() >= Duration::from_millis(900)
+                && !is_any_mouse_button_down()
             {
-                let lw = (screen_w as f32 / scale).round();
-                let lh = (screen_h as f32 / scale).round();
-                let corner_act = if gx <= 3.0 && gy >= lh - 3.0 {
-                    cfg_store.data.hot_corners.bottom_left.as_str()
-                } else if gx >= lw - 3.0 && gy >= lh - 3.0 {
-                    cfg_store.data.hot_corners.bottom_right.as_str()
-                } else if gx <= 3.0 && gy <= 3.0 {
-                    cfg_store.data.hot_corners.top_left.as_str()
-                } else if gx >= lw - 3.0 && gy <= 3.0 {
-                    cfg_store.data.hot_corners.top_right.as_str()
+                let margin_px = (3.0 * scale).round().clamp(3.0, 8.0) as i32;
+                let matched = detect_hot_corner_action(
+                    gx_phys,
+                    gy_phys,
+                    mon_rect,
+                    margin_px,
+                    &cfg_store.data.hot_corners,
+                );
+                if let Some((corner_id, corner_act)) = matched {
+                    let (since, fired) = match hot_corner_dwell {
+                        Some((prev_id, prev_since, prev_fired)) if prev_id == corner_id => {
+                            (prev_since, prev_fired)
+                        }
+                        _ => (Instant::now(), false),
+                    };
+                    if !fired
+                        && since.elapsed() >= Duration::from_millis(220)
+                        && last_corner_trigger.elapsed() >= Duration::from_millis(900)
+                    {
+                        match corner_act {
+                            "launchpad" => {
+                                actions.push(AppAction::ToggleLaunchpad);
+                                last_corner_trigger = Instant::now();
+                            }
+                            "desktop" => {
+                                actions.push(AppAction::ShowDesktop);
+                                last_corner_trigger = Instant::now();
+                            }
+                            "stage" => {
+                                actions.push(AppAction::ToggleStageWall);
+                                last_corner_trigger = Instant::now();
+                            }
+                            _ => {}
+                        }
+                        hot_corner_dwell = Some((corner_id, since, true));
+                    } else {
+                        hot_corner_dwell = Some((corner_id, since, fired));
+                    }
                 } else {
-                    "none"
-                };
-                match corner_act {
-                    "launchpad" => {
-                        actions.push(AppAction::ToggleLaunchpad);
-                        last_corner_trigger = Instant::now();
-                    }
-                    "desktop" => {
-                        actions.push(AppAction::ShowDesktop);
-                        last_corner_trigger = Instant::now();
-                    }
-                    "stage" => {
-                        actions.push(AppAction::ToggleStageWall);
-                        last_corner_trigger = Instant::now();
-                    }
-                    _ => {}
+                    hot_corner_dwell = None;
                 }
+            } else {
+                hot_corner_dwell = None;
             }
         }
 
@@ -978,7 +1035,7 @@ fn run() -> anyhow::Result<()> {
         island.handle_events(&mut actions);
         widgets.handle_events(&mut cfg_store.data, &mut actions);
         popovers.handle_events(&snap, &mut actions);
-        overlays.handle_events(&snap, &mut actions);
+        overlays.handle_events(&cfg_store.data, &snap, &mut actions);
         stage_wall.handle_events(&snap, &mut actions);
         widget_gallery.handle_events(&mut actions);
         settings.handle_events(&mut cfg_store.data, &mut actions);
@@ -1143,6 +1200,83 @@ fn run() -> anyhow::Result<()> {
                 AppAction::RequestCatalogIcons(paths) => {
                     bg.send(WorkerCommand::ExtractIconsBatch(paths));
                 }
+                AppAction::LaunchpadCreateCategory(name) => {
+                    let trimmed = name.trim().to_string();
+                    if !trimmed.is_empty()
+                        && cfg_store.data.launchpad.categories.len() < 8
+                        && !cfg_store
+                            .data
+                            .launchpad
+                            .categories
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&trimmed))
+                    {
+                        cfg_store.data.launchpad.categories.push(LaunchpadCategory {
+                            id: format!("cat-{}", chrono::Utc::now().timestamp_millis()),
+                            name: trimmed,
+                            app_paths: Vec::new(),
+                        });
+                        bg.send(WorkerCommand::SaveConfigDisk {
+                            dir: cfg_store.data_dir().to_path_buf(),
+                            cfg: Box::new(cfg_store.data.clone()),
+                        });
+                        overlays.dirty = true;
+                    }
+                }
+                AppAction::LaunchpadDeleteCategory(id) => {
+                    let before = cfg_store.data.launchpad.categories.len();
+                    cfg_store.data.launchpad.categories.retain(|c| c.id != id);
+                    if cfg_store.data.launchpad.categories.len() != before {
+                        bg.send(WorkerCommand::SaveConfigDisk {
+                            dir: cfg_store.data_dir().to_path_buf(),
+                            cfg: Box::new(cfg_store.data.clone()),
+                        });
+                        overlays.dirty = true;
+                    }
+                }
+                AppAction::LaunchpadRenameCategory { id, name } => {
+                    let trimmed = name.trim().to_string();
+                    if !trimmed.is_empty() {
+                        if let Some(cat) = cfg_store
+                            .data
+                            .launchpad
+                            .categories
+                            .iter_mut()
+                            .find(|c| c.id == id)
+                        {
+                            cat.name = trimmed;
+                            bg.send(WorkerCommand::SaveConfigDisk {
+                                dir: cfg_store.data_dir().to_path_buf(),
+                                cfg: Box::new(cfg_store.data.clone()),
+                            });
+                            overlays.dirty = true;
+                        }
+                    }
+                }
+                AppAction::LaunchpadToggleAppCategory { cat_id, app_path } => {
+                    if let Some(cat) = cfg_store
+                        .data
+                        .launchpad
+                        .categories
+                        .iter_mut()
+                        .find(|c| c.id == cat_id)
+                    {
+                        if let Some(pos) = cat
+                            .app_paths
+                            .iter()
+                            .position(|p| p.eq_ignore_ascii_case(&app_path))
+                        {
+                            cat.app_paths.remove(pos);
+                        } else {
+                            cat.app_paths.push(app_path);
+                        }
+                        bg.send(WorkerCommand::SaveConfigDisk {
+                            dir: cfg_store.data_dir().to_path_buf(),
+                            cfg: Box::new(cfg_store.data.clone()),
+                        });
+                        overlays.dirty = true;
+                    }
+                }
                 AppAction::OpenWidgetGallery => {
                     widget_gallery.open_gallery();
                 }
@@ -1252,7 +1386,19 @@ fn run() -> anyhow::Result<()> {
                 AppAction::EmptyRecycleBin => bg.send(WorkerCommand::EmptyRecycleBin),
                 AppAction::LaunchPath(p) => bg.send(WorkerCommand::LaunchApp(p)),
                 AppAction::ShowInFolder(p) => show_in_folder(&p),
-                AppAction::FocusWindow(h) => focus_window(h),
+                AppAction::FocusWindow(h) => {
+                    if !focus_window(h) {
+                        logger.warn(
+                            "window",
+                            "目标最小化窗口以管理员权限运行，Windows UIPI 拦截了非管理员恢复请求",
+                        );
+                        overlays.open(ActiveOverlay::Notice {
+                            title: "该窗口以管理员权限运行，系统限制恢复".into(),
+                            subtitle: "请打开「偏好设置 -> 外观与通用」点击「以管理员身份重启」".into(),
+                            expires_at: Instant::now() + Duration::from_millis(3600),
+                        });
+                    }
+                }
                 AppAction::MinimizeWindow(h) => minimize_window(h),
                 AppAction::MinimizeAllWindows(hwnds) => {
                     for h in hwnds {
@@ -1571,11 +1717,8 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::ToggleGlassStyle => {
-                    cfg_store.data.glass_style = if cfg_store.data.glass_style == "liquid" {
-                        "frosted".into()
-                    } else {
-                        "liquid".into()
-                    };
+                    let next_style = GlassStyle::from_config_str(&cfg_store.data.glass_style).next();
+                    cfg_store.data.glass_style = next_style.as_config_str().into();
                     bg.send(WorkerCommand::SaveConfigDisk {
                         dir: cfg_store.data_dir().to_path_buf(),
                         cfg: Box::new(cfg_store.data.clone()),
@@ -1601,6 +1744,62 @@ fn run() -> anyhow::Result<()> {
                     }
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
+                    }
+                }
+                AppAction::SetGlassBlur(blur_pct) => {
+                    cfg_store.data.glass_blur = blur_pct.min(100);
+                    bg.send(WorkerCommand::RebuildBackdrop(cfg_store.data.glass_blur));
+                    menubar.dirty = true;
+                    dock.dirty = true;
+                    island.mark_state_dirty();
+                    if cfg_store.data.widgets.enabled {
+                        widgets.dirty = true;
+                    }
+                    if !popovers.active.is_none() {
+                        popovers.dirty = true;
+                    }
+                    if overlays.active != ActiveOverlay::None {
+                        overlays.dirty = true;
+                    }
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::SetGlassOpacity(op_pct) => {
+                    cfg_store.data.glass_opacity = op_pct.clamp(20, 100);
+                    menubar.dirty = true;
+                    dock.dirty = true;
+                    island.mark_state_dirty();
+                    if cfg_store.data.widgets.enabled {
+                        widgets.dirty = true;
+                    }
+                    if !popovers.active.is_none() {
+                        popovers.dirty = true;
+                    }
+                    if overlays.active != ActiveOverlay::None {
+                        overlays.dirty = true;
+                    }
+                    if widget_gallery.open {
+                        widget_gallery.dirty = true;
+                    }
+                    if stage_wall.open {
+                        stage_wall.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::RestartAsAdmin => {
+                    logger.info("auth", "用户请求以管理员身份重启 MacDesk");
+                    if relaunch_as_admin("--relaunch --settings") {
+                        relaunching = true;
+                        running = false;
                     }
                 }
                 AppAction::ToggleNightShift => {
@@ -1870,6 +2069,7 @@ fn run() -> anyhow::Result<()> {
                         continue;
                     }
                     last_display_metrics = next_metrics;
+                    mon_rect = new_mon;
                     screen_w = next_w;
                     screen_h = next_h;
                     menubar.update_screen_metrics(screen_w);
@@ -2064,7 +2264,12 @@ fn run() -> anyhow::Result<()> {
             _ => snap.dark_mode_os,
         };
         let glass_style = GlassStyle::from_config_str(&cfg_store.data.glass_style);
-        let theme = Theme::for_mode_and_style(dark_effective, glass_style);
+        let theme = Theme::for_config(
+            dark_effective,
+            glass_style,
+            cfg_store.data.glass_blur,
+            cfg_store.data.glass_opacity,
+        );
 
         // Render ONLY dirty windows, then commit DirectComposition atomically in ONE frame!
         let mut rendered_any = false;
@@ -2292,8 +2497,12 @@ fn run() -> anyhow::Result<()> {
                     if let Some(d) = popovers.next_deadline_ms() {
                         ms = ms.min(d);
                     }
-                    if matches!(overlays.active, ActiveOverlay::Osd { .. }) {
+                    if matches!(overlays.active, ActiveOverlay::Osd { .. } | ActiveOverlay::Notice { .. }) {
                         ms = ms.min(100);
+                    }
+                    if let Some((_, since, false)) = hot_corner_dwell {
+                        let rem = Duration::from_millis(220).saturating_sub(since.elapsed());
+                        ms = ms.min(rem.as_millis().clamp(20, 220) as u32);
                     }
                     if let Some(due) = trim_due_at {
                         ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().clamp(20, 1000) as u32);
@@ -2323,7 +2532,7 @@ fn run() -> anyhow::Result<()> {
     // 9. Graceful shutdown: release docked real windows, restore taskbar, AppBars, Win10 OSD, Gamma, and signal CrashGuard clean exit!
     stage_wall.close();
     logger.info("shutdown", "MacDesk Native exiting cleanly");
-    if !is_test_run {
+    if !is_test_run && !relaunching {
         set_taskbar_guard_hidden(false);
         unregister_appbar(menubar.win.hwnd_isize());
         unregister_appbar(dock.win.hwnd_isize());
@@ -2356,4 +2565,79 @@ fn run() -> anyhow::Result<()> {
         g.signal_clean_exit();
     }
     Ok(())
+}
+
+/// Strictly evaluates whether physical cursor coordinates `(gx_phys, gy_phys)` lie inside one of
+/// the 4 tight corners of the PRIMARY monitor `mon`.
+/// Coordinates on any secondary monitor (left, right, above, or below `mon`) ALWAYS return `None`,
+/// eliminating multi-monitor phantom Show-Desktop / Launchpad triggers (GitHub Issues #9 & #10).
+fn detect_hot_corner_action<'a>(
+    gx_phys: i32,
+    gy_phys: i32,
+    mon: ScreenRect,
+    margin_px: i32,
+    cfg: &'a HotCornersConfig,
+) -> Option<(&'static str, &'a str)> {
+    if !cfg.enabled || mon.width() <= 0 || mon.height() <= 0 {
+        return None;
+    }
+    if gx_phys < mon.left || gx_phys >= mon.right || gy_phys < mon.top || gy_phys >= mon.bottom {
+        return None;
+    }
+    let m = margin_px.clamp(2, 12);
+    let (id, act) = if gx_phys < mon.left + m && gy_phys >= mon.bottom - m {
+        ("bottom_left", cfg.bottom_left.as_str())
+    } else if gx_phys >= mon.right - m && gy_phys >= mon.bottom - m {
+        ("bottom_right", cfg.bottom_right.as_str())
+    } else if gx_phys < mon.left + m && gy_phys < mon.top + m {
+        ("top_left", cfg.top_left.as_str())
+    } else if gx_phys >= mon.right - m && gy_phys < mon.top + m {
+        ("top_right", cfg.top_right.as_str())
+    } else {
+        return None;
+    };
+    if act.is_empty() || act == "none" {
+        None
+    } else {
+        Some((id, act))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_corners_never_trigger_on_secondary_monitors() {
+        let primary = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let cfg = HotCornersConfig::default();
+
+        // Secondary monitor to the RIGHT (the exact Issue #9 / #10 repro: moving along secondary bottom taskbar!)
+        assert_eq!(detect_hot_corner_action(2560, 1439, primary, 4, &cfg), None);
+        assert_eq!(detect_hot_corner_action(3100, 1438, primary, 4, &cfg), None);
+        assert_eq!(detect_hot_corner_action(4479, 1439, primary, 4, &cfg), None);
+
+        // Secondary monitor to the LEFT
+        assert_eq!(detect_hot_corner_action(-1, 1439, primary, 4, &cfg), None);
+        assert_eq!(detect_hot_corner_action(-500, 1438, primary, 4, &cfg), None);
+
+        // Secondary monitor BELOW or ABOVE
+        assert_eq!(detect_hot_corner_action(2559, 1440, primary, 4, &cfg), None);
+        assert_eq!(detect_hot_corner_action(1, -1, primary, 4, &cfg), None);
+
+        // Primary monitor true corners still trigger properly
+        assert_eq!(
+            detect_hot_corner_action(2558, 1438, primary, 4, &cfg),
+            Some(("bottom_right", "desktop"))
+        );
+        assert_eq!(
+            detect_hot_corner_action(2, 1438, primary, 4, &cfg),
+            Some(("bottom_left", "launchpad"))
+        );
+    }
 }

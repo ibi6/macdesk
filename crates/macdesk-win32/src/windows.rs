@@ -19,6 +19,9 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
 };
 use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
@@ -26,8 +29,9 @@ use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_REBOOT, EWX_SHUTDOWN, SHTDN_REASON_MAJOR_OTHER,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    QueryFullProcessImageNameW, SetEvent, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, SetEvent, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,28 +39,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LWIN, VK_MBUTTON, VK_RBUTTON, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, SHQueryUserNotificationState, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW,
-    ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
-    QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHAppBarMessage, SHQueryUserNotificationState, ShellExecuteW, ABE_BOTTOM, ABE_TOP,
+    ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_AUTOHIDE,
+    APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, DispatchMessageW, EnumWindows, FindWindowExW,
     FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup,
     GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow, SystemParametersInfoW,
-    TranslateMessage, ASFW_ANY, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    IsWindow, IsWindowVisible, IsZoomed, OpenIcon, PostMessageW, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow,
+    SystemParametersInfoW, TranslateMessage, ASFW_ANY, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG,
-    SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_SETTINGCHANGE, WS_CAPTION, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_THICKFRAME,
+    SC_RESTORE, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_SETTINGCHANGE,
+    WM_SYSCOMMAND, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,7 +356,14 @@ pub fn scan_desktop_windows(
             }
             if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
                 if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
-                    return BOOL(1);
+                    // Delphi VCL apps (e.g. AIDA64, Total Commander) own their main TForm via a
+                    // hidden 0x0 TApplication window; keep the main TForm listed while open!
+                    let delphi_main = get_window_class(owner) == "TApplication"
+                        && !IsIconic(owner).as_bool()
+                        && (style & WS_CAPTION.0) != 0;
+                    if !delphi_main {
+                        return BOOL(1);
+                    }
                 }
             }
             if is_cloaked(hwnd) {
@@ -533,29 +544,250 @@ pub fn is_window_foreground(hwnd_id: isize) -> bool {
     }
 }
 
+/// Returns `true` if MacDesk is currently running with Administrator elevation.
+pub fn is_current_process_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    })
+}
+
+/// Checks whether the target window belongs to a higher-privilege (Administrator) process.
+fn is_hwnd_elevated(hwnd: HWND) -> bool {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return !is_current_process_elevated();
+        };
+        let mut token = HANDLE::default();
+        let elevated = if OpenProcessToken(proc, TOKEN_QUERY, &mut token).is_ok() {
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elev as *mut TOKEN_ELEVATION as *mut _),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && elev.TokenIsElevated != 0
+        } else {
+            !is_current_process_elevated()
+        };
+        let _ = CloseHandle(proc);
+        elevated
+    }
+}
+
+/// Launches a new elevated instance of the current executable via Windows' standard UAC prompt.
+/// Returns `true` if the user accepted UAC and the new elevated process was started.
+pub fn relaunch_as_admin(args: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let verb = to_wide("runas");
+    let file = to_wide(&exe.to_string_lossy());
+    let params = to_wide(args);
+    unsafe {
+        let res = ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            if args.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params.as_ptr())
+            },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (res.0 as isize) > 32
+    }
+}
+
+/// For Delphi VCL apps (e.g. AIDA64, Total Commander, Cheat Engine) whose taskbar window is a
+/// hidden `0x0` `TApplication` owner window, locates the owned main `TForm` window so restoring
+/// from the Dock brings the real GUI window back cleanly!
+fn find_delphi_owned_main_form(app_hwnd: HWND) -> Option<HWND> {
+    struct Ctx {
+        owner: HWND,
+        pid: u32,
+        best: HWND,
+        best_score: i32,
+    }
+    unsafe extern "system" fn enum_cb(w: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lp.0 as *mut Ctx);
+            if w == ctx.owner {
+                return BOOL(1);
+            }
+            let mut p = 0u32;
+            GetWindowThreadProcessId(w, Some(&mut p));
+            if p != ctx.pid {
+                return BOOL(1);
+            }
+            let Ok(own) = GetWindow(w, GW_OWNER) else {
+                return BOOL(1);
+            };
+            if own != ctx.owner {
+                return BOOL(1);
+            }
+            let style = GetWindowLongPtrW(w, GWL_STYLE) as u32;
+            let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
+            if (style & WS_CHILD.0) != 0 || (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            let title = get_window_title(w);
+            let mut rc = RECT::default();
+            let area_ok = GetWindowRect(w, &mut rc).is_ok()
+                && (rc.right - rc.left) >= 120
+                && (rc.bottom - rc.top) >= 80;
+            let mut score = 0;
+            if !title.is_empty() {
+                score += 4;
+            }
+            if (style & WS_CAPTION.0) != 0 {
+                score += 3;
+            }
+            if area_ok {
+                score += 2;
+            }
+            if IsWindowVisible(w).as_bool() {
+                score += 1;
+            }
+            if score > ctx.best_score {
+                ctx.best_score = score;
+                ctx.best = w;
+            }
+            BOOL(1)
+        }
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(app_hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let mut ctx = Ctx {
+            owner: app_hwnd,
+            pid,
+            best: HWND::default(),
+            best_score: 0,
+        };
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+        if ctx.best.0.is_null() {
+            None
+        } else {
+            Some(ctx.best)
+        }
+    }
+}
+
+unsafe fn restore_iconic_or_hidden_hwnd(w: HWND) {
+    unsafe {
+        if w.0.is_null() || !IsWindow(Some(w)).as_bool() {
+            return;
+        }
+        let hung = IsHungAppWindow(w).as_bool();
+        let iconic = IsIconic(w).as_bool();
+        if iconic {
+            // Delphi TApplication (e.g. AIDA64) specifically listens for WM_SYSCOMMAND(SC_RESTORE)
+            // + WM_QUERYOPEN (via OpenIcon) to invoke Application.Restore() and un-hide its TForm!
+            // Always prefer non-blocking async calls when a target window might be busy/hung so
+            // a stalled third-party app can NEVER freeze MacDesk's UI thread!
+            let _ = PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+            let _ = ShowWindowAsync(w, SW_RESTORE);
+            if !hung {
+                let _ = OpenIcon(w);
+            }
+        } else if !IsWindowVisible(w).as_bool() {
+            let _ = ShowWindowAsync(w, SW_SHOW);
+        }
+    }
+}
+
 /// Reliably restores and brings ANY desktop window to the very front & keyboard focus,
-/// even when triggered from a `WS_EX_NOACTIVATE` Dock/MenuBar surface on Windows 10/11!
-pub fn focus_window(hwnd_id: isize) {
+/// including Delphi `TApplication`-owned windows (AIDA64, Total Commander, etc.) and
+/// triggers from `WS_EX_NOACTIVATE` Dock/MenuBar surfaces on Windows 10/11!
+///
+/// Returns `false` ONLY when a minimized window belongs to an Administrator (elevated) process
+/// and Windows UIPI blocks our non-elevated process from restoring it.
+pub fn focus_window(hwnd_id: isize) -> bool {
     unsafe {
         let base_hwnd = hwnd_from_isize(hwnd_id);
         if !IsWindow(Some(base_hwnd)).as_bool() {
-            return;
+            return true;
         }
-        let popup = GetLastActivePopup(base_hwnd);
+
+        // 1. Handle Delphi VCL `TApplication` owner & owned-window chains cleanly (e.g. AIDA64!)
+        let base_cls = get_window_class(base_hwnd);
+        let owner_opt = GetWindow(base_hwnd, GW_OWNER)
+            .ok()
+            .filter(|h| !h.0.is_null() && *h != base_hwnd && IsWindow(Some(*h)).as_bool());
+        let root_owner_opt = {
+            let ro = GetAncestor(base_hwnd, GA_ROOTOWNER);
+            if !ro.0.is_null() && ro != base_hwnd && Some(ro) != owner_opt && IsWindow(Some(ro)).as_bool() {
+                Some(ro)
+            } else {
+                None
+            }
+        };
+
+        let mut target_hwnd = base_hwnd;
+        if base_cls == "TApplication" {
+            // Restore TApplication itself first (sends SC_RESTORE so Delphi calls Application.Restore)
+            restore_iconic_or_hidden_hwnd(base_hwnd);
+            if let Some(main_form) = find_delphi_owned_main_form(base_hwnd) {
+                restore_iconic_or_hidden_hwnd(main_form);
+                target_hwnd = main_form;
+            }
+        } else {
+            if let Some(own) = owner_opt {
+                if IsIconic(own).as_bool() || get_window_class(own) == "TApplication" {
+                    restore_iconic_or_hidden_hwnd(own);
+                }
+            }
+            if let Some(ro) = root_owner_opt {
+                if IsIconic(ro).as_bool() || get_window_class(ro) == "TApplication" {
+                    restore_iconic_or_hidden_hwnd(ro);
+                }
+            }
+        }
+
+        let popup = GetLastActivePopup(target_hwnd);
         let hwnd = if !popup.0.is_null()
+            && popup != target_hwnd
+            && !IsIconic(target_hwnd).as_bool()
             && IsWindow(Some(popup)).as_bool()
             && IsWindowVisible(popup).as_bool()
         {
             popup
         } else {
-            base_hwnd
+            target_hwnd
         };
 
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else if !IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
+        restore_iconic_or_hidden_hwnd(hwnd);
 
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let fg = GetForegroundWindow();
@@ -567,9 +799,14 @@ pub fn focus_window(hwnd_id: isize) {
         };
         let target_tid = GetWindowThreadProcessId(hwnd, None);
 
-        let att_fg =
-            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let att_tgt = target_tid != 0
+        let fg_hung = !fg.0.is_null() && IsHungAppWindow(fg).as_bool();
+        let target_hung = IsHungAppWindow(hwnd).as_bool();
+        let att_fg = !fg_hung
+            && fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let att_tgt = !target_hung
+            && target_tid != 0
             && target_tid != cur_tid
             && target_tid != fg_tid
             && AttachThreadInput(cur_tid, target_tid, true).as_bool();
@@ -577,15 +814,21 @@ pub fn focus_window(hwnd_id: isize) {
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
 
-        // Fallback 1: Native Windows taskbar API (`SwitchToThisWindow`) bypasses WS_EX_NOACTIVATE foreground lock
-        if GetForegroundWindow() != hwnd {
+        // Fallback 1: Native Windows taskbar API (`SwitchToThisWindow`) handles iconic restore & WS_EX_NOACTIVATE
+        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
             SwitchToThisWindow(hwnd, true);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                if !target_hung {
+                    let _ = OpenIcon(hwnd);
+                }
+            }
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
         }
 
-        // Fallback 2: Zero-flash Z-order raise for stubborn Chromium/WebView2/elevated windows
-        if GetForegroundWindow() != hwnd {
+        // Fallback 2: Non-blocking Z-order raise for stubborn Chromium/WebView2/multi-window apps
+        if GetForegroundWindow() != hwnd && !IsIconic(hwnd).as_bool() {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let was_topmost = (ex & WS_EX_TOPMOST.0) != 0;
             if !was_topmost {
@@ -596,7 +839,7 @@ pub fn focus_window(hwnd_id: isize) {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
                 );
                 let _ = SetWindowPos(
                     hwnd,
@@ -605,7 +848,7 @@ pub fn focus_window(hwnd_id: isize) {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
                 );
             } else {
                 let _ = SetWindowPos(
@@ -615,7 +858,7 @@ pub fn focus_window(hwnd_id: isize) {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
                 );
             }
             let _ = BringWindowToTop(hwnd);
@@ -628,6 +871,12 @@ pub fn focus_window(hwnd_id: isize) {
         if att_fg {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
+
+        let still_iconic = IsIconic(hwnd).as_bool() || IsIconic(base_hwnd).as_bool();
+        if still_iconic && !is_current_process_elevated() && is_hwnd_elevated(base_hwnd) {
+            return false;
+        }
+        true
     }
 }
 
@@ -875,20 +1124,6 @@ pub fn ensure_taskbar_hidden() -> bool {
                 rehid = true;
             }
         }
-        let sec_cls = to_wide("Shell_SecondaryTrayWnd");
-        let mut after = HWND::default();
-        loop {
-            match FindWindowExW(None, Some(after), PCWSTR(sec_cls.as_ptr()), PCWSTR::null()) {
-                Ok(h) if !h.0.is_null() => {
-                    if IsWindowVisible(h).as_bool() {
-                        set_taskbar_hwnd_visible(h, false);
-                        rehid = true;
-                    }
-                    after = h;
-                }
-                _ => break,
-            }
-        }
         toggle_start_buttons(false);
     }
     rehid
@@ -1009,14 +1244,14 @@ pub fn set_taskbar_mode_explicit(mode: &str, explicit_disable_autohide: bool) {
         );
 
         if plan.hide_windows {
-            // Pure zero-broadcast non-blocking hide:
+            // Pure zero-broadcast non-blocking hide of the PRIMARY taskbar ONLY:
             // Avoid SHAppBarMessage(ABM_SETSTATE) here because it synchronously forces Explorer
             // to broadcast WM_SETTINGCHANGE to EVERY window on the desktop (200-500ms global hitch!).
-            // Instead, 0x0 clip region + ShowWindowAsync(SW_HIDE) hides the taskbar in <0.2ms,
-            // while SPI_SETWORKAREA(flags=0) claims the full desktop work area with ZERO freeze!
+            // Instead, 0x0 clip region + ShowWindowAsync(SW_HIDE) hides Shell_TrayWnd in <0.2ms,
+            // while secondary monitors keep their native Shell_SecondaryTrayWnd intact (Issue #10)!
             TASKBAR_CLIPPED_HIDDEN.store(true, Ordering::Release);
             set_taskbar_hwnd_visible(hwnd, false);
-            toggle_secondary_taskbars(false);
+            ensure_secondary_taskbars_visible();
             toggle_start_buttons(false);
             return;
         }
@@ -1042,6 +1277,24 @@ pub fn set_taskbar_mode_explicit(mode: &str, explicit_disable_autohide: bool) {
             }
             TaskbarAutoHideAction::DisableIfOn => {
                 set_explorer_autohide_state(hwnd, false);
+            }
+        }
+    }
+}
+
+fn ensure_secondary_taskbars_visible() {
+    unsafe {
+        let cls = to_wide("Shell_SecondaryTrayWnd");
+        let mut after = HWND::default();
+        loop {
+            match FindWindowExW(None, Some(after), PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+                Ok(h) if !h.0.is_null() => {
+                    if !IsWindowVisible(h).as_bool() {
+                        set_taskbar_hwnd_visible(h, true);
+                    }
+                    after = h;
+                }
+                _ => break,
             }
         }
     }

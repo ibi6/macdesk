@@ -48,17 +48,50 @@ impl Color {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlassStyle {
-    /// Classic velvety macOS Ventura/Sonoma frosted matte acrylic (calm, uniform, zero wet glare).
+    /// Classic velvety macOS Ventura/Sonoma frosted matte glass.
     Frosted,
     /// Glossy refractive macOS Liquid Glass (translucent crystal body, specular sheen & luminous rim).
     Liquid,
+    /// Windows Fluent Acrylic (luminous backdrop diffusion + tactile mineral frost grain + crisp edge).
+    Acrylic,
+    /// Windows 11 Mica (calm grain-free satin surface tinted by ambient desktop wallpaper).
+    Mica,
 }
 
 impl GlassStyle {
     pub fn from_config_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "liquid" => Self::Liquid,
+            "acrylic" => Self::Acrylic,
+            "mica" => Self::Mica,
             _ => Self::Frosted,
+        }
+    }
+
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Frosted => "frosted",
+            Self::Liquid => "liquid",
+            Self::Acrylic => "acrylic",
+            Self::Mica => "mica",
+        }
+    }
+
+    pub const fn display_name_zh(self) -> &'static str {
+        match self {
+            Self::Frosted => "经典磨砂",
+            Self::Liquid => "液态玻璃",
+            Self::Acrylic => "亚克力",
+            Self::Mica => "云母",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Frosted => Self::Liquid,
+            Self::Liquid => Self::Acrylic,
+            Self::Acrylic => Self::Mica,
+            Self::Mica => Self::Frosted,
         }
     }
 }
@@ -67,6 +100,8 @@ impl GlassStyle {
 pub struct Theme {
     pub dark: bool,
     pub glass_style: GlassStyle,
+    pub glass_blur: f32,
+    pub glass_opacity: f32,
     pub accent: Color,
     pub danger: Color,
     pub success: Color,
@@ -98,6 +133,8 @@ impl Theme {
     pub const LIGHT: Self = Self {
         dark: false,
         glass_style: GlassStyle::Frosted,
+        glass_blur: 0.60,
+        glass_opacity: 0.76,
         accent: Color::rgb_u8(0, 122, 255, 1.0),
         danger: Color::rgb_u8(255, 59, 48, 1.0),
         success: Color::rgb_u8(52, 199, 89, 1.0),
@@ -128,6 +165,8 @@ impl Theme {
     pub const DARK: Self = Self {
         dark: true,
         glass_style: GlassStyle::Frosted,
+        glass_blur: 0.60,
+        glass_opacity: 0.76,
         accent: Color::rgb_u8(10, 132, 255, 1.0),
         danger: Color::rgb_u8(255, 69, 58, 1.0),
         success: Color::rgb_u8(48, 209, 88, 1.0),
@@ -162,23 +201,67 @@ impl Theme {
     pub const fn for_mode_and_style(dark: bool, style: GlassStyle) -> Self {
         let mut t = if dark { Self::DARK } else { Self::LIGHT };
         t.glass_style = style;
-        if matches!(style, GlassStyle::Liquid) {
-            if dark {
-                t.glass_bg = Color::rgb_u8(10, 12, 18, 0.74);
-                t.glass_bg_strong = Color::rgb_u8(12, 14, 21, 0.84);
-                t.glass_top_sheen = Color::rgba(0.90, 0.96, 1.0, 0.15);
-                t.glass_border = Color::rgba(0.94, 0.97, 1.0, 0.40);
-                t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.78);
-                t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.62);
-            } else {
-                t.glass_bg = Color::rgb_u8(244, 248, 255, 0.60);
-                t.glass_bg_strong = Color::rgb_u8(248, 250, 255, 0.80);
-                t.glass_top_sheen = Color::rgba(1.0, 1.0, 1.0, 0.68);
-                t.glass_border = Color::rgba(1.0, 1.0, 1.0, 0.88);
-                t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.16);
-                t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.26);
+        match style {
+            GlassStyle::Frosted => {}
+            GlassStyle::Liquid => {
+                if dark {
+                    t.glass_bg = Color::rgb_u8(10, 12, 18, 0.74);
+                    t.glass_bg_strong = Color::rgb_u8(12, 14, 21, 0.84);
+                    t.glass_top_sheen = Color::rgba(0.90, 0.96, 1.0, 0.15);
+                    t.glass_border = Color::rgba(0.94, 0.97, 1.0, 0.40);
+                    t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.78);
+                    t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.62);
+                } else {
+                    t.glass_bg = Color::rgb_u8(244, 248, 255, 0.60);
+                    t.glass_bg_strong = Color::rgb_u8(248, 250, 255, 0.80);
+                    t.glass_top_sheen = Color::rgba(1.0, 1.0, 1.0, 0.68);
+                    t.glass_border = Color::rgba(1.0, 1.0, 1.0, 0.88);
+                    t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.16);
+                    t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.26);
+                }
+            }
+            GlassStyle::Acrylic => {
+                if dark {
+                    t.glass_bg = Color::rgb_u8(24, 26, 35, 0.72);
+                    t.glass_bg_strong = Color::rgb_u8(26, 28, 38, 0.82);
+                    t.glass_top_sheen = Color::rgba(0.95, 0.97, 1.0, 0.12);
+                    t.glass_border = Color::rgba(1.0, 1.0, 1.0, 0.34);
+                    t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.68);
+                    t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.52);
+                } else {
+                    t.glass_bg = Color::rgb_u8(250, 251, 254, 0.70);
+                    t.glass_bg_strong = Color::rgb_u8(252, 253, 255, 0.83);
+                    t.glass_top_sheen = Color::rgba(1.0, 1.0, 1.0, 0.56);
+                    t.glass_border = Color::rgba(1.0, 1.0, 1.0, 0.78);
+                    t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.13);
+                    t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.19);
+                }
+            }
+            GlassStyle::Mica => {
+                if dark {
+                    t.glass_bg = Color::rgb_u8(29, 31, 40, 0.85);
+                    t.glass_bg_strong = Color::rgb_u8(31, 33, 43, 0.91);
+                    t.glass_top_sheen = Color::rgba(1.0, 1.0, 1.0, 0.05);
+                    t.glass_border = Color::rgba(1.0, 1.0, 1.0, 0.17);
+                    t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.56);
+                    t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.44);
+                } else {
+                    t.glass_bg = Color::rgb_u8(242, 245, 250, 0.86);
+                    t.glass_bg_strong = Color::rgb_u8(245, 247, 251, 0.92);
+                    t.glass_top_sheen = Color::rgba(1.0, 1.0, 1.0, 0.30);
+                    t.glass_border = Color::rgba(1.0, 1.0, 1.0, 0.58);
+                    t.glass_outer_ring = Color::rgba(0.0, 0.0, 0.0, 0.10);
+                    t.glass_shadow = Color::rgba(0.0, 0.0, 0.0, 0.13);
+                }
             }
         }
+        t
+    }
+
+    pub fn for_config(dark: bool, style: GlassStyle, blur_pct: u8, opacity_pct: u8) -> Self {
+        let mut t = Self::for_mode_and_style(dark, style);
+        t.glass_blur = (blur_pct.min(100) as f32) / 100.0;
+        t.glass_opacity = (opacity_pct.clamp(20, 100) as f32) / 100.0;
         t
     }
 }

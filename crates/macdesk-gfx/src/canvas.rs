@@ -29,7 +29,22 @@ struct GlassPanelKey {
     wy_q: i32,
     dpi_pct: u16,
     flags: u8,
+    blur_q: u8,
+    opacity_q: u8,
     wall_gen: u64,
+}
+
+#[inline]
+fn scaled_veil_alpha(base: f32, theme: &Theme, min_a: f32, max_a: f32) -> f32 {
+    let mul = (theme.glass_opacity / 0.76).clamp(0.24, 1.38);
+    (base * mul).clamp(min_a, max_a)
+}
+
+#[inline]
+fn scaled_wall_opacity(base: f32, theme: &Theme) -> f32 {
+    let op_t = ((1.0 - theme.glass_opacity) / 0.24).clamp(0.18, 1.35);
+    let blur_t = (0.52 + 0.80 * theme.glass_blur.clamp(0.0, 1.0)).clamp(0.32, 1.25);
+    (base * (0.65 + 0.35 * op_t) * blur_t).clamp(0.06, 0.96)
 }
 
 /// Per-window multi-frame-stable offscreen bitmap cache for static glass panels (Settings, Launchpad,
@@ -490,13 +505,14 @@ impl<'a> GlassCanvas<'a> {
     pub fn draw_glass_strip(&self, rect: RectF, theme: &Theme) {
         match theme.glass_style {
             GlassStyle::Frosted => {
-                let wall_op = if theme.dark { 0.72 } else { 0.24 };
+                let wall_op = scaled_wall_opacity(if theme.dark { 0.72 } else { 0.24 }, theme);
                 let has_wall = self.fill_frosted_wallpaper_rr(rect, 0.0, wall_op);
-                let veil_a = if has_wall {
+                let base_a = if has_wall {
                     if theme.dark { 0.78 } else { 0.84 }
                 } else {
                     theme.glass_bg_strong.a
                 };
+                let veil_a = scaled_veil_alpha(base_a, theme, 0.16, 0.97);
                 self.fill_rect(rect, theme.glass_bg_strong.with_alpha(veil_a));
                 self.fill_frosted_noise_rr(rect, 0.0, if theme.dark { 0.08 } else { 0.14 });
                 if theme.dark {
@@ -519,13 +535,14 @@ impl<'a> GlassCanvas<'a> {
                 }
             }
             GlassStyle::Liquid => {
-                let wall_op = if theme.dark { 0.60 } else { 0.22 };
+                let wall_op = scaled_wall_opacity(if theme.dark { 0.60 } else { 0.22 }, theme);
                 let has_wall = self.fill_frosted_wallpaper_rr(rect, 0.0, wall_op);
-                let veil_a = if has_wall {
+                let base_a = if has_wall {
                     if theme.dark { 0.66 } else { 0.66 }
                 } else {
                     theme.glass_bg_strong.a
                 };
+                let veil_a = scaled_veil_alpha(base_a, theme, 0.14, 0.95);
                 self.fill_rect(rect, theme.glass_bg_strong.with_alpha(veil_a));
                 if theme.dark {
                     let sheen = RectF::new(rect.x, rect.y, rect.w, (rect.h * 0.34).min(14.0));
@@ -553,6 +570,61 @@ impl<'a> GlassCanvas<'a> {
                     );
                 }
             }
+            GlassStyle::Acrylic => {
+                let wall_op = scaled_wall_opacity(if theme.dark { 0.84 } else { 0.44 }, theme);
+                let has_wall = self.fill_frosted_wallpaper_rr(rect, 0.0, wall_op);
+                let base_a = if has_wall {
+                    if theme.dark { 0.68 } else { 0.72 }
+                } else {
+                    theme.glass_bg_strong.a
+                };
+                let veil_a = scaled_veil_alpha(base_a, theme, 0.14, 0.96);
+                self.fill_rect(rect, theme.glass_bg_strong.with_alpha(veil_a));
+                self.fill_frosted_noise_rr(rect, 0.0, if theme.dark { 0.18 } else { 0.24 });
+                self.draw_line(
+                    rect.x,
+                    rect.y + 0.5,
+                    rect.right(),
+                    rect.y + 0.5,
+                    if theme.dark {
+                        Color::rgba(1.0, 1.0, 1.0, 0.22)
+                    } else {
+                        Color::rgba(1.0, 1.0, 1.0, 0.72)
+                    },
+                    1.0,
+                );
+                self.draw_line(
+                    rect.x,
+                    rect.bottom() - 0.5,
+                    rect.right(),
+                    rect.bottom() - 0.5,
+                    if theme.dark {
+                        Color::rgba(0.0, 0.0, 0.0, 0.54)
+                    } else {
+                        Color::rgba(0.0, 0.0, 0.0, 0.10)
+                    },
+                    1.0,
+                );
+            }
+            GlassStyle::Mica => {
+                let wall_op = scaled_wall_opacity(if theme.dark { 0.52 } else { 0.36 }, theme);
+                let has_wall = self.fill_frosted_wallpaper_rr(rect, 0.0, wall_op);
+                let base_a = if has_wall {
+                    if theme.dark { 0.84 } else { 0.87 }
+                } else {
+                    theme.glass_bg_strong.a
+                };
+                let veil_a = scaled_veil_alpha(base_a, theme, 0.22, 0.98);
+                self.fill_rect(rect, theme.glass_bg_strong.with_alpha(veil_a));
+                self.draw_line(
+                    rect.x,
+                    rect.bottom() - 0.5,
+                    rect.right(),
+                    rect.bottom() - 0.5,
+                    theme.glass_divider,
+                    0.8,
+                );
+            }
         }
     }
 
@@ -563,9 +635,13 @@ impl<'a> GlassCanvas<'a> {
     /// use Direct2D's SIMD `FillRoundedRectangle` fast path with zero allocation churn!
     pub fn draw_liquid_glass(&self, rect: RectF, radius: f32, theme: &Theme, strong: bool) {
         let wall_gen = self.gpu.frosted_wallpaper_gen();
-        let flags = (theme.dark as u8)
-            | ((matches!(theme.glass_style, GlassStyle::Liquid) as u8) << 1)
-            | ((strong as u8) << 2);
+        let style_bits = match theme.glass_style {
+            GlassStyle::Frosted => 0u8,
+            GlassStyle::Liquid => 1u8,
+            GlassStyle::Acrylic => 2u8,
+            GlassStyle::Mica => 3u8,
+        };
+        let flags = (theme.dark as u8) | (style_bits << 1) | ((strong as u8) << 3);
         let key = GlassPanelKey {
             x_q: (rect.x * 4.0).round() as i32,
             y_q: (rect.y * 4.0).round() as i32,
@@ -576,6 +652,8 @@ impl<'a> GlassCanvas<'a> {
             wy_q: (self.win_log_y * 2.0).round() as i32,
             dpi_pct: (self.dpi_scale * 100.0).round() as u16,
             flags,
+            blur_q: (theme.glass_blur * 100.0).round().clamp(0.0, 100.0) as u8,
+            opacity_q: (theme.glass_opacity * 100.0).round().clamp(20.0, 100.0) as u8,
             wall_gen,
         };
 
@@ -737,17 +815,18 @@ impl<'a> GlassCanvas<'a> {
                 }
 
                 // 2. Vibrant Gaussian-blurred wallpaper glow via SIMD FillRoundedRectangle
-                let wall_opacity = if theme.dark {
+                let base_wall_op = if theme.dark {
                     if strong { 0.68 } else { 0.78 }
                 } else if strong {
                     0.20
                 } else {
                     0.28
                 };
+                let wall_opacity = scaled_wall_opacity(base_wall_op, theme);
                 let has_wall = self.fill_frosted_wallpaper_rr(rect, radius, wall_opacity);
 
                 // 3. Clean milky-white (or luminous smoked-quartz obsidian) frosted matte body
-                let veil_alpha = if has_wall {
+                let base_veil = if has_wall {
                     if theme.dark {
                         if strong { 0.82 } else { 0.74 }
                     } else if strong {
@@ -758,6 +837,7 @@ impl<'a> GlassCanvas<'a> {
                 } else {
                     bg.a
                 };
+                let veil_alpha = scaled_veil_alpha(base_veil, theme, 0.14, 0.97);
                 let bot_c = bg.with_alpha(veil_alpha);
                 let top_c = if theme.dark {
                     // Fold subtle top satin catch-light cleanly into primary gradient (saves 1 pass!)
@@ -821,17 +901,18 @@ impl<'a> GlassCanvas<'a> {
                 }
 
                 // 2. Clear crystal refraction bleed via SIMD FillRoundedRectangle
-                let wall_opacity = if theme.dark {
+                let base_wall_op = if theme.dark {
                     if strong { 0.56 } else { 0.64 }
                 } else if strong {
                     0.30
                 } else {
                     0.22
                 };
+                let wall_opacity = scaled_wall_opacity(base_wall_op, theme);
                 let has_wall = self.fill_frosted_wallpaper_rr(rect, radius, wall_opacity);
 
                 // 3. Clear translucent liquid-refraction crystal body (luminous black-sapphire in Dark Mode!)
-                let body_a = if has_wall {
+                let base_body_a = if has_wall {
                     if strong {
                         if theme.dark { 0.74 } else { 0.66 }
                     } else if theme.dark {
@@ -842,6 +923,7 @@ impl<'a> GlassCanvas<'a> {
                 } else {
                     bg.a
                 };
+                let body_a = scaled_veil_alpha(base_body_a, theme, 0.12, 0.95);
                 let bot_c = bg.with_alpha(body_a);
                 let top_c = if theme.dark {
                     // Subtle cool sapphire lift at top — NEVER chalky grey fog!
@@ -902,6 +984,146 @@ impl<'a> GlassCanvas<'a> {
                     self.stroke_rounded_rect(rect.inset(0.5, 0.5), radius, theme.glass_border, 1.3);
                     self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.95);
                 }
+            }
+            GlassStyle::Acrylic => {
+                // 1. Crisp Fluent depth elevation shadow
+                let shadow_base = theme.glass_shadow.a;
+                for (dy, spread, mul) in [(4.0, 4.5, 0.15), (1.8, 1.8, 0.24)] {
+                    let sr = RectF::new(
+                        rect.x - spread,
+                        rect.y + dy - spread * 0.35,
+                        rect.w + spread * 2.0,
+                        rect.h + spread * 1.35,
+                    );
+                    self.fill_rounded_rect(
+                        sr,
+                        radius + spread * 0.45,
+                        theme.glass_shadow.with_alpha(shadow_base * mul),
+                    );
+                }
+
+                // 2. High-luminosity diffused wallpaper bleed (signature Fluent Acrylic depth)
+                let base_wall_op = if theme.dark {
+                    if strong { 0.80 } else { 0.88 }
+                } else if strong {
+                    0.38
+                } else {
+                    0.48
+                };
+                let wall_opacity = scaled_wall_opacity(base_wall_op, theme);
+                let has_wall = self.fill_frosted_wallpaper_rr(rect, radius, wall_opacity);
+
+                // 3. Translucent neutral Fluent luminosity veil
+                let base_veil = if has_wall {
+                    if theme.dark {
+                        if strong { 0.74 } else { 0.64 }
+                    } else if strong {
+                        0.78
+                    } else {
+                        0.66
+                    }
+                } else {
+                    bg.a
+                };
+                let veil_a = scaled_veil_alpha(base_veil, theme, 0.12, 0.96);
+                let top_c = if theme.dark {
+                    Color::rgba(
+                        (bg.r + 0.042).min(1.0),
+                        (bg.g + 0.044).min(1.0),
+                        (bg.b + 0.052).min(1.0),
+                        (veil_a + 0.02).min(0.96),
+                    )
+                } else {
+                    Color::rgba(1.0, 1.0, 1.0, (veil_a + 0.04).min(0.96))
+                };
+                self.fill_gradient_rounded_rect(rect, radius, top_c, bg.with_alpha(veil_a));
+
+                // 4. Signature Fluent Acrylic tactile mineral frost micro-grain
+                let noise_op = if theme.dark {
+                    if strong { 0.17 } else { 0.21 }
+                } else if strong {
+                    0.22
+                } else {
+                    0.27
+                };
+                self.fill_frosted_noise_rr(rect, radius, noise_op);
+
+                // 5. Crisp Fluent inner edge highlight + hairline outer ring
+                if theme.dark {
+                    self.stroke_gradient_rounded_rect(
+                        rect.inset(0.5, 0.5),
+                        radius,
+                        Color::rgba(1.0, 1.0, 1.0, 0.38),
+                        Color::rgba(0.92, 0.95, 1.0, 0.14),
+                        1.05,
+                    );
+                    self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.9);
+                } else {
+                    self.stroke_rounded_rect(rect.inset(0.5, 0.5), radius, theme.glass_border, 1.1);
+                    self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.85);
+                }
+            }
+            GlassStyle::Mica => {
+                // 1. Calm, understated Windows 11 Mica elevation shadow
+                let shadow_base = theme.glass_shadow.a;
+                for (dy, spread, mul) in [(3.0, 3.5, 0.12), (1.2, 1.2, 0.18)] {
+                    let sr = RectF::new(
+                        rect.x - spread,
+                        rect.y + dy - spread * 0.3,
+                        rect.w + spread * 2.0,
+                        rect.h + spread * 1.25,
+                    );
+                    self.fill_rounded_rect(
+                        sr,
+                        radius + spread * 0.4,
+                        theme.glass_shadow.with_alpha(shadow_base * mul),
+                    );
+                }
+
+                // 2. Soft ambient desktop wallpaper tint bleeding gently through the satin surface
+                let base_wall_op = if theme.dark {
+                    if strong { 0.46 } else { 0.56 }
+                } else if strong {
+                    0.30
+                } else {
+                    0.38
+                };
+                let wall_opacity = scaled_wall_opacity(base_wall_op, theme);
+                let has_wall = self.fill_frosted_wallpaper_rr(rect, radius, wall_opacity);
+
+                // 3. Silky, grain-free Windows 11 Mica satin body (zero noisy frost texture!)
+                let base_veil = if has_wall {
+                    if theme.dark {
+                        if strong { 0.88 } else { 0.82 }
+                    } else if strong {
+                        0.90
+                    } else {
+                        0.84
+                    }
+                } else {
+                    bg.a
+                };
+                let veil_a = scaled_veil_alpha(base_veil, theme, 0.18, 0.98);
+                let top_c = if theme.dark {
+                    Color::rgba(
+                        (bg.r + 0.018).min(1.0),
+                        (bg.g + 0.020).min(1.0),
+                        (bg.b + 0.024).min(1.0),
+                        veil_a,
+                    )
+                } else {
+                    Color::rgba(
+                        (bg.r + 0.014).min(1.0),
+                        (bg.g + 0.014).min(1.0),
+                        (bg.b + 0.012).min(1.0),
+                        (veil_a + 0.015).min(0.98),
+                    )
+                };
+                self.fill_gradient_rounded_rect(rect, radius, top_c, bg.with_alpha(veil_a));
+
+                // 4. Whisper-thin calm Mica border
+                self.stroke_rounded_rect(rect.inset(0.5, 0.5), radius, theme.glass_border, 0.9);
+                self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.75);
             }
         }
     }
