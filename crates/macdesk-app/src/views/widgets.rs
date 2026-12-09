@@ -26,8 +26,10 @@ pub struct WidgetsView {
     pub editing: bool,
     hovered: bool,
     hover_pos: Option<(f32, f32)>,
+    last_hover_idx: Option<usize>,
     dragging: bool,
     drag_offset: (f32, f32),
+    last_drag_paint: std::time::Instant,
     hits: Vec<(RectF, WidgetHit)>,
     cur_h: i32,
     pub dirty: bool,
@@ -67,8 +69,10 @@ impl WidgetsView {
             editing: false,
             hovered: false,
             hover_pos: None,
+            last_hover_idx: None,
             dragging: false,
             drag_offset: (0.0, 0.0),
+            last_drag_paint: std::time::Instant::now() - std::time::Duration::from_secs(1),
             hits: Vec::new(),
             cur_h: 460,
             dirty: true,
@@ -113,15 +117,27 @@ impl WidgetsView {
                             .clamp(mon.left + 4, max_x);
                         let ny = (gy - (self.drag_offset.1 * scale).round() as i32)
                             .clamp(top_min, max_y);
-                        self.win.set_bounds(nx, ny, Self::W, self.cur_h);
-                        cfg.widgets.x = Some(nx);
-                        cfg.widgets.y = Some(ny);
-                        self.dirty = true;
+                        if nx != self.win.x || ny != self.win.y {
+                            self.win.set_bounds(nx, ny, Self::W, self.cur_h);
+                            cfg.widgets.x = Some(nx);
+                            cfg.widgets.y = Some(ny);
+                            if self.last_drag_paint.elapsed() >= std::time::Duration::from_millis(16) {
+                                self.last_drag_paint = std::time::Instant::now();
+                                self.dirty = true;
+                            }
+                        }
+                    } else {
+                        let next = self.hits.iter().position(|(r, _)| r.contains(x, y));
+                        if next != self.last_hover_idx {
+                            self.last_hover_idx = next;
+                            self.dirty = true;
+                        }
                     }
                 }
                 WindowEvent::PointerLeave => {
                     self.hovered = false;
                     self.hover_pos = None;
+                    self.last_hover_idx = None;
                     self.dirty = true;
                 }
                 WindowEvent::PointerDown {

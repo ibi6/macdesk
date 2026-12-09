@@ -48,9 +48,11 @@ pub struct SettingsView {
     sliders: Vec<SliderHit>,
     dragging_window: bool,
     drag_offset: (f32, f32),
+    last_drag_paint: std::time::Instant,
     dragging_slider: Option<&'static str>,
     recording_hotkey: Option<&'static str>,
     hover_pos: Option<(f32, f32)>,
+    last_hover_sig: Option<(usize, bool)>,
     pub dirty: bool,
 }
 
@@ -98,9 +100,11 @@ impl SettingsView {
             sliders: Vec::new(),
             dragging_window: false,
             drag_offset: (0.0, 0.0),
+            last_drag_paint: std::time::Instant::now() - std::time::Duration::from_secs(1),
             dragging_slider: None,
             recording_hotkey: None,
             hover_pos: None,
+            last_hover_sig: None,
             dirty: false,
         })
     }
@@ -111,6 +115,7 @@ impl SettingsView {
         self.open = true;
         self.minimized = false;
         self.needs_front = true;
+        self.last_hover_sig = None;
         self.dirty = true;
     }
 
@@ -130,6 +135,8 @@ impl SettingsView {
         }
         self.dragging_window = false;
         self.dragging_slider = None;
+        self.hover_pos = None;
+        self.last_hover_sig = None;
         self.win.hide_and_release();
         self.dirty = false;
     }
@@ -144,6 +151,8 @@ impl SettingsView {
         }
         self.dragging_window = false;
         self.dragging_slider = None;
+        self.hover_pos = None;
+        self.last_hover_sig = None;
         self.win.hide_and_release();
         self.dirty = false;
     }
@@ -220,8 +229,13 @@ impl SettingsView {
                         let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
                         let nx = gx - (self.drag_offset.0 * self.win.dpi_scale).round() as i32;
                         let ny = gy - (self.drag_offset.1 * self.win.dpi_scale).round() as i32;
-                        self.win.set_bounds(nx, ny, Self::W, Self::H);
-                        self.dirty = true;
+                        if nx != self.win.x || ny != self.win.y {
+                            self.win.set_bounds(nx, ny, Self::W, Self::H);
+                            if self.last_drag_paint.elapsed() >= std::time::Duration::from_millis(16) {
+                                self.last_drag_paint = std::time::Instant::now();
+                                self.dirty = true;
+                            }
+                        }
                     } else if let Some(skey) = self.dragging_slider {
                         if let Some(sh) = self.sliders.iter().find(|s| s.key == skey) {
                             let pct = slider_value_from_x(sh.rect, x) as f32 / 100.0;
@@ -230,12 +244,28 @@ impl SettingsView {
                             self.dirty = true;
                         }
                     } else {
-                        self.dirty = true;
+                        let hit_idx = self
+                            .hits
+                            .iter()
+                            .position(|(r, _)| r.contains(x, y))
+                            .unwrap_or(usize::MAX);
+                        let tl_hov = RectF::new(20.0, 20.0, 62.0, 18.0).contains(x, y);
+                        let sig = Some((hit_idx, tl_hov));
+                        if sig != self.last_hover_sig {
+                            self.last_hover_sig = sig;
+                            self.dirty = true;
+                        }
                     }
                 }
                 WindowEvent::PointerLeave => {
                     self.hover_pos = None;
-                    self.dirty = true;
+                    if self
+                        .last_hover_sig
+                        .take()
+                        .is_some_and(|(idx, tl)| idx != usize::MAX || tl)
+                    {
+                        self.dirty = true;
+                    }
                 }
                 WindowEvent::PointerUp {
                     button: MouseButton::Left,
@@ -282,6 +312,7 @@ impl SettingsView {
                                 self.active_tab = idx;
                                 self.wall_scroll = 0.0;
                                 self.log_scroll = 0.0;
+                                self.last_hover_sig = None;
                                 self.dirty = true;
                             }
                             SettingHit::Close => self.close(),
@@ -431,6 +462,7 @@ impl SettingsView {
         match key {
             "theme" => actions.push(AppAction::SetThemeMode(val)),
             "glassStyle" => cfg.glass_style = val,
+            "renderer" => cfg.renderer = val,
             "taskbar.mode" => actions.push(AppAction::SetTaskbarMode(val)),
             "dock.hoverStyle" => cfg.dock.hover_style = val,
             "dock.revealSensitivity" => cfg.dock.reveal_sensitivity = val,
@@ -758,6 +790,7 @@ impl SettingsView {
                 0 => {
                     fb.add_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色模式", "light"), ("深色模式", "dark")]);
                     fb.add_choices("界面材质风格", &cfg.glass_style, "glassStyle", &[("经典磨砂", "frosted"), ("液态玻璃", "liquid")]);
+                    fb.add_choices("图形渲染引擎", &cfg.renderer, "renderer", &[("软件省电 (WARP)", "warp"), ("硬件 GPU (重启生效)", "hw")]);
                     fb.add_choices("Windows 原生任务栏", &cfg.taskbar.mode, "taskbar.mode", &[("保持显示", "normal"), ("自动隐藏", "autohide"), ("完全隐藏", "hidden")]);
                     fb.add_toggle("开机自动启动", "登录 Windows 时自动拉起纯 Rust 原生桌面壳", cfg.launch_at_login, "launchAtLogin");
                     fb.add_toggle("护眼夜览 (Night Shift)", "硬件 Gamma 色温柔化，保护夜间视力", cfg.night_shift.enabled, "nightShift.enabled");

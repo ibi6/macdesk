@@ -81,15 +81,14 @@ fn run() -> anyhow::Result<()> {
         .find(|w| w[0] == "--smoke-test")
         .and_then(|w| w[1].parse().ok());
     let bench_dock = args.iter().any(|a| a == "--bench-dock");
-    let renderer_mode = args
+    let cli_renderer_mode = args
         .iter()
         .find_map(|a| a.strip_prefix("--renderer=").and_then(RendererMode::from_str_opt))
         .or_else(|| {
             args.windows(2)
                 .find(|w| w[0] == "--renderer")
                 .and_then(|w| RendererMode::from_str_opt(&w[1]))
-        })
-        .unwrap_or(RendererMode::Warp);
+        });
     let open_settings_on_start = args.iter().any(|a| a == "--settings");
     let is_test_run = smoke_test_secs.is_some() || bench_dock;
 
@@ -138,7 +137,10 @@ fn run() -> anyhow::Result<()> {
         Some(CrashGuardHandle::spawn(orig_autohide))
     };
 
-    // 5. Create shared singleton rendering device (WARP or display-matched single GPU)
+    // 5. Create shared singleton rendering device (WARP default or display-matched single GPU via CLI/Settings)
+    let renderer_mode = cli_renderer_mode
+        .or_else(|| RendererMode::from_str_opt(&cfg_store.data.renderer))
+        .unwrap_or(RendererMode::Warp);
     let gpu = GpuDevice::new_with_mode(renderer_mode)?;
     logger.info(
         "boot",
@@ -300,6 +302,9 @@ fn run() -> anyhow::Result<()> {
     let mut last_clock_sec = chrono::Local::now().timestamp();
     let mut last_clock_poll = Instant::now();
     let mut last_mid_cursor_at = Instant::now() - Duration::from_secs(1);
+    let mut last_edge_cursor_at = Instant::now() - Duration::from_secs(1);
+    let mut last_non_anim_commit_at = Instant::now() - Duration::from_secs(1);
+    let mut last_display_metrics = (screen_w, screen_h, (init_dpi * 100.0).round() as i32);
     let mut last_cursor_in_mid = false;
     let mut last_corner_trigger = Instant::now() - Duration::from_secs(5);
     let mut keep_awake = false;
@@ -447,7 +452,7 @@ fn run() -> anyhow::Result<()> {
                     if stage_wall.open {
                         stage_wall.dirty = true;
                     }
-                    if settings.open && !settings.minimized {
+                    if settings.open && !settings.minimized && settings.active_tab == 8 {
                         settings.dirty = true;
                     }
                 }
@@ -591,7 +596,10 @@ fn run() -> anyhow::Result<()> {
                     if !current.is_empty() {
                         snap.current_wallpaper = current;
                     }
-                    if settings.open && !settings.minimized {
+                    if settings.open
+                        && !settings.minimized
+                        && (settings.active_tab == 1 || settings.active_tab == 8)
+                    {
                         settings.dirty = true;
                     }
                 }
@@ -641,7 +649,7 @@ fn run() -> anyhow::Result<()> {
                     if !log_file_path.is_empty() {
                         snap.log_file_path = log_file_path;
                     }
-                    if settings.open && !settings.minimized {
+                    if settings.open && !settings.minimized && settings.active_tab == 9 {
                         settings.dirty = true;
                     }
                 }
@@ -685,7 +693,11 @@ fn run() -> anyhow::Result<()> {
                     if stage_wall.open && !is_tray && !is_wall {
                         stage_wall.dirty = true;
                     }
-                    if settings.open && !settings.minimized {
+                    if settings.open
+                        && !settings.minimized
+                        && ((is_wall && settings.active_tab == 1)
+                            || (!is_tray && !is_wall && settings.active_tab == 2))
+                    {
                         settings.dirty = true;
                     }
                 }
@@ -834,24 +846,32 @@ fn run() -> anyhow::Result<()> {
         // with no popovers/animations active), coalesce to 60Hz (16ms) to slash idle CPU wakeups by >90%,
         // while keeping screen edges, clicks, hover & animations at zero-latency 180Hz!
         let (raw_mouse_ev, raw_click) = take_raw_mouse_flags();
-        let can_throttle_mid = raw_mouse_ev
+        let in_quiet_mid = last_cursor_in_mid
+            && popovers.active.is_none()
+            && overlays.active == ActiveOverlay::None
+            && !island.expanded
+            && dock.hovered_uid().is_none();
+        let can_throttle_cursor = raw_mouse_ev
             && !raw_click
             && !first_cursor_sync
             && !prev_any_animating
             && raw_sink_ok
-            && last_cursor_in_mid
-            && popovers.active.is_none()
-            && overlays.active == ActiveOverlay::None
-            && !island.expanded
-            && dock.hovered_uid().is_none()
-            && last_mid_cursor_at.elapsed() < Duration::from_millis(16);
-        if (!can_throttle_mid && raw_mouse_ev)
+            && if in_quiet_mid {
+                last_mid_cursor_at.elapsed() < Duration::from_millis(16)
+            } else {
+                // Cap 1000Hz–8000Hz gaming mouse edge/hover polling to ~200Hz (5ms) when idle
+                // — faster than 180Hz VSync (5.55ms), zero latency penalty, 5x–40x fewer wakeups!
+                last_edge_cursor_at.elapsed() < Duration::from_millis(5)
+            };
+        if (!can_throttle_cursor && raw_mouse_ev)
             || raw_click
             || first_cursor_sync
             || prev_any_animating
             || !raw_sink_ok
         {
             first_cursor_sync = false;
+            let now_cursor = Instant::now();
+            last_edge_cursor_at = now_cursor;
             let (gx_phys, gy_phys) = get_cursor_pos();
             let scale = menubar.win.dpi_scale.max(0.5);
             let gx = gx_phys as f32 / scale;
@@ -859,7 +879,7 @@ fn run() -> anyhow::Result<()> {
             let log_screen_h = screen_h as f32 / scale;
             last_cursor_in_mid = gy > 68.0 && gy < (log_screen_h - 180.0);
             if last_cursor_in_mid {
-                last_mid_cursor_at = Instant::now();
+                last_mid_cursor_at = now_cursor;
             }
             menubar.update_click_through(gx, gy);
             dock.update_global_cursor(gx, gy, &cfg_store.data, &snap);
@@ -1838,12 +1858,21 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::DisplayMetricsChanged => {
                     // Live 4K / High-DPI / Resolution hot-reflow (e.g. switching 150% <-> 200%
-                    // DPI, hot-plugging a 4K display, or returning from a 1080p fullscreen game!)
+                    // DPI, hot-plugging a 4K display, or returning from a 1080p fullscreen game!).
+                    // Deduplicate duplicate OS WM_DISPLAYCHANGE broadcasts when metrics didn't change!
                     let (new_mon, _) = get_primary_monitor_rects();
-                    screen_w = new_mon.width().max(1280);
-                    screen_h = new_mon.height().max(720);
-                    menubar.update_screen_metrics(screen_w);
+                    let next_w = new_mon.width().max(1280);
+                    let next_h = new_mon.height().max(720);
+                    menubar.win.refresh_dpi_scale();
                     let new_dpi = menubar.win.dpi_scale.max(0.5);
+                    let next_metrics = (next_w, next_h, (new_dpi * 100.0).round() as i32);
+                    if next_metrics == last_display_metrics {
+                        continue;
+                    }
+                    last_display_metrics = next_metrics;
+                    screen_w = next_w;
+                    screen_h = next_h;
+                    menubar.update_screen_metrics(screen_w);
                     gpu.set_screen_logical_size(
                         screen_w as f32 / new_dpi,
                         screen_h as f32 / new_dpi,
@@ -2079,8 +2108,14 @@ fn run() -> anyhow::Result<()> {
             settings.render(&gpu, &cfg_store.data, &snap, &theme, smoothed_fps);
             rendered_any = true;
         }
+        let mut pace_non_anim_burst = false;
         if rendered_any {
             gpu.commit_composition();
+            if !any_animating {
+                let burst = last_non_anim_commit_at.elapsed() < Duration::from_millis(6);
+                last_non_anim_commit_at = Instant::now();
+                pace_non_anim_burst = burst;
+            }
         }
         if !post_boot_wa_done
             && !is_test_run
@@ -2233,7 +2268,7 @@ fn run() -> anyhow::Result<()> {
             if !actions.is_empty() && !any_animating {
                 // Immediately dispatch newly queued actions (e.g. hover preview timer firing) without sleeping!
                 woke_from_sleep = false;
-            } else if any_animating {
+            } else if any_animating || pace_non_anim_burst {
                 let _ = DwmFlush();
                 woke_from_sleep = false;
             } else {

@@ -450,10 +450,12 @@ impl DockView {
         for ev in self.win.drain_events() {
             match ev {
                 WindowEvent::PointerMove { x, y } => {
+                    let moved = self.mouse_x.is_none_or(|prev| (prev - x).abs() > 0.15);
                     if !self.pointer_inside && self.prox_spring.value < 0.06 {
                         self.smooth_mouse_x = Some(x);
                     }
                     self.mouse_x = Some(x);
+                    let was_inside = self.pointer_inside;
                     self.pointer_inside = true;
                     self.prox_spring.set_target(1.0);
                     // Live drag-to-reorder for pinned apps directly on the Dock (no SetCapture on WS_EX_NOACTIVATE!)
@@ -496,7 +498,9 @@ impl DockView {
                     }
                     let next_hov = self.hit_test_icon(x, y);
                     self.sync_hovered_uid(next_hov);
-                    self.dirty = true;
+                    if !was_inside || moved {
+                        self.dirty = true;
+                    }
                 }
                 WindowEvent::PointerLeave => {
                     if self.drag_pin.is_some() {

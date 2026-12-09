@@ -122,8 +122,10 @@ pub struct WidgetGalleryView {
     chosen_size: String,
     hits: Vec<(RectF, GalHit)>,
     hover_pos: Option<(f32, f32)>,
+    last_hover_idx: Option<usize>,
     dragging: bool,
     drag_offset: (f32, f32),
+    last_drag_paint: Instant,
     pub dirty: bool,
 }
 
@@ -162,8 +164,10 @@ impl WidgetGalleryView {
             chosen_size: "small".into(),
             hits: Vec::new(),
             hover_pos: None,
+            last_hover_idx: None,
             dragging: false,
             drag_offset: (0.0, 0.0),
+            last_drag_paint: Instant::now() - std::time::Duration::from_secs(1),
             dirty: false,
         })
     }
@@ -179,6 +183,8 @@ impl WidgetGalleryView {
         self.open = false;
         self.opened_at = None;
         self.dragging = false;
+        self.hover_pos = None;
+        self.last_hover_idx = None;
         self.win.hide_and_release();
         self.dirty = false;
     }
@@ -222,9 +228,24 @@ impl WidgetGalleryView {
                         let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
                         let nx = gx - (self.drag_offset.0 * self.win.dpi_scale).round() as i32;
                         let ny = gy - (self.drag_offset.1 * self.win.dpi_scale).round() as i32;
-                        self.win.set_bounds(nx, ny, Self::W, Self::H);
-                        self.dirty = true;
+                        if nx != self.win.x || ny != self.win.y {
+                            self.win.set_bounds(nx, ny, Self::W, Self::H);
+                            if self.last_drag_paint.elapsed() >= std::time::Duration::from_millis(16) {
+                                self.last_drag_paint = Instant::now();
+                                self.dirty = true;
+                            }
+                        }
                     } else {
+                        let next = self.hits.iter().position(|(r, _)| r.contains(x, y));
+                        if next != self.last_hover_idx {
+                            self.last_hover_idx = next;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::PointerLeave => {
+                    self.hover_pos = None;
+                    if self.last_hover_idx.take().is_some() {
                         self.dirty = true;
                     }
                 }

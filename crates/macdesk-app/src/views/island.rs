@@ -44,6 +44,7 @@ pub struct DynamicIslandView {
     hits: Vec<Hit>,
     tab_hits: Vec<(RectF, String)>,
     hover_pos: Option<(f32, f32)>,
+    last_hover_sig: Option<(u8, usize)>,
     cached_compact_w: f32,
     slot_dirty: bool,
     pub dirty: bool,
@@ -95,6 +96,7 @@ impl DynamicIslandView {
             hits: Vec::new(),
             tab_hits: Vec::new(),
             hover_pos: None,
+            last_hover_sig: None,
             cached_compact_w: 148.0,
             slot_dirty: true,
             dirty: true,
@@ -162,7 +164,7 @@ impl DynamicIslandView {
         self.win.set_click_through(!inside);
         if !inside && self.hover_pos.is_some() {
             self.hover_pos = None;
-            if self.expanded {
+            if self.expanded && self.last_hover_sig.take().is_some_and(|(k, _)| k != 0) {
                 self.dirty = true;
             }
         }
@@ -180,14 +182,29 @@ impl DynamicIslandView {
             match ev {
                 WindowEvent::PointerMove { x, y } => {
                     self.hover_pos = Some((x, y));
-                    // Compact pill has no hover highlight — skip needless 180Hz repaints unless expanded!
+                    // Compact pill has no hover highlight — skip needless 180Hz repaints unless expanded
+                    // AND hovered control inside the expanded island actually changed!
                     if self.expanded {
-                        self.dirty = true;
+                        let sig = if let Some(idx) =
+                            self.tab_hits.iter().position(|(r, _)| r.contains(x, y))
+                        {
+                            (1u8, idx)
+                        } else if let Some(idx) =
+                            self.hits.iter().position(|h| h.rect.contains(x, y))
+                        {
+                            (2u8, idx)
+                        } else {
+                            (0u8, 0)
+                        };
+                        if self.last_hover_sig != Some(sig) {
+                            self.last_hover_sig = Some(sig);
+                            self.dirty = true;
+                        }
                     }
                 }
                 WindowEvent::PointerLeave => {
                     self.hover_pos = None;
-                    if self.expanded {
+                    if self.expanded && self.last_hover_sig.take().is_some_and(|(k, _)| k != 0) {
                         self.dirty = true;
                     }
                 }

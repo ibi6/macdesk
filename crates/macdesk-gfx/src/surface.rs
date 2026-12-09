@@ -1,4 +1,4 @@
-use crate::canvas::GlassCanvas;
+use crate::canvas::{GlassCanvas, GlassPanelCache};
 use crate::device::GpuDevice;
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
@@ -413,6 +413,7 @@ struct SwapChainState {
     grad_cache: RefCell<HashMap<(u32, u32), ID2D1LinearGradientBrush>>,
     noise_brush: RefCell<Option<ID2D1BitmapBrush1>>,
     wall_brush: RefCell<Option<(u64, ID2D1BitmapBrush1, f32, f32)>>,
+    panel_cache: RefCell<GlassPanelCache>,
     _target_bmp: ID2D1Bitmap1,
     phys_w: u32,
     phys_h: u32,
@@ -652,6 +653,10 @@ impl ComposedWindow {
                             grad_cache: sc.grad_cache,
                             noise_brush: sc.noise_brush,
                             wall_brush: sc.wall_brush,
+                            panel_cache: {
+                                sc.panel_cache.borrow_mut().clear();
+                                sc.panel_cache
+                            },
                             _target_bmp: new_bmp,
                             phys_w,
                             phys_h,
@@ -849,6 +854,7 @@ impl ComposedWindow {
                 grad_cache: RefCell::new(HashMap::with_capacity(24)),
                 noise_brush: RefCell::new(None),
                 wall_brush: RefCell::new(None),
+                panel_cache: RefCell::new(GlassPanelCache::default()),
                 _target_bmp: target_bmp,
                 phys_w,
                 phys_h,
@@ -879,6 +885,8 @@ impl ComposedWindow {
                 &sc.grad_cache,
                 &sc.noise_brush,
                 &sc.wall_brush,
+                &sc.panel_cache,
+                scale,
                 win_log_x,
                 win_log_y,
                 self.width as f32,

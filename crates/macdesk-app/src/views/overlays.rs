@@ -52,6 +52,7 @@ pub struct OverlayHost {
     hits: Vec<Hit>,
     right_hits: Vec<(RectF, String, String)>, // (rect, path, app_name)
     hover_pos: Option<(f32, f32)>,
+    last_hover_idx: Option<usize>,
     requested_icons: std::collections::HashSet<String>,
     pub dirty: bool,
 }
@@ -89,6 +90,7 @@ impl OverlayHost {
             hits: Vec::new(),
             right_hits: Vec::new(),
             hover_pos: None,
+            last_hover_idx: None,
             requested_icons: std::collections::HashSet::new(),
             dirty: false,
         })
@@ -99,6 +101,7 @@ impl OverlayHost {
         self.page = 0;
         self.status_toast = None;
         self.hover_pos = None;
+        self.last_hover_idx = None;
         self.opened_at = Some(Instant::now());
         self.needs_front = !matches!(next, ActiveOverlay::Osd { .. });
         self.active = next;
@@ -110,6 +113,8 @@ impl OverlayHost {
         self.opened_at = None;
         self.needs_front = false;
         self.status_toast = None;
+        self.hover_pos = None;
+        self.last_hover_idx = None;
         self.win.hide_and_release();
         self.dirty = false;
     }
@@ -256,11 +261,21 @@ impl OverlayHost {
                 }
                 WindowEvent::PointerMove { x, y } => {
                     self.hover_pos = Some((x, y));
-                    self.dirty = true;
+                    if matches!(self.active, ActiveOverlay::ColorPicker) {
+                        self.dirty = true;
+                    } else {
+                        let next = self.hits.iter().position(|h| h.rect.contains(x, y));
+                        if next != self.last_hover_idx {
+                            self.last_hover_idx = next;
+                            self.dirty = true;
+                        }
+                    }
                 }
                 WindowEvent::PointerLeave => {
                     self.hover_pos = None;
-                    self.dirty = true;
+                    if self.last_hover_idx.take().is_some() {
+                        self.dirty = true;
+                    }
                 }
                 WindowEvent::PointerDown {
                     x,

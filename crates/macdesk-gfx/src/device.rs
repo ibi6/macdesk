@@ -89,6 +89,7 @@ pub struct GpuDevice {
     pub dcomp_device: IDCompositionDevice,
     pub dwrite_factory: IDWriteFactory,
     pub shared_upload_ctx: ID2D1DeviceContext,
+    pub bake_ctx: ID2D1DeviceContext,
     pub round_stroke_style: Option<ID2D1StrokeStyle>,
     pub renderer_mode: RendererMode,
     pub renderer_name: String,
@@ -298,6 +299,9 @@ impl GpuDevice {
             let shared_upload_ctx = d2d_device
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                 .context("shared upload D2D ctx")?;
+            let bake_ctx = d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .context("glass panel bake D2D ctx")?;
 
             let style_props = D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND,
@@ -317,6 +321,7 @@ impl GpuDevice {
                 dcomp_device,
                 dwrite_factory,
                 shared_upload_ctx,
+                bake_ctx,
                 round_stroke_style,
                 renderer_mode: actual_mode,
                 renderer_name,
@@ -512,6 +517,11 @@ impl GpuDevice {
 
     pub fn frosted_wallpaper(&self) -> Option<(u64, ID2D1Bitmap1, u32, u32)> {
         self.frosted_wallpaper.lock().clone()
+    }
+
+    pub fn frosted_wallpaper_gen(&self) -> u64 {
+        self.frosted_wallpaper_gen
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn commit_composition(&self) {

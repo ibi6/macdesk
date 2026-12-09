@@ -11,6 +11,7 @@ pub struct MacDeskConfig {
     pub theme: String,       // auto | light | dark
     pub glass_style: String, // frosted | liquid
     pub brand_style: String, // clean | classic
+    pub renderer: String,    // warp | hw
     pub launch_at_login: bool,
     pub dock: DockConfig,
     pub menubar: MenuBarConfig,
@@ -43,6 +44,7 @@ impl Default for MacDeskConfig {
             theme: "auto".into(),
             glass_style: "frosted".into(),
             brand_style: "clean".into(),
+            renderer: "warp".into(),
             launch_at_login: false,
             dock: DockConfig::default(),
             menubar: MenuBarConfig::default(),

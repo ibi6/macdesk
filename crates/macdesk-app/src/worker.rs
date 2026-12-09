@@ -908,6 +908,10 @@ impl BackgroundRuntime {
                     let mut stage2_done = false;
                     let mut stage3_done = false;
 
+                    // Lazily bound failed icon extraction retries (max 2 retries with 15s cooldown)
+                    // so elevated/UWP/game windows without icons NEVER cause an infinite disk/WM_GETICON
+                    // extraction storm on every window title/focus event!
+                    let mut icon_fail_retries: HashMap<String, (u8, Instant)> = HashMap::new();
                     let mut last_win_sig: u64 = 0;
                     let mut win_dirty = true;
                     let mut win_dirty_since = Instant::now() - Duration::from_secs(1);
@@ -1135,7 +1139,20 @@ impl BackgroundRuntime {
                                 } else {
                                     w.exe_path.clone()
                                 };
-                                if seen_h.lock().insert(key.clone()) {
+                                let can_try = {
+                                    let seen = seen_h.lock();
+                                    if seen.contains(&key) {
+                                        false
+                                    } else if let Some(&(tries, last_at)) =
+                                        icon_fail_retries.get(&key)
+                                    {
+                                        tries < 2 && last_at.elapsed() >= Duration::from_secs(15)
+                                    } else {
+                                        true
+                                    }
+                                };
+                                if can_try {
+                                    seen_h.lock().insert(key.clone());
                                     let bmp_opt = if is_uwp || w.exe_path.is_empty() {
                                         extract_window_icon_bgra(w.hwnd, icon_px as u32)
                                             .or_else(|| extract_icon_bgra(&w.exe_path, icon_px))
@@ -1144,11 +1161,19 @@ impl BackgroundRuntime {
                                             .or_else(|| extract_window_icon_bgra(w.hwnd, icon_px as u32))
                                     };
                                     if let Some(bmp) = bmp_opt {
+                                        icon_fail_retries.remove(&key);
                                         let _ = ev_tx_h
                                             .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
                                         new_icon_sent = true;
                                     } else {
-                                        seen_h.lock().remove(&key);
+                                        let entry = icon_fail_retries
+                                            .entry(key.clone())
+                                            .or_insert((0, Instant::now()));
+                                        entry.0 = entry.0.saturating_add(1);
+                                        entry.1 = Instant::now();
+                                        if entry.0 < 2 {
+                                            seen_h.lock().remove(&key);
+                                        }
                                     }
                                 }
                             }

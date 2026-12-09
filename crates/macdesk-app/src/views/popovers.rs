@@ -93,6 +93,7 @@ pub struct PopoverHost {
     dragging: Option<DragSlider>,
     last_drag_val: Option<u8>,
     hover_pos: Option<(f32, f32)>,
+    last_hover_sig: Option<(u8, usize)>,
     cal_month_offset: i32,
     tray_scroll: f32,
     tray_max_scroll: f32,
@@ -136,6 +137,7 @@ impl PopoverHost {
             dragging: None,
             last_drag_val: None,
             hover_pos: None,
+            last_hover_sig: None,
             cal_month_offset: 0,
             tray_scroll: 0.0,
             tray_max_scroll: 0.0,
@@ -181,6 +183,7 @@ impl PopoverHost {
         self.dragging = None;
         self.last_drag_val = None;
         self.hover_pos = None;
+        self.last_hover_sig = None;
         self.dock_preview_hide_at = None;
         self.opened_at = Some(Instant::now());
         self.active = next;
@@ -198,6 +201,8 @@ impl PopoverHost {
         }
         self.dragging = None;
         self.last_drag_val = None;
+        self.hover_pos = None;
+        self.last_hover_sig = None;
         self.dock_preview_hide_at = None;
         self.win.hide_and_release();
         self.dirty = false;
@@ -424,6 +429,7 @@ impl PopoverHost {
                 WindowEvent::PointerMove { x, y } => {
                     self.hover_pos = Some((x, y));
                     if let Some(ref drag) = self.dragging {
+                        let mut changed = false;
                         match drag {
                             DragSlider::MasterVol => {
                                 if let Some(r) = self.vol_slider {
@@ -431,6 +437,7 @@ impl PopoverHost {
                                     if self.last_drag_val != Some(v) {
                                         self.last_drag_val = Some(v);
                                         actions.push(AppAction::SetMasterVolume(v));
+                                        changed = true;
                                     }
                                 }
                             }
@@ -440,6 +447,7 @@ impl PopoverHost {
                                     if self.last_drag_val != Some(v) {
                                         self.last_drag_val = Some(v);
                                         actions.push(AppAction::SetBrightness(v));
+                                        changed = true;
                                     }
                                 }
                             }
@@ -452,17 +460,48 @@ impl PopoverHost {
                                             key: key.clone(),
                                             volume: v,
                                         });
+                                        changed = true;
                                     }
                                 }
                             }
                         }
+                        if changed {
+                            self.dirty = true;
+                        }
+                    } else {
+                        let sig = if let Some(idx) =
+                            self.hits.iter().position(|h| h.rect.contains(x, y))
+                        {
+                            (1u8, idx)
+                        } else if let Some(idx) = self
+                            .power_confirm_hits
+                            .iter()
+                            .position(|(r, _)| r.contains(x, y))
+                        {
+                            (2u8, idx)
+                        } else if matches!(self.active, ActivePopover::Calendar { .. })
+                            && RectF::new(220.0, 18.0, 30.0, 26.0).contains(x, y)
+                        {
+                            (3u8, 0)
+                        } else if matches!(self.active, ActivePopover::Calendar { .. })
+                            && RectF::new(258.0, 18.0, 30.0, 26.0).contains(x, y)
+                        {
+                            (3u8, 1)
+                        } else {
+                            (0u8, 0)
+                        };
+                        if self.last_hover_sig != Some(sig) {
+                            self.last_hover_sig = Some(sig);
+                            self.dirty = true;
+                        }
                     }
-                    self.dirty = true;
                 }
                 WindowEvent::PointerLeave => {
                     if self.dragging.is_none() {
                         self.hover_pos = None;
-                        self.dirty = true;
+                        if self.last_hover_sig.take().is_some_and(|(k, _)| k != 0) {
+                            self.dirty = true;
+                        }
                     }
                 }
                 WindowEvent::PointerUp {

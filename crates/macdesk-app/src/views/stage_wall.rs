@@ -238,6 +238,7 @@ pub struct StageWallView {
     rail_lock_divider_x: Option<f32>,
     dragging_rail_hwnd: Option<isize>,
     hover_pos: Option<(f32, f32)>,
+    last_hover_sig: Option<(u8, usize)>,
     scroll_offset: usize,
     dwm_thumbs: DwmThumbManager,
     pub dirty: bool,
@@ -284,6 +285,7 @@ impl StageWallView {
             rail_lock_divider_x: None,
             dragging_rail_hwnd: None,
             hover_pos: None,
+            last_hover_sig: None,
             scroll_offset: 0,
             dwm_thumbs: DwmThumbManager::default(),
             dirty: false,
@@ -313,6 +315,8 @@ impl StageWallView {
             self.input_hwnd = 0;
             self.search_query.clear();
             self.dragging_rail_hwnd = None;
+            self.hover_pos = None;
+            self.last_hover_sig = None;
             self.capture_clipboard_to_basket();
             self.dirty = true;
         }
@@ -323,6 +327,8 @@ impl StageWallView {
         self.open = false;
         self.input_hwnd = 0;
         self.dragging_rail_hwnd = None;
+        self.hover_pos = None;
+        self.last_hover_sig = None;
         self.win.hide_and_release();
         self.dirty = false;
     }
@@ -644,8 +650,37 @@ impl StageWallView {
                                 }
                             }
                         }
+                    } else {
+                        let sig = if let Some(idx) =
+                            self.hits.iter().position(|(r, _)| r.contains(x, y))
+                        {
+                            (1u8, idx)
+                        } else if let Some(idx) = self
+                            .rail_slots
+                            .iter()
+                            .position(|s| s.rect.contains(x, y))
+                        {
+                            (2u8, idx)
+                        } else if let Some(idx) = self
+                            .card_viewports
+                            .iter()
+                            .position(|(r, _)| r.contains(x, y))
+                        {
+                            (3u8, idx)
+                        } else {
+                            (0u8, 0)
+                        };
+                        if self.last_hover_sig != Some(sig) {
+                            self.last_hover_sig = Some(sig);
+                            self.dirty = true;
+                        }
                     }
-                    self.dirty = true;
+                }
+                WindowEvent::PointerLeave => {
+                    self.hover_pos = None;
+                    if self.last_hover_sig.take().is_some_and(|(k, _)| k != 0) {
+                        self.dirty = true;
+                    }
                 }
                 WindowEvent::PointerUp {
                     button: MouseButton::Left,
