@@ -1671,6 +1671,53 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
+    /// Draws a cached `ID2D1Bitmap1` clipped cleanly to a rounded rectangle using `ID2D1BitmapBrush`.
+    pub fn draw_bitmap_rounded(
+        &self,
+        bmp: &ID2D1Bitmap1,
+        dst: RectF,
+        radius: f32,
+        opacity: f32,
+    ) {
+        if radius <= 0.1 {
+            self.draw_bitmap(bmp, dst, opacity);
+            return;
+        }
+        unsafe {
+            let sz = bmp.GetSize();
+            if sz.width <= 0.0 || sz.height <= 0.0 {
+                return;
+            }
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let Ok(brush) =
+                ID2D1DeviceContext::CreateBitmapBrush(self.ctx, bmp, Some(&props), None)
+            else {
+                self.draw_bitmap(bmp, dst, opacity);
+                return;
+            };
+            let mat = Matrix3x2 {
+                M11: dst.w / sz.width,
+                M12: 0.0,
+                M21: 0.0,
+                M22: dst.h / sz.height,
+                M31: dst.x,
+                M32: dst.y,
+            };
+            brush.SetTransform(&mat);
+            brush.SetOpacity(opacity.clamp(0.0, 1.0));
+            let rr = D2D1_ROUNDED_RECT {
+                rect: dst.to_d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.ctx.FillRoundedRectangle(&rr, &brush);
+        }
+    }
+
     /// Draws a circular progress arc (for CPU/RAM/Battery/Pomodoro gauges).
     pub fn draw_arc_ring(
         &self,

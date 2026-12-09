@@ -18,13 +18,14 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItemImageFactory, SHCreateItemFromParsingName,
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH, SIIGBF,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
+    DesktopWallpaper, FileOpenDialog, IDesktopWallpaper, IFileOpenDialog, IShellItemImageFactory,
+    SHCreateItemFromParsingName, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    SIGDN_FILESYSPATH, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
@@ -211,6 +212,15 @@ pub fn apply_wallpaper(path: &str) -> bool {
     }
     let wide = to_wide(path);
     unsafe {
+        // Prefer IDesktopWallpaper COM so Explorer updates only the wallpaper without
+        // broadcasting WM_SETTINGCHANGE (which otherwise scrambles desktop icon positions).
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(dw) = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
+        {
+            if dw.SetWallpaper(PCWSTR::null(), PCWSTR(wide.as_ptr())).is_ok() {
+                return true;
+            }
+        }
         SystemParametersInfoW(
             SPI_SETDESKWALLPAPER,
             0,

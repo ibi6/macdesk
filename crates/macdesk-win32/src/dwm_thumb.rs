@@ -1,12 +1,14 @@
 use crate::util::hwnd_from_isize;
 use macdesk_core::dock_metrics::ScreenRect;
 use std::collections::HashMap;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT, SIZE};
 use windows::Win32::Graphics::Dwm::{
-    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
-    DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+    DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
+    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThumbSlot {
@@ -99,11 +101,17 @@ impl DwmThumbManager {
                 }
             } else if let Some(sz) = src_size {
                 if sz.cx > 0 && sz.cy > 0 {
-                    (
-                        RECT::default(),
-                        false,
-                        fit_dims(sz.cx as f32, sz.cy as f32, slot.dst_rect),
-                    )
+                    if let Some(vis_rc) = visible_frame_source_rect(hwnd_from_isize(slot.src_hwnd), sz) {
+                        let sw = (vis_rc.right - vis_rc.left).max(1) as f32;
+                        let sh = (vis_rc.bottom - vis_rc.top).max(1) as f32;
+                        (vis_rc, true, fit_dims(sw, sh, slot.dst_rect))
+                    } else {
+                        (
+                            RECT::default(),
+                            false,
+                            fit_dims(sz.cx as f32, sz.cy as f32, slot.dst_rect),
+                        )
+                    }
                 } else {
                     (RECT::default(), false, slot.dst_rect)
                 }
@@ -178,5 +186,56 @@ fn fit_dims(sw: f32, sh: f32, dst: ScreenRect) -> ScreenRect {
         top: oy,
         right: ox + rw,
         bottom: oy + rh,
+    }
+}
+
+/// Computes the source crop rect in thumbnail pixel coordinates that strips Windows 10/11's
+/// invisible ~7px DWM resize/shadow margins so thumbnail edges align symmetrically on all 4 sides.
+fn visible_frame_source_rect(src: HWND, sz: SIZE) -> Option<RECT> {
+    if sz.cx <= 32 || sz.cy <= 32 {
+        return None;
+    }
+    unsafe {
+        if IsIconic(src).as_bool() {
+            return None;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(src, &mut wr).is_err() {
+            return None;
+        }
+        let mut er = RECT::default();
+        if DwmGetWindowAttribute(
+            src,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut er as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let ww = wr.right - wr.left;
+        let wh = wr.bottom - wr.top;
+        if ww <= 0 || wh <= 0 {
+            return None;
+        }
+        let il = ((er.left - wr.left).max(0) as f32 * (sz.cx as f32 / ww as f32)).round() as i32;
+        let it = ((er.top - wr.top).max(0) as f32 * (sz.cy as f32 / wh as f32)).round() as i32;
+        let ir = ((wr.right - er.right).max(0) as f32 * (sz.cx as f32 / ww as f32)).round() as i32;
+        let ib =
+            ((wr.bottom - er.bottom).max(0) as f32 * (sz.cy as f32 / wh as f32)).round() as i32;
+        if il == 0 && it == 0 && ir == 0 && ib == 0 {
+            return None;
+        }
+        let left = il.clamp(0, sz.cx - 16);
+        let top = it.clamp(0, sz.cy - 16);
+        let right = (sz.cx - ir).clamp(left + 16, sz.cx);
+        let bottom = (sz.cy - ib).clamp(top + 16, sz.cy);
+        Some(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
     }
 }

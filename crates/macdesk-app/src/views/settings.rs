@@ -1042,7 +1042,7 @@ impl SettingsView {
 
                         let img_r = RectF::new(card.x, card.y, card.w, card.h - 26.0);
                         if let Some(bmp) = gpu.get_cached_bitmap(&w.thumb_key) {
-                            c.draw_bitmap(&bmp, img_r, 1.0);
+                            c.draw_bitmap_rounded(&bmp, img_r, 12.0, 1.0);
                         } else {
                             let top_c = Color::rgb_u8(w.accent_top[0], w.accent_top[1], w.accent_top[2], 1.0);
                             let bot_c = Color::rgb_u8(w.accent_bot[0], w.accent_bot[1], w.accent_bot[2], 1.0);

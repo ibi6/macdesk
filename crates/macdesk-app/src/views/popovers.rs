@@ -3625,11 +3625,27 @@ impl PopoverHost {
                             true,
                         );
 
+                        let thumb_box = RectF::new(
+                            card.x + 8.0,
+                            card.y + 28.0,
+                            card.w - 16.0,
+                            card.h - 36.0,
+                        );
+                        c.fill_rounded_rect(
+                            thumb_box,
+                            8.0,
+                            if theme.dark {
+                                Color::rgba(0.05, 0.06, 0.09, 0.45)
+                            } else {
+                                Color::rgba(0.0, 0.0, 0.0, 0.06)
+                            },
+                        );
+                        let thumb_inner = thumb_box.inset(3.0, 3.0);
                         let thumb_rect = ScreenRect {
-                            left: ((card.x + 8.0) * dpi).round() as i32,
-                            top: ((card.y + 26.0) * dpi).round() as i32,
-                            right: ((card.right() - 8.0) * dpi).round() as i32,
-                            bottom: ((card.bottom() - 8.0) * dpi).round() as i32,
+                            left: (thumb_inner.x * dpi).round() as i32,
+                            top: (thumb_inner.y * dpi).round() as i32,
+                            right: (thumb_inner.right() * dpi).round() as i32,
+                            bottom: (thumb_inner.bottom() * dpi).round() as i32,
                         };
                         thumb_slots.push((*hwnd, thumb_rect));
                         hits.push(Hit {
