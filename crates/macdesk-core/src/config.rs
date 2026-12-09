@@ -268,12 +268,35 @@ impl Default for TaskbarConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct TrayConfig {
     pub view_mode: String, // list | grid
+    /// Durable tray pin keys (e.g. `exe:wechat`, `exe:clash-verge`) pinned onto the top MenuBar right wing.
+    pub pinned_apps: Vec<String>,
 }
 
 impl Default for TrayConfig {
     fn default() -> Self {
         Self {
             view_mode: "list".into(),
+            pinned_apps: Vec::new(),
+        }
+    }
+}
+
+impl TrayConfig {
+    pub fn is_pinned(&self, key: &str) -> bool {
+        self.pinned_apps.iter().any(|k| k.eq_ignore_ascii_case(key))
+    }
+
+    /// Toggles whether `key` is pinned in the top MenuBar; returns `true` if now pinned.
+    pub fn toggle_pin(&mut self, key: String) -> bool {
+        if let Some(pos) = self.pinned_apps.iter().position(|k| k.eq_ignore_ascii_case(&key)) {
+            self.pinned_apps.remove(pos);
+            false
+        } else {
+            if self.pinned_apps.len() >= 16 {
+                self.pinned_apps.remove(0);
+            }
+            self.pinned_apps.push(key);
+            true
         }
     }
 }
@@ -1078,6 +1101,7 @@ pub struct ConfigStore {
     dir: PathBuf,
     file: PathBuf,
     orig_file: PathBuf,
+    pub is_first_launch: bool,
     pub data: MacDeskConfig,
 }
 
@@ -1093,6 +1117,7 @@ impl ConfigStore {
         fs::create_dir_all(&dir).with_context(|| format!("create config dir {}", dir.display()))?;
         let file = dir.join("config.json");
         let orig_file = dir.join("original.json");
+        let is_first_launch = !file.exists() && !file.with_extension("json.bak").exists();
 
         let mut data = Self::read_config_with_fallback(&file);
         if orig_file.exists() {
@@ -1150,6 +1175,7 @@ impl ConfigStore {
             dir,
             file,
             orig_file,
+            is_first_launch,
             data,
         })
     }
@@ -1371,7 +1397,29 @@ mod tests {
             h.join().unwrap();
         }
         let loaded = ConfigStore::load_from(&dir).unwrap();
+        assert!(!loaded.is_first_launch);
         assert!(loaded.data.dock.icon_size >= 44.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_pin_toggle_and_first_launch_detection_work() {
+        let dir = std::env::temp_dir().join(format!("macdesk_rs_traypin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ConfigStore::load_from(&dir).unwrap();
+        assert!(store.is_first_launch);
+
+        assert!(store.data.tray.toggle_pin("exe:wechat".into()));
+        assert!(store.data.tray.is_pinned("exe:wechat"));
+        assert!(store.data.tray.is_pinned("EXE:WECHAT"));
+        store.save().unwrap();
+
+        let reloaded = ConfigStore::load_from(&dir).unwrap();
+        assert!(!reloaded.is_first_launch);
+        assert_eq!(reloaded.data.tray.pinned_apps, vec!["exe:wechat"]);
+
+        assert!(!store.data.tray.toggle_pin("exe:wechat".into()));
+        assert!(!store.data.tray.is_pinned("exe:wechat"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

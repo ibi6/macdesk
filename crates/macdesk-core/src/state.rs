@@ -111,6 +111,37 @@ pub struct TrayAppItem {
     pub is_system: bool,
 }
 
+impl TrayAppItem {
+    /// Returns a durable, reboot-resilient identifier used to pin favorite tray icons
+    /// permanently onto the right side of the top MenuBar.
+    pub fn pin_key(&self) -> String {
+        if self.is_system {
+            let t = self.title.trim().to_ascii_lowercase();
+            return format!("sys:{}", if t.is_empty() { "device" } else { &t });
+        }
+        if !self.exe_path.trim().is_empty() {
+            if let Some(stem) = std::path::Path::new(&self.exe_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+            {
+                let low = stem.trim().to_ascii_lowercase();
+                if !low.is_empty() {
+                    let norm = match low.as_str() {
+                        "wechat" | "weixin" => "wechat",
+                        "qq" | "qqnt" | "qqsclauncher" => "qq",
+                        "dingtalk" | "dingtalklauncher" => "dingtalk",
+                        "feishu" | "lark" => "feishu",
+                        other => other,
+                    };
+                    return format!("exe:{norm}");
+                }
+            }
+        }
+        let t = self.title.trim().to_ascii_lowercase();
+        format!("title:{}", if t.is_empty() { &self.id } else { &t })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NotificationItem {
     pub id: i64,
@@ -250,4 +281,40 @@ pub struct AppSnapshot {
     pub night_shift: bool,
     pub cam_in_use: bool,
     pub mic_in_use: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_pin_key_normalizes_aliases_and_system_items() {
+        let wx = TrayAppItem {
+            exe_path: r"C:\Program Files\Tencent\Weixin\Weixin.exe".into(),
+            title: "微信".into(),
+            ..Default::default()
+        };
+        let wx_old = TrayAppItem {
+            exe_path: r"D:\Apps\WeChat\WeChat.exe".into(),
+            title: "WeChat".into(),
+            ..Default::default()
+        };
+        assert_eq!(wx.pin_key(), "exe:wechat");
+        assert_eq!(wx_old.pin_key(), "exe:wechat");
+
+        let qq = TrayAppItem {
+            exe_path: r"C:\QQNT\QQNT.exe".into(),
+            title: "QQ".into(),
+            ..Default::default()
+        };
+        assert_eq!(qq.pin_key(), "exe:qq");
+
+        let bt = TrayAppItem {
+            exe_path: r"C:\Windows\explorer.exe".into(),
+            title: "蓝牙设备".into(),
+            is_system: true,
+            ..Default::default()
+        };
+        assert_eq!(bt.pin_key(), "sys:蓝牙设备");
+    }
 }

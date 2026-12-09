@@ -51,11 +51,11 @@ use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
 use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, focus_window, get_cursor_pos, get_primary_monitor_rects,
     get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
-    open_native_system_tray, power_action, refit_maximized_windows_to_work_area,
-    relaunch_as_admin, restore_default_work_area, restore_original_system_state,
-    set_gamma_brightness, set_keep_awake, set_night_shift, set_primary_work_area_insets,
-    set_taskbar_mode, set_taskbar_mode_explicit, show_desktop, snap_foreground_window,
-    snapshot_original_system_state, toggle_pin_top, SnapLayout,
+    open_native_system_tray, power_action, primary_bottom_taskbar_height_px,
+    refit_maximized_windows_to_work_area, relaunch_as_admin, restore_default_work_area,
+    restore_original_system_state, set_gamma_brightness, set_keep_awake, set_night_shift,
+    set_primary_work_area_insets, set_taskbar_mode, set_taskbar_mode_explicit, show_desktop,
+    snap_foreground_window, snapshot_original_system_state, toggle_pin_top, SnapLayout,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -251,6 +251,27 @@ fn run() -> anyhow::Result<()> {
     if cfg_store.data.taskbar.mode != "normal" && !is_test_run {
         set_taskbar_mode(&cfg_store.data.taskbar.mode);
     }
+    let sync_taskbar_lift =
+        |dock: &mut DockView,
+         popovers: &mut PopoverHost,
+         cfg: &macdesk_core::config::MacDeskConfig,
+         temp_tb: bool| {
+            let effective_visible = match cfg.taskbar.mode.as_str() {
+                "normal" => !temp_tb,
+                "hidden" => temp_tb,
+                _ => false,
+            };
+            let lift = if effective_visible {
+                primary_bottom_taskbar_height_px()
+            } else {
+                0
+            };
+            dock.set_taskbar_lift_px(lift);
+            popovers.set_taskbar_lift_px(lift);
+        };
+    if !is_test_run {
+        sync_taskbar_lift(&mut dock, &mut popovers, &cfg_store.data, false);
+    }
     // Reserve top MenuBar + bottom Dock work areas cleanly so maximized windows NEVER lose their
     // titlebars, search bars, or top-right minimize/maximize/close buttons!
     let own_hwnd_set: HashSet<isize> = [
@@ -344,6 +365,12 @@ fn run() -> anyhow::Result<()> {
         win11_icons_requested = true;
         bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));
     }
+    if !cfg_store.data.tray.pinned_apps.is_empty() && !is_test_run {
+        bg.send(WorkerCommand::LoadTray);
+    }
+    if cfg_store.is_first_launch && !is_test_run && !open_settings_on_start {
+        popovers.toggle(ActivePopover::Onboarding);
+    }
     for h in [
         menubar.win.hwnd_isize(),
         dock.win.hwnd_isize(),
@@ -411,6 +438,25 @@ fn run() -> anyhow::Result<()> {
     let mut vol_override_until: Option<Instant> = None;
     let mut bri_override_until: Option<Instant> = None;
     let mut last_os_env_refresh: Option<Instant> = None;
+    let mut last_pinned_tray_sync = Instant::now();
+    let sync_pinned_gpu_keys = |gpu: &mut GpuDevice,
+                                cfg: &macdesk_core::config::MacDeskConfig,
+                                snap: &AppSnapshot| {
+        let mut keys: Vec<String> = cfg.pins.iter().map(|p| p.path.clone()).collect();
+        if !cfg.tray.pinned_apps.is_empty() {
+            for item in &snap.tray_items {
+                if cfg.tray.is_pinned(&item.pin_key()) {
+                    if !item.icon_key.is_empty() {
+                        keys.push(item.icon_key.clone());
+                    }
+                    if !item.exe_path.is_empty() {
+                        keys.push(item.exe_path.clone());
+                    }
+                }
+            }
+        }
+        gpu.set_pinned_icon_keys(&keys);
+    };
     let mut last_appbar_sig = (
         cfg_store.data.menubar.enabled,
         cfg_store.data.menubar.reserve,
@@ -722,6 +768,10 @@ fn run() -> anyhow::Result<()> {
                 }
                 WorkerEvent::TrayUpdated(items) => {
                     snap.tray_items = items;
+                    if !cfg_store.data.tray.pinned_apps.is_empty() {
+                        sync_pinned_gpu_keys(&mut gpu, &cfg_store.data, &snap);
+                        menubar.dirty = true;
+                    }
                     if matches!(popovers.active, ActivePopover::Tray { .. }) {
                         popovers.dirty = true;
                     }
@@ -934,6 +984,14 @@ fn run() -> anyhow::Result<()> {
                     }
                     if !popovers.active.is_none() && (is_tray || !is_wall) {
                         popovers.dirty = true;
+                    }
+                    if !cfg_store.data.tray.pinned_apps.is_empty()
+                        && snap.tray_items.iter().any(|t| {
+                            cfg_store.data.tray.is_pinned(&t.pin_key())
+                                && (t.icon_key == path || t.exe_path.eq_ignore_ascii_case(&path))
+                        })
+                    {
+                        menubar.dirty = true;
                     }
                     if overlays.active != ActiveOverlay::None && !is_tray && !is_wall {
                         overlays.dirty = true;
@@ -1326,7 +1384,13 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::ToggleTrayPopover(ax) => {
-                    popovers.toggle(ActivePopover::Tray { anchor_x: ax });
+                    let anchor_x = if ax <= 1.0 {
+                        let dpi_s = menubar.win.dpi_scale.max(0.5);
+                        (screen_w as f32 / dpi_s - 220.0).max(200.0)
+                    } else {
+                        ax
+                    };
+                    popovers.toggle(ActivePopover::Tray { anchor_x });
                     if matches!(popovers.active, ActivePopover::Tray { .. }) {
                         bg.send(WorkerCommand::LoadTray);
                     }
@@ -1377,14 +1441,115 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::SetTrayViewMode(mode) => {
                     cfg_store.data.tray.view_mode = mode;
-                    bg.send(WorkerCommand::SaveConfigDisk {
-                        dir: cfg_store.data_dir().to_path_buf(),
-                        cfg: Box::new(cfg_store.data.clone()),
-                    });
+                    queue_save_cfg(&bg, &cfg_store);
                     popovers.dirty = true;
+                }
+                AppAction::TogglePinTrayItem(key) => {
+                    cfg_store.data.tray.toggle_pin(key);
+                    queue_save_cfg(&bg, &cfg_store);
+                    sync_pinned_gpu_keys(&mut gpu, &cfg_store.data, &snap);
+                    menubar.dirty = true;
+                    popovers.dirty = true;
+                    if settings.open && !settings.minimized && settings.active_tab == 3 {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::ClearPinnedTrayItems => {
+                    cfg_store.data.tray.pinned_apps.clear();
+                    queue_save_cfg(&bg, &cfg_store);
+                    sync_pinned_gpu_keys(&mut gpu, &cfg_store.data, &snap);
+                    menubar.dirty = true;
+                    if matches!(popovers.active, ActivePopover::Tray { .. }) {
+                        popovers.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
                 }
                 AppAction::OpenNativeTray => {
                     std::thread::spawn(open_native_system_tray);
+                }
+                AppAction::ApplyStylePreset(preset) => {
+                    let prev_blur = cfg_store.data.glass_blur;
+                    match preset.as_str() {
+                        "macos_frosted" => {
+                            cfg_store.data.glass_style = "frosted".into();
+                            cfg_store.data.glass_blur = 60;
+                            cfg_store.data.glass_opacity = 78;
+                            cfg_store.data.icon_style = "macos".into();
+                            cfg_store.data.menubar.logo_style = "macdesk".into();
+                            cfg_store.data.solid_settings = true;
+                        }
+                        "macos_liquid" => {
+                            cfg_store.data.glass_style = "liquid".into();
+                            cfg_store.data.glass_blur = 72;
+                            cfg_store.data.glass_opacity = 62;
+                            cfg_store.data.icon_style = "macos".into();
+                            cfg_store.data.menubar.logo_style = "macdesk".into();
+                            cfg_store.data.solid_settings = true;
+                        }
+                        "win11_mica" => {
+                            cfg_store.data.glass_style = "mica".into();
+                            cfg_store.data.glass_blur = 52;
+                            cfg_store.data.glass_opacity = 84;
+                            cfg_store.data.icon_style = "win11".into();
+                            cfg_store.data.menubar.logo_style = "win11".into();
+                            cfg_store.data.solid_settings = true;
+                        }
+                        "win11_acrylic" => {
+                            cfg_store.data.glass_style = "acrylic".into();
+                            cfg_store.data.glass_blur = 68;
+                            cfg_store.data.glass_opacity = 74;
+                            cfg_store.data.icon_style = "win11".into();
+                            cfg_store.data.menubar.logo_style = "win11".into();
+                            cfg_store.data.solid_settings = true;
+                        }
+                        _ => {}
+                    }
+                    if cfg_store.data.icon_style == "win11" && !win11_icons_requested {
+                        win11_icons_requested = true;
+                        bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));
+                    }
+                    if cfg_store.data.glass_blur != prev_blur {
+                        bg.send(WorkerCommand::RebuildBackdrop(cfg_store.data.glass_blur));
+                    }
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    menubar.dirty = true;
+                    dock.dirty = true;
+                    island.mark_state_dirty();
+                    if cfg_store.data.widgets.enabled {
+                        widgets.mark_all_dirty();
+                    }
+                    if !popovers.active.is_none() {
+                        popovers.dirty = true;
+                    }
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::SetIconStyle(style) => {
+                    if matches!(style.as_str(), "macos" | "win11") {
+                        cfg_store.data.icon_style = style;
+                        if cfg_store.data.icon_style == "win11" && !win11_icons_requested {
+                            win11_icons_requested = true;
+                            bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));
+                        }
+                        queue_save_cfg(&bg, &cfg_store);
+                        bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                        dock.dirty = true;
+                        if !popovers.active.is_none() {
+                            popovers.dirty = true;
+                        }
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
+                    }
+                }
+                AppAction::CompleteOnboarding => {
+                    cfg_store.is_first_launch = false;
+                    queue_save_cfg(&bg, &cfg_store);
+                    popovers.close();
                 }
                 AppAction::ApplyWallpaper(path) => {
                     bg.send(WorkerCommand::ApplyWallpaper(path));
@@ -1903,6 +2068,12 @@ fn run() -> anyhow::Result<()> {
                             &own_hwnd_set,
                             true,
                         );
+                        sync_taskbar_lift(
+                            &mut dock,
+                            &mut popovers,
+                            &cfg_store.data,
+                            temp_taskbar_visible,
+                        );
                     }
                     queue_save_cfg(&bg, &cfg_store);
                     dock.dirty = true;
@@ -2208,6 +2379,12 @@ fn run() -> anyhow::Result<()> {
                             &own_hwnd_set,
                             true,
                         );
+                        sync_taskbar_lift(
+                            &mut dock,
+                            &mut popovers,
+                            &cfg_store.data,
+                            temp_taskbar_visible,
+                        );
                     }
                     bg.send(WorkerCommand::SaveConfigDisk {
                         dir: cfg_store.data_dir().to_path_buf(),
@@ -2240,6 +2417,14 @@ fn run() -> anyhow::Result<()> {
                         } else {
                             set_taskbar_mode_explicit(&cfg_store.data.taskbar.mode, false);
                         }
+                    }
+                    if !is_test_run {
+                        sync_taskbar_lift(
+                            &mut dock,
+                            &mut popovers,
+                            &cfg_store.data,
+                            temp_taskbar_visible,
+                        );
                     }
                 }
                 AppAction::ShowDesktop => show_desktop(),
@@ -2521,6 +2706,12 @@ fn run() -> anyhow::Result<()> {
                     settings.update_screen_metrics(screen_w, screen_h);
                     if !is_test_run {
                         sync_appbars(&cfg_store.data, new_dpi, &own_hwnd_set, false);
+                        sync_taskbar_lift(
+                            &mut dock,
+                            &mut popovers,
+                            &cfg_store.data,
+                            temp_taskbar_visible,
+                        );
                     }
                     bg.send(WorkerCommand::ClearDdcCache);
                     bg.send(WorkerCommand::RefreshOsEnv);
@@ -2543,6 +2734,15 @@ fn run() -> anyhow::Result<()> {
                             set_taskbar_mode(&cfg_store.data.taskbar.mode);
                         }
                         sync_appbars(&cfg_store.data, menubar.win.dpi_scale, &own_hwnd_set, true);
+                        sync_taskbar_lift(
+                            &mut dock,
+                            &mut popovers,
+                            &cfg_store.data,
+                            temp_taskbar_visible,
+                        );
+                        if !cfg_store.data.tray.pinned_apps.is_empty() {
+                            bg.send(WorkerCommand::LoadTray);
+                        }
                     }
                 }
                 AppAction::SessionLocked(locked) => {
@@ -2699,6 +2899,14 @@ fn run() -> anyhow::Result<()> {
                     }
                     cfg_store.data.taskbar.mode = "normal".into();
                     cfg_store.data.night_shift.enabled = false;
+                    if !is_test_run {
+                        sync_taskbar_lift(
+                            &mut dock,
+                            &mut popovers,
+                            &cfg_store.data,
+                            temp_taskbar_visible,
+                        );
+                    }
                     if let Some(ref g) = guard {
                         g.set_gamma_dirty(false);
                     }
@@ -2991,6 +3199,16 @@ fn run() -> anyhow::Result<()> {
             auto_update_checked = true;
             actions.push(AppAction::CheckUpdate);
         }
+        // Keep MenuBar pinned tray icons live without polling when unused (0 overhead if none pinned!)
+        if !cfg_store.data.tray.pinned_apps.is_empty()
+            && !is_test_run
+            && !snap.fullscreen_active
+            && !session_locked
+            && last_pinned_tray_sync.elapsed() >= Duration::from_secs(12)
+        {
+            last_pinned_tray_sync = now;
+            bg.send(WorkerCommand::LoadTray);
+        }
 
         // Automated 180Hz Dock Benchmark (--bench-dock)
         if bench_dock && !bench_done && boot_at.elapsed() >= Duration::from_millis(1200) {
@@ -3093,6 +3311,9 @@ fn run() -> anyhow::Result<()> {
                     };
                     if let Some(d) = menubar.next_deadline_ms() {
                         ms = ms.min(d);
+                    }
+                    if !cfg_store.data.tray.pinned_apps.is_empty() {
+                        ms = ms.min(12_000);
                     }
                     if let Some(d) = island.next_deadline_ms() {
                         ms = ms.min(d);

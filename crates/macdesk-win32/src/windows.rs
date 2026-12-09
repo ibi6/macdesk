@@ -2247,6 +2247,61 @@ pub fn send_reply_to_window(hwnd_id: isize, text: &str, restore_hwnd: Option<isi
     }
 }
 
+/// Pure geometry helper: returns how many physical pixels a visible, non-autohide bottom
+/// Windows taskbar occupies so the MacDesk Dock can float cleanly above it instead of being covered.
+pub fn compute_bottom_taskbar_lift_px(
+    screen_h: i32,
+    tb_top: i32,
+    tb_bottom: i32,
+    visible: bool,
+    autohide: bool,
+) -> i32 {
+    if !visible || autohide || screen_h <= 0 {
+        return 0;
+    }
+    let h = tb_bottom - tb_top;
+    if tb_bottom >= screen_h - 6 && tb_top > screen_h / 2 && h >= 16 && h <= screen_h / 3 {
+        h
+    } else {
+        0
+    }
+}
+
+/// Queries the live physical height of the primary monitor's bottom Windows taskbar (`Shell_TrayWnd`),
+/// returning `0` when the taskbar is hidden, auto-hidden, or docked on the top/left/right edge.
+pub fn primary_bottom_taskbar_height_px() -> i32 {
+    if TASKBAR_CLIPPED_HIDDEN.load(Ordering::Acquire) {
+        return 0;
+    }
+    let (mon, _) = get_primary_monitor_rects();
+    let screen_h = mon.height();
+    if screen_h <= 0 {
+        return 0;
+    }
+    let autohide = get_taskbar_auto_hide();
+    unsafe {
+        let cls = to_wide("Shell_TrayWnd");
+        let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) else {
+            return 0;
+        };
+        if hwnd.0.is_null() {
+            return 0;
+        }
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return 0;
+        }
+        compute_bottom_taskbar_lift_px(
+            screen_h,
+            rc.top - mon.top,
+            rc.bottom - mon.top,
+            visible,
+            autohide,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2313,5 +2368,18 @@ mod tests {
         let p = plan_taskbar_transition("normal", false, true, true);
         assert!(!p.restore_windows);
         assert_eq!(p.autohide_action, TaskbarAutoHideAction::DisableIfOn);
+    }
+
+    #[test]
+    fn bottom_taskbar_lift_detects_visible_bottom_bar_only() {
+        // Win10 1080p bottom bar (40px)
+        assert_eq!(compute_bottom_taskbar_lift_px(1080, 1040, 1080, true, false), 40);
+        // Win11 4K 200% DPI bottom bar (96px)
+        assert_eq!(compute_bottom_taskbar_lift_px(2160, 2064, 2160, true, false), 96);
+        // Auto-hide or hidden taskbar -> zero lift
+        assert_eq!(compute_bottom_taskbar_lift_px(1080, 1040, 1080, true, true), 0);
+        assert_eq!(compute_bottom_taskbar_lift_px(1080, 1040, 1080, false, false), 0);
+        // Top-docked taskbar -> zero bottom lift
+        assert_eq!(compute_bottom_taskbar_lift_px(1080, 0, 40, true, false), 0);
     }
 }

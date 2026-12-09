@@ -1267,6 +1267,57 @@ impl SettingsView {
                     fb.add_toggle("显示秒数", "时钟精确刷新到秒", cfg.menubar.show_seconds, "menubar.showSeconds");
                     fb.add_toggle("显示 CPU / 内存占用", "实时展示硬件负载百分比", cfg.menubar.show_stats, "menubar.showStats");
                     fb.add_toggle("显示实时网速", "物理网卡下行速率监控", cfg.menubar.show_net_speed, "menubar.showNetSpeed");
+
+                    // Pinned Tray Icons summary card (Issue #12)
+                    let pin_cnt = cfg.tray.pinned_apps.len();
+                    let pin_card = RectF::new(content.x, fb.row_y, content.w, 52.0);
+                    draw_settings_card(c, pin_card, 12.0, theme, 1.0);
+                    c.draw_text(
+                        &format!("顶栏右侧常驻托盘（已固定 {pin_cnt} 个）"),
+                        RectF::new(pin_card.x + 14.0, pin_card.y + 7.0, pin_card.w - 170.0, 18.0),
+                        12.5,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        "点击顶栏右侧「托盘 / ‹」，点任意应用的「置顶栏」即可常驻",
+                        RectF::new(pin_card.x + 14.0, pin_card.y + 27.0, pin_card.w - 170.0, 16.0),
+                        10.5,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let open_tray_btn = RectF::new(
+                        pin_card.right() - if pin_cnt > 0 { 154.0 } else { 88.0 },
+                        pin_card.cy() - 13.0,
+                        76.0,
+                        26.0,
+                    );
+                    draw_pill_button(
+                        c,
+                        open_tray_btn,
+                        "选择图标",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| open_tray_btn.contains(x, y)),
+                        theme,
+                    );
+                    fb.hits.push((
+                        open_tray_btn,
+                        SettingHit::Action(AppAction::ToggleTrayPopover(0.0)),
+                    ));
+                    if pin_cnt > 0 {
+                        let clr_btn = RectF::new(pin_card.right() - 72.0, pin_card.cy() - 13.0, 60.0, 26.0);
+                        draw_pill_button(
+                            c,
+                            clr_btn,
+                            "清空",
+                            false,
+                            hover_pos.is_some_and(|(x, y)| clr_btn.contains(x, y)),
+                            theme,
+                        );
+                        fb.hits.push((clr_btn, SettingHit::Action(AppAction::ClearPinnedTrayItems)));
+                    }
                 }
                 4 => {
                     fb.add_toggle("启用灵动岛 (Dynamic Island)", "顶部弹簧形变胶囊：媒体、专注钟、暂存架、隐私与快捷面板", cfg.island.enabled, "island.enabled");

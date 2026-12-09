@@ -3,7 +3,7 @@ use chrono::Local;
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::Spring;
 use macdesk_core::island_model::format_net_speed_short;
-use macdesk_core::state::AppSnapshot;
+use macdesk_core::state::{AppSnapshot, TrayAppItem};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
@@ -38,6 +38,7 @@ pub struct MenuBarView {
     screen_w: i32,
     screen_h: i32,
     hits: Vec<HitZone>,
+    right_hits: Vec<HitZone>,
     hover_idx: Option<usize>,
     left_wing_rect: RectF,
     right_wing_rect: RectF,
@@ -79,6 +80,7 @@ impl MenuBarView {
             screen_w,
             screen_h,
             hits: Vec::new(),
+            right_hits: Vec::new(),
             hover_idx: None,
             left_wing_rect: RectF::default(),
             right_wing_rect: RectF::default(),
@@ -310,10 +312,15 @@ impl MenuBarView {
                     }
                 }
                 WindowEvent::PointerDown {
+                    x,
+                    y,
                     button: MouseButton::Right,
-                    ..
                 } => {
-                    actions.push(AppAction::OpenSettings(3));
+                    if let Some(hit) = self.right_hits.iter().find(|h| h.rect.contains(x, y)) {
+                        actions.push(hit.action.clone());
+                    } else {
+                        actions.push(AppAction::OpenSettings(3));
+                    }
                 }
                 WindowEvent::TrayClick { right } => {
                     if right {
@@ -366,6 +373,7 @@ impl MenuBarView {
         if self.hide_spring.value >= 0.99 && self.hide_spring.target > 0.5 {
             self.win.set_click_through(true);
             self.hits.clear();
+            self.right_hits.clear();
             if !self.win.set_visual_offset(0.0, -40.0) {
                 let _ = self.win.render(gpu, |_| {});
                 let _ = self.win.set_visual_offset(0.0, -40.0);
@@ -384,7 +392,8 @@ impl MenuBarView {
         let bar_h = 28.0;
         let top_y = if split { 2.0 } else { 0.0 };
         let _ = self.win.set_visual_offset(0.0, slide_y);
-        let mut hits = Vec::with_capacity(16);
+        let mut hits = Vec::with_capacity(24);
+        let mut right_hits = Vec::with_capacity(12);
 
         let now = Local::now();
         let clock_str = if cfg.menubar.show_date {
@@ -422,7 +431,58 @@ impl MenuBarView {
             10.0 + 30.0 + app_w + stage_w + 54.0 + 50.0 + 10.0
         };
 
-        let mut right_blocks: Vec<(f32, String, Option<Color>, AppAction)> = Vec::new();
+        // Collect live pinned tray items in user's pinned order (for Issue #12 right-side MenuBar pinning!)
+        let mut pinned_tray_live: Vec<TrayAppItem> = Vec::new();
+        if !cfg.tray.pinned_apps.is_empty() && !snap.tray_items.is_empty() {
+            for pk in &cfg.tray.pinned_apps {
+                if let Some(it) = snap
+                    .tray_items
+                    .iter()
+                    .find(|t| t.pin_key().eq_ignore_ascii_case(pk))
+                {
+                    if !pinned_tray_live.iter().any(|x| x.id == it.id) {
+                        pinned_tray_live.push(it.clone());
+                    }
+                }
+            }
+        }
+        let hidden_tray_cnt = snap
+            .tray_items
+            .iter()
+            .filter(|t| !cfg.tray.is_pinned(&t.pin_key()))
+            .count();
+
+        enum RightBlock {
+            Text {
+                w: f32,
+                label: String,
+                accent: Option<Color>,
+                action: AppAction,
+            },
+            ControlCenter {
+                w: f32,
+                action: AppAction,
+            },
+            PinnedTray {
+                w: f32,
+                item: TrayAppItem,
+            },
+            Divider {
+                w: f32,
+            },
+        }
+        impl RightBlock {
+            fn width(&self) -> f32 {
+                match self {
+                    Self::Text { w, .. }
+                    | Self::ControlCenter { w, .. }
+                    | Self::PinnedTray { w, .. }
+                    | Self::Divider { w } => *w,
+                }
+            }
+        }
+
+        let mut right_blocks: Vec<RightBlock> = Vec::with_capacity(20);
         if cfg.ai_quota.enabled && cfg.ai_quota.show_in_menu_bar {
             let label = if snap.ai_quota.compact_text.is_empty() {
                 "AI 监控".to_string()
@@ -435,22 +495,42 @@ impl MenuBarView {
             } else {
                 Some(theme.purple)
             };
-            right_blocks.push((w_ai, label, c, AppAction::ToggleAiQuotaPopover(0.0)));
+            right_blocks.push(RightBlock::Text {
+                w: w_ai,
+                label,
+                accent: c,
+                action: AppAction::ToggleAiQuotaPopover(0.0),
+            });
         }
         if cfg.stage_wall.show_proxy_in_menu_bar && snap.proxy.active {
             let p_lbl = match snap.proxy.delay_ms {
                 Some(ms) => format!("{ms}ms"),
                 None => snap.proxy.mode_label.clone(),
             };
-            right_blocks.push((56.0, p_lbl, Some(theme.success), AppAction::ToggleStageWall));
+            right_blocks.push(RightBlock::Text {
+                w: 56.0,
+                label: p_lbl,
+                accent: Some(theme.success),
+                action: AppAction::ToggleStageWall,
+            });
         }
         if cfg.menubar.show_net_speed {
             let txt = format!("↓{}", format_net_speed_short(snap.stats.net_rx_bps));
-            right_blocks.push((62.0, txt, None, AppAction::OpenSettings(8)));
+            right_blocks.push(RightBlock::Text {
+                w: 62.0,
+                label: txt,
+                accent: None,
+                action: AppAction::OpenSettings(8),
+            });
         }
         if cfg.menubar.show_stats {
             let txt = format!("C{}% M{}%", snap.stats.cpu_pct, snap.stats.ram_pct);
-            right_blocks.push((84.0, txt, None, AppAction::OpenSettings(8)));
+            right_blocks.push(RightBlock::Text {
+                w: 84.0,
+                label: txt,
+                accent: None,
+                action: AppAction::OpenSettings(8),
+            });
         }
         if cfg.menubar.show_battery && snap.stats.has_battery {
             let icon = if snap.stats.battery_charging { "⚡" } else { "" };
@@ -460,25 +540,85 @@ impl MenuBarView {
             } else {
                 None
             };
-            right_blocks.push((50.0, txt, c, AppAction::ToggleControlCenter(0.0)));
+            right_blocks.push(RightBlock::Text {
+                w: 50.0,
+                label: txt,
+                accent: c,
+                action: AppAction::ToggleControlCenter(0.0),
+            });
         }
-        right_blocks.push((44.0, "托盘".into(), None, AppAction::ToggleTrayPopover(0.0)));
+
+        // Compute remaining right-wing width budget before adding pinned tray icons so the
+        // right wing NEVER collides with the center Dynamic Island even on compact screens!
         let notif_label = if snap.notifications.is_empty() {
             "通知".into()
         } else {
             format!("通知 {}", snap.notifications.len().min(99))
         };
-        right_blocks.push((58.0, notif_label, None, AppAction::ToggleNotifications(0.0)));
-        right_blocks.push((34.0, "__CC__".into(), None, AppAction::ToggleControlCenter(0.0)));
         let clock_w = (cjk_text_width(&clock_str, 7.6, 11.4) + 20.0).clamp(84.0, 184.0);
-        right_blocks.push((clock_w, clock_str, None, AppAction::ToggleCalendar(0.0)));
+        let tail_fixed_w = 58.0 + 4.0 + 34.0 + 4.0 + clock_w + 4.0;
+        let head_used_w: f32 = right_blocks.iter().map(|b| b.width() + 4.0).sum();
+        let max_right_w = if split {
+            (w * 0.45 - 8.0).max(260.0)
+        } else {
+            (w - left_items_w - 40.0).max(260.0)
+        };
+        let tray_btn_w = if pinned_tray_live.is_empty() {
+            44.0
+        } else if hidden_tray_cnt > 0 {
+            34.0
+        } else {
+            26.0
+        };
+        let avail_for_pins =
+            (max_right_w - 16.0 - head_used_w - tail_fixed_w - (tray_btn_w + 4.0) - 10.0).max(0.0);
+        let max_pins_fit = (avail_for_pins / 28.0).floor() as usize;
+        let shown_pins = pinned_tray_live.len().min(max_pins_fit);
 
-        let right_total_w: f32 = right_blocks.iter().map(|b| b.0 + 4.0).sum::<f32>() + 16.0;
+        let tray_label = if shown_pins == 0 {
+            "托盘".to_string()
+        } else if hidden_tray_cnt > 0 {
+            format!("‹{}", hidden_tray_cnt.min(99))
+        } else {
+            "‹".to_string()
+        };
+        right_blocks.push(RightBlock::Text {
+            w: if shown_pins == 0 { 44.0 } else { tray_btn_w },
+            label: tray_label,
+            accent: None,
+            action: AppAction::ToggleTrayPopover(0.0),
+        });
+        for item in pinned_tray_live.into_iter().take(shown_pins) {
+            right_blocks.push(RightBlock::PinnedTray { w: 24.0, item });
+        }
+        if shown_pins > 0 {
+            right_blocks.push(RightBlock::Divider { w: 4.0 });
+        }
+
+        right_blocks.push(RightBlock::Text {
+            w: 58.0,
+            label: notif_label,
+            accent: None,
+            action: AppAction::ToggleNotifications(0.0),
+        });
+        right_blocks.push(RightBlock::ControlCenter {
+            w: 34.0,
+            action: AppAction::ToggleControlCenter(0.0),
+        });
+        right_blocks.push(RightBlock::Text {
+            w: clock_w,
+            label: clock_str,
+            accent: None,
+            action: AppAction::ToggleCalendar(0.0),
+        });
+
+        let right_total_w: f32 = right_blocks.iter().map(|b| b.width() + 4.0).sum::<f32>() + 16.0;
         let left_wing = RectF::new(8.0, top_y, left_items_w.min(w * 0.42), bar_h);
+        let right_w_clamped = right_total_w.min(max_right_w);
         let right_wing = RectF::new(
-            (w - right_total_w - 8.0).max(w * 0.56),
+            (w - right_w_clamped - 8.0).max(left_wing.right() + 12.0),
             top_y,
-            right_total_w.min(w * 0.44 - 8.0),
+            right_w_clamped,
             bar_h,
         );
         self.left_wing_rect = left_wing;
@@ -561,51 +701,124 @@ impl MenuBarView {
 
             // ---- Right Wing Items ----
             let mut rx = right_wing.x + 8.0;
-            for (bw, label, accent_opt, mut act) in right_blocks {
+            for block in right_blocks {
+                let bw = block.width();
                 let r = RectF::new(rx, iy, bw, ih);
                 let anchor = r.cx();
-                match &mut act {
-                    AppAction::ToggleControlCenter(ax)
-                    | AppAction::ToggleCalendar(ax)
-                    | AppAction::ToggleNotifications(ax)
-                    | AppAction::ToggleTrayPopover(ax)
-                    | AppAction::ToggleAiQuotaPopover(ax) => *ax = anchor,
-                    _ => {}
-                }
-
-                let is_hov = hover_idx == Some(hits.len());
-                if is_hov {
-                    c.fill_rounded_rect(r, 8.0, theme.glass_hover);
-                }
-                if label == "__CC__" {
-                    c.draw_control_center_glyph(r.cx(), r.cy(), theme.text);
-                } else {
-                    let col = accent_opt.unwrap_or(theme.text);
-                    if let Some(ac) = accent_opt {
-                        c.fill_rounded_rect(r.inset(1.0, 2.0), 8.0, ac.with_alpha(0.16));
+                match block {
+                    RightBlock::Divider { .. } => {
+                        c.draw_line(
+                            r.cx(),
+                            iy + 4.0,
+                            r.cx(),
+                            iy + ih - 4.0,
+                            theme.glass_divider.with_alpha(0.65),
+                            0.9,
+                        );
                     }
-                    c.draw_text(
-                        &label,
-                        r,
-                        11.8,
-                        if accent_opt.is_some() {
-                            TextWeight::SemiBold
+                    RightBlock::ControlCenter { mut action, .. } => {
+                        if let AppAction::ToggleControlCenter(ref mut ax) = action {
+                            *ax = anchor;
+                        }
+                        if hover_idx == Some(hits.len()) {
+                            c.fill_rounded_rect(r, 8.0, theme.glass_hover);
+                        }
+                        c.draw_control_center_glyph(r.cx(), r.cy(), theme.text);
+                        hits.push(HitZone { rect: r, action });
+                    }
+                    RightBlock::PinnedTray { item, .. } => {
+                        if hover_idx == Some(hits.len()) {
+                            c.fill_rounded_rect(r, 7.0, theme.glass_hover);
+                        }
+                        let icon_r = RectF::new(r.cx() - 8.5, r.cy() - 8.5, 17.0, 17.0);
+                        let bmp_opt = gpu.get_cached_bitmap(&item.icon_key).or_else(|| {
+                            if !item.exe_path.is_empty() {
+                                gpu.get_cached_bitmap(&item.exe_path)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(bmp) = bmp_opt {
+                            c.draw_bitmap(&bmp, icon_r, 1.0);
                         } else {
-                            TextWeight::Medium
-                        },
-                        col,
-                        TextAlign::Center,
-                    );
+                            c.fill_rounded_rect(
+                                icon_r,
+                                4.5,
+                                theme.accent.with_alpha(if theme.dark { 0.34 } else { 0.20 }),
+                            );
+                            let ch = item
+                                .title
+                                .chars()
+                                .next()
+                                .unwrap_or('A')
+                                .to_uppercase()
+                                .to_string();
+                            c.draw_text(
+                                &ch,
+                                icon_r,
+                                10.0,
+                                TextWeight::Bold,
+                                theme.text,
+                                TextAlign::Center,
+                            );
+                        }
+                        hits.push(HitZone {
+                            rect: r,
+                            action: AppAction::TrayClick {
+                                item: item.clone(),
+                                right_click: false,
+                            },
+                        });
+                        right_hits.push(HitZone {
+                            rect: r,
+                            action: AppAction::TrayClick {
+                                item,
+                                right_click: true,
+                            },
+                        });
+                    }
+                    RightBlock::Text {
+                        label,
+                        accent,
+                        mut action,
+                        ..
+                    } => {
+                        match &mut action {
+                            AppAction::ToggleControlCenter(ax)
+                            | AppAction::ToggleCalendar(ax)
+                            | AppAction::ToggleNotifications(ax)
+                            | AppAction::ToggleTrayPopover(ax)
+                            | AppAction::ToggleAiQuotaPopover(ax) => *ax = anchor,
+                            _ => {}
+                        }
+                        if hover_idx == Some(hits.len()) {
+                            c.fill_rounded_rect(r, 8.0, theme.glass_hover);
+                        }
+                        let col = accent.unwrap_or(theme.text);
+                        if let Some(ac) = accent {
+                            c.fill_rounded_rect(r.inset(1.0, 2.0), 8.0, ac.with_alpha(0.16));
+                        }
+                        c.draw_text(
+                            &label,
+                            r,
+                            11.8,
+                            if accent.is_some() {
+                                TextWeight::SemiBold
+                            } else {
+                                TextWeight::Medium
+                            },
+                            col,
+                            TextAlign::Center,
+                        );
+                        hits.push(HitZone { rect: r, action });
+                    }
                 }
-                hits.push(HitZone {
-                    rect: r,
-                    action: act,
-                });
                 rx += bw + 4.0;
             }
         });
 
         self.hits = hits;
+        self.right_hits = right_hits;
         self.dirty = false;
     }
 }

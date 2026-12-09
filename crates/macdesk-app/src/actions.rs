@@ -31,7 +31,14 @@ pub enum AppAction {
     // Tray interaction
     TrayClick { item: TrayAppItem, right_click: bool },
     SetTrayViewMode(String),
+    TogglePinTrayItem(String),
+    ClearPinnedTrayItems,
     OpenNativeTray,
+
+    // First-launch onboarding & quick presets
+    ApplyStylePreset(String),
+    SetIconStyle(String),
+    CompleteOnboarding,
 
     // Wallpaper & Launchpad Studio
     ApplyWallpaper(String),

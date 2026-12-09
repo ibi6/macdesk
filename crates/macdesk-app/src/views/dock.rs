@@ -33,6 +33,7 @@ pub struct DockView {
     pub win: ComposedWindow,
     screen_w: i32,
     screen_h: i32,
+    taskbar_lift_px: i32,
     win_h: i32,
     win_log_x: f32,
     prox_spring: Spring,
@@ -90,6 +91,7 @@ impl DockView {
             win,
             screen_w,
             screen_h,
+            taskbar_lift_px: 0,
             win_h,
             win_log_x: init_log_x,
             // Critically-damped 180Hz macOS spring curves (silky zero-overshoot bloom & glide!)
@@ -125,6 +127,16 @@ impl DockView {
         self.screen_w = screen_w;
         self.screen_h = screen_h;
         self.dirty = true;
+    }
+
+    /// Elevates the Dock cleanly above a visible Windows native taskbar (`taskbar.mode == "normal"`
+    /// or temporary `Alt+T` reveal) so the Dock is NEVER covered by `Shell_TrayWnd`!
+    pub fn set_taskbar_lift_px(&mut self, lift_px: i32) {
+        let lift_px = lift_px.max(0);
+        if self.taskbar_lift_px != lift_px {
+            self.taskbar_lift_px = lift_px;
+            self.dirty = true;
+        }
     }
 
     fn clear_hover(&mut self) {
@@ -295,9 +307,10 @@ impl DockView {
             let in_horiz_span = (span_r - span_l) > 10.0
                 && local_x >= (span_l - pad_x)
                 && local_x <= (span_r + pad_x);
+            let effective_bottom_y = (log_screen_h - (self.taskbar_lift_px as f32 / scale)).max(0.0);
             let at_bottom_edge = on_primary
-                && gy >= (log_screen_h - edge_margin)
-                && gy <= (log_screen_h + 1.0)
+                && gy >= (effective_bottom_y - edge_margin)
+                && gy <= (effective_bottom_y + 4.0).min(log_screen_h + 1.0)
                 && in_horiz_span
                 && !is_any_mouse_button_down();
             if at_bottom_edge {
@@ -1159,7 +1172,7 @@ impl DockView {
         let phys_w = ((target_log_w_i as f32) * dpi).round() as i32;
         let phys_h = ((target_h as f32) * dpi).round() as i32;
         let phys_x = ((self.screen_w - phys_w) / 2).max(0);
-        let phys_y = (self.screen_h - phys_h).max(0);
+        let phys_y = (self.screen_h - self.taskbar_lift_px - phys_h).max(0);
         let target_log_x = phys_x as f32 / dpi;
         if target_h != self.win_h
             || target_log_w_i != self.win.width

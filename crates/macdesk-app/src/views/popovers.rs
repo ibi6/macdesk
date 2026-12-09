@@ -43,6 +43,7 @@ pub enum ActivePopover {
         app_name: String,
         hwnds: Vec<(isize, String, bool)>,
     },
+    Onboarding,
 }
 
 impl ActivePopover {
@@ -85,6 +86,7 @@ pub struct PopoverHost {
     needs_focus: bool,
     screen_w: i32,
     screen_h: i32,
+    taskbar_lift_px: i32,
     hits: Vec<Hit>,
     right_hits: Vec<Hit>,
     power_confirm_hits: Vec<(RectF, &'static str)>,
@@ -128,6 +130,7 @@ impl PopoverHost {
             needs_focus: false,
             screen_w,
             screen_h,
+            taskbar_lift_px: 0,
             hits: Vec::new(),
             right_hits: Vec::new(),
             power_confirm_hits: Vec::new(),
@@ -149,6 +152,16 @@ impl PopoverHost {
             username: get_current_username(),
             dirty: false,
         })
+    }
+
+    pub fn set_taskbar_lift_px(&mut self, lift_px: i32) {
+        let lift_px = lift_px.max(0);
+        if self.taskbar_lift_px != lift_px {
+            self.taskbar_lift_px = lift_px;
+            if !self.active.is_none() {
+                self.dirty = true;
+            }
+        }
     }
 
     pub fn toggle(&mut self, next: ActivePopover) {
@@ -367,8 +380,10 @@ impl PopoverHost {
         for ev in self.win.drain_events() {
             match ev {
                 WindowEvent::Deactivated => {
-                    if !matches!(self.active, ActivePopover::DockPreview { .. })
-                        && self.dragging.is_none()
+                    if !matches!(
+                        self.active,
+                        ActivePopover::DockPreview { .. } | ActivePopover::Onboarding
+                    ) && self.dragging.is_none()
                         && self
                             .opened_at
                             .is_none_or(|t| t.elapsed() >= Duration::from_millis(160))
@@ -382,6 +397,9 @@ impl PopoverHost {
                 }
                 WindowEvent::KeyDown { vk } => {
                     if vk == 0x1B {
+                        if matches!(self.active, ActivePopover::Onboarding) {
+                            actions.push(AppAction::CompleteOnboarding);
+                        }
                         self.close();
                     } else if matches!(self.active, ActivePopover::PowerMenu { .. }) {
                         // Convenient single-key shortcuts inside minimal Power Menu
@@ -650,6 +668,7 @@ impl PopoverHost {
                                 | AppAction::MinimizeAllWindows(_)
                                 | AppAction::CloseAllWindows(_)
                                 | AppAction::ToggleDockAutoHide
+                                | AppAction::CompleteOnboarding
                                 | AppAction::RestoreWindowsDefaults
                                 | AppAction::Quit
                         );
@@ -1068,7 +1087,7 @@ impl PopoverHost {
         let bottom_py = |log_h: i32, gap_log: f32| -> i32 {
             let ph = (log_h as f32 * scale).round() as i32;
             let gap_phys = (gap_log * scale).round() as i32;
-            (self.screen_h - ph - gap_phys).max(top_y)
+            (self.screen_h - self.taskbar_lift_px - ph - gap_phys).max(top_y)
         };
 
         let (w, h, px, py) = match &self.active {
@@ -1167,6 +1186,13 @@ impl PopoverHost {
                 let w = (count * 224 + 28).min(max_log_w);
                 let h = 192;
                 (w, h, anchor_px(*anchor_x, w), bottom_py(h, 84.0))
+            }
+            ActivePopover::Onboarding => {
+                let w = 468;
+                let h = 382;
+                let ph = (h as f32 * scale).round() as i32;
+                let py = ((self.screen_h - ph) / 2).max(top_y + 12);
+                (w, h, center_px(w), py)
             }
         };
 
@@ -1861,6 +1887,19 @@ impl PopoverHost {
                     let vp_h = (vp_bottom - vp_top).max(60.0);
                     let mut hovered_tip: Option<String> = None;
 
+                    // Partition tray items: hidden (unpinned) apps FIRST so clicking the tray chevron
+                    // surfaces hidden icons immediately, followed by pinned MenuBar icons so users
+                    // can unpin any icon in one click!
+                    let mut hidden_items = Vec::new();
+                    let mut pinned_items = Vec::new();
+                    for it in &snap.tray_items {
+                        if cfg.tray.is_pinned(&it.pin_key()) {
+                            pinned_items.push(it);
+                        } else {
+                            hidden_items.push(it);
+                        }
+                    }
+
                     if snap.tray_items.is_empty() {
                         c.draw_text(
                             "暂无后台托盘应用",
@@ -1871,17 +1910,22 @@ impl PopoverHost {
                             TextAlign::Center,
                         );
                     } else if is_grid {
-                        // 4-column sleek macOS icon grid
+                        // 4-column sleek macOS icon grid (hidden icons first, pinned icons marked with accent badge)
+                        let ordered: Vec<(&macdesk_core::state::TrayAppItem, bool)> = hidden_items
+                            .iter()
+                            .map(|&it| (it, false))
+                            .chain(pinned_items.iter().map(|&it| (it, true)))
+                            .collect();
                         let cols = 4usize;
                         let gap = 7.0f32;
                         let tile_w = (inner.w - 8.0 - gap * (cols as f32 - 1.0)) / cols as f32;
-                        let tile_h = 66.0f32;
-                        let rows_cnt = snap.tray_items.len().div_ceil(cols);
+                        let tile_h = 68.0f32;
+                        let rows_cnt = ordered.len().div_ceil(cols);
                         let total_h = rows_cnt as f32 * (tile_h + gap);
                         tray_max_scroll = (total_h - vp_h).max(0.0);
                         let scroll = tray_scroll.clamp(0.0, tray_max_scroll);
 
-                        for (idx, it) in snap.tray_items.iter().enumerate() {
+                        for (idx, (it, is_pinned)) in ordered.iter().enumerate() {
                             let row = idx / cols;
                             let col = idx % cols;
                             let r = RectF::new(
@@ -1894,22 +1938,37 @@ impl PopoverHost {
                                 continue;
                             }
                             let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
+                            let pin_r = RectF::new(r.right() - 22.0, r.y + 3.0, 19.0, 15.0);
+                            let hov_pin = hover_pos.is_some_and(|(x, y)| pin_r.contains(x, y));
                             if hov {
-                                hovered_tip = Some(it.tooltip.clone());
+                                hovered_tip = Some(if hov_pin {
+                                    if *is_pinned {
+                                        format!("取消顶栏常驻：{}", it.title)
+                                    } else {
+                                        format!("常驻到顶部菜单栏右侧：{}", it.title)
+                                    }
+                                } else {
+                                    it.tooltip.clone()
+                                });
                             }
                             c.fill_rounded_rect(
                                 r,
                                 12.0,
                                 if hov { theme.surface_card_hover } else { theme.surface_card },
                             );
-                            if hov {
-                                c.stroke_rounded_rect(r, 12.0, theme.accent.with_alpha(0.5), 1.0);
+                            if hov || *is_pinned {
+                                c.stroke_rounded_rect(
+                                    r,
+                                    12.0,
+                                    theme.accent.with_alpha(if hov { 0.55 } else { 0.28 }),
+                                    1.0,
+                                );
                             }
-                            let icon_r = RectF::new(r.cx() - 13.0, r.y + 10.0, 26.0, 26.0);
+                            let icon_r = RectF::new(r.cx() - 13.0, r.y + 12.0, 26.0, 26.0);
                             draw_tray_icon(c, gpu, icon_r, &it.icon_key, &it.title, it.is_system, theme);
                             c.draw_text_ex(
                                 &it.title,
-                                RectF::new(r.x + 4.0, r.y + 42.0, r.w - 8.0, 18.0),
+                                RectF::new(r.x + 4.0, r.y + 44.0, r.w - 8.0, 18.0),
                                 10.5,
                                 TextWeight::Medium,
                                 theme.text,
@@ -1917,17 +1976,47 @@ impl PopoverHost {
                                 false,
                                 true,
                             );
+
+                            // Compact top-right Pin/Unpin badge (always visible when pinned or hovered)
+                            if *is_pinned || hov {
+                                let pbg = if *is_pinned {
+                                    theme.accent.with_alpha(if hov_pin { 0.95 } else { 0.80 })
+                                } else if hov_pin {
+                                    theme.accent.with_alpha(0.32)
+                                } else {
+                                    theme.glass_hover
+                                };
+                                let pfg = if *is_pinned {
+                                    Color::rgba(1.0, 1.0, 1.0, 0.98)
+                                } else {
+                                    theme.text_muted
+                                };
+                                c.fill_rounded_rect(pin_r, 5.0, pbg);
+                                c.draw_text(
+                                    "顶",
+                                    pin_r,
+                                    9.0,
+                                    TextWeight::Bold,
+                                    pfg,
+                                    TextAlign::Center,
+                                );
+                            }
+                            // Push pin button hit BEFORE tile hit so clicking `顶` toggles pin cleanly!
+                            hits.push(Hit {
+                                rect: pin_r.inset(-2.0, -2.0),
+                                action: AppAction::TogglePinTrayItem(it.pin_key()),
+                            });
                             hits.push(Hit {
                                 rect: r,
                                 action: AppAction::TrayClick {
-                                    item: it.clone(),
+                                    item: (*it).clone(),
                                     right_click: false,
                                 },
                             });
                             right_hits.push(Hit {
                                 rect: r,
                                 action: AppAction::TrayClick {
-                                    item: it.clone(),
+                                    item: (*it).clone(),
                                     right_click: true,
                                 },
                             });
@@ -1944,82 +2033,181 @@ impl PopoverHost {
                             );
                         }
                     } else {
-                        // Clean scrollable single-line List view
-                        let row_h = 36.0f32;
-                        let gap = 4.0f32;
-                        let total_h = snap.tray_items.len() as f32 * (row_h + gap);
+                        // Grouped List view: hidden icons first, then a crisp section for MenuBar-pinned icons
+                        enum TrayEntry<'a> {
+                            Section(String),
+                            App(&'a macdesk_core::state::TrayAppItem, bool),
+                        }
+                        let mut list_rows: Vec<TrayEntry<'_>> =
+                            Vec::with_capacity(snap.tray_items.len() + 2);
+                        if !pinned_items.is_empty() && !hidden_items.is_empty() {
+                            list_rows.push(TrayEntry::Section(format!(
+                                "隐藏托盘 ({})",
+                                hidden_items.len()
+                            )));
+                        }
+                        for &it in &hidden_items {
+                            list_rows.push(TrayEntry::App(it, false));
+                        }
+                        if !pinned_items.is_empty() {
+                            list_rows.push(TrayEntry::Section(format!(
+                                "已常驻顶栏右侧 ({})",
+                                pinned_items.len()
+                            )));
+                            for &it in &pinned_items {
+                                list_rows.push(TrayEntry::App(it, true));
+                            }
+                        }
+
+                        let mut total_h = 0.0f32;
+                        for entry in &list_rows {
+                            total_h += match entry {
+                                TrayEntry::Section(_) => 22.0,
+                                TrayEntry::App(_, _) => 40.0,
+                            };
+                        }
                         tray_max_scroll = (total_h - vp_h).max(0.0);
                         let scroll = tray_scroll.clamp(0.0, tray_max_scroll);
 
-                        for (idx, it) in snap.tray_items.iter().enumerate() {
-                            let y = vp_top + idx as f32 * (row_h + gap) - scroll;
-                            if y + row_h < vp_top + 4.0 || y > vp_bottom - 4.0 {
-                                continue;
-                            }
-                            let row = RectF::new(inner.x, y, inner.w - 6.0, row_h);
-                            let hov = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
-                            if hov {
-                                hovered_tip = Some(it.tooltip.clone());
-                            }
-                            c.fill_rounded_rect(
-                                row,
-                                10.0,
-                                if hov { theme.surface_card_hover } else { theme.surface_card },
-                            );
-                            if hov {
-                                c.stroke_rounded_rect(row, 10.0, theme.accent.with_alpha(0.42), 0.9);
-                            }
-                            let icon_r = RectF::new(row.x + 9.0, row.cy() - 10.5, 21.0, 21.0);
-                            draw_tray_icon(c, gpu, icon_r, &it.icon_key, &it.title, it.is_system, theme);
+                        let mut cur_y = vp_top - scroll;
+                        for entry in &list_rows {
+                            match entry {
+                                TrayEntry::Section(label) => {
+                                    let sec_h = 22.0f32;
+                                    if cur_y + sec_h >= vp_top && cur_y <= vp_bottom - 4.0 {
+                                        c.draw_text(
+                                            label,
+                                            RectF::new(inner.x + 4.0, cur_y + 2.0, inner.w - 12.0, 16.0),
+                                            10.2,
+                                            TextWeight::SemiBold,
+                                            theme.text_muted,
+                                            TextAlign::Left,
+                                        );
+                                    }
+                                    cur_y += sec_h;
+                                }
+                                TrayEntry::App(it, is_pinned) => {
+                                    let row_h = 36.0f32;
+                                    let y = cur_y;
+                                    cur_y += row_h + 4.0;
+                                    if y + row_h < vp_top + 4.0 || y > vp_bottom - 4.0 {
+                                        continue;
+                                    }
+                                    let row = RectF::new(inner.x, y, inner.w - 6.0, row_h);
+                                    let pin_r = RectF::new(row.right() - 56.0, row.cy() - 10.5, 50.0, 21.0);
+                                    let hov = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
+                                    let hov_pin = hover_pos.is_some_and(|(x, y)| pin_r.contains(x, y));
+                                    if hov {
+                                        hovered_tip = Some(if hov_pin {
+                                            if *is_pinned {
+                                                format!("点击取消顶栏常驻：{}", it.title)
+                                            } else {
+                                                format!("点击将「{}」常驻到顶栏右侧", it.title)
+                                            }
+                                        } else {
+                                            it.tooltip.clone()
+                                        });
+                                    }
+                                    c.fill_rounded_rect(
+                                        row,
+                                        10.0,
+                                        if hov { theme.surface_card_hover } else { theme.surface_card },
+                                    );
+                                    if hov {
+                                        c.stroke_rounded_rect(row, 10.0, theme.accent.with_alpha(0.42), 0.9);
+                                    }
+                                    let icon_r = RectF::new(row.x + 9.0, row.cy() - 10.5, 21.0, 21.0);
+                                    draw_tray_icon(
+                                        c,
+                                        gpu,
+                                        icon_r,
+                                        &it.icon_key,
+                                        &it.title,
+                                        it.is_system,
+                                        theme,
+                                    );
 
-                            if it.status.is_empty() {
-                                c.draw_text_ex(
-                                    &it.title,
-                                    RectF::new(row.x + 38.0, row.y, row.w - 48.0, row.h),
-                                    12.2,
-                                    TextWeight::Medium,
-                                    theme.text,
-                                    TextAlign::Left,
-                                    false,
-                                    true,
-                                );
-                            } else {
-                                c.draw_text_ex(
-                                    &it.title,
-                                    RectF::new(row.x + 38.0, row.y + 3.0, row.w - 48.0, 16.0),
-                                    11.8,
-                                    TextWeight::SemiBold,
-                                    theme.text,
-                                    TextAlign::Left,
-                                    false,
-                                    true,
-                                );
-                                c.draw_text_ex(
-                                    &it.status,
-                                    RectF::new(row.x + 38.0, row.y + 19.0, row.w - 48.0, 14.0),
-                                    10.2,
-                                    TextWeight::Normal,
-                                    theme.text_muted,
-                                    TextAlign::Left,
-                                    false,
-                                    true,
-                                );
-                            }
+                                    let text_w = (row.w - 38.0 - 62.0).max(60.0);
+                                    if it.status.is_empty() {
+                                        c.draw_text_ex(
+                                            &it.title,
+                                            RectF::new(row.x + 38.0, row.y, text_w, row.h),
+                                            12.2,
+                                            TextWeight::Medium,
+                                            theme.text,
+                                            TextAlign::Left,
+                                            false,
+                                            true,
+                                        );
+                                    } else {
+                                        c.draw_text_ex(
+                                            &it.title,
+                                            RectF::new(row.x + 38.0, row.y + 3.0, text_w, 16.0),
+                                            11.8,
+                                            TextWeight::SemiBold,
+                                            theme.text,
+                                            TextAlign::Left,
+                                            false,
+                                            true,
+                                        );
+                                        c.draw_text_ex(
+                                            &it.status,
+                                            RectF::new(row.x + 38.0, row.y + 19.0, text_w, 14.0),
+                                            10.2,
+                                            TextWeight::Normal,
+                                            theme.text_muted,
+                                            TextAlign::Left,
+                                            false,
+                                            true,
+                                        );
+                                    }
 
-                            hits.push(Hit {
-                                rect: row,
-                                action: AppAction::TrayClick {
-                                    item: it.clone(),
-                                    right_click: false,
-                                },
-                            });
-                            right_hits.push(Hit {
-                                rect: row,
-                                action: AppAction::TrayClick {
-                                    item: it.clone(),
-                                    right_click: true,
-                                },
-                            });
+                                    // 1-click Pin to MenuBar / Unpin pill button
+                                    let pbg = if *is_pinned {
+                                        theme.accent.with_alpha(if hov_pin { 0.92 } else { 0.78 })
+                                    } else if hov_pin {
+                                        theme.accent.with_alpha(0.24)
+                                    } else {
+                                        theme.glass_hover
+                                    };
+                                    let pfg = if *is_pinned {
+                                        Color::rgba(1.0, 1.0, 1.0, 0.98)
+                                    } else if hov_pin {
+                                        theme.accent
+                                    } else {
+                                        theme.text_muted
+                                    };
+                                    c.fill_rounded_rect(pin_r, 8.0, pbg);
+                                    c.draw_text(
+                                        if *is_pinned { "已顶栏" } else { "置顶栏" },
+                                        pin_r,
+                                        10.0,
+                                        TextWeight::SemiBold,
+                                        pfg,
+                                        TextAlign::Center,
+                                    );
+
+                                    // Pin hit BEFORE row hit!
+                                    hits.push(Hit {
+                                        rect: pin_r,
+                                        action: AppAction::TogglePinTrayItem(it.pin_key()),
+                                    });
+                                    hits.push(Hit {
+                                        rect: row,
+                                        action: AppAction::TrayClick {
+                                            item: (*it).clone(),
+                                            right_click: false,
+                                        },
+                                    });
+                                    right_hits.push(Hit {
+                                        rect: row,
+                                        action: AppAction::TrayClick {
+                                            item: (*it).clone(),
+                                            right_click: true,
+                                        },
+                                    });
+                                }
+                            }
                         }
 
                         if tray_max_scroll > 1.0 {
@@ -2044,9 +2232,9 @@ impl PopoverHost {
                     );
                     let footer = hovered_tip.unwrap_or_else(|| {
                         if tray_max_scroll > 1.0 {
-                            "左键打开 · 右键原生菜单 · 滚轮查看更多".into()
+                            "左键打开 | 右键菜单 | 点「置顶栏」常驻顶栏 | 滚轮翻页".into()
                         } else {
-                            "左键打开应用 · 右键呼出原托盘菜单".into()
+                            "左键打开应用 | 右键原托盘菜单 | 点「置顶栏」常驻顶栏".into()
                         }
                     });
                     c.draw_text_ex(
@@ -2811,6 +2999,199 @@ impl PopoverHost {
                             action: AppAction::FocusWindow(*hwnd),
                         });
                     }
+                }
+                ActivePopover::Onboarding => {
+                    // Calm opaque backdrop on top of glass panel so onboarding text is always razor-sharp
+                    let bg = if theme.dark {
+                        Color::rgba(0.11, 0.12, 0.15, 0.96)
+                    } else {
+                        Color::rgba(0.97, 0.98, 0.99, 0.97)
+                    };
+                    c.fill_rounded_rect(panel, 18.0, bg);
+                    c.stroke_rounded_rect(panel, 18.0, theme.glass_border, 1.0);
+
+                    let inner = panel.inset(20.0, 18.0);
+                    // Header with logo + title + close button
+                    let logo_r = RectF::new(inner.x, inner.y, 28.0, 28.0);
+                    c.fill_rounded_rect(logo_r, 8.0, theme.accent.with_alpha(0.18));
+                    c.draw_macdesk_logo(logo_r.cx(), logo_r.cy(), 17.0, theme.accent);
+                    c.draw_text(
+                        "欢迎使用 MacDesk",
+                        RectF::new(inner.x + 36.0, inner.y - 1.0, inner.w - 72.0, 20.0),
+                        15.5,
+                        TextWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        "3 秒完成初始偏好，之后可随时在偏好设置中调整",
+                        RectF::new(inner.x + 36.0, inner.y + 18.0, inner.w - 72.0, 16.0),
+                        11.0,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let close_r = RectF::new(inner.right() - 24.0, inner.y + 2.0, 24.0, 24.0);
+                    let hov_x = hover_pos.is_some_and(|(x, y)| close_r.contains(x, y));
+                    if hov_x {
+                        c.fill_rounded_rect(close_r, 8.0, theme.glass_hover);
+                    }
+                    c.draw_text("×", close_r, 15.0, TextWeight::Bold, theme.text_muted, TextAlign::Center);
+                    hits.push(Hit {
+                        rect: close_r,
+                        action: AppAction::CompleteOnboarding,
+                    });
+
+                    // Helper to render a neat choice card
+                    let mut ry = inner.y + 48.0;
+
+                    // Card 1: Windows Native Taskbar (solves #1 newcomer overlap question!)
+                    let card1 = RectF::new(inner.x, ry, inner.w, 86.0);
+                    c.fill_rounded_rect(card1, 12.0, theme.surface_card);
+                    c.draw_text(
+                        "Windows 原生任务栏",
+                        RectF::new(card1.x + 12.0, card1.y + 8.0, card1.w - 24.0, 18.0),
+                        12.5,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let tb_opts: &[(&str, &str)] = &[
+                        ("完全隐藏 (推荐)", "hidden"),
+                        ("自动隐藏", "autohide"),
+                        ("保持显示", "normal"),
+                    ];
+                    let tb_gap = 8.0f32;
+                    let tb_bw = (card1.w - 24.0 - tb_gap * 2.0) / 3.0;
+                    for (i, (lbl, val)) in tb_opts.iter().enumerate() {
+                        let br = RectF::new(
+                            card1.x + 12.0 + i as f32 * (tb_bw + tb_gap),
+                            card1.y + 31.0,
+                            tb_bw,
+                            28.0,
+                        );
+                        draw_pill_button(
+                            c,
+                            br,
+                            lbl,
+                            cfg.taskbar.mode == *val,
+                            hover_pos.is_some_and(|(x, y)| br.contains(x, y)),
+                            theme,
+                        );
+                        hits.push(Hit {
+                            rect: br,
+                            action: AppAction::SetTaskbarMode((*val).to_string()),
+                        });
+                    }
+                    c.draw_text(
+                        "退出或异常关闭会自动还原原生任务栏，按 Alt+T 可随时切换",
+                        RectF::new(card1.x + 12.0, card1.y + 64.0, card1.w - 24.0, 16.0),
+                        10.2,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    ry += 96.0;
+
+                    // Card 2: Visual Style Preset
+                    let card2 = RectF::new(inner.x, ry, inner.w, 68.0);
+                    c.fill_rounded_rect(card2, 12.0, theme.surface_card);
+                    c.draw_text(
+                        "桌面视觉风格（实时预览）",
+                        RectF::new(card2.x + 12.0, card2.y + 8.0, card2.w - 24.0, 18.0),
+                        12.5,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let style_opts: &[(&str, &str, bool)] = &[
+                        ("液态玻璃", "macos_liquid", cfg.glass_style == "liquid"),
+                        ("经典磨砂", "macos_frosted", cfg.glass_style == "frosted"),
+                        ("Win11 云母", "win11_mica", cfg.glass_style == "mica"),
+                        ("Win11 亚克力", "win11_acrylic", cfg.glass_style == "acrylic"),
+                    ];
+                    let st_gap = 6.0f32;
+                    let st_bw = (card2.w - 24.0 - st_gap * 3.0) / 4.0;
+                    for (i, (lbl, val, active)) in style_opts.iter().enumerate() {
+                        let br = RectF::new(
+                            card2.x + 12.0 + i as f32 * (st_bw + st_gap),
+                            card2.y + 32.0,
+                            st_bw,
+                            27.0,
+                        );
+                        draw_pill_button(
+                            c,
+                            br,
+                            lbl,
+                            *active,
+                            hover_pos.is_some_and(|(x, y)| br.contains(x, y)),
+                            theme,
+                        );
+                        hits.push(Hit {
+                            rect: br,
+                            action: AppAction::ApplyStylePreset((*val).to_string()),
+                        });
+                    }
+                    ry += 78.0;
+
+                    // Card 3: System Icon Style
+                    let card3 = RectF::new(inner.x, ry, inner.w, 64.0);
+                    c.fill_rounded_rect(card3, 12.0, theme.surface_card);
+                    c.draw_text(
+                        "系统图标风格",
+                        RectF::new(card3.x + 12.0, card3.y + 8.0, card3.w - 24.0, 18.0),
+                        12.5,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let ic_opts: &[(&str, &str)] = &[
+                        ("macOS 经典图标", "macos"),
+                        ("Windows 11 原生图标", "win11"),
+                    ];
+                    let ic_gap = 8.0f32;
+                    let ic_bw = (card3.w - 24.0 - ic_gap) / 2.0;
+                    for (i, (lbl, val)) in ic_opts.iter().enumerate() {
+                        let br = RectF::new(
+                            card3.x + 12.0 + i as f32 * (ic_bw + ic_gap),
+                            card3.y + 30.0,
+                            ic_bw,
+                            26.0,
+                        );
+                        draw_pill_button(
+                            c,
+                            br,
+                            lbl,
+                            cfg.icon_style == *val,
+                            hover_pos.is_some_and(|(x, y)| br.contains(x, y)),
+                            theme,
+                        );
+                        hits.push(Hit {
+                            rect: br,
+                            action: AppAction::SetIconStyle((*val).to_string()),
+                        });
+                    }
+
+                    // Bottom primary CTA button
+                    let cta = RectF::new(inner.x, inner.bottom() - 36.0, inner.w, 36.0);
+                    let hov_cta = hover_pos.is_some_and(|(x, y)| cta.contains(x, y));
+                    c.fill_rounded_rect(
+                        cta,
+                        11.0,
+                        theme.accent.with_alpha(if hov_cta { 1.0 } else { 0.90 }),
+                    );
+                    c.draw_text(
+                        "开始使用 MacDesk",
+                        cta,
+                        13.5,
+                        TextWeight::Bold,
+                        Color::rgba(1.0, 1.0, 1.0, 0.98),
+                        TextAlign::Center,
+                    );
+                    hits.push(Hit {
+                        rect: cta,
+                        action: AppAction::CompleteOnboarding,
+                    });
                 }
             }
         });

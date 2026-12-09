@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::System::Com::{CLSIDFromString, CoTaskMemFree};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
@@ -21,7 +22,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    SHGetKnownFolderPath, Shell_NotifyIconW, KNOWN_FOLDER_FLAG, NIF_ICON, NIF_MESSAGE, NIF_TIP,
+    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
@@ -38,6 +40,7 @@ const TB_BUTTONCOUNT: u32 = 0x0418;
 const TB_GETBUTTON: u32 = 0x0417;
 const TB_GETBUTTONTEXTW: u32 = 0x044B;
 const TBSTATE_HIDDEN: u8 = 0x08;
+const NIS_HIDDEN: u32 = 0x0000_0001;
 const NIN_SELECT: u32 = 0x0400;
 
 #[repr(C, packed)]
@@ -64,51 +67,75 @@ struct TrayData64 {
     h_icon: u64,
 }
 
+fn collect_child_toolbars(parent: HWND, out: &mut Vec<HWND>) {
+    let tb_cls = to_wide("ToolbarWindow32");
+    let mut prev: Option<HWND> = None;
+    unsafe {
+        while let Ok(tb) = FindWindowExW(Some(parent), prev, PCWSTR(tb_cls.as_ptr()), PCWSTR::null()) {
+            if tb.0.is_null() {
+                break;
+            }
+            if !out.iter().any(|h| h.0 == tb.0) {
+                out.push(tb);
+            }
+            prev = Some(tb);
+        }
+    }
+}
+
 fn find_tray_toolbars() -> Vec<HWND> {
     let mut out = Vec::new();
     unsafe {
         // 1. Overflow tray popup ('^') FIRST — contains user background apps (WeChat, Clash, QQ, Steam...)
         let overflow_cls = to_wide("NotifyIconOverflowWindow");
         if let Ok(ov) = FindWindowW(PCWSTR(overflow_cls.as_ptr()), PCWSTR::null()) {
-            let tb_cls = to_wide("ToolbarWindow32");
-            if let Ok(tb) = FindWindowExW(Some(ov), None, PCWSTR(tb_cls.as_ptr()), PCWSTR::null()) {
-                if !tb.0.is_null() {
-                    out.push(tb);
-                }
+            if !ov.0.is_null() {
+                collect_child_toolbars(ov, &mut out);
             }
         }
-        // 2. Visible taskbar notification area
+        // 2. Visible & promoted taskbar notification areas (enumerate ALL ToolbarWindow32 children!)
         let tray_cls = to_wide("Shell_TrayWnd");
         if let Ok(tray) = FindWindowW(PCWSTR(tray_cls.as_ptr()), PCWSTR::null()) {
             let notify_cls = to_wide("TrayNotifyWnd");
             let pager_cls = to_wide("SysPager");
-            let tb_cls = to_wide("ToolbarWindow32");
             if let Ok(notify) =
                 FindWindowExW(Some(tray), None, PCWSTR(notify_cls.as_ptr()), PCWSTR::null())
             {
-                let tb_opt = FindWindowExW(
-                    Some(notify),
-                    None,
-                    PCWSTR(pager_cls.as_ptr()),
-                    PCWSTR::null(),
-                )
-                .ok()
-                .filter(|p| !p.0.is_null())
-                .and_then(|pager| {
-                    FindWindowExW(Some(pager), None, PCWSTR(tb_cls.as_ptr()), PCWSTR::null()).ok()
-                })
-                .or_else(|| {
-                    FindWindowExW(Some(notify), None, PCWSTR(tb_cls.as_ptr()), PCWSTR::null()).ok()
-                });
-                if let Some(tb) = tb_opt {
-                    if !tb.0.is_null() {
-                        out.push(tb);
+                if !notify.0.is_null() {
+                    if let Ok(pager) =
+                        FindWindowExW(Some(notify), None, PCWSTR(pager_cls.as_ptr()), PCWSTR::null())
+                    {
+                        if !pager.0.is_null() {
+                            collect_child_toolbars(pager, &mut out);
+                        }
                     }
+                    collect_child_toolbars(notify, &mut out);
                 }
             }
         }
     }
     out
+}
+
+fn has_win11_notify_icon_settings() -> bool {
+    let subkey = to_wide("Control Panel\\NotifyIconSettings");
+    unsafe {
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut root,
+        )
+        .is_ok()
+        {
+            let _ = RegCloseKey(root);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 unsafe fn safe_send(hwnd: HWND, msg: u32, w: usize, l: isize) -> usize {
@@ -179,9 +206,10 @@ pub fn list_tray_items() -> Vec<TrayAppItem> {
                 {
                     continue;
                 }
-                if (btn.fs_state & TBSTATE_HIDDEN) != 0 || btn.dw_data == 0 {
+                if btn.dw_data == 0 {
                     continue;
                 }
+                let is_tb_hidden = (btn.fs_state & TBSTATE_HIDDEN) != 0;
                 let mut td = TrayData64::default();
                 if ReadProcessMemory(
                     hproc,
@@ -192,6 +220,11 @@ pub fn list_tray_items() -> Vec<TrayAppItem> {
                 )
                 .is_err()
                 {
+                    continue;
+                }
+                // Respect app-requested NIS_HIDDEN, NOT Explorer's TBSTATE_HIDDEN (which merely marks
+                // icons demoted into the overflow chevron on Win10/hybrid Win11!).
+                if (td.dw_state & NIS_HIDDEN) != 0 {
                     continue;
                 }
                 let target_hwnd = hwnd_from_isize(td.hwnd as isize);
@@ -239,6 +272,9 @@ pub fn list_tray_items() -> Vec<TrayAppItem> {
                     }
                 }
 
+                if is_tb_hidden && td.h_icon == 0 && tip.is_empty() {
+                    continue;
+                }
                 let exe_path = query_pid_exe(app_pid);
                 if td.callback_msg == 0 && exe_path.is_empty() {
                     continue;
@@ -297,7 +333,7 @@ pub fn list_tray_items() -> Vec<TrayAppItem> {
                     )
                 };
                 let status = if lines.len() > 1 {
-                    lines[1..].join(" · ")
+                    lines[1..].join(" | ")
                 } else if !first_line.is_empty() && !first_line.eq_ignore_ascii_case(&title) {
                     first_line.to_string()
                 } else {
@@ -306,7 +342,7 @@ pub fn list_tray_items() -> Vec<TrayAppItem> {
                 let full_tip = if lines.is_empty() {
                     title.clone()
                 } else {
-                    lines.join(" · ")
+                    lines.join(" | ")
                 };
 
                 let icon_key = if td.h_icon != 0 {
@@ -337,12 +373,35 @@ pub fn list_tray_items() -> Vec<TrayAppItem> {
         }
     }
 
-    // Windows 11 22H2 / 23H2 / 24H2 removed legacy `ToolbarWindow32` from Shell_TrayWnd and
-    // NotifyIconOverflowWindow (replaced by XAML). When Tier 1 finds zero items, automatically
-    // discover live Win11 background tray apps via `HKCU\Control Panel\NotifyIconSettings`
-    // cross-referenced with active processes + hidden tray-resident main windows!
-    if items.is_empty() {
-        items = discover_win11_tray_items(self_pid);
+    // Windows 11 22H2 / 23H2 / 24H2 moved overflow icons to XAML (`TopLevelWindowForOverflowXamlIsland`)
+    // and `HKCU\Control Panel\NotifyIconSettings`. Even on hybrid Win11 setups where a legacy
+    // `ToolbarWindow32` still reports 1-2 promoted icons, we MUST merge Win11 `NotifyIconSettings`
+    // discoveries so hidden overflow tray icons are NEVER missing!
+    if items.is_empty() || has_win11_notify_icon_settings() {
+        let win11_items = discover_win11_tray_items(self_pid);
+        if items.is_empty() {
+            items = win11_items;
+        } else {
+            let mut existing_exes: HashSet<String> = items
+                .iter()
+                .filter(|it| !it.exe_path.is_empty())
+                .map(|it| it.exe_path.to_ascii_lowercase())
+                .collect();
+            let mut existing_pins: HashSet<String> =
+                items.iter().map(|it| it.pin_key()).collect();
+            for it in win11_items {
+                let low = it.exe_path.to_ascii_lowercase();
+                let pk = it.pin_key();
+                if (!low.is_empty() && existing_exes.contains(&low)) || existing_pins.contains(&pk) {
+                    continue;
+                }
+                if !low.is_empty() {
+                    existing_exes.insert(low);
+                }
+                existing_pins.insert(pk);
+                items.push(it);
+            }
+        }
     }
 
     // Third-party apps FIRST, useful Windows hardware items (Bluetooth / USB Eject) at the end
@@ -352,6 +411,8 @@ pub fn list_tray_items() -> Vec<TrayAppItem> {
 
 /// Expands Windows 11 `NotifyIconSettings` KnownFolder GUID prefixes (e.g.
 /// `{6D809377-6AF0-444B-8957-A3773F02200E}\Tencent\Weixin\Weixin.exe`) into real filesystem paths.
+/// Calls native Win32 `SHGetKnownFolderPath` first so EVERY Windows KnownFolder GUID resolves accurately,
+/// with a static environment-variable fallback table.
 pub(crate) fn expand_known_folder_guid(raw: &str) -> String {
     let trimmed = raw.trim();
     if !trimmed.starts_with('{') {
@@ -360,9 +421,25 @@ pub(crate) fn expand_known_folder_guid(raw: &str) -> String {
     let Some(end) = trimmed.find('}') else {
         return trimmed.to_string();
     };
-    let guid = trimmed[..=end].to_ascii_uppercase();
+    let guid_str = &trimmed[..=end];
+    let guid = guid_str.to_ascii_uppercase();
     let rest = &trimmed[end + 1..];
-    let base: Option<String> = match guid.as_str() {
+
+    // 1. Native Win32 SHGetKnownFolderPath handles ALL registered KnownFolder GUIDs
+    let wguid = to_wide(guid_str);
+    let native_base = unsafe {
+        CLSIDFromString(PCWSTR(wguid.as_ptr())).ok().and_then(|rfid| {
+            SHGetKnownFolderPath(&rfid, KNOWN_FOLDER_FLAG(0), None)
+                .ok()
+                .and_then(|pwstr| {
+                    let s = pwstr.to_string().ok();
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                    s.filter(|p| !p.is_empty())
+                })
+        })
+    };
+
+    let base: Option<String> = native_base.or_else(|| match guid.as_str() {
         // FOLDERID_ProgramFiles
         "{905E63B6-C1BF-494E-B29C-65B732D3D21A}" | "{6D809377-6AF0-444B-8957-A3773F02200E}" => {
             std::env::var("ProgramFiles").ok().or_else(|| Some("C:\\Program Files".into()))
@@ -399,7 +476,7 @@ pub(crate) fn expand_known_folder_guid(raw: &str) -> String {
         // FOLDERID_ProgramData
         "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}" => std::env::var("ProgramData").ok(),
         _ => None,
-    };
+    });
     if let Some(prefix) = base {
         format!("{}{}", prefix.trim_end_matches('\\'), rest)
     } else {
@@ -662,7 +739,11 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
     let mut items = Vec::new();
     let mut seen_exes: HashSet<String> = HashSet::new();
 
-    // 3. Read Win11 `HKCU\Control Panel\NotifyIconSettings` intersected with live running processes
+    // 3. Read Win11 `HKCU\Control Panel\NotifyIconSettings` intersected with live running processes.
+    //    Score all matching registry subkeys per exe so newer entries with `IconSnapshot` / `InitialTooltip`
+    //    ALWAYS win over stale older version entries, and hidden overflow icons (`IsPromoted == 0` or absent)
+    //    are reliably discovered even when versioned app subfolders change paths!
+    let mut best_by_exe: HashMap<String, (i32, TrayAppItem)> = HashMap::new();
     unsafe {
         let subkey = to_wide("Control Panel\\NotifyIconSettings");
         let mut root = HKEY::default();
@@ -712,7 +793,8 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
                 let raw_exe = reg_read_string(child, "ExecutablePath").unwrap_or_default();
                 let tip = reg_read_string(child, "InitialTooltip").unwrap_or_default();
                 let is_promoted = reg_read_u32(child, "IsPromoted").unwrap_or(0);
-                let uid = reg_read_u32(child, "UID").unwrap_or(idx);
+                let uid_opt = reg_read_u32(child, "UID");
+                let uid = uid_opt.unwrap_or(idx);
                 let has_snapshot = reg_has_nonempty_binary(child, "IconSnapshot");
                 let _ = RegCloseKey(child);
 
@@ -727,23 +809,38 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
                 }
                 let norm = normalize_wake_app_stem(&stem);
 
-                // Prefer exact ExecutablePath match first; only fall back to stem match when
-                // InitialTooltip is present so stale registry records don't false-match services.
-                let matched = running_by_path
-                    .get(&exp_low)
-                    .or_else(|| {
-                        if !tip.is_empty() {
-                            running_by_stem.get(norm)
-                        } else {
-                            None
-                        }
-                    })
-                    .cloned();
+                // Match exact expanded path first, then normalized stem fallback when the registry entry
+                // carries real tray metadata (`InitialTooltip`, `IconSnapshot`, or `IsPromoted == 1`) so
+                // updated version-subfolder apps (WeChat/Discord/Electron/Quark) and hidden overflow apps match!
+                let (exact_match, matched) = if let Some(m) = running_by_path.get(&exp_low) {
+                    (true, Some(m.clone()))
+                } else if !tip.is_empty() || has_snapshot || is_promoted == 1 {
+                    (false, running_by_stem.get(norm).cloned())
+                } else {
+                    (false, None)
+                };
                 let Some((run_pid, real_exe)) = matched else {
                     continue;
                 };
                 let real_low = real_exe.to_ascii_lowercase();
-                if !seen_exes.insert(real_low.clone()) {
+
+                let mut score = if exact_match { 1000 } else { 400 };
+                if has_snapshot {
+                    score += 220;
+                }
+                if !tip.is_empty() {
+                    score += 120;
+                }
+                if is_promoted == 1 {
+                    score += 40;
+                }
+                if uid_opt.is_some() {
+                    score += 15;
+                }
+                if best_by_exe
+                    .get(&real_low)
+                    .is_some_and(|(prev_score, _)| *prev_score >= score)
+                {
                     continue;
                 }
 
@@ -766,9 +863,9 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
                 let status = if is_hidden_tray {
                     "已隐藏到托盘".to_string()
                 } else if is_promoted == 1 {
-                    "置顶托盘".to_string()
+                    "系统置顶".to_string()
                 } else {
-                    "后台运行".to_string()
+                    "隐藏托盘".to_string()
                 };
                 let is_system = exe_stem_lower(&real_exe) == "securityhealthsystray";
                 let icon_key = if has_snapshot && !subkey_name.is_empty() {
@@ -777,24 +874,34 @@ fn discover_win11_tray_items(self_pid: u32) -> Vec<TrayAppItem> {
                     real_exe.clone()
                 };
 
-                items.push(TrayAppItem {
-                    id: format!("win11:{real_low}"),
-                    hwnd: best_hwnd,
-                    uid,
-                    callback_msg: 0,
-                    u_version: 0,
-                    pid: best_pid,
-                    h_icon: 0,
-                    title: title.clone(),
-                    status: status.clone(),
-                    tooltip: if tip.is_empty() { title } else { tip },
-                    exe_path: real_exe,
-                    icon_key,
-                    is_system,
-                });
+                best_by_exe.insert(
+                    real_low.clone(),
+                    (
+                        score,
+                        TrayAppItem {
+                            id: format!("win11:{real_low}"),
+                            hwnd: best_hwnd,
+                            uid,
+                            callback_msg: 0,
+                            u_version: 0,
+                            pid: best_pid,
+                            h_icon: 0,
+                            title: title.clone(),
+                            status: status.clone(),
+                            tooltip: if tip.is_empty() { title } else { tip },
+                            exe_path: real_exe,
+                            icon_key,
+                            is_system,
+                        },
+                    ),
+                );
             }
             let _ = RegCloseKey(root);
         }
+    }
+    for (real_low, (_, item)) in best_by_exe {
+        seen_exes.insert(real_low);
+        items.push(item);
     }
 
     // 4. Fallback: also surface any running single-instance app that currently has a hidden
