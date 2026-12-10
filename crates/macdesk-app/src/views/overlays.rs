@@ -18,6 +18,7 @@ pub enum ActiveOverlay {
     ColorPicker,
     Osd { label: String, pct: u8, muted: bool, expires_at: Instant },
     Notice { title: String, subtitle: String, expires_at: Instant },
+    Update { version: String, notes: String },
     WidgetEditor { widget_id: String, kind: String },
     RelayEditor { relay_id: Option<String> },
 }
@@ -1313,6 +1314,15 @@ impl OverlayHost {
                 let py = self.screen_h - (168.0 * scale).round() as i32;
                 ((self.screen_w - pw) / 2, py.max(54), nw, nh)
             }
+            ActiveOverlay::Update { notes, .. } => {
+                // Compact centred upgrade card: title + release notes + 稍后 / 立即升级.
+                let lu = 470;
+                let lines = notes.lines().filter(|l| !l.trim().is_empty()).count().clamp(2, 8);
+                let lh = 168 + lines as i32 * 17;
+                let pw = (lu as f32 * scale).round() as i32;
+                let ph = (lh as f32 * scale).round() as i32;
+                ((self.screen_w - pw) / 2, (self.screen_h - ph) / 2, lu, lh)
+            }
             ActiveOverlay::WidgetEditor { kind, .. } => {
                 let (ew, eh) = match kind.as_str() {
                     "weather" => (456, 316),
@@ -2208,6 +2218,83 @@ impl OverlayHost {
                     false,
                     true,
                 );
+            }
+            ActiveOverlay::Update { version, notes } => {
+                let panel = RectF::new(8.0, 8.0, w as f32 - 16.0, h as f32 - 16.0);
+                c.draw_liquid_glass(panel, 22.0, theme, true);
+                // Extra scrim: release notes must stay readable over busy editor content behind.
+                c.fill_rounded_rect(
+                    panel.inset(1.0, 1.0),
+                    21.0,
+                    if theme.dark {
+                        Color::rgba(0.07, 0.07, 0.09, 0.72)
+                    } else {
+                        Color::rgba(0.99, 0.99, 1.0, 0.74)
+                    },
+                );
+                let muted = theme.text_muted;
+                c.draw_text_ex(
+                    &format!("发现新版本 v{version}"),
+                    RectF::new(panel.x + 22.0, panel.y + 18.0, panel.w - 44.0, 26.0),
+                    16.5,
+                    TextWeight::Bold,
+                    theme.text,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                c.draw_text_ex(
+                    &format!("当前版本 v{} · 升级会关闭 MacDesk、覆盖程序文件并自动重新打开", snap.update.current_version),
+                    RectF::new(panel.x + 22.0, panel.y + 46.0, panel.w - 44.0, 18.0),
+                    11.0,
+                    TextWeight::Normal,
+                    muted,
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                let mut note_y = panel.y + 72.0;
+                for line in notes.lines().filter(|l| !l.trim().is_empty()).take(8) {
+                    let text: String = line.chars().take(52).collect();
+                    c.draw_text_ex(
+                        &text,
+                        RectF::new(panel.x + 22.0, note_y, panel.w - 44.0, 16.0),
+                        11.4,
+                        TextWeight::Normal,
+                        theme.text_tertiary,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    note_y += 17.0;
+                }
+                let foot_y = panel.bottom() - 46.0;
+                let later_r = RectF::new(panel.right() - 190.0, foot_y, 76.0, 30.0);
+                let install_r = RectF::new(panel.right() - 106.0, foot_y, 94.0, 30.0);
+                let busy = snap.update.downloading;
+                draw_pill_button(
+                    c,
+                    later_r,
+                    if busy { "后台下载" } else { "稍后" },
+                    false,
+                    hover_pos.is_some_and(|(hx, hy)| later_r.contains(hx, hy)),
+                    theme,
+                );
+                draw_pill_button(
+                    c,
+                    install_r,
+                    if busy { "下载中..." } else { "立即升级" },
+                    true,
+                    hover_pos.is_some_and(|(hx, hy)| install_r.contains(hx, hy)),
+                    theme,
+                );
+                hits.push(Hit { rect: later_r, kind: OverlayHitKind::Close });
+                if !busy {
+                    hits.push(Hit {
+                        rect: install_r,
+                        kind: OverlayHitKind::ActionAndClose(AppAction::InstallUpdate),
+                    });
+                }
             }
             ActiveOverlay::WidgetEditor { kind, .. } => {
                 let panel = RectF::new(8.0, 8.0, w as f32 - 16.0, h as f32 - 16.0);

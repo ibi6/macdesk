@@ -572,6 +572,7 @@ impl DockView {
         entry: &DockAppEntry,
         anchor_x: f32,
         bounce: bool,
+        prefer_source_monitor: bool,
         actions: &mut Vec<AppAction>,
     ) {
         if bounce {
@@ -643,7 +644,17 @@ impl DockView {
                         });
                     }
                 } else if let Some(w) = windows.first() {
-                    if !w.minimized && is_window_foreground(w.hwnd) {
+                    // Foreground on THIS Dock's display -> macOS minimise toggle.
+                    // Foreground on ANOTHER display with "打开窗口跟随程序坞" enabled -> carry it over
+                    // instead of hiding it on the far screen (user report: click on secondary Dock did nothing).
+                    let here = macdesk_win32::windows::window_is_on_monitor(w.hwnd, self.monitor_rect());
+                    let minimise = dock_click_minimises(
+                        is_window_foreground(w.hwnd),
+                        w.minimized,
+                        here,
+                        prefer_source_monitor,
+                    );
+                    if minimise {
                         actions.push(AppAction::MinimizeWindow(w.hwnd));
                     } else {
                         actions.push(AppAction::ClosePopovers);
@@ -743,7 +754,7 @@ impl DockView {
                                 moved: false,
                             });
                         } else {
-                            self.activate_entry(&entry, cx, cfg.bounce, actions);
+                            self.activate_entry(&entry, cx, cfg.bounce, cfg.launch_on_source_monitor, actions);
                         }
                     }
                 }
@@ -756,7 +767,7 @@ impl DockView {
                         if dp.moved {
                             actions.push(AppAction::SaveConfig);
                         } else {
-                            self.activate_entry(&dp.entry, dp.anchor_x, cfg.bounce, actions);
+                            self.activate_entry(&dp.entry, dp.anchor_x, cfg.bounce, cfg.launch_on_source_monitor, actions);
                         }
                     }
                 }
@@ -815,7 +826,7 @@ impl DockView {
                 if dp.moved {
                     actions.push(AppAction::SaveConfig);
                 } else {
-                    self.activate_entry(&dp.entry, dp.anchor_x, cfg.bounce, actions);
+                    self.activate_entry(&dp.entry, dp.anchor_x, cfg.bounce, cfg.launch_on_source_monitor, actions);
                 }
             }
         }
@@ -1803,6 +1814,18 @@ impl DockView {
     }
 }
 
+/// A Dock click toggles minimise only when the foreground window already lives on that Dock's
+/// display. With「从程序坞打开窗口：程序坞所在屏」on, a window on the far screen is carried over
+/// instead of being hidden there (the reported 副屏 Dock 点击后窗口不跟屏).
+pub fn dock_click_minimises(
+    foreground: bool,
+    minimized: bool,
+    on_this_monitor: bool,
+    prefer_source_monitor: bool,
+) -> bool {
+    !minimized && foreground && (!prefer_source_monitor || on_this_monitor)
+}
+
 fn compute_dock_fit(
     n: usize,
     raw_base: f32,
@@ -1894,7 +1917,7 @@ mod tests {
             assert!(!dock.tick(1.0 / 144.0, &cfg.dock, &mut actions));
             assert_eq!(dock.dirty, step == 0);
         }
-        dock.activate_entry(&entry, 45.0, cfg.dock.bounce, &mut actions);
+        dock.activate_entry(&entry, 45.0, cfg.dock.bounce, cfg.dock.launch_on_source_monitor, &mut actions);
         assert!(matches!(&actions[..], [AppAction::LaunchPath(path)] if path == "test.exe"));
         assert!(!dock.tick(1.0 / 144.0, &cfg.dock, &mut actions));
         assert!(!dock.dirty);
@@ -1986,5 +2009,18 @@ mod tests {
         // Maximized window when bottom work area IS reserved -> stays VISIBLE below work area!
         cfg.dock.reserve = true;
         assert!(!DockView::primary_wants_hidden(&cfg, &max_snap));
+    }
+
+    #[test]
+    fn foreground_window_on_another_display_is_carried_over_instead_of_minimised() {
+        // Same display -> classic macOS minimise toggle.
+        assert!(dock_click_minimises(true, false, true, true));
+        // Far display with the follow-the-Dock option -> carry it over, never hide it there.
+        assert!(!dock_click_minimises(true, false, false, true));
+        // Option off -> keep the historical minimise behaviour.
+        assert!(dock_click_minimises(true, false, false, false));
+        // Minimised or background windows are always brought forward.
+        assert!(!dock_click_minimises(true, true, true, true));
+        assert!(!dock_click_minimises(false, false, true, true));
     }
 }

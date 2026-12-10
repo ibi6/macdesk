@@ -150,3 +150,32 @@
 - `cargo test --workspace --quiet`：**99 项通过，0 失败，3 项忽略**；新增用例覆盖尺寸与秒数显示的对应关系。
 - 上一提交 `e5c7703`（隐藏托盘溢出清理）已随本次 release 构建并投入本机运行（v1.7.4，LowMemory 渲染），但未在本轮重新做托盘展开的端到端验收，Win11 XAML 路径仍缺真机证据。
 
+
+## 副屏 Dock 唤醒窗口跟随 + 一键自动升级
+
+### 副屏 Dock 打开已运行应用不跟屏（用户实测反馈）
+
+- 复现判断：`dock.launchOnSourceMonitor` 已存在且默认开启，`DockOnMonitor` 会包住图标点击产生的启动/聚焦/最小化/循环动作。真正的缺口是四处边界：
+  1. `activate_entry` 里「前台就最小化」没看屏：窗口在主屏、点副屏 Dock 会直接缩下去（用户看到的"没反应"）。
+  2. Dock 预览卡、Dock 右键菜单里的窗口项在 popovers 内部发出，未带屏信息。
+  3. Chromium/Electron/Office 激活后会重放自己记住的位置，覆盖只做一次的 `SetWindowPlacement`。
+  4. UWP `ApplicationFrameWindow` 可能忽略 `WINDOWPLACEMENT`。
+- 修复：
+  - 新增 `dock_click_minimises(foreground, minimized, on_this_monitor, prefer_source_monitor)`：只有窗口本来就在这块 Dock 所在屏且在前台时才最小化，否则搬过来。
+  - 新增 `PopoversView::dock_window_menu_target` + `wrap_actions_on_monitor`：预览卡/右键菜单的窗口动作按 Dock 所在屏补上 `DockOnMonitor`。
+  - `windows.rs` 抽出 `monitor_transfer_rect`，新增 `force_move_window_to_monitor`（UWP/ XAML 回退）与 `schedule_monitor_correction`（聚焦后 90/260/520ms 三次校正，仍不对则强制搬）。
+- 双屏实测（`--example monitor_transfer_check`，本机 0/1920 与 -1920/-384 两块屏）：UWP 记事本三条路径全部 `landed=true`，输出 `PASS`。
+- `cargo test --workspace --quiet`：**103 项通过，0 失败，3 项忽略**；新增「跨屏前台窗口应搬运而非最小化」「预览卡/右键菜单动作补屏信息」两个用例。
+
+### 一键自动升级（issue #15，sheepSSR）
+
+- 原有能力：自动检查 GitHub 最新版本、下载 zip 到 `%APPDATA%\MacDesk-RS\updates\`、设置页只能「打开安装包位置」手动解压。
+- 新增：
+  - 发现新版本后弹出居中玻璃卡片：`发现新版本 vX.Y.Z` + release notes +「稍后」/「立即升级」；同一版本每次运行只提示一次。
+  - 「立即升级」→ 复用后台下载 → 下载完成即覆盖替换 → 自动以 `--relaunch` 启动新版本并退出旧进程。
+  - 替换实现（`updater::stage_portable_update`）：用系统自带 `System32\tar.exe` 解压到临时目录，先备份到 `.macdesk-backup/` 再覆盖（运行中的 exe 只能改名不能覆盖，改名为备份后写入新文件），失败自动回滚，成功后删除更新包。
+  - 安全边界：`can_replace_install_dir` 拒绝含 `Cargo.toml` 的源码目录和 `target\release|debug` 构建产物，也拒绝缺少 `macdesk-guard.exe` 的非便携目录，避免把开发目录当安装目录覆盖。
+- 实测：
+  - 把 `dist/MacDesk-1.7.4-x64-Portable` 复制到临时目录并**在运行中**执行覆盖：退出码 0、exe 哈希变化、guard 同步替换、zip 已删除、`.macdesk-backup` 保留旧文件，旧进程随后 `SMOKE_OK` 干净退出。
+  - 用 `MACDESK_FAKE_UPDATE=1`（QA 钩子）在隔离实例渲染弹窗并截图核对：470×219 居中卡片，标题、当前版本说明、三行更新说明、两个按钮均完整可读；另加一层 scrim 避免背景正文透出干扰。
+- 已知限制：下载没有百分比进度（只显示「下载中...」并禁用按钮）；未校验 SHA256（依赖 HTTPS + GitHub 源）；开发构建只提示下载、不自动覆盖；真正便携版的「弹窗→点击→覆盖→重启」全链路仍需下一个版本发布时实机点一次。

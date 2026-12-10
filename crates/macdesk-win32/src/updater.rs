@@ -1,9 +1,10 @@
 use crate::winhttp::{http_download_to_file, http_get_with_headers};
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use macdesk_core::state::UpdateStatus;
 use serde::Deserialize;
 use std::cmp::Ordering;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub const GITHUB_REPO: &str = "ibi6/macdesk";
 pub const GITHUB_URL: &str = "https://github.com/ibi6/macdesk";
@@ -232,6 +233,109 @@ pub fn download_release_asset(
     Ok(dest)
 }
 
+/// Windows ships bsdtar (`System32\tar.exe`, Windows 10 1803+) which extracts zip archives, so the
+/// silent upgrade path needs no bundled decompressor.
+fn tar_exe() -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    PathBuf::from(root).join("System32").join("tar.exe")
+}
+
+/// Extracts `zip` into `staging` and returns the folder that actually holds `macdesk.exe`
+/// (GitHub zips usually wrap everything in one `MacDesk-x.y.z-Portable/` folder).
+pub fn extract_update_zip(zip: &Path, staging: &Path) -> Result<PathBuf> {
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging).with_context(|| format!("无法创建解压目录 {staging:?}"))?;
+    let tar = tar_exe();
+    ensure!(tar.is_file(), "系统缺少 tar.exe，无法解压更新包");
+    let status = Command::new(&tar)
+        .args(["-xf"])
+        .arg(zip)
+        .arg("-C")
+        .arg(staging)
+        .status()
+        .context("启动 tar.exe 失败")?;
+    ensure!(status.success(), "更新包解压失败（tar 退出码 {:?}）", status.code());
+    let flat = staging.join("macdesk.exe");
+    if flat.is_file() {
+        return Ok(staging.to_path_buf());
+    }
+    let mut nested: Vec<PathBuf> = std::fs::read_dir(staging)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.join("macdesk.exe").is_file())
+        .collect();
+    ensure!(nested.len() == 1, "更新包里找不到唯一的 macdesk.exe");
+    Ok(nested.remove(0))
+}
+
+/// Refuses installs we must never touch: source trees and Cargo build output would be polluted by a
+/// release package, and a folder without the CrashGuard binary is not a MacDesk portable install.
+pub fn can_replace_install_dir(install_dir: &Path) -> Result<()> {
+    ensure!(install_dir.join("macdesk.exe").is_file(), "当前目录没有 macdesk.exe");
+    ensure!(
+        install_dir.join("macdesk-guard.exe").is_file(),
+        "当前目录缺少 macdesk-guard.exe，不像是 MacDesk 便携版"
+    );
+    ensure!(!install_dir.join("Cargo.toml").exists(), "拒绝覆盖源码目录");
+    let text = install_dir.to_string_lossy().to_ascii_lowercase();
+    ensure!(
+        !text.contains("\\target\\release") && !text.contains("\\target\\debug"),
+        "拒绝覆盖 Cargo 构建产物目录"
+    );
+    Ok(())
+}
+
+/// Unpacks `zip` and swaps the binaries in `install_dir` while the old processes are still running
+/// (renaming a running exe is allowed, overwriting it is not). Every replaced file is backed up in
+/// `.macdesk-backup/`; a failure rolls the folder back to its previous contents.
+pub fn stage_portable_update(zip: &Path, install_dir: &Path) -> Result<PathBuf> {
+    can_replace_install_dir(install_dir)?;
+    let staging = std::env::temp_dir().join(format!("macdesk-update-{}", std::process::id()));
+    let extracted = extract_update_zip(zip, &staging)?;
+    let backup = install_dir.join(".macdesk-backup");
+    let _ = std::fs::remove_dir_all(&backup);
+    std::fs::create_dir_all(&backup).context("无法创建备份目录")?;
+
+    let mut replaced: Vec<std::ffi::OsString> = Vec::new();
+    let swap = (|| -> Result<()> {
+        for entry in std::fs::read_dir(&extracted)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let target = install_dir.join(&name);
+            if target.exists() {
+                let saved = backup.join(&name);
+                std::fs::rename(&target, &saved)
+                    .or_else(|_| std::fs::copy(&target, &saved).map(|_| ()))
+                    .with_context(|| format!("无法备份 {name:?}"))?;
+            }
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("无法写入 {name:?}，请先关闭占用该文件的程序"))?;
+            replaced.push(name);
+        }
+        ensure!(
+            install_dir.join("macdesk.exe").is_file(),
+            "更新包没有写入 macdesk.exe"
+        );
+        Ok(())
+    })();
+
+    if let Err(err) = swap {
+        for name in &replaced {
+            let target = install_dir.join(name);
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::copy(backup.join(name), &target);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_file(zip);
+    Ok(install_dir.join("macdesk.exe"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +346,72 @@ mod tests {
         assert_eq!(compare_versions("2.0.0", "2.0.0-beta.1"), Ordering::Greater);
         assert_eq!(compare_versions("1.2.0", "2.0.0"), Ordering::Less);
         assert_eq!(compare_versions("v2.0.0", "2.0.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn portable_update_swaps_binaries_backs_up_and_deletes_the_package() {
+        let root = std::env::temp_dir().join(format!("macdesk-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("Portable");
+        let pkg = root.join("package");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(install.join("macdesk.exe"), b"old app").unwrap();
+        std::fs::write(install.join("macdesk-guard.exe"), b"old guard").unwrap();
+        std::fs::write(pkg.join("macdesk.exe"), b"new app").unwrap();
+        std::fs::write(pkg.join("macdesk-guard.exe"), b"new guard").unwrap();
+        std::fs::write(pkg.join("readme.txt"), b"notes").unwrap();
+        if !tar_exe().is_file() {
+            println!("skipping: no bsdtar on this host");
+            return;
+        }
+        let zip = root.join("update.zip");
+        let status = Command::new(tar_exe())
+            .args(["-a", "-cf"])
+            .arg(&zip)
+            .arg("-C")
+            .arg(&pkg)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to build the fixture zip");
+
+        let new_exe = stage_portable_update(&zip, &install).expect("swap");
+        assert_eq!(std::fs::read(&new_exe).unwrap(), b"new app");
+        assert_eq!(std::fs::read(install.join("macdesk-guard.exe")).unwrap(), b"new guard");
+        assert_eq!(std::fs::read(install.join("readme.txt")).unwrap(), b"notes");
+        assert_eq!(
+            std::fs::read(install.join(".macdesk-backup").join("macdesk.exe")).unwrap(),
+            b"old app"
+        );
+        assert!(!zip.exists(), "the downloaded package must be removed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_and_cargo_output_folders_are_never_replaced() {
+        let root = std::env::temp_dir().join(format!("macdesk-update-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dev = root.join("macdesk").join("target").join("release");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("macdesk.exe"), b"x").unwrap();
+        std::fs::write(dev.join("macdesk-guard.exe"), b"x").unwrap();
+        assert!(can_replace_install_dir(&dev).is_err());
+
+        let src = root.join("macdesk");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("macdesk.exe"), b"x").unwrap();
+        std::fs::write(src.join("macdesk-guard.exe"), b"x").unwrap();
+        std::fs::write(src.join("Cargo.toml"), b"[workspace]").unwrap();
+        assert!(can_replace_install_dir(&src).is_err());
+
+        let portable = root.join("MacDesk-1.7.4-x64-Portable");
+        std::fs::create_dir_all(&portable).unwrap();
+        std::fs::write(portable.join("macdesk.exe"), b"x").unwrap();
+        assert!(can_replace_install_dir(&portable).is_err(), "missing guard binary");
+        std::fs::write(portable.join("macdesk-guard.exe"), b"x").unwrap();
+        assert!(can_replace_install_dir(&portable).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

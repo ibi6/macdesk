@@ -108,6 +108,63 @@ fn media_track(media: &macdesk_core::state::MediaState) -> (String, String, Stri
     (media.app_name.clone(), media.title.clone(), media.artist.clone())
 }
 
+/// Unpacks a downloaded release zip over the running install. Development trees are refused inside
+/// `stage_portable_update`, so a `cargo build` folder is never polluted by a release package.
+fn install_portable_update(
+    zip: &Path,
+    logger: &Logger,
+) -> anyhow::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("无法定位当前程序目录"))?;
+    logger.info("updater", format!("开始替换程序文件: {dir:?}"));
+    macdesk_win32::updater::stage_portable_update(zip, dir)
+}
+
+/// Starts the freshly installed binary as a normal (non-elevated request) relaunch.
+fn spawn_relaunched_app(new_exe: &Path, logger: &Logger) -> bool {
+    let dir = new_exe.parent().unwrap_or_else(|| Path::new("."));
+    match std::process::Command::new(new_exe)
+        .arg("--relaunch")
+        .current_dir(dir)
+        .spawn()
+    {
+        Ok(child) => {
+            logger.info("updater", format!("已启动新版本 (pid={})", child.id()));
+            true
+        }
+        Err(err) => {
+            logger.warn("updater", format!("启动新版本失败: {err}"));
+            false
+        }
+    }
+}
+
+/// Re-tags window-activating actions with the display they were issued from, so Dock preview decks
+/// and Dock right-click menus behave like the Dock icons themselves (a click here opens there).
+fn wrap_actions_on_monitor(actions: &mut [AppAction], monitor: ScreenRect, bottom_inset: i32) {
+    for action in actions {
+        let window_action = matches!(
+            action,
+            AppAction::LaunchPath(_)
+                | AppAction::OpenFinder
+                | AppAction::OpenDownloadsFolder
+                | AppAction::FocusWindow(_)
+                | AppAction::MinimizeWindow(_)
+                | AppAction::CycleAppWindow { .. }
+        );
+        if window_action {
+            let inner = std::mem::replace(action, AppAction::ClosePopovers);
+            *action = AppAction::DockOnMonitor {
+                monitor,
+                bottom_inset,
+                action: Box::new(inner),
+            };
+        }
+    }
+}
+
 const BACKDROP_SETTLE_DELAY: Duration = Duration::from_millis(160);
 const GPU_TRIM_IDLE_DELAY: Duration = Duration::from_millis(1500);
 const GPU_TRIM_MIN_INTERVAL: Duration = Duration::from_secs(10);
@@ -525,6 +582,23 @@ fn run() -> anyhow::Result<()> {
     let mut smoothed_fps = 180.0f32;
     let mut running = true;
     let mut relaunching = false;
+    // One upgrade reminder per discovered version, and whether a download should be applied on arrival.
+    let mut update_prompted_version: Option<String> = None;
+    let mut pending_update_install = false;
+    // QA hook: render the upgrade popup without a real newer release (MACDESK_FAKE_UPDATE=1).
+    if std::env::var("MACDESK_FAKE_UPDATE").is_ok_and(|v| v == "1") {
+        logger.info("updater", "QA: 注入假更新并弹出升级提示");
+        snap.update.has_update = true;
+        snap.update.current_version = env!("CARGO_PKG_VERSION").to_string();
+        snap.update.latest_version = "9.9.9".into();
+        snap.update.asset_name = "MacDesk-9.9.9-x64-Portable.zip".into();
+        snap.update.asset_url = "https://example.invalid/MacDesk-9.9.9-x64-Portable.zip".into();
+        snap.update.release_notes = "· 副屏 Dock 唤醒已开应用时，窗口跟随到程序坞所在屏\n· 桌面时钟宽幅/大号尺寸的秒数自动刷新\n· 托盘隐藏溢出区的展开与收起更稳定".into();
+        overlays.open(ActiveOverlay::Update {
+            version: snap.update.latest_version.clone(),
+            notes: snap.update.release_notes.clone(),
+        });
+    }
     let mut end_session_restored = false;
     let mut was_heavy_open = false;
     let mut prev_stage_open = false;
@@ -1342,6 +1416,19 @@ fn run() -> anyhow::Result<()> {
                     queue_save_cfg(&bg, &cfg_store);
                 }
                 WorkerEvent::UpdateChecked(st) => {
+                    let offer = st.has_update
+                        && !st.asset_url.is_empty()
+                        && !is_test_run
+                        && cfg_store.data.updates.auto_check
+                        && update_prompted_version.as_deref() != Some(st.latest_version.as_str());
+                    if offer {
+                        update_prompted_version = Some(st.latest_version.clone());
+                        logger.info("updater", format!("发现新版本 v{}，弹出升级提示", st.latest_version));
+                        overlays.open(ActiveOverlay::Update {
+                            version: st.latest_version.clone(),
+                            notes: st.release_notes.clone(),
+                        });
+                    }
                     snap.update = *st;
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
@@ -1354,7 +1441,35 @@ fn run() -> anyhow::Result<()> {
                             snap.update.downloaded_path = path.clone();
                             snap.update.status_text = format!("下载完成：{path}");
                             snap.update.error.clear();
-                            show_in_folder(&path);
+                            if pending_update_install {
+                                pending_update_install = false;
+                                let outcome = install_portable_update(std::path::Path::new(&path), &logger);
+                                match outcome {
+                                    Ok(new_exe) => {
+                                        logger.info("updater", format!("更新文件已就位: {}", new_exe.display()));
+                                        if spawn_relaunched_app(&new_exe, &logger) {
+                                            relaunching = true;
+                                            running = false;
+                                        } else {
+                                            overlays.open(ActiveOverlay::Notice {
+                                                title: "升级完成，请手动重新打开 MacDesk".into(),
+                                                subtitle: "新版本文件已覆盖，自动重启失败".into(),
+                                                expires_at: Instant::now() + Duration::from_secs(12),
+                                            });
+                                        }
+                                    }
+                                    Err(err) => {
+                                        logger.warn("updater", format!("自动覆盖更新失败: {err:#}"));
+                                        overlays.open(ActiveOverlay::Notice {
+                                            title: "升级未完成，已恢复原文件".into(),
+                                            subtitle: format!("{err:#}"),
+                                            expires_at: Instant::now() + Duration::from_secs(12),
+                                        });
+                                    }
+                                }
+                            } else {
+                                show_in_folder(&path);
+                            }
                         }
                         Err(err) => {
                             snap.update.error = err;
@@ -1695,7 +1810,12 @@ fn run() -> anyhow::Result<()> {
             }
             island.handle_events(&mut actions);
             widgets.handle_events(&mut cfg_store.data, &mut actions);
+            let popover_dock_target = popovers.dock_window_menu_target();
+            let popover_actions_start = actions.len();
             popovers.handle_events(&snap, &mut actions, &logger);
+            if let Some((monitor, inset)) = popover_dock_target {
+                wrap_actions_on_monitor(&mut actions[popover_actions_start..], monitor, inset);
+            }
             overlays.handle_events(&cfg_store.data, &snap, &mut actions);
             stage_wall.handle_events(&snap, &mut actions);
             widget_gallery.handle_events(&mut actions);
@@ -2430,8 +2550,12 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::ShowInFolder(p) => show_in_folder(&p),
                 AppAction::FocusWindow(h) => {
+                    let mut carried = false;
                     if let Some(monitor) = launch_monitor {
-                        macdesk_win32::windows::move_window_to_monitor(h, monitor);
+                        carried = !macdesk_win32::windows::window_is_on_monitor(h, monitor);
+                        if carried {
+                            macdesk_win32::windows::move_window_to_monitor(h, monitor);
+                        }
                     }
                     if !focus_window(h) {
                         logger.warn(
@@ -2443,6 +2567,10 @@ fn run() -> anyhow::Result<()> {
                             subtitle: "请打开「偏好设置 -> 外观与通用」点击「以管理员身份重启」".into(),
                             expires_at: Instant::now() + Duration::from_millis(3600),
                         });
+                    } else if carried {
+                        // Focus can make some apps re-apply their own remembered placement.
+                        macdesk_win32::windows::schedule_monitor_correction(h, launch_monitor.unwrap());
+                        logger.debug("window", "将已运行窗口搬到程序坞所在屏");
                     }
                 }
                 AppAction::MinimizeWindow(h) => {
@@ -3147,6 +3275,42 @@ fn run() -> anyhow::Result<()> {
                             mirror: cfg_store.data.updates.mirror.clone(),
                         });
                         settings.dirty = true;
+                    }
+                }
+                AppAction::InstallUpdate => {
+                    if !snap.update.downloaded_path.is_empty() {
+                        let zip = std::path::PathBuf::from(&snap.update.downloaded_path);
+                        match install_portable_update(&zip, &logger) {
+                            Ok(new_exe) => {
+                                logger.info("updater", format!("更新文件已就位: {}", new_exe.display()));
+                                if spawn_relaunched_app(&new_exe, &logger) {
+                                    relaunching = true;
+                                    running = false;
+                                }
+                            }
+                            Err(err) => {
+                                logger.warn("updater", format!("自动覆盖更新失败: {err:#}"));
+                                overlays.open(ActiveOverlay::Notice {
+                                    title: "升级未完成，已恢复原文件".into(),
+                                    subtitle: format!("{err:#}"),
+                                    expires_at: Instant::now() + Duration::from_secs(12),
+                                });
+                            }
+                        }
+                    } else if !snap.update.downloading && !snap.update.asset_url.is_empty() {
+                        pending_update_install = true;
+                        snap.update.downloading = true;
+                        snap.update.error.clear();
+                        snap.update.status_text = format!("正在下载 {} ...", snap.update.asset_name);
+                        bg.send(WorkerCommand::DownloadUpdate {
+                            url: snap.update.asset_url.clone(),
+                            name: snap.update.asset_name.clone(),
+                            mirror: cfg_store.data.updates.mirror.clone(),
+                        });
+                        overlays.dirty = true;
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
                     }
                 }
                 AppAction::DownloadUpdate => {
@@ -4433,6 +4597,30 @@ fn detect_hot_corner_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_popover_window_actions_follow_their_display() {
+        let monitor = ScreenRect { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let mut actions = vec![
+            AppAction::ClosePopovers,
+            AppAction::FocusWindow(42),
+            AppAction::LaunchPath("C:////test.exe".into()),
+            AppAction::OpenSettings(0),
+        ];
+        wrap_actions_on_monitor(&mut actions, monitor, 12);
+        // Only window-activating actions are re-tagged; the rest stay untouched.
+        assert!(matches!(actions[0], AppAction::ClosePopovers));
+        assert!(matches!(
+            actions[1],
+            AppAction::DockOnMonitor { monitor: m, bottom_inset: 12, ref action }
+                if m == monitor && matches!(**action, AppAction::FocusWindow(42))
+        ));
+        assert!(matches!(
+            actions[2],
+            AppAction::DockOnMonitor { ref action, .. } if matches!(**action, AppAction::LaunchPath(_))
+        ));
+        assert!(matches!(actions[3], AppAction::OpenSettings(0)));
+    }
 
     #[test]
     fn gpu_trim_waits_for_closed_panels_idle_input_and_the_previous_trim() {

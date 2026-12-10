@@ -168,6 +168,8 @@ pub enum AppAction {
     OpenUrl(String),
     CheckUpdate,
     DownloadUpdate,
+    /// User confirmed the popup: download the package (if needed) and then swap + restart.
+    InstallUpdate,
     OpenLogFolder,
     ClearLogs,
     CopyDiagnosticReport,

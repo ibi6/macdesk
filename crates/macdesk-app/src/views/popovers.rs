@@ -186,6 +186,17 @@ impl PopoverHost {
         self.dock_monitor.map(|(rect, _)| rect)
     }
 
+    /// Dock preview decks and Dock right-click menus activate windows too, so the window they pick
+    /// must follow the Dock's display — not only the Dock icons themselves carry that context.
+    pub fn dock_window_menu_target(&self) -> Option<(ScreenRect, i32)> {
+        match self.active {
+            ActivePopover::DockPreview { .. } | ActivePopover::DockContextMenu { .. } => {
+                self.dock_monitor
+            }
+            _ => None,
+        }
+    }
+
     pub fn toggle_on_dock_monitor(&mut self, next: ActivePopover, monitor: Option<(ScreenRect, i32)>) {
         let same_kind = match (&self.active, &next) {
             (

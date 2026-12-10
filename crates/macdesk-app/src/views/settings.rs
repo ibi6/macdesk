@@ -2042,6 +2042,9 @@ impl SettingsView {
                         let b_loc = RectF::new(bx, up_card.y + 82.0, 118.0, 29.0);
                         draw_pill_button(c, b_loc, "打开安装包位置", false, hover_pos.is_some_and(|(x, y)| b_loc.contains(x, y)), theme);
                         fb.hits.push((b_loc, SettingHit::Action(AppAction::ShowInFolder(snap.update.downloaded_path.clone()))));
+                        let b_up = RectF::new(b_loc.right() + 8.0, up_card.y + 82.0, 132.0, 29.0);
+                        draw_pill_button(c, b_up, "立即升级并重启", true, hover_pos.is_some_and(|(x, y)| b_up.contains(x, y)), theme);
+                        fb.hits.push((b_up, SettingHit::Action(AppAction::InstallUpdate)));
                     }
 
                     // Bottom Safe Restore & Quit Row

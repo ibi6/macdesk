@@ -226,6 +226,39 @@ pub fn window_is_on_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
     unsafe { MonitorFromWindow(hwnd_from_isize(hwnd_id), MONITOR_DEFAULTTONEAREST) == monitor }
 }
 
+/// Computes the target rectangle (and maximised state) for transferring a window into `rect`'s monitor.
+fn monitor_transfer_rect(hwnd: HWND, rect: ScreenRect) -> Option<(i32, i32, i32, i32, bool)> {
+    let target = monitor_handle(rect)?;
+    unsafe {
+        let source = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut from = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut to = from;
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(source, &mut from).as_bool()
+            || !GetMonitorInfoW(target, &mut to).as_bool()
+            || GetWindowPlacement(hwnd, &mut placement).is_err()
+        {
+            return None;
+        }
+        // WINDOWPLACEMENT uses workspace coordinates for ordinary application windows.
+        let tool_window = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        let src_origin = if tool_window { from.rcWork } else { from.rcMonitor };
+        let dst_origin = if tool_window { to.rcWork } else { to.rcMonitor };
+        let normal = placement.rcNormalPosition;
+        let width = (normal.right - normal.left).clamp(1, (to.rcWork.right - to.rcWork.left).max(1));
+        let height = (normal.bottom - normal.top).clamp(1, (to.rcWork.bottom - to.rcWork.top).max(1));
+        let left = dst_origin.left
+            + (normal.left - src_origin.left).clamp(0, (to.rcWork.right - to.rcWork.left - width).max(0));
+        let top = dst_origin.top
+            + (normal.top - src_origin.top).clamp(0, (to.rcWork.bottom - to.rcWork.top - height).max(0));
+        let maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 || IsZoomed(hwnd).as_bool();
+        Some((left, top, width, height, maximized))
+    }
+}
+
 /// Transfer the normal placement between work areas while keeping the current show state.
 pub fn move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
     let Some(target) = monitor_handle(rect) else { return false };
@@ -238,34 +271,71 @@ pub fn move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
         if source == target {
             return true;
         }
-        let mut from = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let mut to = from;
+        let Some((left, top, width, height, _)) = monitor_transfer_rect(hwnd, rect) else {
+            return false;
+        };
         let mut placement = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(source, &mut from).as_bool()
-            || !GetMonitorInfoW(target, &mut to).as_bool()
-            || GetWindowPlacement(hwnd, &mut placement).is_err()
-        {
+        if GetWindowPlacement(hwnd, &mut placement).is_err() {
             return false;
         }
-        // WINDOWPLACEMENT uses workspace coordinates for ordinary application windows.
-        let tool_window = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
-        let src_origin = if tool_window { from.rcWork } else { from.rcMonitor };
-        let dst_origin = if tool_window { to.rcWork } else { to.rcMonitor };
-        let normal = placement.rcNormalPosition;
-        let width = (normal.right - normal.left).clamp(1, (to.rcWork.right - to.rcWork.left).max(1));
-        let height = (normal.bottom - normal.top).clamp(1, (to.rcWork.bottom - to.rcWork.top).max(1));
-        let left = dst_origin.left + (normal.left - src_origin.left)
-            .clamp(0, (to.rcWork.right - to.rcWork.left - width).max(0));
-        let top = dst_origin.top + (normal.top - src_origin.top)
-            .clamp(0, (to.rcWork.bottom - to.rcWork.top - height).max(0));
         placement.rcNormalPosition = RECT { left, top, right: left + width, bottom: top + height };
         // WPF_ASYNCWINDOWPLACEMENT avoids blocking the shell if the target owns another queue.
         placement.flags |= windows::Win32::UI::WindowsAndMessaging::WPF_ASYNCWINDOWPLACEMENT;
         SetWindowPlacement(hwnd, &placement).is_ok()
     }
+}
+
+/// Synchronous last resort for frames that ignore `WINDOWPLACEMENT` (UWP `ApplicationFrameWindow`,
+/// XAML islands): moves the window rectangle directly and re-maximises it where it used to be.
+pub fn force_move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
+    let hwnd = hwnd_from_isize(hwnd_id);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let Some((left, top, width, height, maximized)) = monitor_transfer_rect(hwnd, rect) else {
+            return false;
+        };
+        let moved = SetWindowPos(
+            hwnd,
+            None,
+            left,
+            top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+        .is_ok();
+        if moved && maximized && !IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+        moved
+    }
+}
+
+/// Apps that restore their own remembered placement right after activation (Chromium, Electron,
+/// Office, UWP frames) can undo a cross-monitor move. Re-assert the target monitor a few times in a
+/// short bounded background pass; verification falls back to an explicit rectangle move.
+pub fn schedule_monitor_correction(hwnd_id: isize, rect: ScreenRect) {
+    std::thread::spawn(move || {
+        for (index, delay) in [90_u64, 260, 520].into_iter().enumerate() {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let hwnd = hwnd_from_isize(hwnd_id);
+            if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+                return;
+            }
+            if window_is_on_monitor(hwnd_id, rect) {
+                continue;
+            }
+            move_window_to_monitor(hwnd_id, rect);
+            if index == 2 && !window_is_on_monitor(hwnd_id, rect) {
+                force_move_window_to_monitor(hwnd_id, rect);
+            }
+        }
+    });
 }
 
 pub fn window_monitor_work_area(hwnd_id: isize) -> ScreenRect {
