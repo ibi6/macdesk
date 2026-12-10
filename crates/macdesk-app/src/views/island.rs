@@ -357,7 +357,7 @@ impl DynamicIslandView {
         snap: &AppSnapshot,
         theme: &Theme,
     ) {
-        if !is_island_visible(&cfg.island) || snap.fullscreen_active {
+        if !is_island_visible(&cfg.island) || snap.shell_suspended() {
             self.win.hide_and_release();
             self.dirty = false;
             return;

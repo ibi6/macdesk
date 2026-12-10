@@ -97,6 +97,7 @@ pub enum AppAction {
     MoveDockPin { uid: String, to_index: usize },
     RestoreRecommendedPins,
     ToggleDockAutoHide,
+    ToggleAppCompatibility(String),
 
     // Media & Audio & Brightness
     MediaControl(&'static str),

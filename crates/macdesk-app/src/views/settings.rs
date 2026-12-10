@@ -59,7 +59,7 @@ pub struct SettingsView {
 impl SettingsView {
     const W: i32 = 856;
     const H: i32 = 608;
-    const TAB_COUNT: usize = 10;
+    const TAB_COUNT: usize = 11;
 
     pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
         let mut win = ComposedWindow::new(
@@ -422,6 +422,8 @@ impl SettingsView {
 
     fn apply_toggle(cfg: &mut MacDeskConfig, key: &str, actions: &mut Vec<AppAction>) {
         match key {
+            "compatibility.enabled" => cfg.compatibility.enabled = !cfg.compatibility.enabled,
+            "compatibility.autoGlodon" => cfg.compatibility.auto_glodon = !cfg.compatibility.auto_glodon,
             "launchAtLogin" => {
                 cfg.launch_at_login = !cfg.launch_at_login;
                 macdesk_win32::util::set_launch_at_login(cfg.launch_at_login);
@@ -613,6 +615,7 @@ impl SettingsView {
             "快捷键与触发角",
             "更新与关于",
             "运行日志",
+            "应用兼容性",
         ];
 
         let active_tab = self.active_tab;
@@ -1626,7 +1629,7 @@ impl SettingsView {
                         TextAlign::Left,
                     );
                     c.draw_text(
-                        "纯 Rust + DirectComposition 180Hz 原生桌面壳（开源 MIT）",
+                        "纯 Rust + DirectComposition 原生桌面壳（开源 MIT）",
                         RectF::new(gh_card.x + 16.0, gh_card.y + 35.0, gh_card.w - 32.0, 16.0),
                         11.2,
                         TextWeight::Normal,
@@ -1794,6 +1797,67 @@ impl SettingsView {
                     fb.hits.push((restore_btn, SettingHit::Action(AppAction::RestoreWindowsDefaults)));
                     fb.hits.push((quit_btn, SettingHit::Action(AppAction::Quit)));
                 }
+                10 => {
+                    fb.add_toggle(
+                        "应用原生兼容模式",
+                        "应用处于前台时让出快捷键、悬浮界面和工作区，切走后自动恢复",
+                        cfg.compatibility.enabled,
+                        "compatibility.enabled",
+                    );
+                    fb.add_toggle(
+                        "自动兼容广联达",
+                        "识别 Glodon / 广联达安装目录；不改动软件、工程文件或驱动",
+                        cfg.compatibility.auto_glodon,
+                        "compatibility.autoGlodon",
+                    );
+                    let hint = RectF::new(content.x + 8.0, fb.row_y + 2.0, content.w - 16.0, 42.0);
+                    c.draw_text_ex("其他应用可在程序坞中右键 → 为此应用启用原生兼容模式。兼容应用使用原生窗口打开，不嵌入驾驶舱或显示实时缩略图。", hint, 11.4, TextWeight::Normal, theme.text_muted, TextAlign::Left, true, false);
+                    let tray_button = RectF::new(content.x, hint.bottom() + 8.0, 166.0, 28.0);
+                    draw_pill_button(c, tray_button, "打开 Windows 原生托盘", false,
+                        hover_pos.is_some_and(|(x,y)| tray_button.contains(x,y)), theme);
+                    fb.hits.push((tray_button, SettingHit::Action(AppAction::OpenNativeTray)));
+                    let mut row_y = tray_button.bottom() + 12.0;
+                    for path in cfg.compatibility.native_apps.iter().take(5) {
+                        let row = RectF::new(content.x, row_y, content.w, 44.0);
+                        draw_settings_card(c, row, 12.0, theme, 1.0);
+                        let label = path.rsplit(['\\', '/']).next().unwrap_or(path);
+                        c.draw_text_ex(
+                            label,
+                            RectF::new(row.x + 14.0, row.y, row.w - 100.0, row.h),
+                            12.0,
+                            TextWeight::Medium,
+                            theme.text,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        let button = RectF::new(row.right() - 80.0, row.y + 10.0, 66.0, 24.0);
+                        draw_pill_button(
+                            c,
+                            button,
+                            "恢复常规",
+                            false,
+                            hover_pos.is_some_and(|(x, y)| button.contains(x, y)),
+                            theme,
+                        );
+                        fb.hits.push((
+                            button,
+                            SettingHit::Action(AppAction::ToggleAppCompatibility(path.clone())),
+                        ));
+                        row_y += 50.0;
+                    }
+                    if cfg.compatibility.native_apps.is_empty() {
+                        c.draw_text(
+                            "尚未手动添加应用",
+                            RectF::new(content.x + 12.0, row_y, content.w - 24.0, 28.0),
+                            12.0,
+                            TextWeight::Normal,
+                            theme.text_muted,
+                            TextAlign::Left,
+                        );
+                    }
+                }
+
                 _ => {
                     // ---- Tab 9: 运行状态与精简日志中心（默认只关注报错/警告与关键里程碑，无噪音！） ----
                     fb.add_toggle(

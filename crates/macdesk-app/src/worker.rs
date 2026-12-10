@@ -42,7 +42,7 @@ use macdesk_win32::wallpapers::{
 use macdesk_win32::weather::{fetch_weather_for_city, normalize_weather_city_key};
 use macdesk_win32::windows::{
     foreground_window_geom_sig, get_desktop_icons_visible, get_primary_monitor_rects,
-    scan_desktop_windows, set_desktop_icons_visible, spawn_desktop_window_event_hook,
+    open_native_system_tray, scan_desktop_windows, set_desktop_icons_visible, spawn_desktop_window_event_hook,
     stop_desktop_window_event_hook, WindowScanResult,
 };
 use parking_lot::Mutex;
@@ -139,6 +139,7 @@ impl DismissedNotifs {
 pub enum WorkerCommand {
     RefreshNow,
     LoadTray,
+    OpenNativeTray,
     LoadDownloads,
     LoadCatalog,
     LoadWallpapers,
@@ -906,6 +907,15 @@ impl BackgroundRuntime {
                                     d.dismissed_ids.retain(|&id| id > cutoff);
                                     d.save();
                                 }
+                                WorkerCommand::OpenNativeTray => {
+                                    if open_native_system_tray() {
+                                        log_c.info("tray", "Windows 原生托盘已展开");
+                                    } else {
+                                        log_c.warn("tray", "无法展开 Windows 原生托盘，请通过原生任务栏操作");
+                                        let _ = ev_tx.send(WorkerEvent::TrayActionUnavailable("后台应用".into()));
+                                        notify();
+                                    }
+                                }
                                 WorkerCommand::ClickTrayItem { item, right_click } => {
                                     if !click_tray_item(&item, right_click) {
                                         log_c.warn("tray", format!("无法转发原生托盘操作: {}", item.title));
@@ -1152,6 +1162,7 @@ impl BackgroundRuntime {
                     let mut icon_fail_retries: HashMap<String, (u8, Instant)> = HashMap::new();
                     let mut last_win_sig: u64 = 0;
                     let mut last_fg_geom = foreground_window_geom_sig();
+                    let mut last_fg_probe_at = Instant::now() - Duration::from_secs(1);
                     let mut win_dirty = true;
                     let mut win_dirty_since = Instant::now() - Duration::from_secs(1);
                     let mut notif_dirty = false;
@@ -1174,6 +1185,7 @@ impl BackgroundRuntime {
                                 || cfg.menubar.show_net_speed
                                 || cfg.widgets.enabled);
                         let stats_interval_ms: u64 = if is_fullscreen { 5_000 } else { 1_500 };
+                        let probe_interval = foreground_probe_interval_ms(&cfg, is_locked, is_fullscreen);
 
                         // Rebuild wait-handle array (max 7 kernel handles) so dead watchers are cleanly dropped
                         handles.clear();
@@ -1214,6 +1226,11 @@ impl BackgroundRuntime {
                         } else {
                             15_000
                         };
+                        if let Some(interval) = probe_interval {
+                            let remaining = Duration::from_millis(interval)
+                                .saturating_sub(last_fg_probe_at.elapsed());
+                            timeout_ms = timeout_ms.min(remaining.as_millis().clamp(1, interval as u128) as u32);
+                        }
                         if !is_locked {
                             if !stage2_done {
                                 let rem =
@@ -1238,6 +1255,8 @@ impl BackgroundRuntime {
                                 win_dirty_since = Instant::now();
                             }
                         } else if idx == 2 {
+                            win_dirty = true;
+                            win_dirty_since = Instant::now() - Duration::from_millis(75);
                             // Config/manual wake: check new pins & brightness immediately
                             let dpi_s = (*dpi_h.lock()).max(0.5);
                             let pin_px = if dpi_s >= 1.75 { 144 } else { 112 };
@@ -1310,6 +1329,18 @@ impl BackgroundRuntime {
                         // While Windows session is locked, skip all active desktop polling/probes.
                         if locked_h.load(Ordering::Relaxed) {
                             continue;
+                        }
+
+                        if probe_interval.is_some_and(|interval| last_fg_probe_at.elapsed() >= Duration::from_millis(interval)) {
+                            last_fg_probe_at = Instant::now();
+                            let geometry = foreground_window_geom_sig();
+                            if geometry != last_fg_geom {
+                                last_fg_geom = geometry;
+                                if !win_dirty {
+                                    win_dirty = true;
+                                    win_dirty_since = Instant::now() - Duration::from_millis(75);
+                                }
+                            }
                         }
 
                         // Staggered Stage 2 (+450ms): WinRT SMTC, Privacy, WPN notifications, Recycle Bin
@@ -1525,13 +1556,6 @@ impl BackgroundRuntime {
                             && last_stats_at.elapsed() >= Duration::from_millis(stats_interval_ms)
                         {
                             last_stats_at = Instant::now();
-                            // 2us foreground fullscreen/maximize check (replaces noisy 1000Hz global LOCATIONCHANGE hook!)
-                            let fg_geom = foreground_window_geom_sig();
-                            if fg_geom != last_fg_geom {
-                                last_fg_geom = fg_geom;
-                                win_dirty = true;
-                                win_dirty_since = Instant::now();
-                            }
                             // Slowly refresh recycle bin count once per 60s (instead of 1.2s!)
                             if !is_fullscreen && last_recycle_at.elapsed() >= Duration::from_secs(60)
                             {
@@ -1788,6 +1812,43 @@ impl Drop for BackgroundRuntime {
     }
 }
 
+fn foreground_probe_interval_ms(cfg: &MacDeskConfig, locked: bool, suspended: bool) -> Option<u64> {
+    if locked {
+        return None;
+    }
+    if suspended {
+        return Some(500);
+    }
+    (cfg.menubar.enabled
+        || cfg.dock.enabled
+        || cfg.island.enabled
+        || cfg.widgets.enabled
+        || cfg.keys.global_enabled
+        || cfg.compatibility.enabled)
+        .then_some(1000)
+}
+
+#[cfg(test)]
+mod foreground_probe_tests {
+    use super::*;
+    #[test]
+    fn fullscreen_exit_is_observed_with_all_statistics_and_widgets_disabled() {
+        let mut cfg = MacDeskConfig::default();
+        cfg.menubar.show_stats = false;
+        cfg.menubar.show_net_speed = false;
+        cfg.widgets.enabled = false;
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), Some(1000));
+        cfg.menubar.enabled = false;
+        cfg.dock.enabled = false;
+        cfg.island.enabled = false;
+        cfg.keys.global_enabled = false;
+        cfg.compatibility.enabled = false;
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, true), Some(500));
+        assert_eq!(foreground_probe_interval_ms(&cfg, true, true), None);
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), None);
+    }
+}
+
 fn stats_visibly_changed(a: &SystemStats, b: &SystemStats) -> bool {
     a.cpu_pct != b.cpu_pct
         || a.ram_pct != b.ram_pct
@@ -1804,6 +1865,8 @@ fn compute_window_scan_sig(scan: &WindowScanResult) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     scan.active_hwnd.hash(&mut h);
+    scan.active_exe_path.hash(&mut h);
+    scan.active_class.hash(&mut h);
     scan.active_app_name.hash(&mut h);
     scan.active_window_title.hash(&mut h);
     scan.fullscreen_active.hash(&mut h);

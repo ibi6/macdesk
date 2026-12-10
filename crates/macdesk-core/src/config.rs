@@ -40,6 +40,7 @@ pub struct MacDeskConfig {
     pub widgets: WidgetsConfig,
     pub hot_corners: HotCornersConfig,
     pub keys: KeysConfig,
+    pub compatibility: CompatibilityConfig,
     pub logging: LoggingConfig,
     pub updates: UpdatesConfig,
     pub pins: Vec<DockPin>,
@@ -77,6 +78,7 @@ impl Default for MacDeskConfig {
             widgets: WidgetsConfig::default(),
             hot_corners: HotCornersConfig::default(),
             keys: KeysConfig::default(),
+            compatibility: CompatibilityConfig::default(),
             logging: LoggingConfig::default(),
             updates: UpdatesConfig::default(),
             pins: Vec::new(),
@@ -1099,6 +1101,26 @@ impl Default for UpdatesConfig {
             auto_check: true,
             skipped_version: String::new(),
             mirror: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CompatibilityConfig {
+    pub enabled: bool,
+    pub auto_glodon: bool,
+    pub native_apps: Vec<String>,
+    pub normal_apps: Vec<String>,
+}
+
+impl Default for CompatibilityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_glodon: true,
+            native_apps: Vec::new(),
+            normal_apps: Vec::new(),
         }
     }
 }

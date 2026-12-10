@@ -683,6 +683,7 @@ impl PopoverHost {
                                 | AppAction::MinimizeAllWindows(_)
                                 | AppAction::CloseAllWindows(_)
                                 | AppAction::ToggleDockAutoHide
+                                | AppAction::ToggleAppCompatibility(_)
                                 | AppAction::CompleteOnboarding
                                 | AppAction::RestoreWindowsDefaults
                                 | AppAction::Quit
@@ -796,6 +797,15 @@ impl PopoverHost {
                         }
                     }
                     if !e.exe_path.is_empty() {
+                        let app_path = e.windows.first().map(|window| window.exe_path.clone())
+                            .unwrap_or_else(|| e.exe_path.clone());
+                        let native = macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &app_path);
+                        rows.push(CtxRow::Item {
+                            label: if native { "退出原生兼容模式" } else { "为此应用启用原生兼容模式" }.into(),
+                            danger: false,
+                            active_dot: native,
+                            action: AppAction::ToggleAppCompatibility(app_path),
+                        });
                         rows.push(CtxRow::Item {
                             label: "在资源管理器中显示".into(),
                             danger: false,
@@ -3647,7 +3657,16 @@ impl PopoverHost {
                             right: (thumb_inner.right() * dpi).round() as i32,
                             bottom: (thumb_inner.bottom() * dpi).round() as i32,
                         };
-                        thumb_slots.push((*hwnd, thumb_rect));
+                        let source = snap.windows.iter().find(|window| window.hwnd == *hwnd);
+                        let native_only = source.is_some_and(|window| {
+                            macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &window.exe_path)
+                        });
+                        if native_only || source.is_some_and(|window| window.minimized) {
+                            c.draw_text(if native_only { "原生窗口 · 点击打开" } else { "窗口已最小化 · 点击恢复" },
+                                thumb_inner, 11.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                        } else {
+                            thumb_slots.push((*hwnd, thumb_rect));
+                        }
                         hits.push(Hit {
                             rect: RectF::new(card.x, card.y + 24.0, card.w, card.h - 24.0),
                             action: AppAction::FocusWindow(*hwnd),

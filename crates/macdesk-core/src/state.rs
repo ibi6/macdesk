@@ -277,6 +277,9 @@ pub struct WeatherSnapshot {
 #[derive(Debug, Clone, Default)]
 pub struct AppSnapshot {
     pub active_hwnd: isize,
+    pub active_exe_path: String,
+    pub active_class: String,
+    pub native_compatibility: bool,
     pub active_app_name: String,
     pub active_window_title: String,
     pub fullscreen_active: bool,
@@ -306,6 +309,12 @@ pub struct AppSnapshot {
     pub night_shift: bool,
     pub cam_in_use: bool,
     pub mic_in_use: bool,
+}
+
+impl AppSnapshot {
+    pub fn shell_suspended(&self) -> bool {
+        self.fullscreen_active || self.native_compatibility
+    }
 }
 
 #[cfg(test)]

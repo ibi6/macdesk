@@ -19,6 +19,7 @@ use crate::views::widgets::{
 use crate::worker::{BackgroundRuntime, WorkerCommand, WorkerEvent};
 use crossbeam_channel::unbounded;
 use macdesk_core::ai_quota::{merge_ai_quota_providers, AiProviderQuota};
+use macdesk_core::compatibility::{native_compatibility_app, native_system_surface, toggle_native_app};
 use macdesk_core::config::{
     should_reserve_menubar_work_area, AiRelayConfig, ConfigStore, DockPin, HotCornersConfig,
     LaunchpadCategory, WidgetItemConfig,
@@ -35,7 +36,7 @@ use macdesk_gfx::{
 };
 use macdesk_win32::drag_drop::start_file_drag_out;
 use macdesk_win32::keyhook::{
-    configure_hotkeys, reset_hook_state, set_fullscreen_bypass, set_hotkey_wake_target,
+    configure_hotkeys, reset_hook_state, set_fullscreen_bypass, set_native_compatibility_bypass, set_hotkey_wake_target,
     spawn_keyboard_hook_thread, stop_keyboard_hook_thread, HotkeyEvent,
 };
 use macdesk_win32::net_stats::{query_self_telemetry, ProcessTelemetry};
@@ -53,7 +54,7 @@ use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
 use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, focus_window, get_cursor_pos, get_primary_monitor_rects,
     get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
-    open_native_system_tray, power_action, primary_bottom_taskbar_height_px,
+    power_action, primary_bottom_taskbar_height_px,
     refit_maximized_windows_to_work_area, relaunch_as_admin, restore_default_work_area,
     restore_original_system_state, set_gamma_brightness, set_keep_awake, set_night_shift,
     set_primary_work_area_insets, set_taskbar_mode, set_taskbar_mode_explicit, show_desktop,
@@ -146,7 +147,12 @@ fn run() -> anyhow::Result<()> {
     };
 
     // 3. Load config + write-once original Windows state snapshot
-    let mut cfg_store = ConfigStore::load_from(ConfigStore::default_data_dir())?;
+    let data_dir = if is_test_run {
+        args.windows(2).find(|pair| pair[0] == "--test-data-dir")
+            .map(|pair| std::path::PathBuf::from(&pair[1]))
+            .unwrap_or_else(ConfigStore::default_data_dir)
+    } else { ConfigStore::default_data_dir() };
+    let mut cfg_store = ConfigStore::load_from(data_dir)?;
     let logger = Arc::new(Logger::new(
         cfg_store.data_dir().join("logs"),
         cfg_store.data.logging.debug,
@@ -228,6 +234,19 @@ fn run() -> anyhow::Result<()> {
     let mut stage_wall = StageWallView::new(screen_w, screen_h)?;
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
     let mut settings = SettingsView::new(screen_w, screen_h)?;
+    if is_test_run && open_settings_on_start {
+        // Expose only the isolated settings test window to native accessibility tools.
+        // Normal desktop surfaces remain tool windows and keep their existing behavior.
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+            };
+            let hwnd = settings.win.hwnd();
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                (style & !(WS_EX_TOOLWINDOW.0 as isize)) | WS_EX_APPWINDOW.0 as isize);
+        }
+    }
 
     // Register zero-polling Win32 Raw Input mouse sink & WTS session lock/unlock notifications on MenuBar HWND
     let mut raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
@@ -297,7 +316,12 @@ fn run() -> anyhow::Result<()> {
     let sync_appbars = |cfg: &macdesk_core::config::MacDeskConfig,
                         dpi_s: f32,
                         own: &HashSet<isize>,
-                        refit: bool| {
+                        refit: bool,
+                        native_compatibility: bool| {
+        if native_compatibility {
+            restore_default_work_area(get_taskbar_auto_hide());
+            return;
+        }
         let top_px = if should_reserve_menubar_work_area(&cfg.menubar) {
             (32.0 * dpi_s).round() as i32
         } else {
@@ -311,7 +335,7 @@ fn run() -> anyhow::Result<()> {
         let preserve_tb = cfg.taskbar.mode == "normal";
         let changed = set_primary_work_area_insets(top_px, bottom_px, preserve_tb);
         if refit || changed {
-            refit_maximized_windows_to_work_area(own);
+            refit_maximized_windows_to_work_area(own, &cfg.compatibility);
         }
     };
 
@@ -427,6 +451,7 @@ fn run() -> anyhow::Result<()> {
     let mut hot_corner_dwell: Option<(&'static str, Instant, bool)> = None;
     let mut keep_awake = false;
     let mut temp_taskbar_visible = false;
+    let mut pre_compat_taskbar_visible = false;
     let mut session_locked = false;
     let mut prev_mouse_down = false;
     let mut smoothed_fps = 180.0f32;
@@ -559,6 +584,8 @@ fn run() -> anyhow::Result<()> {
                     let island_changed = fs_changed;
 
                     snap.active_hwnd = s.active_hwnd;
+                    snap.active_exe_path = s.active_exe_path;
+                    snap.active_class = s.active_class;
                     snap.active_app_name = s.active_app_name;
                     snap.active_window_title = s.active_window_title;
                     snap.fullscreen_active = next_fs;
@@ -567,10 +594,13 @@ fn run() -> anyhow::Result<()> {
                     snap.windows = s.windows;
 
                     if fs_changed {
-                        bg.set_fullscreen_active(next_fs);
+                        logger.info("window-state", format!("全屏避让{}: {} (顶栏模式={})",
+                            if next_fs { "启用" } else { "退出" }, snap.active_app_name,
+                            cfg_store.data.menubar.hide_mode));
+                        bg.set_fullscreen_active(next_fs || snap.native_compatibility);
                         set_fullscreen_bypass(session_locked || next_fs);
                         if !is_test_run {
-                            if next_fs || stage_wall.open {
+                            if next_fs || snap.native_compatibility || stage_wall.open {
                                 let _ = unregister_raw_mouse_sink();
                             } else if !session_locked && !is_raw_mouse_sink_active() {
                                 raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
@@ -677,7 +707,7 @@ fn run() -> anyhow::Result<()> {
 
                     if cfg_store.data.menubar.low_battery_alert
                         && !is_test_run
-                        && !snap.fullscreen_active
+                        && !snap.shell_suspended()
                         && !session_locked
                     {
                         if let Some(low_dev) = devs.iter().find(|d| {
@@ -1164,7 +1194,7 @@ fn run() -> anyhow::Result<()> {
                     if cc_open {
                         popovers.dirty = true;
                     }
-                    if !dragging_cc {
+                    if !dragging_cc && !snap.native_compatibility {
                         if cfg_store.data.island.enabled && cfg_store.data.island.takeover_osd {
                             island.trigger_osd("音量", volume, muted);
                         } else if cfg_store.data.osd.enabled {
@@ -1186,7 +1216,7 @@ fn run() -> anyhow::Result<()> {
                     if cc_open {
                         popovers.dirty = true;
                     }
-                    if !dragging_cc {
+                    if !dragging_cc && !snap.native_compatibility {
                         if cfg_store.data.island.enabled && cfg_store.data.island.takeover_osd {
                             island.trigger_osd("亮度", brightness, false);
                         } else if cfg_store.data.osd.enabled {
@@ -1256,7 +1286,7 @@ fn run() -> anyhow::Result<()> {
         if (raw_mouse_ev || raw_click)
             && !is_test_run
             && !session_locked
-            && !snap.fullscreen_active
+            && !snap.shell_suspended()
             && devices_refresh_due.is_none()
             && has_sleeping_hid_peripherals()
             && last_wake_peripheral_refresh
@@ -1326,7 +1356,7 @@ fn run() -> anyhow::Result<()> {
                 || first_cursor_sync
                 || prev_any_animating
                 || hot_corner_pending
-                || (!raw_sink_ok && !session_locked && !snap.fullscreen_active))
+                || (!raw_sink_ok && !session_locked && !snap.shell_suspended()))
         {
             first_cursor_sync = false;
             let now_cursor = Instant::now();
@@ -1404,7 +1434,7 @@ fn run() -> anyhow::Result<()> {
             // Hot Corners detection (strictly bounded to the primary monitor's exact physical rect
             // + 220ms intentional dwell + leave-to-rearm so secondary monitors NEVER trigger Win+D! Issues #9/#10)
             if cfg_store.data.hot_corners.enabled
-                && !snap.fullscreen_active
+                && !snap.shell_suspended()
                 && !is_any_mouse_button_down()
             {
                 let margin_px = (3.0 * scale).round().clamp(3.0, 8.0) as i32;
@@ -1607,7 +1637,14 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::OpenNativeTray => {
-                    std::thread::spawn(open_native_system_tray);
+                    if !is_test_run && cfg_store.data.taskbar.mode == "hidden" && !temp_taskbar_visible {
+                        temp_taskbar_visible = true;
+                        set_taskbar_guard_hidden(false);
+                        set_taskbar_mode("normal");
+                        bg.send(WorkerCommand::SetTempTaskbarVisible(true));
+                        sync_taskbar_lift(&mut dock, &mut popovers, &cfg_store.data, true);
+                    }
+                    bg.send(WorkerCommand::OpenNativeTray);
                 }
                 AppAction::ApplyStylePreset(preset) => {
                     let prev_blur = cfg_store.data.glass_blur;
@@ -2260,6 +2297,18 @@ fn run() -> anyhow::Result<()> {
                     // Run Start Menu & drive scan asynchronously off the UI thread!
                     bg.send(WorkerCommand::DiscoverRecommendedPins);
                 }
+                AppAction::ToggleAppCompatibility(path) => {
+                    let path = macdesk_win32::icons::resolve_shortcut(&path)
+                        .map(|shortcut| shortcut.target_path)
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or(path);
+                    toggle_native_app(&mut cfg_store.data.compatibility, &path);
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    settings.dirty = true;
+                    stage_wall.dirty = true;
+                    popovers.close();
+                }
                 AppAction::ToggleDockAutoHide => {
                     let next_always = cfg_store.data.dock.hide_mode != "always";
                     cfg_store.data.dock.hide_mode = if next_always { "always".into() } else { "never".into() };
@@ -2269,7 +2318,7 @@ fn run() -> anyhow::Result<()> {
                             &cfg_store.data,
                             menubar.win.dpi_scale,
                             &own_hwnd_set,
-                            true,
+                            true, snap.native_compatibility,
                         );
                         sync_taskbar_lift(
                             &mut dock,
@@ -2580,7 +2629,7 @@ fn run() -> anyhow::Result<()> {
                             &cfg_store.data,
                             menubar.win.dpi_scale,
                             &own_hwnd_set,
-                            true,
+                            true, snap.native_compatibility,
                         );
                         sync_taskbar_lift(
                             &mut dock,
@@ -2898,7 +2947,7 @@ fn run() -> anyhow::Result<()> {
                     widget_gallery.update_screen_metrics(screen_w, screen_h);
                     settings.update_screen_metrics(screen_w, screen_h);
                     if !is_test_run {
-                        sync_appbars(&cfg_store.data, new_dpi, &own_hwnd_set, false);
+                        sync_appbars(&cfg_store.data, new_dpi, &own_hwnd_set, false, snap.native_compatibility);
                         sync_taskbar_lift(
                             &mut dock,
                             &mut popovers,
@@ -2926,7 +2975,13 @@ fn run() -> anyhow::Result<()> {
                         if cfg_store.data.taskbar.mode != "normal" && !temp_taskbar_visible {
                             set_taskbar_mode(&cfg_store.data.taskbar.mode);
                         }
-                        sync_appbars(&cfg_store.data, menubar.win.dpi_scale, &own_hwnd_set, true);
+                        if snap.native_compatibility {
+                            set_taskbar_guard_hidden(false);
+                            set_taskbar_mode("normal");
+                            restore_default_work_area(get_taskbar_auto_hide());
+                        } else {
+                            sync_appbars(&cfg_store.data, menubar.win.dpi_scale, &own_hwnd_set, true, snap.native_compatibility);
+                        }
                         sync_taskbar_lift(
                             &mut dock,
                             &mut popovers,
@@ -2951,7 +3006,7 @@ fn run() -> anyhow::Result<()> {
                             let _ = unregister_raw_mouse_sink();
                         } else {
                             reset_hook_state();
-                            if !snap.fullscreen_active && !is_raw_mouse_sink_active() {
+                            if !snap.shell_suspended() && !is_raw_mouse_sink_active() {
                                 raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
                             }
                             if cfg_store.data.night_shift.enabled {
@@ -3045,21 +3100,23 @@ fn run() -> anyhow::Result<()> {
                             &cfg_store.data,
                             menubar.win.dpi_scale,
                             &own_hwnd_set,
-                            false,
+                            false, snap.native_compatibility,
                         );
                         let (_, wa_after) = get_primary_monitor_rects();
-                        if wa_before != wa_after {
-                            refit_maximized_windows_to_work_area(&own_hwnd_set);
+                        if wa_before != wa_after && !snap.native_compatibility {
+                            refit_maximized_windows_to_work_area(&own_hwnd_set, &cfg_store.data.compatibility);
                         }
                     }
                     let osd_changed = cfg_store.data.osd.replace_native != last_osd_replace;
                     let keys_changed = cfg_store.data.keys != last_keys_cfg;
                     if osd_changed {
                         last_osd_replace = cfg_store.data.osd.replace_native;
-                        if cfg_store.data.osd.replace_native && !is_test_run {
+                        if cfg_store.data.osd.replace_native && !snap.native_compatibility && !is_test_run {
                             suppress_win10_native_osd(true);
                         }
-                        bg.send(WorkerCommand::SuppressOsd(cfg_store.data.osd.replace_native));
+                        bg.send(WorkerCommand::SuppressOsd(
+                            cfg_store.data.osd.replace_native && !snap.native_compatibility,
+                        ));
                     }
                     if osd_changed || keys_changed {
                         last_keys_cfg = cfg_store.data.keys.clone();
@@ -3140,6 +3197,78 @@ fn run() -> anyhow::Result<()> {
                 AppAction::RefreshAll => bg.send(WorkerCommand::RefreshNow),
                 AppAction::Quit => running = false,
             }
+        }
+
+        let wants_native =
+            native_compatibility_app(&cfg_store.data.compatibility, &snap.active_exe_path)
+                || (snap.native_compatibility
+                    && cfg_store.data.compatibility.enabled
+                    && native_system_surface(&snap.active_exe_path, &snap.active_class));
+        if wants_native != snap.native_compatibility {
+            snap.native_compatibility = wants_native;
+            set_native_compatibility_bypass(wants_native);
+            bg.set_fullscreen_active(snap.shell_suspended());
+            popovers.close();
+            overlays.close();
+            if stage_wall.open {
+                stage_wall.close();
+            }
+            if wants_native {
+                widget_gallery.close();
+                pre_compat_taskbar_visible = temp_taskbar_visible;
+                temp_taskbar_visible = true;
+                if !is_test_run {
+                    let _ = unregister_raw_mouse_sink();
+                    set_taskbar_guard_hidden(false);
+                    suppress_win10_native_osd(false);
+                    set_taskbar_mode("normal");
+                    restore_default_work_area(get_taskbar_auto_hide());
+                }
+            } else {
+                temp_taskbar_visible = pre_compat_taskbar_visible;
+                if !is_test_run {
+                    set_taskbar_mode(if cfg_store.data.taskbar.mode == "hidden" {
+                        if temp_taskbar_visible { "normal" } else { "hidden" }
+                    } else if temp_taskbar_visible {
+                        "hidden"
+                    } else {
+                        &cfg_store.data.taskbar.mode
+                    });
+                    suppress_win10_native_osd(cfg_store.data.osd.replace_native);
+                    sync_appbars(
+                        &cfg_store.data,
+                        menubar.win.dpi_scale,
+                        &own_hwnd_set,
+                        false,
+                        snap.native_compatibility,
+                    );
+                    if !session_locked && !snap.shell_suspended() && !is_raw_mouse_sink_active() {
+                        raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
+                    }
+                }
+            }
+            bg.send(WorkerCommand::SetTempTaskbarVisible(temp_taskbar_visible));
+            sync_taskbar_lift(
+                &mut dock,
+                &mut popovers,
+                &cfg_store.data,
+                temp_taskbar_visible,
+            );
+            menubar.sync_hide_target(&cfg_store.data, &snap, false);
+            dock.sync_hide_target(&cfg_store.data, &snap);
+            menubar.dirty = true;
+            dock.dirty = true;
+            island.mark_state_dirty();
+            widgets.mark_all_dirty();
+            first_cursor_sync = true;
+            logger.info(
+                "compatibility",
+                format!(
+                    "原生兼容模式{}: {}",
+                    if wants_native { "启用" } else { "退出" },
+                    snap.active_app_name
+                ),
+            );
         }
 
         // Advance 180Hz spring animations (NEVER inject a 50ms dt teleport spike on Frame 1 waking from 0Hz sleep!)
@@ -3235,7 +3364,7 @@ fn run() -> anyhow::Result<()> {
                     let _ = unregister_raw_mouse_sink();
                 }
             } else {
-                if !is_test_run && !session_locked && !snap.fullscreen_active && !is_raw_mouse_sink_active() {
+                if !is_test_run && !session_locked && !snap.shell_suspended() && !is_raw_mouse_sink_active() {
                     raw_sink_ok = register_raw_mouse_sink(menubar.win.hwnd());
                 }
                 first_cursor_sync = true;
@@ -3270,7 +3399,7 @@ fn run() -> anyhow::Result<()> {
                 &snap,
                 &theme,
                 menubar.win.dpi_scale,
-                snap.fullscreen_active || session_locked,
+                snap.shell_suspended() || session_locked,
             );
             rendered_any = true;
         }
@@ -3365,6 +3494,7 @@ fn run() -> anyhow::Result<()> {
             }
         }
         if !post_boot_wa_done
+            && !snap.native_compatibility
             && !is_test_run
             && boot_at.elapsed() >= Duration::from_millis(220)
         {
@@ -3373,11 +3503,11 @@ fn run() -> anyhow::Result<()> {
                 &cfg_store.data,
                 menubar.win.dpi_scale,
                 &own_hwnd_set,
-                true,
+                true, snap.native_compatibility,
             );
         } else if post_boot_wa_done
             && !is_test_run
-            && !snap.fullscreen_active
+            && !snap.shell_suspended()
             && !stage_wall.open
             && !temp_taskbar_visible
             && last_wa_check.elapsed() >= Duration::from_secs(10)
@@ -3397,7 +3527,7 @@ fn run() -> anyhow::Result<()> {
                 };
             if top_px > 0 || bottom_px > 0 {
                 if set_primary_work_area_insets(top_px, bottom_px, cfg_store.data.taskbar.mode == "normal") {
-                    refit_maximized_windows_to_work_area(&own_hwnd_set);
+                    refit_maximized_windows_to_work_area(&own_hwnd_set, &cfg_store.data.compatibility);
                 }
             }
         }
@@ -3439,7 +3569,7 @@ fn run() -> anyhow::Result<()> {
         // Keep MenuBar pinned tray icons live without polling when unused (0 overhead if none pinned!)
         if !cfg_store.data.tray.pinned_apps.is_empty()
             && !is_test_run
-            && !snap.fullscreen_active
+            && !snap.shell_suspended()
             && !stage_wall.open
             && !session_locked
             && last_pinned_tray_sync.elapsed() >= Duration::from_secs(12)
@@ -3554,7 +3684,7 @@ fn run() -> anyhow::Result<()> {
                 let _ = DwmFlush();
                 woke_from_sleep = false;
             } else {
-                let sleep_ms = if session_locked || snap.fullscreen_active {
+                let sleep_ms = if session_locked || snap.shell_suspended() {
                     30_000
                 } else if !raw_sink_ok {
                     16

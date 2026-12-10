@@ -314,6 +314,7 @@ pub struct StageWallView {
     agent_only: bool,
     all_real_spatial: bool,
     manual_real_hwnds: Vec<isize>,
+    native_paths: HashMap<isize, String>,
     /// Pre-cockpit desktop `WINDOWPLACEMENT` snapshots — NEVER overwritten during a session!
     original_snapshots: HashMap<isize, RealWindowSnapshot>,
     /// Currently mounted real windows & their exact physical target rects
@@ -391,6 +392,7 @@ impl StageWallView {
             agent_only: false,
             all_real_spatial: false,
             manual_real_hwnds: Vec::new(),
+            native_paths: HashMap::new(),
             original_snapshots: HashMap::new(),
             mounted_rects: HashMap::new(),
             mounted_order: Vec::new(),
@@ -1306,6 +1308,7 @@ impl StageWallView {
                                 self.dirty = true;
                             }
                             CockpitHit::CardToggleReal(h) => {
+                                if self.native_paths.contains_key(&h) { continue; }
                                 if self.trigger_tray_wake_if_synthetic(h, actions) {
                                     continue;
                                 }
@@ -1352,6 +1355,13 @@ impl StageWallView {
                                 self.dirty = true;
                             }
                             CockpitHit::CardSelectViewport(h) => {
+                                if let Some(path) = self.native_paths.get(&h).cloned() {
+                                    self.close();
+                                    actions.push(if snap.windows.iter().any(|window| window.hwnd == h) {
+                                        AppAction::FocusWindow(h)
+                                    } else { AppAction::LaunchPath(path) });
+                                    continue;
+                                }
                                 if self.trigger_tray_wake_if_synthetic(h, actions) {
                                     continue;
                                 }
@@ -1420,7 +1430,7 @@ impl StageWallView {
     pub fn render(
         &mut self,
         gpu: &GpuDevice,
-        _cfg: &MacDeskConfig,
+        cfg: &MacDeskConfig,
         snap: &AppSnapshot,
         _theme: &Theme,
         actions: &mut Vec<AppAction>,
@@ -1613,6 +1623,10 @@ impl StageWallView {
                 }
             }
         }
+        self.native_paths = visible.iter().filter(|window| {
+            macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &window.exe_path)
+        }).map(|window| (window.hwnd, window.exe_path.clone())).collect();
+        desired_real_ids.retain(|hwnd| !self.native_paths.contains_key(hwnd));
         let all_real_active = !desired_real_ids.is_empty()
             && (self.all_real_spatial
                 || self.layout_mode == CockpitLayoutMode::Strip
@@ -2190,6 +2204,7 @@ impl StageWallView {
 
                 for (idx, (win, card)) in visible.iter().zip(card_rects.iter().copied()).enumerate() {
                     let is_real = desired_real_ids.contains(&win.hwnd);
+                    let native_only = macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &win.exe_path);
                     let is_pinned = pinned_set.contains(&win.hwnd);
                     let is_sel = win.hwnd == selected_hwnd;
                     let is_hov = hover_pos.is_some_and(|(hx, hy)| card.contains(hx, hy));
@@ -2308,7 +2323,9 @@ impl StageWallView {
                         );
                         c.stroke_rounded_rect(real_btn, 10.5, pal.gold.with_alpha(0.65), 0.85);
                         c.draw_text(
-                            if is_real {
+                            if native_only {
+                                "原生打开"
+                            } else if is_real {
                                 "真窗中 ×"
                             } else if is_tray_parked {
                                 "唤出真窗"
@@ -2321,7 +2338,9 @@ impl StageWallView {
                             if is_real { pal.on_gold } else { pal.gold },
                             TextAlign::Center,
                         );
-                        hits.push((real_btn, CockpitHit::CardToggleReal(win.hwnd)));
+                        hits.push((real_btn, if native_only {
+                            CockpitHit::CardSelectViewport(win.hwnd)
+                        } else { CockpitHit::CardToggleReal(win.hwnd) }));
 
                         ctrl_left = real_btn.x - 6.0;
                         let pin_btn = RectF::new(ctrl_left - 24.0, hdr.cy() - 10.5, 24.0, 21.0);
@@ -2341,7 +2360,7 @@ impl StageWallView {
                         hits.push((pin_btn, CockpitHit::CardTogglePin(win.hwnd)));
                         ctrl_left = pin_btn.x - 6.0;
 
-                        if !is_real && !is_tray_parked && card.w >= 320.0 {
+                        if !is_real && !native_only && !is_tray_parked && card.w >= 320.0 {
                             let crop_btn = RectF::new(ctrl_left - 54.0, hdr.cy() - 10.5, 54.0, 21.0);
                             c.fill_rounded_rect(
                                 crop_btn,
@@ -2441,6 +2460,9 @@ impl StageWallView {
                                 bottom: (mount_vp.bottom() * dpi).round() as i32,
                             },
                         ));
+                    } else if native_only {
+                        c.draw_text("原生窗口 · 点击打开", vp.inset(8.0, 8.0), 12.0,
+                            TextWeight::Medium, pal.muted, TextAlign::Center);
                     } else if is_tray_parked {
                         // Sleek in-card tray wake view (since Windows DWM cannot render SW_HIDE thumbnails)
                         let compact_vp = vp.h < 108.0;

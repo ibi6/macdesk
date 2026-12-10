@@ -9,6 +9,7 @@ pub mod icons;
 pub mod keyhook;
 pub mod media;
 pub mod net_stats;
+mod native_tray;
 pub mod notifications;
 pub mod osd_suppress;
 pub mod peripherals;

@@ -223,7 +223,7 @@ impl DockView {
     /// Re-evaluates smart-dodge target immediately when desktop window state changes
     /// (e.g. keyboard `Win+Up` maximize or entering/exiting fullscreen without moving the mouse!).
     pub fn sync_hide_target(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot) {
-        if snap.fullscreen_active || !cfg.dock.enabled {
+        if snap.shell_suspended() || !cfg.dock.enabled {
             self.hide_spring.snap(1.0);
             self.prox_spring.snap(0.0);
             self.pointer_inside = false;
@@ -253,7 +253,7 @@ impl DockView {
         snap: &AppSnapshot,
     ) {
         // True fullscreen (F11 / video player / game): NEVER trigger or wake Dock at bottom edge!
-        if snap.fullscreen_active || !cfg.dock.enabled {
+        if snap.shell_suspended() || !cfg.dock.enabled {
             self.edge_dwell_since = None;
             if self.pointer_inside || self.hovered_uid.is_some() || self.hide_spring.target < 0.5 {
                 self.pointer_inside = false;
@@ -1117,7 +1117,7 @@ impl DockView {
         snap: &AppSnapshot,
         theme: &Theme,
     ) {
-        if !cfg.dock.enabled || snap.fullscreen_active {
+        if !cfg.dock.enabled || snap.shell_suspended() {
             self.win.hide_and_release();
             self.dirty = false;
             return;

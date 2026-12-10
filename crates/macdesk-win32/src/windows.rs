@@ -42,8 +42,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_B, VK_D, VK_LBUTTON,
-    VK_LWIN, VK_MBUTTON, VK_RBUTTON, VK_RETURN,
+    keybd_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_D, VK_LBUTTON,
+    VK_LWIN, VK_MBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, SHQueryUserNotificationState, ShellExecuteW, ABE_BOTTOM, ABE_TOP,
@@ -89,6 +89,8 @@ pub enum SnapLayout {
 pub struct WindowScanResult {
     pub windows: Vec<WindowInfo>,
     pub active_hwnd: isize,
+    pub active_exe_path: String,
+    pub active_class: String,
     pub active_app_name: String,
     pub active_window_title: String,
     pub fullscreen_active: bool,
@@ -201,11 +203,11 @@ fn notify_stage_hook_thread() {
 /// Ultra-lightweight (`~2us`) geometry signature of the single current foreground window so the
 /// 1Hz hub loop detects F11 fullscreen video / maximize transitions WITHOUT installing a global
 /// `EVENT_OBJECT_LOCATIONCHANGE` hook (which floods `win32kfull.sys` at 1000Hz on every mouse move!).
-pub fn foreground_window_geom_sig() -> (isize, i32, i32, i32, i32, bool) {
+pub fn foreground_window_geom_sig() -> (isize, i32, i32, i32, i32, bool, u32) {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
-            return (0, 0, 0, 0, 0, false);
+            return (0, 0, 0, 0, 0, false, 0);
         }
         let mut rc = RECT::default();
         let _ = GetWindowRect(fg, &mut rc);
@@ -216,6 +218,7 @@ pub fn foreground_window_geom_sig() -> (isize, i32, i32, i32, i32, bool) {
             rc.right,
             rc.bottom,
             IsZoomed(fg).as_bool(),
+            GetWindowLongPtrW(fg, GWL_STYLE) as u32,
         )
     }
 }
@@ -754,6 +757,64 @@ pub fn tray_chat_group_for_exe_path(exe_path: &str) -> Option<&'static str> {
     }
 }
 
+fn fullscreen_geometry(rect: ScreenRect, monitor: ScreenRect, maximized: bool, style: u32) -> bool {
+    let covers = rect.left <= monitor.left + 2
+        && rect.top <= monitor.top + 2
+        && rect.right >= monitor.right - 2
+        && rect.bottom >= monitor.bottom - 2;
+    // A framed maximized desktop window can cover the monitor when the taskbar auto-hides
+    // or an app ignores the reserved work area. It is still not an F11/borderless fullscreen.
+    covers
+        && !(maximized && (style & WS_CAPTION.0) == WS_CAPTION.0 && (style & WS_THICKFRAME.0) != 0)
+}
+
+fn visible_window_rect(hwnd: HWND) -> Option<ScreenRect> {
+    unsafe {
+        let mut rect = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+            && GetWindowRect(hwnd, &mut rect).is_err()
+        {
+            return None;
+        }
+        Some(ScreenRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+    }
+}
+
+pub(crate) fn hidden_main_window_is_safe(class: &str, title: &str) -> bool {
+    let title = title.trim();
+    let title_low = title.to_ascii_lowercase();
+    if title_low.contains("wails_hidden")
+        || matches!(
+            title,
+            "Default IME" | "MSCTFIME UI" | "GDI+ Window" | "Program Manager"
+        )
+    {
+        return false;
+    }
+    // Generic Chromium/Qt classes are also used for invisible renderer/utility hosts.
+    // Only app-specific main-window classes may be restored without a window title.
+    !title.is_empty()
+        || matches!(
+            class,
+            "WeChatMainWndForPC"
+                | "WeChatLoginWndForPC"
+                | "mmui::MainWindow"
+                | "TXGuiFoundation"
+                | "StandardFrame_DingTalk"
+        )
+}
+
 pub fn scan_desktop_windows(
     own_hwnds: &HashSet<isize>,
     top_bar_h: i32,
@@ -931,15 +992,9 @@ pub fn scan_desktop_windows(
                     if r.width() < 48 || r.height() < 48 || r.right <= -10000 || r.bottom <= -10000 {
                         return BOOL(1);
                     }
-                    let covers_full_monitor = r.left <= ctx.mon_rect.left + 2
-                        && r.top <= ctx.mon_rect.top + 2
-                        && r.right >= ctx.mon_rect.right - 2
-                        && r.bottom >= ctx.mon_rect.bottom - 2;
-                    // True fullscreen covers the ENTIRE monitor (including top_bar_h=32px, which normal
-                    // maximized windows NEVER cover!). Works even for Chromium/Electron/Douyin/video apps
-                    // that keep WS_CAPTION set while in fullscreen mode or pop up owned player overlays!
-                    let is_true_fullscreen = covers_full_monitor
-                        && ((style & WS_CAPTION.0) == 0 || !maximized || ctx.top_bar_h > 0);
+                    let is_true_fullscreen = fullscreen_geometry(
+                        visible_window_rect(hwnd).unwrap_or(r), ctx.mon_rect, maximized, style,
+                    );
                     if is_true_fullscreen && (hid == ctx.fg_id || (ctx.fg_root_owner != 0 && hid == ctx.fg_root_owner)) {
                         ctx.fullscreen_active = true;
                     }
@@ -1006,7 +1061,11 @@ pub fn scan_desktop_windows(
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 let fg_cls = get_window_class(fg_hwnd);
-                if fg_cls != "Progman" && fg_cls != "WorkerW" && !own_hwnds.contains(&fg_id) {
+                let fg_style = GetWindowLongPtrW(fg_hwnd, GWL_STYLE) as u32;
+                let on_primary_fullscreen = visible_window_rect(fg_hwnd).is_some_and(|rect| {
+                    fullscreen_geometry(rect, mon_rect, IsZoomed(fg_hwnd).as_bool(), fg_style)
+                });
+                if on_primary_fullscreen && fg_cls != "Progman" && fg_cls != "WorkerW" && !own_hwnds.contains(&fg_id) {
                     ctx.fullscreen_active = true;
                 }
             }
@@ -1023,6 +1082,12 @@ pub fn scan_desktop_windows(
     WindowScanResult {
         windows: ctx.windows,
         active_hwnd: fg_id,
+        active_class: get_window_class(fg_hwnd),
+        active_exe_path: unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(fg_hwnd, Some(&mut pid));
+            query_exe_path(pid)
+        },
         active_app_name,
         active_window_title,
         fullscreen_active: ctx.fullscreen_active,
@@ -1116,7 +1181,7 @@ pub fn scan_tray_hidden_stage_windows(visible_windows: &[WindowInfo]) -> Vec<Win
             ) {
                 return BOOL(1);
             }
-            if title.is_empty() && !known_cls {
+            if !hidden_main_window_is_safe(&cls, &title) {
                 return BOOL(1);
             }
 
@@ -2011,12 +2076,13 @@ pub fn register_appbar(hwnd_id: isize, top: bool, thickness: i32) {
 /// Refits any currently-maximized desktop windows that are still sitting underneath our top MenuBar
 /// or bottom Dock (e.g. apps maximized before MacDesk started, or custom-chrome WebView2/Electron windows).
 /// Uses non-blocking `ShowWindowAsync` so a slow/hung third-party app can NEVER stall MacDesk!
-pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>) {
+pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>, compatibility: &macdesk_core::config::CompatibilityConfig) {
     let (_, wa) = get_primary_monitor_rects();
     let primary_hmon =
         unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).0 as isize };
     struct Ctx<'a> {
         own: &'a HashSet<isize>,
+        compatibility: &'a macdesk_core::config::CompatibilityConfig,
         self_pid: u32,
         primary_hmon: isize,
         wa: ScreenRect,
@@ -2042,6 +2108,9 @@ pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>) {
             if pid == 0 || pid == ctx.self_pid {
                 return BOOL(1);
             }
+            if macdesk_core::compatibility::native_compatibility_app(ctx.compatibility, &query_exe_path(pid)) {
+                return BOOL(1);
+            }
             let mut ext = RECT::default();
             let got = DwmGetWindowAttribute(
                 hwnd,
@@ -2059,6 +2128,7 @@ pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>) {
     }
     let mut ctx = Ctx {
         own: own_hwnds,
+        compatibility,
         self_pid: unsafe { GetCurrentProcessId() },
         primary_hmon,
         wa,
@@ -2239,18 +2309,10 @@ pub fn restore_default_work_area(taskbar_auto_hide: bool) {
     notify_desktop_work_area_changed();
 }
 
-/// Opens the native Windows 10/11 system tray overflow menu (`Win+B` -> `Enter`), giving Win11
-/// XAML tray users 1-click access to any app's native system tray context menu when needed.
-pub fn open_native_system_tray() {
-    unsafe {
-        keybd_event(VK_LWIN.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
-        keybd_event(VK_B.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
-        keybd_event(VK_B.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-        keybd_event(VK_LWIN.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        keybd_event(VK_RETURN.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
-        keybd_event(VK_RETURN.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-    }
+/// Opens the actual overflow chevron. Win+B/Enter can instead activate the first tray app.
+/// Call on a COM-initialized background thread.
+pub fn open_native_system_tray() -> bool {
+    crate::native_tray::reveal_native_tray_overflow()
 }
 
 /// Identifies known gaming/hardware-monitoring HUD overlay windows (such as GamePP / 游戏加加,
@@ -3131,6 +3193,39 @@ pub fn primary_bottom_taskbar_height_px() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_detection_rejects_normal_maximize_and_secondary_monitor_windows() {
+        let monitor = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let framed = WS_CAPTION.0 | WS_THICKFRAME.0;
+        assert!(!fullscreen_geometry(monitor, monitor, true, framed));
+        assert!(fullscreen_geometry(monitor, monitor, false, 0));
+        assert!(fullscreen_geometry(monitor, monitor, true, WS_CAPTION.0));
+        assert!(!fullscreen_geometry(
+            ScreenRect { top: 32, ..monitor },
+            monitor,
+            false,
+            0
+        ));
+        assert!(!fullscreen_geometry(
+            ScreenRect {
+                left: 1920,
+                right: 3840,
+                ..monitor
+            },
+            monitor,
+            false,
+            0
+        ));
+        assert!(!hidden_main_window_is_safe("Chrome_WidgetWin_1", ""));
+        assert!(!hidden_main_window_is_safe("QtQWindowIcon", ""));
+        assert!(hidden_main_window_is_safe("mmui::MainWindow", ""));
+    }
 
     #[test]
     fn restoring_minimized_windows_preserves_native_maximized_state() {

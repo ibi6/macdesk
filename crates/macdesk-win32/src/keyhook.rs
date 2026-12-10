@@ -108,6 +108,7 @@ static INTERCEPT_WIN_A: AtomicBool = AtomicBool::new(false);
 static GLOBAL_HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
 static RECORDING_HOTKEY: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN_BYPASS: AtomicBool = AtomicBool::new(false);
+static NATIVE_COMPATIBILITY_BYPASS: AtomicBool = AtomicBool::new(false);
 static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static WAKE_MSG: AtomicU32 = AtomicU32::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
@@ -126,6 +127,10 @@ pub fn set_hotkey_recording(recording: bool) {
 /// Pauses custom global hotkey interception while an exclusive fullscreen app/game is active.
 pub fn set_fullscreen_bypass(bypass: bool) {
     FULLSCREEN_BYPASS.store(bypass, Ordering::Relaxed);
+}
+
+pub fn set_native_compatibility_bypass(bypass: bool) {
+    NATIVE_COMPATIBILITY_BYPASS.store(bypass, Ordering::Relaxed);
 }
 
 /// Clears latched modifier/swallow state (called on desktop session unlock / power resume).
@@ -230,6 +235,20 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             let msg = wparam.0 as u32;
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if NATIVE_COMPATIBILITY_BYPASS.load(Ordering::Relaxed) {
+                if let Some(state) = STATE.get() {
+                    let mut state = state.lock();
+                    state.win_down = false;
+                    state.other_key = false;
+                    state.win_down_at = None;
+                    if is_up && (state.swallowed_key == vk || state.swallowed_hotkey_vk == vk) {
+                        state.swallowed_key = 0;
+                        state.swallowed_hotkey_vk = 0;
+                        return LRESULT(1);
+                    }
+                }
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
             let alt = key_down(VK_MENU.0 as i32);
             let ctrl = key_down(VK_CONTROL.0 as i32);
             let shift = key_down(VK_SHIFT.0 as i32);

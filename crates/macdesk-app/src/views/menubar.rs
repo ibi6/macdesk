@@ -114,7 +114,7 @@ impl MenuBarView {
         snap: &AppSnapshot,
         top_popover_open: bool,
     ) {
-        if !cfg.menubar.enabled || snap.fullscreen_active {
+        if !cfg.menubar.enabled || snap.shell_suspended() {
             self.hide_spring.snap(1.0);
             self.edge_dwell_since = None;
             self.pointer_in_aura = false;
@@ -148,7 +148,7 @@ impl MenuBarView {
         snap: &AppSnapshot,
         top_popover_open: bool,
     ) {
-        if !cfg.menubar.enabled || snap.fullscreen_active {
+        if !cfg.menubar.enabled || snap.shell_suspended() {
             self.edge_dwell_since = None;
             self.pointer_in_aura = false;
             self.win.set_click_through(true);
@@ -365,7 +365,7 @@ impl MenuBarView {
         snap: &AppSnapshot,
         theme: &Theme,
     ) {
-        if !cfg.menubar.enabled || snap.fullscreen_active {
+        if !cfg.menubar.enabled || snap.shell_suspended() {
             self.win.hide_and_release();
             self.dirty = false;
             return;
