@@ -2,8 +2,11 @@
 //! Paths captured from running MSIX processes are not executable launch entries.
 use crate::util::{from_wide_slice, to_wide};
 use anyhow::{Context, Result, anyhow, bail};
+use macdesk_core::dock_metrics::ScreenRect;
+use std::collections::HashSet;
 use std::path::Path;
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, PROPERTYKEY};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, PROPERTYKEY};
 use windows::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
@@ -14,11 +17,14 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::GetProcessId;
 use windows::Win32::UI::Shell::{
     AO_NONE, ApplicationActivationManager, IApplicationActivationManager, SEE_MASK_DOENVSUBST,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_HMONITOR, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     ShellExecuteExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowThreadProcessId,
+    IsWindowVisible, GWL_EXSTYLE, GW_OWNER, SW_SHOWNORMAL, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchPlan {
@@ -223,7 +229,7 @@ pub fn resolve_target(target: &str, args: &str) -> Result<LaunchPlan> {
     })
 }
 
-fn execute(plan: LaunchPlan) -> Result<LaunchOutcome> {
+fn execute(plan: LaunchPlan, monitor: Option<ScreenRect>) -> Result<LaunchOutcome> {
     unsafe {
         match plan {
             LaunchPlan::Package { aumid, args } => {
@@ -274,6 +280,10 @@ fn execute(plan: LaunchPlan) -> Result<LaunchOutcome> {
                     nShow: SW_SHOWNORMAL.0,
                     ..Default::default()
                 };
+                if let Some(monitor) = monitor.and_then(crate::windows::monitor_handle) {
+                    info.fMask |= SEE_MASK_HMONITOR;
+                    info.Anonymous.hMonitor = HANDLE(monitor.0);
+                }
                 ShellExecuteExW(&mut info).context("Windows 启动失败")?;
                 let pid = if info.hProcess.is_invalid() {
                     0
@@ -294,12 +304,23 @@ fn execute(plan: LaunchPlan) -> Result<LaunchOutcome> {
 
 /// Call on a fresh thread; synchronous completion makes native launch failures observable.
 pub fn launch(target: &str, args: &str) -> Result<LaunchOutcome> {
+    launch_on_monitor(target, args, None)
+}
+
+fn launch_on_monitor(target: &str, args: &str, monitor: Option<ScreenRect>) -> Result<LaunchOutcome> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
             .ok()
             .map_err(|e| anyhow!(e))
             .context("无法初始化 Windows 启动线程")?;
-        let result = resolve_target(target, args).and_then(execute);
+        let result = resolve_target(target, args).and_then(|plan| {
+            let existing = monitor.map(|_| visible_launch_windows(None, &HashSet::new()));
+            let outcome = execute(plan, monitor)?;
+            if let (Some(rect), Some(existing)) = (monitor, existing) {
+                place_new_launch_window(&outcome, rect, &existing);
+            }
+            Ok(outcome)
+        });
         CoUninitialize();
         result
     }
@@ -313,6 +334,79 @@ pub fn launch_async(
     let target = target.to_string();
     let args = args.to_string();
     std::thread::spawn(move || completed(launch(&target, &args)));
+}
+
+pub fn launch_async_on_monitor(
+    target: &str,
+    args: &str,
+    monitor: Option<ScreenRect>,
+    completed: impl FnOnce(Result<LaunchOutcome>) + Send + 'static,
+) {
+    let target = target.to_string();
+    let args = args.to_string();
+    std::thread::spawn(move || completed(launch_on_monitor(&target, &args, monitor)));
+}
+
+fn visible_launch_windows(outcome: Option<&LaunchOutcome>, existing: &HashSet<isize>) -> HashSet<isize> {
+    struct Scan<'a> {
+        outcome: Option<&'a LaunchOutcome>,
+        existing: &'a HashSet<isize>,
+        windows: HashSet<isize>,
+    }
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        unsafe {
+            let scan = &mut *(data.0 as *mut Scan<'_>);
+            let id = hwnd.0 as isize;
+            if scan.existing.contains(&id) || !IsWindowVisible(hwnd).as_bool()
+                || GetWindow(hwnd, GW_OWNER).is_ok()
+                || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0
+                || GetWindowTextLengthW(hwnd) == 0
+            {
+                return BOOL(1);
+            }
+            if let Some(outcome) = scan.outcome {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let matches = pid != 0 && pid == outcome.pid
+                    || (outcome.packaged && crate::windows::packaged_frame_app_id(hwnd)
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&outcome.target)))
+                    || (outcome.target.eq_ignore_ascii_case("explorer.exe")
+                        && is_explorer_window(hwnd));
+                if !matches {
+                    return BOOL(1);
+                }
+            }
+            scan.windows.insert(id);
+            BOOL(1)
+        }
+    }
+    let mut scan = Scan { outcome, existing, windows: HashSet::new() };
+    unsafe { let _ = EnumWindows(Some(collect), LPARAM((&mut scan as *mut Scan<'_>) as isize)); }
+    scan.windows
+}
+
+fn is_explorer_window(hwnd: HWND) -> bool {
+    let mut class = [0_u16; 32];
+    let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) };
+    len > 0 && class[..len as usize].iter().copied().eq("CabinetWClass".encode_utf16())
+}
+
+fn place_new_launch_window(outcome: &LaunchOutcome, monitor: ScreenRect, existing: &HashSet<isize>) {
+    if outcome.pid == 0 && !outcome.packaged && !outcome.target.eq_ignore_ascii_case("explorer.exe") {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && crate::windows::monitor_handle(monitor).is_some() {
+        let candidates = visible_launch_windows(Some(outcome), existing);
+        // Multiple new windows can be startup dialogs. Wait for one unambiguous app window.
+        if candidates.len() == 1 {
+            let id = *candidates.iter().next().unwrap();
+            if crate::windows::move_window_to_monitor(id, monitor) {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
 }
 
 #[cfg(test)]

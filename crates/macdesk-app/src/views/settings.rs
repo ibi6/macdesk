@@ -12,6 +12,7 @@ use macdesk_win32::updater::{GITHUB_ISSUES_URL, GITHUB_RELEASES_URL, GITHUB_REPO
 #[derive(Clone)]
 enum SettingHit {
     Tab(usize),
+    DisplayBarTab(bool),
     Close,
     Minimize,
     ToggleMaximize,
@@ -37,6 +38,7 @@ pub struct SettingsView {
     pub open: bool,
     pub minimized: bool,
     pub active_tab: usize,
+    display_bar_tab: bool,
     needs_front: bool,
     maximized: bool,
     content_scale: f32,
@@ -82,6 +84,7 @@ impl SettingsView {
             open: false,
             minimized: false,
             active_tab: 0,
+            display_bar_tab: false,
             needs_front: false,
             maximized: false,
             content_scale: 1.0,
@@ -338,6 +341,10 @@ impl SettingsView {
                                 self.last_hover_sig = None;
                                 self.dirty = true;
                             }
+                            SettingHit::DisplayBarTab(enabled) => {
+                                self.display_bar_tab = enabled;
+                                self.dirty = true;
+                            }
                             SettingHit::Close => self.close(),
                             SettingHit::Minimize => self.minimize(),
                             SettingHit::ToggleMaximize => {
@@ -456,6 +463,12 @@ impl SettingsView {
             "dock.showTrash" => cfg.dock.show_trash = !cfg.dock.show_trash,
             "dock.showSettings" => cfg.dock.show_settings = !cfg.dock.show_settings,
             "menubar.enabled" => cfg.menubar.enabled = !cfg.menubar.enabled,
+            "menubar.secondary.enabled" => cfg.menubar.secondary.enabled = !cfg.menubar.secondary.enabled,
+            "menubar.secondary.showDate" => cfg.menubar.secondary.show_date = !cfg.menubar.secondary.show_date,
+            "menubar.secondary.showBattery" => cfg.menubar.secondary.show_battery = !cfg.menubar.secondary.show_battery,
+            "menubar.secondary.showStats" => cfg.menubar.secondary.show_stats = !cfg.menubar.secondary.show_stats,
+            "menubar.secondary.showNetSpeed" => cfg.menubar.secondary.show_net_speed = !cfg.menubar.secondary.show_net_speed,
+            "menubar.secondary.showAi" => cfg.menubar.secondary.show_ai = !cfg.menubar.secondary.show_ai,
             "menubar.reserve" => cfg.menubar.reserve = !cfg.menubar.reserve,
             "menubar.showDate" => cfg.menubar.show_date = !cfg.menubar.show_date,
             "menubar.showSeconds" => cfg.menubar.show_seconds = !cfg.menubar.show_seconds,
@@ -551,6 +564,8 @@ impl SettingsView {
                 _ => SecondaryTaskbarMode::WithDock,
             },
             "widgets.display" => cfg.widgets.on_secondary_display = val == "secondary",
+            "dock.launchMonitor" => cfg.dock.launch_on_source_monitor = val == "dock",
+            "menubar.secondary.hideMode" => cfg.menubar.secondary.hide_mode = val,
             "dock.secondary.hideMode" => cfg.dock.secondary.hide_mode = (val != "inherit").then_some(val),
             "dock.secondary.showRunning" => cfg.dock.secondary.show_running = match val.as_str() {
                 "show" => Some(true), "hide" => Some(false), _ => None,
@@ -655,6 +670,7 @@ impl SettingsView {
         ];
 
         let active_tab = self.active_tab;
+        let display_bar_tab = self.display_bar_tab;
         let ai_scroll = self.ai_scroll.min(snap.ai_quota.all_providers.len().saturating_sub(Self::AI_PROVIDER_ROWS));
         self.ai_scroll = ai_scroll;
         let hover_pos = self.hover_pos;
@@ -789,6 +805,15 @@ impl SettingsView {
                 theme.text,
                 TextAlign::Left,
             );
+
+            if active_tab == 12 {
+                for (index, (label, show_bar)) in [("程序坞与任务栏", false), ("副屏顶栏与组件", true)].into_iter().enumerate() {
+                    let r = RectF::new(content.right() - 326.0 + index as f32 * 106.0, content.y + 3.0, 102.0, 26.0);
+                    draw_pill_button(c, r, label, display_bar_tab == show_bar,
+                        hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
+                    hits.push((r, SettingHit::DisplayBarTab(show_bar)));
+                }
+            }
 
             let win_min_btn = RectF::new(content.right() - 102.0, content.y + 2.0, 28.0, 28.0);
             let win_max_btn = RectF::new(content.right() - 66.0, content.y + 2.0, 28.0, 28.0);
@@ -1314,6 +1339,19 @@ impl SettingsView {
                         }
                     }
                 }
+                12 if display_bar_tab => {
+                    let bar = &cfg.menubar.secondary;
+                    fb.add_toggle("启用副屏顶栏", "在每块副屏上显示，主屏顶栏可单独开关", bar.enabled, "menubar.secondary.enabled");
+                    fb.add_compact_choices("顶栏显示方式", &bar.hide_mode, "menubar.secondary.hideMode",
+                        &[("最大化避让", "dodge"), ("自动隐藏", "always")]);
+                    fb.add_toggle("日期", "关闭时只显示时间", bar.show_date, "menubar.secondary.showDate");
+                    fb.add_toggle("电池与外设", "显示电池状态并打开电量面板", bar.show_battery, "menubar.secondary.showBattery");
+                    fb.add_toggle("CPU 与内存", "在副屏顶栏显示系统占用", bar.show_stats, "menubar.secondary.showStats");
+                    fb.add_toggle("下载网速", "在副屏顶栏显示实时网速", bar.show_net_speed, "menubar.secondary.showNetSpeed");
+                    fb.add_toggle("AI 额度", "显示当前 AI 来源与额度", bar.show_ai, "menubar.secondary.showAi");
+                    fb.add_compact_choices("桌面小组件", if cfg.widgets.on_secondary_display { "secondary" } else { "primary" },
+                        "widgets.display", &[("主屏", "primary"), ("副屏优先", "secondary")]);
+                }
                 12 => {
                     fb.compact_spacing = 45.0;
                     let toggle_card = RectF::new(content.x, fb.row_y, content.w, 48.0);
@@ -1391,9 +1429,9 @@ impl SettingsView {
                     };
                     fb.add_compact_choices("Windows 副屏任务栏", secondary_taskbar, "taskbar.secondaryMode",
                         &[("Dock 接管", "withDock"), ("跟随主屏", "followPrimary"), ("保持显示", "show"), ("完全隐藏", "hide")]);
-                    fb.add_compact_choices("桌面小组件", if cfg.widgets.on_secondary_display { "secondary" } else { "primary" },
-                        "widgets.display", &[("主屏", "primary"), ("副屏优先", "secondary")]);
-                    c.draw_text("Dock 接管会在副屏 Dock 启用时隐藏原生栏。副屏不可用时，小组件回到主屏。",
+                    fb.add_compact_choices("从程序坞打开窗口", if cfg.dock.launch_on_source_monitor { "dock" } else { "app" },
+                        "dock.launchMonitor", &[("跟随点击屏幕", "dock"), ("保留应用位置", "app")]);
+                    c.draw_text("Dock 接管会在副屏 Dock 启用时隐藏原生任务栏。",
                         RectF::new(content.x + 2.0, fb.row_y - 1.0, content.w - 4.0, 19.0),
                         10.7, TextWeight::Normal, theme.text_muted, TextAlign::Left);
                 }

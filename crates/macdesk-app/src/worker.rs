@@ -1,4 +1,5 @@
 use crossbeam_channel::{unbounded, Receiver, Sender};
+use macdesk_core::dock_metrics::ScreenRect;
 use macdesk_core::ai_quota::{collect_local_ai_quota, AiProviderQuota, AiQuotaCollector, AiQuotaSnapshot};
 use macdesk_core::config::{
     should_reserve_menubar_work_area, AiRelayConfig, ConfigStore, DockPin, MacDeskConfig,
@@ -31,7 +32,7 @@ use macdesk_win32::osd_suppress::suppress_win10_native_osd;
 use macdesk_win32::peripherals::query_peripheral_batteries;
 use macdesk_win32::proxy::probe_proxy_status;
 use macdesk_win32::traybridge::{
-    click_tray_item, list_tray_items, read_win11_notify_icon_snapshot,
+    list_tray_items, read_win11_notify_icon_snapshot,
 };
 use macdesk_win32::updater::{check_github_update, download_release_asset};
 use macdesk_win32::util::is_os_dark_mode;
@@ -170,12 +171,12 @@ pub enum WorkerCommand {
     SetAppMute(String, bool),
     SetBrightness(u8),
     MediaCmd(&'static str),
-    LaunchApp { path: String, args: String },
+    LaunchApp { path: String, args: String, monitor: Option<ScreenRect> },
     EmptyRecycleBin,
     SuppressOsd(bool),
     DismissNotif(i64),
     ClearAllNotifs(i64),
-    ClickTrayItem { item: TrayAppItem, right_click: bool },
+    ClickTrayItem { item: TrayAppItem, right_click: bool, click_pos: (i32, i32) },
     CheckUpdate { current_version: String, mirror: String },
     DownloadUpdate { url: String, name: String, mirror: String },
     SaveConfigDisk { dir: PathBuf, cfg: Box<MacDeskConfig> },
@@ -915,7 +916,7 @@ impl BackgroundRuntime {
                                         let _ = SetEvent(HANDLE(media_wake_raw as *mut _));
                                     }
                                 }
-                                WorkerCommand::LaunchApp { path: p, args } => {
+                                WorkerCommand::LaunchApp { path: p, args, monitor } => {
                                     // Smartly wake already-running tray apps (WeChat/Weixin/QQ/DingTalk/Feishu/etc.)
                                     // instead of spawning a duplicate login window!
                                     if !args.is_empty() || !macdesk_win32::traybridge::try_wake_running_app(&p) {
@@ -923,7 +924,7 @@ impl BackgroundRuntime {
                                         let events = ev_tx.clone();
                                         let wake = notify_bg.clone();
                                         let name = macdesk_win32::util::friendly_app_name(&p, &p);
-                                        macdesk_win32::launch::launch_async(&p, &args, move |result| {
+                                        macdesk_win32::launch::launch_async_on_monitor(&p, &args, monitor, move |result| {
                                             match result {
                                                 Ok(outcome) => log.info("launch", format!("启动成功: {} (pid={}, packaged={})", outcome.target, outcome.pid, outcome.packaged)),
                                                 Err(err) => {
@@ -973,8 +974,8 @@ impl BackgroundRuntime {
                                         notify();
                                     }
                                 }
-                                WorkerCommand::ClickTrayItem { item, right_click } => {
-                                    if !click_tray_item(&item, right_click) {
+                                WorkerCommand::ClickTrayItem { item, right_click, click_pos } => {
+                                    if !macdesk_win32::traybridge::click_tray_item_at(&item, right_click, click_pos) {
                                         log_c.warn("tray", format!("无法转发原生托盘操作: {}", item.title));
                                         let _ = ev_tx.send(WorkerEvent::TrayActionUnavailable(item.title));
                                         notify();
@@ -1937,6 +1938,9 @@ fn compute_window_scan_sig(scan: &WindowScanResult) -> u64 {
         w.title.hash(&mut h);
         w.minimized.hash(&mut h);
         w.maximized.hash(&mut h);
+        if w.maximized {
+            w.rect.map(|r| (r.left, r.top, r.right, r.bottom)).hash(&mut h);
+        }
         w.is_active.hash(&mut h);
     }
     h.finish()

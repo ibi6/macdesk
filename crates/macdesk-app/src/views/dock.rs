@@ -92,6 +92,7 @@ pub struct DockView {
 }
 
 impl DockView {
+    #[cfg(test)]
     pub fn new(screen_w: i32, screen_h: i32, cfg: &MacDeskConfig) -> anyhow::Result<Self> {
         Self::new_for_monitor(
             ScreenRect {
@@ -171,15 +172,6 @@ impl DockView {
         })
     }
 
-    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
-        self.update_monitor_rect(ScreenRect {
-            left: 0,
-            top: 0,
-            right: screen_w,
-            bottom: screen_h,
-        });
-    }
-
     pub fn update_monitor_rect(&mut self, monitor: ScreenRect) {
         self.win.refresh_dpi_scale();
         self.screen_left = monitor.left;
@@ -199,13 +191,15 @@ impl DockView {
     }
 
     fn dock_actions_on_monitor(&self, actions: &mut [AppAction]) {
-        if !self.secondary {
-            return;
-        }
         for action in actions {
-            if matches!(action, AppAction::ShowDockContextMenu { .. }
+            let window_action = matches!(action,
+                AppAction::LaunchPath(_) | AppAction::OpenFinder | AppAction::OpenDownloadsFolder
+                    | AppAction::FocusWindow(_) | AppAction::MinimizeWindow(_)
+                    | AppAction::CycleAppWindow { .. });
+            let secondary_popover = self.secondary && matches!(action, AppAction::ShowDockContextMenu { .. }
                 | AppAction::ShowDockPreview { .. } | AppAction::ToggleFolderBox { .. }
-                | AppAction::ToggleDownloadsPopover(_)) {
+                | AppAction::ToggleDownloadsPopover(_));
+            if window_action || secondary_popover {
                 let inner = std::mem::replace(action, AppAction::ClosePopovers);
                 *action = AppAction::DockOnMonitor {
                     monitor: self.monitor_rect(),

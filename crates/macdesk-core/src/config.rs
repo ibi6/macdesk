@@ -146,6 +146,7 @@ pub struct DockConfig {
     /// Render a Dock on every active non-primary monitor, independently of the primary Dock.
     pub secondary_enabled: bool,
     pub secondary: SecondaryDockConfig,
+    pub launch_on_source_monitor: bool,
     pub icon_size: f32,
     pub magnify: bool,
     pub magnify_size: f32,
@@ -180,6 +181,7 @@ impl Default for DockConfig {
             enabled: true,
             secondary_enabled: false,
             secondary: SecondaryDockConfig::default(),
+            launch_on_source_monitor: true,
             icon_size: 50.0,
             magnify: true,
             magnify_size: 84.0,
@@ -241,6 +243,7 @@ impl DockConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct MenuBarConfig {
     pub enabled: bool,
+    pub secondary: SecondaryMenuBarConfig,
     pub logo_style: String, // macdesk | win11 | sparkle | command | classic
     pub blur: bool,
     pub reserve: bool,
@@ -262,6 +265,7 @@ impl Default for MenuBarConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            secondary: SecondaryMenuBarConfig::default(),
             logo_style: "macdesk".into(),
             blur: true,
             reserve: true,
@@ -277,6 +281,32 @@ impl Default for MenuBarConfig {
             show_stats: true,
             show_net_speed: true,
             collapsed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SecondaryMenuBarConfig {
+    pub enabled: bool,
+    pub hide_mode: String,
+    pub show_date: bool,
+    pub show_stats: bool,
+    pub show_net_speed: bool,
+    pub show_battery: bool,
+    pub show_ai: bool,
+}
+
+impl Default for SecondaryMenuBarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hide_mode: "dodge".into(),
+            show_date: true,
+            show_stats: false,
+            show_net_speed: false,
+            show_battery: true,
+            show_ai: false,
         }
     }
 }

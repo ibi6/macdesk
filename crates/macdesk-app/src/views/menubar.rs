@@ -1,7 +1,7 @@
 use crate::actions::AppAction;
 use chrono::Local;
 use macdesk_core::config::MacDeskConfig;
-use macdesk_core::dock_metrics::Spring;
+use macdesk_core::dock_metrics::{ScreenRect, Spring};
 use macdesk_core::island_model::{centered_island_lane, format_net_speed_short, is_island_visible};
 use macdesk_core::state::{AppSnapshot, PeripheralKind, TrayAppItem};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
@@ -42,8 +42,11 @@ pub struct MenuBarView {
     pub win: ComposedWindow,
     screen_w: i32,
     screen_h: i32,
+    monitor: Option<ScreenRect>,
+    secondary_maximized: bool,
     hits: Vec<HitZone>,
     right_hits: Vec<HitZone>,
+    tray_right_down: Option<String>,
     hover_idx: Option<usize>,
     left_wing_rect: RectF,
     right_wing_rect: RectF,
@@ -58,24 +61,26 @@ pub struct MenuBarView {
 
 impl MenuBarView {
     pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
+        Self::new_at(screen_w, screen_h, None)
+    }
+
+    pub fn new_for_monitor(monitor: ScreenRect) -> anyhow::Result<Self> {
+        Self::new_at(monitor.width(), monitor.height(), Some(monitor))
+    }
+
+    fn new_at(screen_w: i32, screen_h: i32, monitor: Option<ScreenRect>) -> anyhow::Result<Self> {
+        let (x, y) = monitor.map_or((0, 0), |rect| (rect.left + rect.width() / 2, rect.top));
         let mut win = ComposedWindow::new(
-            "MacDesk MenuBar",
+            if monitor.is_some() { "MacDesk Secondary MenuBar" } else { "MacDesk MenuBar" },
             WindowSpec {
-                x: 0,
-                y: 0,
-                width: screen_w,
-                height: 32,
-                topmost: true,
-                no_activate: true,
-                accept_drops: false,
-                desktop_layer: false,
+                x, y, width: 32, height: 32, topmost: true, no_activate: true,
+                accept_drops: false, desktop_layer: false,
             },
         )?;
+        win.refresh_dpi_scale();
         let dpi = win.dpi_scale.max(0.5);
         let log_w = ((screen_w as f32 / dpi).round() as i32).max(320);
-        if log_w != win.width {
-            win.set_bounds(0, 0, log_w, 32);
-        }
+        win.set_bounds(monitor.map_or(0, |rect| rect.left), y, log_w, 32);
         // Start click-through by default so MenuBar NEVER blocks clicks before first cursor sync
         win.set_click_through(true);
         // Single-buffered IDCompositionSurface cuts MenuBar pixel memory by 50%!
@@ -84,8 +89,11 @@ impl MenuBarView {
             win,
             screen_w,
             screen_h,
+            monitor,
+            secondary_maximized: false,
             hits: Vec::new(),
             right_hits: Vec::new(),
+            tray_right_down: None,
             hover_idx: None,
             left_wing_rect: RectF::default(),
             right_wing_rect: RectF::default(),
@@ -105,8 +113,44 @@ impl MenuBarView {
         self.screen_h = screen_h;
         let dpi = self.win.dpi_scale.max(0.5);
         let log_w = ((screen_w as f32 / dpi).round() as i32).max(320);
-        self.win.set_bounds(0, 0, log_w, 32);
+        let (x, y) = self.monitor.map_or((0, 0), |rect| (rect.left, rect.top));
+        self.win.set_bounds(x, y, log_w, 32);
         self.dirty = true;
+    }
+
+    pub fn monitor_rect(&self) -> Option<ScreenRect> {
+        self.monitor
+    }
+
+    fn available(&self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+        !snap.shell_suspended()
+            && if self.monitor.is_some() {
+                cfg.menubar.secondary.enabled
+            } else {
+                cfg.menubar.enabled && !menubar_obstructs_foreground(cfg, snap)
+            }
+    }
+
+    fn has_maximized(&self, snap: &AppSnapshot) -> bool {
+        if self.monitor.is_some() { self.secondary_maximized } else { snap.primary_has_maximized }
+    }
+
+    fn wants_hidden(&self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+        let mode = if self.monitor.is_some() {
+            &cfg.menubar.secondary.hide_mode
+        } else {
+            &cfg.menubar.hide_mode
+        };
+        should_hide_menubar(mode, self.has_maximized(snap))
+    }
+
+    pub fn is_over_monitor_wing(&self, x: i32, y: i32) -> bool {
+        let scale = self.win.dpi_scale.max(0.5);
+        let local_x = (x - self.win.x) as f32 / scale;
+        let local_y = (y - self.win.y) as f32 / scale;
+        local_x >= 0.0 && local_x < self.win.width as f32
+            && local_y >= 0.0 && local_y <= 32.0
+            && self.is_over_wing(local_x, local_y)
     }
 
     pub fn is_hidden_or_hiding(&self) -> bool {
@@ -119,7 +163,7 @@ impl MenuBarView {
         snap: &AppSnapshot,
         top_popover_open: bool,
     ) {
-        if !cfg.menubar.enabled || snap.shell_suspended() || menubar_obstructs_foreground(cfg, snap) {
+        if !self.available(cfg, snap) {
             self.hide_spring.snap(1.0);
             self.edge_dwell_since = None;
             self.pointer_in_aura = false;
@@ -128,7 +172,18 @@ impl MenuBarView {
             self.dirty = true;
             return;
         }
-        let wants_hidden = should_hide_menubar(&cfg.menubar.hide_mode, snap.primary_has_maximized);
+        if let Some(rect) = self.monitor {
+            let maximized = snap.windows.iter().any(|window| {
+                window.maximized && !window.minimized && window.rect.is_some_and(|window_rect| {
+                    let x = window_rect.left + window_rect.width() / 2;
+                    let y = window_rect.top + window_rect.height() / 2;
+                    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+                })
+            });
+            self.dirty |= maximized != self.secondary_maximized;
+            self.secondary_maximized = maximized;
+        }
+        let wants_hidden = self.wants_hidden(cfg, snap);
         let target = if wants_hidden && !self.pointer_in_aura && !top_popover_open {
             1.0
         } else {
@@ -153,7 +208,7 @@ impl MenuBarView {
         snap: &AppSnapshot,
         top_popover_open: bool,
     ) {
-        if !cfg.menubar.enabled || snap.shell_suspended() || menubar_obstructs_foreground(cfg, snap) {
+        if !self.available(cfg, snap) {
             self.edge_dwell_since = None;
             self.pointer_in_aura = false;
             self.win.set_click_through(true);
@@ -161,6 +216,8 @@ impl MenuBarView {
         }
 
         let scale = self.win.dpi_scale.max(0.5);
+        let gx = gx - self.win.x as f32 / scale;
+        let gy = gy - self.win.y as f32 / scale;
         let log_screen_w = self.screen_w as f32 / scale;
         let log_screen_h = self.screen_h as f32 / scale;
         let on_primary =
@@ -170,7 +227,7 @@ impl MenuBarView {
         let in_aura = on_primary && revealed_or_revealing && gy >= -1.0 && gy <= 42.0;
         self.pointer_in_aura = in_aura;
 
-        let wants_hidden = should_hide_menubar(&cfg.menubar.hide_mode, snap.primary_has_maximized);
+        let wants_hidden = self.wants_hidden(cfg, snap);
         let mut edge_triggered = false;
 
         if wants_hidden && !in_aura && !top_popover_open {
@@ -178,7 +235,7 @@ impl MenuBarView {
             // sit at the top-right corner, require a deliberate 260ms rest at y <= 1.5px so quick
             // clicks on Close/Maximize/Minimize NEVER summon MenuBar over those buttons!
             let over_caption_btns =
-                snap.primary_has_maximized && gx >= (log_screen_w - 156.0).max(0.0);
+                self.has_maximized(snap) && gx >= (log_screen_w - 156.0).max(0.0);
             let (edge_margin, req_ms) = if over_caption_btns {
                 (1.5f32, 260u64)
             } else {
@@ -290,6 +347,7 @@ impl MenuBarView {
     }
 
     pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) {
+        let start = actions.len();
         for ev in self.win.drain_events() {
             match ev {
                 WindowEvent::PointerMove { x, y } => {
@@ -321,10 +379,22 @@ impl MenuBarView {
                     y,
                     button: MouseButton::Right,
                 } => {
-                    if let Some(hit) = self.right_hits.iter().find(|h| h.rect.contains(x, y)) {
-                        actions.push(hit.action.clone());
-                    } else {
+                    self.tray_right_down = self.right_hits.iter().find_map(|hit| match &hit.action {
+                        AppAction::TrayClick { item, right_click: true } if hit.rect.contains(x, y) => Some(item.id.clone()),
+                        _ => None,
+                    });
+                    if self.tray_right_down.is_none() {
                         actions.push(AppAction::OpenSettings(3));
+                    }
+                }
+                WindowEvent::PointerUp { x, y, button: MouseButton::Right } => {
+                    if let Some(id) = self.tray_right_down.take() {
+                        if let Some(hit) = self.right_hits.iter().find(|hit| {
+                            hit.rect.contains(x, y) && matches!(&hit.action,
+                                AppAction::TrayClick { item, right_click: true } if item.id == id)
+                        }) {
+                            actions.push(hit.action.clone());
+                        }
                     }
                 }
                 WindowEvent::TrayClick { right } => {
@@ -361,6 +431,18 @@ impl MenuBarView {
                 _ => {}
             }
         }
+        if let Some(monitor) = self.monitor {
+            for action in &mut actions[start..] {
+                if matches!(action, AppAction::ToggleTrayPopover(_) | AppAction::ToggleCalendar(_)
+                    | AppAction::ToggleNotifications(_) | AppAction::ToggleControlCenter(_)
+                    | AppAction::ToggleBatteryPopover(_) | AppAction::ToggleAiQuotaPopover(_)
+                    | AppAction::ToggleAppMenu(_) | AppAction::TogglePowerMenu { .. })
+                {
+                    let inner = std::mem::replace(action, AppAction::ClosePopovers);
+                    *action = AppAction::DockOnMonitor { monitor, bottom_inset: 0, action: Box::new(inner) };
+                }
+            }
+        }
     }
 
     pub fn render(
@@ -370,7 +452,7 @@ impl MenuBarView {
         snap: &AppSnapshot,
         theme: &Theme,
     ) {
-        if !cfg.menubar.enabled || snap.shell_suspended() || menubar_obstructs_foreground(cfg, snap) {
+        if !self.available(cfg, snap) {
             self.win.hide_and_release();
             self.dirty = false;
             return;
@@ -392,13 +474,15 @@ impl MenuBarView {
 
         let slide_y = -36.0 * self.hide_spring.value;
         let w = self.win.width as f32;
-        let lane = if is_island_visible(&cfg.island) && cfg.island.placement != "below" {
+        let secondary = self.monitor.map(|_| &cfg.menubar.secondary);
+        let anchor_origin = self.win.x as f32 / self.win.dpi_scale.max(0.5);
+        let lane = if secondary.is_none() && is_island_visible(&cfg.island) && cfg.island.placement != "below" {
             centered_island_lane(w)
         } else {
             0.0
         };
         let split = lane > 0.0;
-        let adaptive = snap.primary_has_maximized && cfg.menubar.adaptive_backdrop;
+        let adaptive = self.has_maximized(snap) && cfg.menubar.adaptive_backdrop;
         self.is_split = split;
 
         let wing_padding = 8.0;
@@ -410,7 +494,7 @@ impl MenuBarView {
         let mut right_hits = Vec::with_capacity(12);
 
         let now = Local::now();
-        let clock_str = if cfg.menubar.show_date {
+        let clock_str = if secondary.map_or(cfg.menubar.show_date, |bar| bar.show_date) {
             let wd = match now.format("%u").to_string().as_str() {
                 "1" => "周一",
                 "2" => "周二",
@@ -516,7 +600,7 @@ impl MenuBarView {
         };
 
         let mut right_blocks: Vec<RightBlock> = Vec::with_capacity(12);
-        if cfg.ai_quota.enabled && cfg.ai_quota.show_in_menu_bar {
+        if cfg.ai_quota.enabled && secondary.map_or(cfg.ai_quota.show_in_menu_bar, |bar| bar.show_ai) {
             let mut label = if snap.ai_quota.compact_text.is_empty() {
                 "AI 额度".to_string()
             } else {
@@ -544,10 +628,12 @@ impl MenuBarView {
                 action: AppAction::ToggleStageWall,
             });
         }
-        if cfg.menubar.show_net_speed || cfg.menubar.show_stats {
-            let speed = cfg.menubar.show_net_speed
+        let show_net_speed = secondary.map_or(cfg.menubar.show_net_speed, |bar| bar.show_net_speed);
+        let show_stats = secondary.map_or(cfg.menubar.show_stats, |bar| bar.show_stats);
+        if show_net_speed || show_stats {
+            let speed = show_net_speed
                 .then(|| format!("↓ {}", format_net_speed_short(snap.stats.net_rx_bps)));
-            let usage = cfg.menubar.show_stats.then(|| {
+            let usage = show_stats.then(|| {
                 if compact {
                     format!("CPU {}% · RAM {}%", snap.stats.cpu_pct, snap.stats.ram_pct)
                 } else {
@@ -567,7 +653,7 @@ impl MenuBarView {
                 action: AppAction::OpenSettings(8),
             });
         }
-        if cfg.menubar.show_battery {
+        if secondary.map_or(cfg.menubar.show_battery, |bar| bar.show_battery) {
             let conn_periph = if cfg.menubar.show_peripheral_battery {
                 snap.peripherals.iter().find(|p| p.connected)
             } else {
@@ -676,14 +762,19 @@ impl MenuBarView {
         ];
         let controls_width = tray.width() + RIGHT_GAP + row_width(&tail);
         let items_limit = (right_limit - 2.0 * RIGHT_PADDING + RIGHT_GAP).max(controls_width);
-        // The tray popover retains every pinned app. Give the core controls fixed space first.
+        // Reserve space for explicitly pinned apps before optional statistics.
+        const PIN_WIDTH: f32 = 22.0;
+        let pin_step = PIN_WIDTH + RIGHT_GAP;
+        let pin_slots = ((items_limit - controls_width) / pin_step).floor().max(0.0) as usize;
+        let pinned_count = pinned_tray_live.len().min(pin_slots);
+        let fixed_width = controls_width + pinned_count as f32 * pin_step;
         for optional in [
-            AppAction::OpenSettings(8),
             AppAction::ToggleStageWall,
+            AppAction::OpenSettings(8),
             AppAction::ToggleBatteryPopover(0.0),
             AppAction::ToggleAiQuotaPopover(0.0),
         ] {
-            if row_width(&right_blocks) + controls_width + 9.0 <= items_limit {
+            if row_width(&right_blocks) + fixed_width <= items_limit {
                 break;
             }
             if let Some(i) = right_blocks.iter().position(|block| {
@@ -693,14 +784,11 @@ impl MenuBarView {
                 right_blocks.remove(i);
             }
         }
-        if !right_blocks.is_empty() && row_width(&right_blocks) + controls_width + 9.0 <= items_limit {
+        if !right_blocks.is_empty() && row_width(&right_blocks) + fixed_width + 9.0 <= items_limit {
             right_blocks.push(RightBlock::Divider { w: 6.0 });
         }
         right_blocks.push(tray);
-        const PIN_WIDTH: f32 = 22.0;
-        let leftover = items_limit - row_width(&right_blocks) - row_width(&tail);
-        let max_pins = (leftover / (PIN_WIDTH + RIGHT_GAP)).floor().max(0.0) as usize;
-        right_blocks.extend(pinned_tray_live.into_iter().take(max_pins.min(4)).map(|item| {
+        right_blocks.extend(pinned_tray_live.into_iter().take(pinned_count).map(|item| {
             RightBlock::PinnedTray { w: PIN_WIDTH, item }
         }));
         right_blocks.extend(tail);
@@ -764,7 +852,7 @@ impl MenuBarView {
             );
             hits.push(HitZone {
                 rect: app_r,
-                action: AppAction::ToggleAppMenu(app_r.cx()),
+                action: AppAction::ToggleAppMenu(app_r.cx() + anchor_origin),
             });
             lx += app_w + 2.0;
 
@@ -783,7 +871,7 @@ impl MenuBarView {
             for block in right_blocks {
                 let bw = block.width();
                 let r = RectF::new(rx, iy, bw, ih);
-                let anchor = r.cx();
+                let anchor = r.cx() + anchor_origin;
                 match block {
                     RightBlock::Divider { .. } => {
                         c.draw_line(
@@ -969,6 +1057,15 @@ mod tests {
             let w = width as f32;
             assert!(bar.right_wing_rect.right() <= w);
             assert!(bar.left_wing_rect.right() < bar.right_wing_rect.x);
+            if width == 1920 {
+                assert_eq!(
+                    bar.right_hits.iter().filter_map(|hit| match &hit.action {
+                        AppAction::TrayClick { item, right_click: true } => Some(item.id.as_str()),
+                        _ => None,
+                    }).collect::<Vec<_>>(),
+                    ["0", "1", "2", "3", "4", "5", "6", "7"],
+                );
+            }
             if width >= 560 {
                 let lane = centered_island_lane(w);
                 assert!(bar.left_wing_rect.right() <= (w - lane) / 2.0);

@@ -279,11 +279,12 @@ fn run() -> anyhow::Result<()> {
 
     // 6. Create all DirectComposition views (Popovers/Overlays/Settings stay hidden = 0 VRAM until opened!)
     let mut menubar = MenuBarView::new(screen_w, screen_h)?;
+    let mut secondary_menubars = Vec::<MenuBarView>::new();
     let init_dpi = menubar.win.dpi_scale.max(0.5);
     gpu.set_screen_logical_size(screen_w as f32 / init_dpi, screen_h as f32 / init_dpi);
     let pin_keys: Vec<String> = cfg_store.data.pins.iter().map(|p| p.path.clone()).collect();
     gpu.set_pinned_icon_keys(&pin_keys);
-    let mut dock = DockView::new(screen_w, screen_h, &cfg_store.data)?;
+    let mut dock = DockView::new_for_monitor(mon_rect, &cfg_store.data.dock, false)?;
     let mut secondary_docks = Vec::<DockView>::new();
     let mut island = DynamicIslandView::new(screen_w)?;
     let mut widgets = WidgetsView::new(screen_w, screen_h, &cfg_store.data)?;
@@ -474,6 +475,7 @@ fn run() -> anyhow::Result<()> {
     let mut has_secondary_display = false;
     let mut previous_widgets_on_secondary = false;
     let mut secondary_enabled = false;
+    let mut secondary_menubar_enabled = false;
     let mut previous_dock_config = cfg_store.data.dock.clone();
     let mut secondary_config = previous_dock_config.for_secondary();
 
@@ -714,7 +716,10 @@ fn run() -> anyhow::Result<()> {
                     for secondary in &mut secondary_docks {
                         secondary.sync_hide_target(&cfg_store.data, &secondary_config, &snap);
                     }
-                    menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
+                    menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open() && popovers.dock_monitor().is_none());
+                    for bar in &mut secondary_menubars {
+                        bar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open() && popovers.dock_monitor() == bar.monitor_rect());
+                    }
                     if next_fs && matches!(popovers.active, ActivePopover::DockPreview { .. }) {
                         popovers.close();
                     }
@@ -750,7 +755,8 @@ fn run() -> anyhow::Result<()> {
                         || next.battery_pct != snap.stats.battery_pct
                         || next.battery_charging != snap.stats.battery_charging;
                     let mb_changed = cpu_ram_bat_changed
-                        || (cfg_store.data.menubar.show_net_speed && net_text_changed);
+                        || ((cfg_store.data.menubar.show_net_speed
+                            || (cfg_store.data.menubar.secondary.enabled && cfg_store.data.menubar.secondary.show_net_speed)) && net_text_changed);
                     let dock_changed = next.recycle_count != snap.stats.recycle_count;
                     let has_stats_widget = if cfg_store.data.widgets.items.is_empty() {
                         cfg_store.data.widgets.stats
@@ -1490,7 +1496,8 @@ fn run() -> anyhow::Result<()> {
             && actions.is_empty()
             && !hot_corner_pending
             && !has_any_window_event()
-            && (stage_wall.open || (!menubar.dirty && !dock.dirty && !island.dirty))
+            && (stage_wall.open || (!menubar.dirty && !dock.dirty && !island.dirty
+                && !secondary_menubars.iter().any(|bar| bar.dirty)))
             && !widgets.dirty
             && !popovers.dirty
             && !overlays.dirty
@@ -1542,8 +1549,13 @@ fn run() -> anyhow::Result<()> {
                 gy,
                 &cfg_store.data,
                 &snap,
-                popovers.is_top_popover_open(),
+                popovers.is_top_popover_open() && popovers.dock_monitor().is_none(),
             );
+            for bar in &mut secondary_menubars {
+                let dpi = bar.win.dpi_scale.max(0.5);
+                bar.update_global_cursor(gx_phys as f32 / dpi, gy_phys as f32 / dpi,
+                    &cfg_store.data, &snap, popovers.is_top_popover_open() && popovers.dock_monitor() == bar.monitor_rect());
+            }
             dock.update_global_cursor(gx, gy, &cfg_store.data, &cfg_store.data.dock, &snap);
             for secondary in &mut secondary_docks {
                 let dpi = secondary.win.dpi_scale.max(0.5);
@@ -1578,7 +1590,8 @@ fn run() -> anyhow::Result<()> {
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(180))
                     && !popovers.contains_screen_point(gx_phys, gy_phys)
                 {
-                    let clicking_menubar = gy <= 34.0 && menubar.is_over_wing(gx, gy);
+                    let clicking_menubar = menubar.is_over_monitor_wing(gx_phys, gy_phys)
+                        || secondary_menubars.iter().any(|bar| bar.is_over_monitor_wing(gx_phys, gy_phys));
                     if !clicking_menubar {
                         popovers.close();
                     }
@@ -1662,6 +1675,9 @@ fn run() -> anyhow::Result<()> {
         if has_any_window_event() {
             clear_any_window_event();
             menubar.handle_events(&mut actions);
+            for bar in &mut secondary_menubars {
+                bar.handle_events(&mut actions);
+            }
             dock.handle_events(&cfg_store.data.dock, &mut actions);
             for secondary in &mut secondary_docks {
                 secondary.handle_events(&secondary_config, &mut actions);
@@ -1681,6 +1697,9 @@ fn run() -> anyhow::Result<()> {
                 AppAction::DockOnMonitor { monitor, bottom_inset, action } => (*action, Some((monitor, bottom_inset))),
                 action => (action, None),
             };
+            let launch_monitor = dock_monitor
+                .map(|(rect, _)| rect)
+                .filter(|_| cfg_store.data.dock.launch_on_source_monitor);
             match act {
                 AppAction::DockOnMonitor { .. } => unreachable!("nested dock action"),
                 AppAction::OpenSettings(tab) => {
@@ -1691,52 +1710,52 @@ fn run() -> anyhow::Result<()> {
                     bg.send(WorkerCommand::LoadLogs);
                 }
                 AppAction::ToggleControlCenter(ax) => {
-                    popovers.toggle(ActivePopover::ControlCenter { anchor_x: ax });
+                    popovers.toggle_on_dock_monitor(ActivePopover::ControlCenter { anchor_x: ax }, dock_monitor);
                     if matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
                         bg.send(WorkerCommand::LoadAudioAndBrightness);
                     }
                 }
                 AppAction::ToggleCalendar(ax) => {
-                    popovers.toggle(ActivePopover::Calendar { anchor_x: ax });
+                    popovers.toggle_on_dock_monitor(ActivePopover::Calendar { anchor_x: ax }, dock_monitor);
                 }
                 AppAction::ToggleNotifications(ax) => {
-                    popovers.toggle(ActivePopover::Notifications { anchor_x: ax });
+                    popovers.toggle_on_dock_monitor(ActivePopover::Notifications { anchor_x: ax }, dock_monitor);
                     if matches!(popovers.active, ActivePopover::Notifications { .. }) {
                         bg.send(WorkerCommand::RefreshNotifications);
                     }
                 }
                 AppAction::ToggleTrayPopover(ax) => {
-                    let anchor_x = if ax <= 1.0 {
+                    let anchor_x = if dock_monitor.is_none() && ax <= 1.0 {
                         let dpi_s = menubar.win.dpi_scale.max(0.5);
                         (screen_w as f32 / dpi_s - 220.0).max(200.0)
                     } else {
                         ax
                     };
-                    popovers.toggle(ActivePopover::Tray { anchor_x });
+                    popovers.toggle_on_dock_monitor(ActivePopover::Tray { anchor_x }, dock_monitor);
                     if matches!(popovers.active, ActivePopover::Tray { .. }) {
                         bg.send(WorkerCommand::LoadTray);
                     }
                 }
                 AppAction::ToggleBatteryPopover(ax) => {
-                    let anchor_x = if ax <= 1.0 {
+                    let anchor_x = if dock_monitor.is_none() && ax <= 1.0 {
                         let dpi_s = menubar.win.dpi_scale.max(0.5);
                         (screen_w as f32 / dpi_s - 220.0).max(200.0)
                     } else {
                         ax
                     };
-                    popovers.toggle(ActivePopover::Battery { anchor_x });
+                    popovers.toggle_on_dock_monitor(ActivePopover::Battery { anchor_x }, dock_monitor);
                     if matches!(popovers.active, ActivePopover::Battery { .. }) {
                         bg.send(WorkerCommand::RefreshPeripherals);
                     }
                 }
                 AppAction::ToggleAiQuotaPopover(ax) => {
-                    let anchor_x = if ax <= 1.0 {
+                    let anchor_x = if dock_monitor.is_none() && ax <= 1.0 {
                         let dpi_s = menubar.win.dpi_scale.max(0.5);
                         (screen_w as f32 / dpi_s - 220.0).max(200.0)
                     } else {
                         ax
                     };
-                    popovers.toggle(ActivePopover::AiQuota { anchor_x });
+                    popovers.toggle_on_dock_monitor(ActivePopover::AiQuota { anchor_x }, dock_monitor);
                 }
                 AppAction::ToggleDownloadsPopover(ax) => {
                     popovers.toggle_on_dock_monitor(ActivePopover::Downloads { anchor_x: ax }, dock_monitor);
@@ -1757,7 +1776,7 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::TogglePowerMenu { centered } => {
-                    popovers.toggle(ActivePopover::PowerMenu { centered });
+                    popovers.toggle_on_dock_monitor(ActivePopover::PowerMenu { centered }, dock_monitor);
                 }
                 AppAction::ToggleAppMenu(anchor_x) => {
                     use macdesk_core::state::{DockAppEntry, DockEntryKind};
@@ -1774,7 +1793,7 @@ fn run() -> anyhow::Result<()> {
                         pinned: false, running: true, active: true, windows,
                         kind: if finder { DockEntryKind::Finder } else { DockEntryKind::App },
                     };
-                    popovers.toggle(ActivePopover::AppMenu { anchor_x, entry });
+                    popovers.toggle_on_dock_monitor(ActivePopover::AppMenu { anchor_x, entry }, dock_monitor);
                 }
                 AppAction::ShowDockPreview {
                     source_uid,
@@ -1805,8 +1824,13 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::ClosePopovers => popovers.close(),
                 AppAction::TrayClick { item, right_click } => {
-                    popovers.close();
-                    bg.send(WorkerCommand::ClickTrayItem { item, right_click });
+                    if right_click {
+                        popovers.keep_tray_open_for_context_menu();
+                    } else {
+                        popovers.close();
+                    }
+                    let click_pos = get_cursor_pos();
+                    bg.send(WorkerCommand::ClickTrayItem { item, right_click, click_pos });
                 }
                 AppAction::SetTrayViewMode(mode) => {
                     cfg_store.data.tray.view_mode = mode;
@@ -2380,9 +2404,9 @@ fn run() -> anyhow::Result<()> {
                     );
                 }
                 AppAction::StartColorPicker => overlays.open(ActiveOverlay::ColorPicker),
-                AppAction::OpenFinder => bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: String::new() }),
+                AppAction::OpenFinder => bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: String::new(), monitor: launch_monitor }),
                 AppAction::OpenDownloadsFolder => {
-                    bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: "shell:Downloads".into() });
+                    bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: "shell:Downloads".into(), monitor: launch_monitor });
                 }
                 AppAction::OpenRecycleBin => open_recycle_bin(),
                 AppAction::EmptyRecycleBin => bg.send(WorkerCommand::EmptyRecycleBin),
@@ -2390,10 +2414,13 @@ fn run() -> anyhow::Result<()> {
                     let args = cfg_store.data.pins.iter()
                         .find(|pin| pin.path.eq_ignore_ascii_case(&p))
                         .map(|pin| pin.args.clone()).unwrap_or_default();
-                    bg.send(WorkerCommand::LaunchApp { path: p, args });
+                    bg.send(WorkerCommand::LaunchApp { path: p, args, monitor: launch_monitor });
                 }
                 AppAction::ShowInFolder(p) => show_in_folder(&p),
                 AppAction::FocusWindow(h) => {
+                    if let Some(monitor) = launch_monitor {
+                        macdesk_win32::windows::move_window_to_monitor(h, monitor);
+                    }
                     if !focus_window(h) {
                         logger.warn(
                             "window",
@@ -2406,7 +2433,17 @@ fn run() -> anyhow::Result<()> {
                         });
                     }
                 }
-                AppAction::MinimizeWindow(h) => minimize_window(h),
+                AppAction::MinimizeWindow(h) => {
+                    if let Some(monitor) = launch_monitor.filter(|rect| {
+                        !macdesk_win32::windows::window_is_on_monitor(h, *rect)
+                    }) {
+                        if macdesk_win32::windows::move_window_to_monitor(h, monitor) {
+                            focus_window(h);
+                        }
+                    } else {
+                        minimize_window(h);
+                    }
+                }
                 AppAction::MinimizeAllWindows(hwnds) => {
                     for h in hwnds {
                         minimize_window(h);
@@ -2433,6 +2470,9 @@ fn run() -> anyhow::Result<()> {
                             }
                             None => hwnds[0],
                         };
+                        if let Some(monitor) = launch_monitor {
+                            macdesk_win32::windows::move_window_to_monitor(target, monitor);
+                        }
                         focus_window(target);
                     }
                 }
@@ -2903,7 +2943,7 @@ fn run() -> anyhow::Result<()> {
                 AppAction::PowerAction(act) => power_action(act),
                 AppAction::LaunchSystemTool(tool) => {
                     if let Some(path) = macdesk_win32::util::system_tool_target(tool) {
-                        bg.send(WorkerCommand::LaunchApp { path, args: String::new() });
+                        bg.send(WorkerCommand::LaunchApp { path, args: String::new(), monitor: None });
                     }
                 }
                 AppAction::IslandTimerToggle => {
@@ -3199,7 +3239,7 @@ fn run() -> anyhow::Result<()> {
                         screen_h as f32 / new_dpi,
                     );
                     bg.set_dpi_scale(new_dpi);
-                    dock.update_screen_metrics(screen_w, screen_h);
+                    dock.update_monitor_rect(new_mon);
                     island.update_screen_metrics(screen_w);
                     popovers.update_screen_metrics(screen_w, screen_h);
                     overlays.update_screen_metrics(screen_w, screen_h);
@@ -3378,6 +3418,9 @@ fn run() -> anyhow::Result<()> {
                         configure_hotkeys(cfg_store.data.osd.replace_native, &cfg_store.data.keys);
                     }
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    for bar in &mut secondary_menubars {
+                        bar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open() && popovers.dock_monitor() == bar.monitor_rect());
+                    }
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
                     dock.sync_hide_target(&cfg_store.data, &cfg_store.data.dock, &snap);
                     menubar.dirty = true;
@@ -3524,6 +3567,7 @@ fn run() -> anyhow::Result<()> {
         }
 
         let enable_secondary = !is_test_run && secondary_config.enabled;
+        let enable_secondary_menubar = !is_test_run && cfg_store.data.menubar.secondary.enabled;
         let hide_secondary_taskbars = !snap.native_compatibility
             && if temp_taskbar_visible {
                 cfg_store.data.taskbar.secondary_mode == SecondaryTaskbarMode::FollowPrimary
@@ -3538,9 +3582,10 @@ fn run() -> anyhow::Result<()> {
         }
         let widgets_on_secondary = cfg_store.data.widgets.on_secondary_display;
         if refresh_secondary_docks || enable_secondary != secondary_enabled
-            || taskbar_policy_changed || widgets_on_secondary != previous_widgets_on_secondary
+            || enable_secondary_menubar != secondary_menubar_enabled || taskbar_policy_changed || widgets_on_secondary != previous_widgets_on_secondary
         {
-            let topology_changed = refresh_secondary_docks || enable_secondary != secondary_enabled;
+            let topology_changed = refresh_secondary_docks || enable_secondary != secondary_enabled
+                || enable_secondary_menubar != secondary_menubar_enabled;
             let monitors = secondary_monitor_rects(hide_secondary_taskbars, enable_secondary);
             has_secondary_display = !monitors.is_empty();
             let widget_monitor = if widgets_on_secondary {
@@ -3552,8 +3597,40 @@ fn run() -> anyhow::Result<()> {
             previous_widgets_on_secondary = widgets_on_secondary;
             refresh_secondary_docks = false;
             secondary_enabled = enable_secondary;
+            secondary_menubar_enabled = enable_secondary_menubar;
             if (topology_changed || taskbar_policy_changed) && popovers.dock_monitor().is_some() {
                 popovers.close();
+            }
+            if topology_changed {
+                let mut old_bars = std::mem::take(&mut secondary_menubars);
+                if enable_secondary_menubar {
+                    for &(monitor, _) in &monitors {
+                        let mut bar = if let Some(index) = old_bars.iter().position(|bar| bar.monitor_rect() == Some(monitor)) {
+                            old_bars.swap_remove(index)
+                        } else {
+                            match MenuBarView::new_for_monitor(monitor) {
+                                Ok(bar) => {
+                                    let hwnd = bar.win.hwnd_isize();
+                                    own_hwnd_set.insert(hwnd);
+                                    bg.register_own_hwnd(hwnd);
+                                    bar
+                                }
+                                Err(err) => {
+                                    logger.warn("display", format!("无法创建副屏顶栏: {err:#}"));
+                                    continue;
+                                }
+                            }
+                        };
+                        bar.update_screen_metrics(monitor.width(), monitor.height());
+                        bar.sync_hide_target(&cfg_store.data, &snap, false);
+                        secondary_menubars.push(bar);
+                    }
+                }
+                for bar in old_bars {
+                    let hwnd = bar.win.hwnd_isize();
+                    own_hwnd_set.remove(&hwnd);
+                    bg.unregister_own_hwnd(hwnd);
+                }
             }
             let mut old = std::mem::take(&mut secondary_docks);
             if enable_secondary {
@@ -3650,7 +3727,11 @@ fn run() -> anyhow::Result<()> {
                 None
             });
             any_animating |=
-                menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open());
+                menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open() && popovers.dock_monitor().is_none());
+            for bar in &mut secondary_menubars {
+                any_animating |= bar.tick(dt, &cfg_store.data, &snap,
+                    popovers.is_top_popover_open() && popovers.dock_monitor() == bar.monitor_rect());
+            }
             any_animating |= dock.tick(dt, &cfg_store.data.dock, &mut actions);
             for secondary in &mut secondary_docks {
                 secondary.set_active_preview(if popovers.dock_monitor() == Some(secondary.monitor_rect()) {
@@ -3709,6 +3790,9 @@ fn run() -> anyhow::Result<()> {
             prev_stage_open = stage_wall.open;
             if stage_wall.open {
                 menubar.win.hide_and_release();
+                for bar in &mut secondary_menubars {
+                    bar.win.hide_and_release();
+                }
                 dock.win.hide_and_release();
                 for secondary in &mut secondary_docks {
                     secondary.win.hide_and_release();
@@ -3730,9 +3814,18 @@ fn run() -> anyhow::Result<()> {
 
         // Render ONLY dirty windows, then commit DirectComposition atomically in ONE frame!
         let mut rendered_any = false;
-        if menubar.dirty && !stage_wall.open {
-            menubar.render(&gpu, &cfg_store.data, &snap, &theme);
-            rendered_any = true;
+        if !stage_wall.open {
+            let menu_data_changed = menubar.dirty;
+            if menu_data_changed {
+                menubar.render(&gpu, &cfg_store.data, &snap, &theme);
+                rendered_any = true;
+            }
+            for bar in &mut secondary_menubars {
+                if bar.dirty || menu_data_changed {
+                    bar.render(&gpu, &cfg_store.data, &snap, &theme);
+                    rendered_any = true;
+                }
+            }
         }
         if dock.settings_running != settings.open {
             dock.settings_running = settings.open;
@@ -3800,6 +3893,7 @@ fn run() -> anyhow::Result<()> {
 
         // Recover gracefully from GPU driver updates / TDR resets / RDP display transitions!
         let device_lost = menubar.win.take_device_lost()
+            || secondary_menubars.iter_mut().any(|bar| bar.win.take_device_lost())
             || dock.win.take_device_lost()
             || secondary_docks.iter_mut().any(|dock| dock.win.take_device_lost())
             || island.win.take_device_lost()
@@ -3812,6 +3906,10 @@ fn run() -> anyhow::Result<()> {
         if device_lost {
             logger.warn("gpu", "检测到 DXGI/D2D 设备重置 (TDR/驱动更新)，正在无损重建渲染管线");
             menubar.win.drop_gpu_resources();
+            for bar in &mut secondary_menubars {
+                bar.win.drop_gpu_resources();
+                bar.dirty = true;
+            }
             dock.win.drop_gpu_resources();
             for secondary in &mut secondary_docks {
                 secondary.win.drop_gpu_resources();
@@ -4123,6 +4221,11 @@ fn run() -> anyhow::Result<()> {
                     if let Some(due) = devices_refresh_followup {
                         let rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
                         ms = ms.min(rem.clamp(20, 4000));
+                    }
+                    for bar in &secondary_menubars {
+                        if let Some(d) = bar.next_deadline_ms() {
+                            ms = ms.min(d);
+                        }
                     }
                     if let Some(d) = popovers.next_deadline_ms() {
                         ms = ms.min(d);

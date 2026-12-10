@@ -201,6 +201,73 @@ pub fn monitor_dpi_scale(monitor: ScreenRect) -> Option<f32> {
     (dpi_x > 0).then_some(dpi_x as f32 / 96.0)
 }
 
+pub(crate) fn monitor_handle(rect: ScreenRect) -> Option<HMONITOR> {
+    let center = POINT {
+        x: rect.left + rect.width() / 2,
+        y: rect.top + rect.height() / 2,
+    };
+    let handle = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(handle, &mut info) }.as_bool()
+        && (info.rcMonitor.left, info.rcMonitor.top, info.rcMonitor.right, info.rcMonitor.bottom)
+            == (rect.left, rect.top, rect.right, rect.bottom)
+    {
+        Some(handle)
+    } else {
+        None
+    }
+}
+
+pub fn window_is_on_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
+    let Some(monitor) = monitor_handle(rect) else { return false };
+    unsafe { MonitorFromWindow(hwnd_from_isize(hwnd_id), MONITOR_DEFAULTTONEAREST) == monitor }
+}
+
+/// Transfer the normal placement between work areas while keeping the current show state.
+pub fn move_window_to_monitor(hwnd_id: isize, rect: ScreenRect) -> bool {
+    let Some(target) = monitor_handle(rect) else { return false };
+    let hwnd = hwnd_from_isize(hwnd_id);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
+        let source = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if source == target {
+            return true;
+        }
+        let mut from = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut to = from;
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(source, &mut from).as_bool()
+            || !GetMonitorInfoW(target, &mut to).as_bool()
+            || GetWindowPlacement(hwnd, &mut placement).is_err()
+        {
+            return false;
+        }
+        // WINDOWPLACEMENT uses workspace coordinates for ordinary application windows.
+        let tool_window = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        let src_origin = if tool_window { from.rcWork } else { from.rcMonitor };
+        let dst_origin = if tool_window { to.rcWork } else { to.rcMonitor };
+        let normal = placement.rcNormalPosition;
+        let width = (normal.right - normal.left).clamp(1, (to.rcWork.right - to.rcWork.left).max(1));
+        let height = (normal.bottom - normal.top).clamp(1, (to.rcWork.bottom - to.rcWork.top).max(1));
+        let left = dst_origin.left + (normal.left - src_origin.left)
+            .clamp(0, (to.rcWork.right - to.rcWork.left - width).max(0));
+        let top = dst_origin.top + (normal.top - src_origin.top)
+            .clamp(0, (to.rcWork.bottom - to.rcWork.top - height).max(0));
+        placement.rcNormalPosition = RECT { left, top, right: left + width, bottom: top + height };
+        // WPF_ASYNCWINDOWPLACEMENT avoids blocking the shell if the target owns another queue.
+        placement.flags |= windows::Win32::UI::WindowsAndMessaging::WPF_ASYNCWINDOWPLACEMENT;
+        SetWindowPlacement(hwnd, &placement).is_ok()
+    }
+}
+
 pub fn window_monitor_work_area(hwnd_id: isize) -> ScreenRect {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -218,7 +285,7 @@ pub fn window_monitor_work_area(hwnd_id: isize) -> ScreenRect {
 
 static PID_EXE_CACHE: OnceLock<Mutex<HashMap<u32, (u64, String)>>> = OnceLock::new();
 
-fn packaged_frame_app_id(frame: HWND) -> Option<String> {
+pub(crate) fn packaged_frame_app_id(frame: HWND) -> Option<String> {
     // The shell property survives minimization, when the CoreWindow can detach from its frame.
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();

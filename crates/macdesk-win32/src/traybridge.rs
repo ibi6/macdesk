@@ -6,7 +6,7 @@ use macdesk_core::state::TrayAppItem;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSIDFromString, CoTaskMemFree};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
@@ -26,8 +26,8 @@ use windows::Win32::UI::Shell::{
     NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    AllowSetForegroundWindow, EnumWindows, GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, FindWindowExW, FindWindowW, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, LoadIconW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, IDI_APPLICATION, SMTO_ABORTIFHUNG,
@@ -1388,6 +1388,30 @@ fn tray_click_events(version: u32, right_click: bool) -> &'static [u32] {
     }
 }
 
+pub fn has_open_context_menu() -> bool {
+    unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut info).is_ok()
+            && (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0
+        {
+            return true;
+        }
+        // Some tray apps show the menu on a non-foreground thread.
+        let menu_class = [35_u16, 51, 50, 55, 54, 56, 0]; // #32768
+        let mut prev = None;
+        while let Ok(menu) = FindWindowExW(None, prev, PCWSTR(menu_class.as_ptr()), PCWSTR::null()) {
+            if IsWindowVisible(menu).as_bool() {
+                return true;
+            }
+            prev = Some(menu);
+        }
+        false
+    }
+}
+
 pub(crate) fn native_tray_name_matches(name: &str, item: &TrayAppItem) -> bool {
     let name = name.trim();
     !name.is_empty()
@@ -1402,6 +1426,10 @@ pub(crate) fn native_tray_name_matches(name: &str, item: &TrayAppItem) -> bool {
 
 /// Sends the native tray gesture once. App activation and executable launching are separate actions.
 pub fn click_tray_item(item: &TrayAppItem, right_click: bool) -> bool {
+    click_tray_item_at(item, right_click, crate::windows::get_cursor_pos())
+}
+
+pub fn click_tray_item_at(item: &TrayAppItem, right_click: bool, (x, y): (i32, i32)) -> bool {
     unsafe {
         let hwnd = hwnd_from_isize(item.hwnd);
         if item.callback_msg == 0 || hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
@@ -1418,10 +1446,8 @@ pub fn click_tray_item(item: &TrayAppItem, right_click: bool) -> bool {
             let _ = SetForegroundWindow(hwnd);
         }
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
         let wp_v3 = WPARAM(item.uid as usize);
-        let wp_v4 = WPARAM(make_word_pair(pt.x, pt.y));
+        let wp_v4 = WPARAM(make_word_pair(x, y));
         let is_v4 = item.u_version == 4;
 
         for &ev in tray_click_events(item.u_version, right_click) {

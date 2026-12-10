@@ -98,6 +98,8 @@ pub struct PopoverHost {
     taskbar_lift_px: i32,
     hits: Vec<Hit>,
     right_hits: Vec<Hit>,
+    tray_right_down: Option<String>,
+    tray_context_started: Option<Instant>,
     power_confirm_hits: Vec<(RectF, &'static str)>,
     confirm_power: Option<&'static str>,
     vol_slider: Option<RectF>,
@@ -143,6 +145,8 @@ impl PopoverHost {
             taskbar_lift_px: 0,
             hits: Vec::new(),
             right_hits: Vec::new(),
+            tray_right_down: None,
+            tray_context_started: None,
             power_confirm_hits: Vec::new(),
             confirm_power: None,
             vol_slider: None,
@@ -207,6 +211,8 @@ impl PopoverHost {
         } else {
             self.needs_focus = false;
         }
+        self.tray_right_down = None;
+        self.tray_context_started = None;
         self.cal_month_offset = 0;
         self.tray_scroll = 0.0;
         self.notif_scroll = 0.0;
@@ -234,6 +240,8 @@ impl PopoverHost {
     pub fn close(&mut self) {
         self.dwm_thumbs.clear();
         self.active = ActivePopover::None;
+        self.tray_right_down = None;
+        self.tray_context_started = None;
         self.opened_at = None;
         self.needs_focus = false;
         self.confirm_power = None;
@@ -285,6 +293,13 @@ impl PopoverHost {
         )
     }
 
+    pub fn keep_tray_open_for_context_menu(&mut self) {
+        if matches!(self.active, ActivePopover::Tray { .. }) {
+            self.tray_context_started = Some(Instant::now());
+            self.needs_focus = false;
+        }
+    }
+
     pub fn contains_screen_point(&self, gx_phys: i32, gy_phys: i32) -> bool {
         if self.active.is_none() {
             return false;
@@ -292,10 +307,16 @@ impl PopoverHost {
         let scale = self.win.dpi_scale.max(0.5);
         let pw = (self.win.width as f32 * scale).round() as i32;
         let ph = (self.win.height as f32 * scale).round() as i32;
-        gx_phys >= self.win.x
+        let inside_panel = gx_phys >= self.win.x
             && gx_phys <= self.win.x + pw
             && gy_phys >= self.win.y
-            && gy_phys <= self.win.y + ph
+            && gy_phys <= self.win.y + ph;
+        inside_panel || self.tray_context_started.is_some_and(|start| {
+            // Native menus can change mouse capture and post input before their window appears.
+            // Once visible, let the native menu consume the click that dismisses it.
+            start.elapsed() < Duration::from_millis(350)
+                || macdesk_win32::traybridge::has_open_context_menu()
+        })
     }
 
     pub fn dock_preview_source_uid(&self) -> Option<&str> {
@@ -423,7 +444,8 @@ impl PopoverHost {
                 WindowEvent::Deactivated => {
                     // Activation can change again before a queued event is drained.
                     // Do not discard a menu click because of an older focus-loss event.
-                    if !macdesk_win32::windows::is_window_foreground(self.win.hwnd_isize())
+                    if self.tray_context_started.is_none()
+                        && !macdesk_win32::windows::is_window_foreground(self.win.hwnd_isize())
                         && !matches!(
                         self.active,
                         ActivePopover::DockPreview { .. } | ActivePopover::Onboarding
@@ -603,11 +625,30 @@ impl PopoverHost {
                     y,
                     button: MouseButton::Right,
                 } => {
-                    if let Some(hit) = self.right_hits.iter().find(|h| h.rect.contains(x, y)) {
-                        let act = hit.action.clone();
-                        // Close popover BEFORE forwarding right-click so native tray context menu appears unobstructed!
+                    if matches!(self.active, ActivePopover::Tray { .. }) {
+                        self.tray_right_down = self.right_hits.iter().find_map(|hit| {
+                            match &hit.action {
+                                AppAction::TrayClick { item, right_click: true } if hit.rect.contains(x, y) => Some(item.id.clone()),
+                                _ => None,
+                            }
+                        });
+                    } else if let Some(hit) = self.right_hits.iter().find(|h| h.rect.contains(x, y)) {
+                        let action = hit.action.clone();
                         self.close();
-                        actions.push(act);
+                        actions.push(action);
+                    }
+                }
+                WindowEvent::PointerUp { x, y, button: MouseButton::Right } => {
+                    if let Some(id) = self.tray_right_down.take() {
+                        let action = self.right_hits.iter().find(|hit| {
+                            hit.rect.contains(x, y) && matches!(&hit.action,
+                                AppAction::TrayClick { item, right_click: true } if item.id == id)
+                        }).map(|hit| hit.action.clone());
+                        if let Some(action) = action {
+                            // Guard immediately, before handling any more queued window events.
+                            self.keep_tray_open_for_context_menu();
+                            actions.push(action);
+                        }
                     }
                 }
                 WindowEvent::PointerDown {
@@ -1227,7 +1268,7 @@ impl PopoverHost {
         };
         let center_px = |log_w: i32| -> i32 {
             let pw = (log_w as f32 * scale).round() as i32;
-            ((self.screen_w - pw) / 2).max(0)
+            ((screen_w - pw) / 2).max(0)
         };
         let bottom_py = |log_h: i32, gap_log: f32| -> i32 {
             let ph = (log_h as f32 * scale).round() as i32;
