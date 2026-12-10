@@ -823,12 +823,11 @@ fn run() -> anyhow::Result<()> {
                     let m = *m;
                     let track_changed = m.title != snap.media.title || m.artist != snap.media.artist
                         || m.app_name != snap.media.app_name;
-                    let changed = track_changed || m.active != snap.media.active
-                        || m.playing != snap.media.playing
-                        || m.dur_sec != snap.media.dur_sec;
+                    let summary_changed = track_changed || m.active != snap.media.active
+                        || m.playing != snap.media.playing;
                     snap.media = m;
-                    island.media_updated(track_changed);
-                    if changed {
+                    island.media_updated(track_changed, summary_changed);
+                    if summary_changed {
                         let has_media_widget = if cfg_store.data.widgets.items.is_empty() {
                             cfg_store.data.widgets.media
                         } else {

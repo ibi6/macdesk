@@ -1110,7 +1110,7 @@ impl SettingsView {
                     }
                 }
                 2 => {
-                    // 1. Compact Core Switches Row (Enable Dock / Reserve Work Area / Hover Preview)
+                    // Keep all Dock switches within the card as options are added.
                     let top_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
                     draw_settings_card(c, top_card, 13.0, theme, 1.0);
                     let core_toggles: [(&str, bool, &'static str); 4] = [
@@ -1119,7 +1119,7 @@ impl SettingsView {
                         ("悬停实时预览", cfg.dock.show_preview, "dock.showPreview"),
                         ("启用副屏 Dock", cfg.dock.secondary_enabled, "dock.secondaryEnabled"),
                     ];
-                    let seg_w = (top_card.w - 24.0) / 3.0;
+                    let seg_w = (top_card.w - 24.0) / core_toggles.len() as f32;
                     for (i, (lbl, on, key)) in core_toggles.iter().enumerate() {
                         let sx = top_card.x + 12.0 + i as f32 * seg_w;
                         c.draw_text(

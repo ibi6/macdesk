@@ -1,6 +1,7 @@
 use macdesk_core::state::MediaState;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
@@ -32,6 +33,16 @@ struct WatchedSession {
     playback: Option<i64>,
     properties: Option<i64>,
     timeline: Option<i64>,
+    metadata_dirty: Arc<AtomicBool>,
+    metadata: Option<MediaMetadata>,
+    metadata_retry_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct MediaMetadata {
+    title: String,
+    artist: String,
+    app_name: String,
 }
 
 impl Drop for WatchedSession {
@@ -115,12 +126,15 @@ impl MediaWatcher {
                 .ok();
             let w2 = self.wake_raw;
             let a2 = self.alive.clone();
+            let metadata_dirty = Arc::new(AtomicBool::new(true));
+            let on_metadata_changed = metadata_dirty.clone();
             let t_prop = session
                 .MediaPropertiesChanged(&TypedEventHandler::<
                     GlobalSystemMediaTransportControlsSession,
                     MediaPropertiesChangedEventArgs,
                 >::new(move |_, _| {
                     if a2.load(Ordering::Acquire) {
+                        on_metadata_changed.store(true, Ordering::Release);
                         unsafe {
                             let _ = SetEvent(HANDLE(w2 as *mut _));
                         }
@@ -140,9 +154,31 @@ impl MediaWatcher {
             })).ok();
             self.sessions.push(WatchedSession {
                 session: session.clone(), playback: t_play, properties: t_prop, timeline,
+                metadata_dirty, metadata: None, metadata_retry_at: None,
             });
         }
-        sessions.first().map(read_session_state).unwrap_or_default()
+        let Some(watched) = sessions.first().and_then(|selected|
+            self.sessions.iter_mut().find(|watched| &watched.session == selected)) else {
+            return MediaState::default();
+        };
+
+        // Playback and seek events carry no new title or artist. Keep the last metadata
+        // so those events do not wait on another asynchronous query to the player.
+        let now = Instant::now();
+        let metadata_changed = watched.metadata_dirty.swap(false, Ordering::AcqRel);
+        let retry_due = watched.metadata_retry_at.is_some_and(|deadline| now >= deadline);
+        if metadata_changed || retry_due
+            || (watched.properties.is_none() && watched.metadata_retry_at.is_none())
+        {
+            if let Some(metadata) = read_media_metadata(&watched.session) {
+                watched.metadata = Some(metadata);
+                watched.metadata_retry_at = None;
+            } else {
+                watched.metadata_retry_at = Some(now + Duration::from_secs(1));
+            }
+        }
+        let empty = MediaMetadata::default();
+        read_session_state(&watched.session, watched.metadata.as_ref().unwrap_or(&empty))
     }
 }
 
@@ -179,22 +215,18 @@ fn available_sessions(mgr: &GlobalSystemMediaTransportControlsSessionManager) ->
     sessions
 }
 
-fn read_session_state(session: &GlobalSystemMediaTransportControlsSession) -> MediaState {
-    let playing = is_playing(session);
+fn read_media_metadata(session: &GlobalSystemMediaTransportControlsSession) -> Option<MediaMetadata> {
     let app_name = session.SourceAppUserModelId().map(|id| id.to_string()).unwrap_or_default();
+    let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+    Some(MediaMetadata {
+        title: props.Title().map(|s| s.to_string()).unwrap_or_default(),
+        artist: props.Artist().map(|s| s.to_string()).unwrap_or_default(),
+        app_name,
+    })
+}
 
-    let (title, artist) = session
-        .TryGetMediaPropertiesAsync()
-        .ok()
-        .and_then(|o| o.join().ok())
-        .map(|props| {
-            (
-                props.Title().map(|s| s.to_string()).unwrap_or_default(),
-                props.Artist().map(|s| s.to_string()).unwrap_or_default(),
-            )
-        })
-        .unwrap_or_default();
-
+fn read_session_state(session: &GlobalSystemMediaTransportControlsSession, metadata: &MediaMetadata) -> MediaState {
+    let playing = is_playing(session);
     let (pos_sec, dur_sec) = session
         .GetTimelineProperties()
         .ok()
@@ -206,11 +238,11 @@ fn read_session_state(session: &GlobalSystemMediaTransportControlsSession) -> Me
         .unwrap_or((0.0, 0.0));
 
     MediaState {
-        active: !title.is_empty() || playing,
+        active: !metadata.title.is_empty() || playing,
         playing,
-        title,
-        artist,
-        app_name,
+        title: metadata.title.clone(),
+        artist: metadata.artist.clone(),
+        app_name: metadata.app_name.clone(),
         pos_sec,
         dur_sec,
     }
@@ -223,7 +255,10 @@ pub fn query_media_state() -> MediaState {
     let Ok(mgr) = op.join() else {
         return MediaState::default();
     };
-    available_sessions(&mgr).first().map(read_session_state).unwrap_or_default()
+    available_sessions(&mgr).first().map(|session| {
+        let metadata = read_media_metadata(session).unwrap_or_default();
+        read_session_state(session, &metadata)
+    }).unwrap_or_default()
 }
 
 pub fn media_control(action: &str) {

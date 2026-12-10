@@ -154,12 +154,16 @@ impl DynamicIslandView {
         best
     }
 
-    pub fn media_updated(&mut self, track_changed: bool) {
+    pub fn media_updated(&mut self, track_changed: bool, summary_changed: bool) {
         self.media_sample_at = Instant::now();
         if track_changed {
             self.lyrics = None;
         }
-        self.mark_state_dirty();
+        if summary_changed {
+            self.mark_state_dirty();
+        } else if self.expanded && self.active_tab == "media" {
+            self.dirty = true;
+        }
     }
 
     pub fn set_lyrics(&mut self, lyrics: macdesk_core::lyrics::Lyrics) {
@@ -879,5 +883,35 @@ impl DynamicIslandView {
         self.hits = hits;
         self.tab_hits = tab_hits;
         self.dirty = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_progress_only_repaints_the_expanded_media_tab() -> anyhow::Result<()> {
+        let mut island = DynamicIslandView::new(1280)?;
+        island.dirty = false;
+        island.slot_dirty = false;
+        island.media_updated(false, false);
+        assert!(!island.dirty);
+        assert!(!island.slot_dirty);
+
+        island.expanded = true;
+        island.active_tab = "focus".into();
+        island.media_updated(false, false);
+        assert!(!island.dirty);
+        island.active_tab = "media".into();
+        island.media_updated(false, false);
+        assert!(island.dirty);
+        assert!(!island.slot_dirty);
+
+        island.set_lyrics(macdesk_core::lyrics::Lyrics::parse("[00:00.00]test").unwrap());
+        island.media_updated(true, true);
+        assert!(island.slot_dirty);
+        assert!(island.lyrics.is_none());
+        Ok(())
     }
 }
