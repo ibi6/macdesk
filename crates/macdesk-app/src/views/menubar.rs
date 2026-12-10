@@ -716,7 +716,7 @@ impl MenuBarView {
             });
             lx += 30.0;
 
-            // Active App Name -> Settings
+            // Active app name opens that application's real actions.
             let app_w = (cjk_text_width(&snap.active_app_name, 7.6, 11.4) + 18.0).clamp(52.0, 160.0);
             let app_r = RectF::new(lx, iy, app_w, ih);
             if hover_idx == Some(hits.len()) {
@@ -732,7 +732,7 @@ impl MenuBarView {
             );
             hits.push(HitZone {
                 rect: app_r,
-                action: AppAction::OpenSettings(0),
+                action: AppAction::ToggleAppMenu(app_r.cx()),
             });
             lx += app_w + 2.0;
 

@@ -47,7 +47,7 @@ use macdesk_win32::osd_suppress::{
 use macdesk_win32::peripherals::{has_sleeping_hid_peripherals, register_hid_device_notifications};
 use macdesk_win32::traybridge::OwnTrayIcon;
 use macdesk_win32::util::{
-    friendly_app_name, launch_system_tool, open_explorer, open_recycle_bin, shell_open,
+    friendly_app_name, open_explorer, open_recycle_bin, shell_open,
     show_in_folder, to_wide,
 };
 use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
@@ -235,6 +235,12 @@ fn run() -> anyhow::Result<()> {
     let mut stage_wall = StageWallView::new(screen_w, screen_h)?;
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
     let mut settings = SettingsView::new(screen_w, screen_h)?;
+    if is_test_run && args.iter().any(|arg| arg == "--test-shell") {
+        menubar.win.expose_test_window();
+        dock.win.expose_test_window();
+        popovers.win.expose_test_window();
+        overlays.win.expose_test_window();
+    }
     if is_test_run && open_settings_on_start {
         // Expose only the isolated settings test window to native accessibility tools.
         // Normal desktop surfaces remain tool windows and keep their existing behavior.
@@ -586,11 +592,19 @@ fn run() -> anyhow::Result<()> {
                     };
                     let island_changed = fs_changed;
 
-                    snap.active_hwnd = s.active_hwnd;
-                    snap.active_exe_path = s.active_exe_path;
-                    snap.active_class = s.active_class;
-                    snap.active_app_name = s.active_app_name;
-                    snap.active_window_title = s.active_window_title;
+                    // Shell controls belong to the previous app, even when accessibility
+                    // tools temporarily activate a no-activate surface to click it.
+                    let shell_control_focused = [
+                        popovers.win.hwnd_isize(), menubar.win.hwnd_isize(),
+                        dock.win.hwnd_isize(), island.win.hwnd_isize(),
+                    ].contains(&s.active_hwnd);
+                    if !shell_control_focused {
+                        snap.active_hwnd = s.active_hwnd;
+                        snap.active_exe_path = s.active_exe_path;
+                        snap.active_class = s.active_class;
+                        snap.active_app_name = s.active_app_name;
+                        snap.active_window_title = s.active_window_title;
+                    }
                     snap.fullscreen_active = next_fs;
                     snap.primary_has_maximized = s.primary_has_maximized;
                     snap.dock_overlapped = s.dock_overlapped;
@@ -900,6 +914,14 @@ fn run() -> anyhow::Result<()> {
                         title: format!("请从 Windows 原生托盘操作{title}"),
                         subtitle: "可从程序坞右键菜单临时显示 Windows 任务栏，再操作原生托盘图标".into(),
                         expires_at: Instant::now() + Duration::from_millis(4800),
+                    });
+                }
+                WorkerEvent::AppLaunchFailed { name, reason } => {
+                    let summary = reason.split(':').next().unwrap_or(&reason);
+                    overlays.open(ActiveOverlay::Notice {
+                        title: format!("无法打开{name}"),
+                        subtitle: format!("{summary}。详情见「设置 → 运行日志」"),
+                        expires_at: Instant::now() + Duration::from_secs(8),
                     });
                 }
                 WorkerEvent::TrayUpdated(items) => {
@@ -1502,7 +1524,7 @@ fn run() -> anyhow::Result<()> {
             dock.handle_events(&mut actions);
             island.handle_events(&mut actions);
             widgets.handle_events(&mut cfg_store.data, &mut actions);
-            popovers.handle_events(&snap, &mut actions);
+            popovers.handle_events(&snap, &mut actions, &logger);
             overlays.handle_events(&cfg_store.data, &snap, &mut actions);
             stage_wall.handle_events(&snap, &mut actions);
             widget_gallery.handle_events(&mut actions);
@@ -1587,6 +1609,23 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::TogglePowerMenu { centered } => {
                     popovers.toggle(ActivePopover::PowerMenu { centered });
+                }
+                AppAction::ToggleAppMenu(anchor_x) => {
+                    use macdesk_core::state::{DockAppEntry, DockEntryKind};
+                    let finder = matches!(snap.active_class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")
+                        || Path::new(&snap.active_exe_path).file_name().and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
+                    let windows = snap.windows.iter().filter(|w|
+                        w.exe_path.eq_ignore_ascii_case(&snap.active_exe_path)).cloned().collect();
+                    let entry = DockAppEntry {
+                        uid: "menubar-active-app".into(),
+                        name: if finder { "访达 · 文件资源管理器".into() } else { snap.active_app_name.clone() },
+                        exe_path: snap.active_exe_path.clone(),
+                        icon_key: snap.active_exe_path.clone(),
+                        pinned: false, running: true, active: true, windows,
+                        kind: if finder { DockEntryKind::Finder } else { DockEntryKind::App },
+                    };
+                    popovers.toggle(ActivePopover::AppMenu { anchor_x, entry });
                 }
                 AppAction::ShowDockPreview {
                     source_uid,
@@ -2168,13 +2207,18 @@ fn run() -> anyhow::Result<()> {
                     );
                 }
                 AppAction::StartColorPicker => overlays.open(ActiveOverlay::ColorPicker),
-                AppAction::OpenFinder => open_explorer(None),
+                AppAction::OpenFinder => bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: String::new() }),
                 AppAction::OpenDownloadsFolder => {
-                    macdesk_win32::util::shell_open("explorer.exe", "shell:Downloads");
+                    bg.send(WorkerCommand::LaunchApp { path: "explorer.exe".into(), args: "shell:Downloads".into() });
                 }
                 AppAction::OpenRecycleBin => open_recycle_bin(),
                 AppAction::EmptyRecycleBin => bg.send(WorkerCommand::EmptyRecycleBin),
-                AppAction::LaunchPath(p) => bg.send(WorkerCommand::LaunchApp(p)),
+                AppAction::LaunchPath(p) => {
+                    let args = cfg_store.data.pins.iter()
+                        .find(|pin| pin.path.eq_ignore_ascii_case(&p))
+                        .map(|pin| pin.args.clone()).unwrap_or_default();
+                    bg.send(WorkerCommand::LaunchApp { path: p, args });
+                }
                 AppAction::ShowInFolder(p) => show_in_folder(&p),
                 AppAction::FocusWindow(h) => {
                     if !focus_window(h) {
@@ -2708,7 +2752,11 @@ fn run() -> anyhow::Result<()> {
                     let _ = toggle_pin_top(0);
                 }
                 AppAction::PowerAction(act) => power_action(act),
-                AppAction::LaunchSystemTool(tool) => launch_system_tool(tool),
+                AppAction::LaunchSystemTool(tool) => {
+                    if let Some(path) = macdesk_win32::util::system_tool_target(tool) {
+                        bg.send(WorkerCommand::LaunchApp { path, args: String::new() });
+                    }
+                }
                 AppAction::IslandTimerToggle => {
                     island.timer_running = !island.timer_running;
                     island.mark_state_dirty();

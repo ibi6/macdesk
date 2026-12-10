@@ -1320,7 +1320,12 @@ fn try_restore_matching_exe_window(target_exe_low: &str, target_norm: &str) -> b
 /// 4. Pass 2 (Win11 XAML overflow fallback): Scan `EnumWindows` for a hidden/minimized main window
 ///    belonging to the same app (including frameless Qt/Electron/DirectUI windows) and restore it cleanly.
 pub fn try_wake_running_app(path: &str) -> bool {
-    let resolved = resolve_shortcut(path)
+    let shortcut = resolve_shortcut(path);
+    // Launch arguments may request a specific document/profile or a new window.
+    if shortcut.as_ref().is_some_and(|r| !r.arguments.is_empty()) {
+        return false;
+    }
+    let resolved = shortcut
         .filter(|r| !r.target_path.is_empty())
         .map(|r| r.target_path)
         .unwrap_or_else(|| path.to_string());

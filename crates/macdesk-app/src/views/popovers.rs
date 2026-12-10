@@ -35,6 +35,7 @@ pub enum ActivePopover {
         items: Vec<(String, bool)>,
     },
     PowerMenu { centered: bool },
+    AppMenu { anchor_x: f32, entry: DockAppEntry },
     DockContextMenu {
         anchor_x: f32,
         entry: Option<DockAppEntry>,
@@ -263,6 +264,7 @@ impl PopoverHost {
                 | ActivePopover::Battery { .. }
                 | ActivePopover::AiQuota { .. }
                 | ActivePopover::PowerMenu { centered: false }
+                | ActivePopover::AppMenu { .. }
         )
     }
 
@@ -386,11 +388,26 @@ impl PopoverHost {
         None
     }
 
-    pub fn handle_events(&mut self, snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
+    pub fn handle_events(&mut self, snap: &AppSnapshot, actions: &mut Vec<AppAction>, logger: &macdesk_core::logger::Logger) {
         for ev in self.win.drain_events() {
+            if matches!(self.active, ActivePopover::AppMenu { .. }) {
+                match &ev {
+                    WindowEvent::PointerDown { x, y, .. } => logger.debug("app-menu", format!(
+                        "click ({x:.1},{y:.1}), hit={}, foreground={}",
+                        self.hits.iter().any(|h| h.rect.contains(*x, *y)),
+                        macdesk_win32::windows::is_window_foreground(self.win.hwnd_isize()))),
+                    WindowEvent::Deactivated => logger.debug("app-menu", format!(
+                        "deactivated, foreground={}",
+                        macdesk_win32::windows::is_window_foreground(self.win.hwnd_isize()))),
+                    _ => {}
+                }
+            }
             match ev {
                 WindowEvent::Deactivated => {
-                    if !matches!(
+                    // Activation can change again before a queued event is drained.
+                    // Do not discard a menu click because of an older focus-loss event.
+                    if !macdesk_win32::windows::is_window_foreground(self.win.hwnd_isize())
+                        && !matches!(
                         self.active,
                         ActivePopover::DockPreview { .. } | ActivePopover::Onboarding
                     ) && self.dragging.is_none()
@@ -709,6 +726,36 @@ impl PopoverHost {
                 _ => {}
             }
         }
+    }
+
+    fn build_app_menu_rows(entry: &DockAppEntry) -> Vec<CtxRow> {
+        let mut rows = vec![CtxRow::Header(entry.name.clone())];
+        let mut item = |label: &str, action: AppAction| rows.push(CtxRow::Item {
+            label: label.into(), danger: false, active_dot: false, action,
+        });
+        if entry.kind == DockEntryKind::Finder {
+            item("新建文件资源管理器窗口", AppAction::OpenFinder);
+            item("此电脑", AppAction::LaunchPath("shell:MyComputerFolder".into()));
+            item("桌面", AppAction::LaunchPath("shell:Desktop".into()));
+            item("文档", AppAction::LaunchPath("shell:Personal".into()));
+            item("下载", AppAction::OpenDownloadsFolder);
+            item("回收站", AppAction::OpenRecycleBin);
+        } else {
+            if !entry.exe_path.is_empty() {
+                item("打开应用", AppAction::LaunchPath(entry.exe_path.clone()));
+                item("在文件夹中显示", AppAction::ShowInFolder(entry.exe_path.clone()));
+            }
+        }
+        if !entry.windows.is_empty() {
+            rows.push(CtxRow::Divider);
+            for window in entry.windows.iter().take(6) {
+                rows.push(CtxRow::Item {
+                    label: window.title.clone(), danger: false, active_dot: window.is_active,
+                    action: AppAction::FocusWindow(window.hwnd),
+                });
+            }
+        }
+        rows
     }
 
     fn build_dock_context_rows(entry: Option<&DockAppEntry>, cfg: &MacDeskConfig) -> Vec<CtxRow> {
@@ -1145,6 +1192,7 @@ impl PopoverHost {
         }
 
         let ctx_rows = match &self.active {
+            ActivePopover::AppMenu { entry, .. } => Self::build_app_menu_rows(entry),
             ActivePopover::DockContextMenu { entry, .. } => {
                 Self::build_dock_context_rows(entry.as_ref(), cfg)
             }
@@ -1259,7 +1307,7 @@ impl PopoverHost {
                     (w, h, (12.0 * scale).round() as i32, top_y)
                 }
             }
-            ActivePopover::DockContextMenu { anchor_x, .. } => {
+            ActivePopover::DockContextMenu { anchor_x, .. } | ActivePopover::AppMenu { anchor_x, .. } => {
                 let mut content_h = 26.0f32;
                 for r in &ctx_rows {
                     content_h += match r {
@@ -1268,9 +1316,10 @@ impl PopoverHost {
                         CtxRow::Item { .. } => 29.0,
                     };
                 }
-                let w = 238;
+                let w = if matches!(self.active, ActivePopover::AppMenu { .. }) { 280 } else { 238 };
                 let h = (content_h.ceil() as i32).clamp(90, 560);
-                (w, h, anchor_px(*anchor_x, w), bottom_py(h, 84.0))
+                let y = if matches!(self.active, ActivePopover::AppMenu { .. }) { top_y } else { bottom_py(h, 84.0) };
+                (w, h, anchor_px(*anchor_x, w), y)
             }
             ActivePopover::WidgetContextMenu {
                 widget_id,
@@ -3200,7 +3249,7 @@ impl PopoverHost {
                         action: AppAction::Quit,
                     });
                 }
-                ActivePopover::DockContextMenu { .. } => {
+                ActivePopover::DockContextMenu { .. } | ActivePopover::AppMenu { .. } => {
                     let inner = panel.inset(8.0, 8.0);
                     let mut ry = inner.y;
                     for row in &ctx_rows {
@@ -3944,6 +3993,21 @@ fn compute_popover_anchor_px(screen_w: i32, scale: f32, anchor_log_x: f32, log_w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finder_menu_opens_files_and_keeps_window_actions() {
+        let entry = DockAppEntry {
+            uid: "test".into(), name: "访达".into(), exe_path: "explorer.exe".into(),
+            icon_key: String::new(), pinned: false, running: true, active: true,
+            windows: vec![macdesk_core::state::WindowInfo { hwnd: 42, title: "文档".into(), ..Default::default() }],
+            kind: DockEntryKind::Finder,
+        };
+        let rows = PopoverHost::build_app_menu_rows(&entry);
+        assert!(rows.iter().any(|r| matches!(r, CtxRow::Item { action: AppAction::OpenFinder, .. })));
+        assert!(rows.iter().any(|r| matches!(r, CtxRow::Item { action: AppAction::OpenDownloadsFolder, .. })));
+        assert!(rows.iter().any(|r| matches!(r, CtxRow::Item { action: AppAction::FocusWindow(42), .. })));
+        assert!(!rows.iter().any(|r| matches!(r, CtxRow::Item { action: AppAction::OpenSettings(_), .. })));
+    }
 
     #[test]
     fn high_dpi_4k_and_ultrawide_5120_popovers_align_to_anchor() {

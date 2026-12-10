@@ -7,8 +7,6 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -31,52 +29,7 @@ pub fn hwnd_to_isize(h: HWND) -> isize {
 }
 
 pub fn shell_open(target: &str, args: &str) {
-    let target = target.to_string();
-    let args = args.to_string();
-    // Always execute ShellExecuteW on a fresh STA COM thread so MTA worker threads (CoreAudio)
-    // NEVER cause `RPC_E_CHANGED_MODE` silent launch failures on `.lnk` shortcuts or `.exe` apps!
-    std::thread::spawn(move || unsafe {
-        use windows::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-        };
-        let com_inited =
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
-        let verb = to_wide("open");
-        let file = to_wide(&target);
-        let params = to_wide(&args);
-        let p_ptr = if args.is_empty() {
-            PCWSTR::null()
-        } else {
-            PCWSTR(params.as_ptr())
-        };
-        let work_dir_opt = Path::new(&target)
-            .parent()
-            .filter(|p| p.exists())
-            .map(|p| to_wide(&p.to_string_lossy()));
-        let dir_ptr = match &work_dir_opt {
-            Some(w) => PCWSTR(w.as_ptr()),
-            None => PCWSTR::null(),
-        };
-        let hinst = ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            p_ptr,
-            dir_ptr,
-            SW_SHOWNORMAL,
-        );
-        // Fallback: if ShellExecuteW returned <= 32 on a direct `.exe` path, spawn directly
-        if (hinst.0 as isize) <= 32 && target.to_ascii_lowercase().ends_with(".exe") {
-            let mut cmd = std::process::Command::new(&target);
-            if !args.is_empty() {
-                cmd.arg(&args);
-            }
-            let _ = cmd.spawn();
-        }
-        if com_inited {
-            CoUninitialize();
-        }
-    });
+    crate::launch::launch_async(target, args, |_| {});
 }
 
 pub fn open_explorer(path: Option<&str>) {
@@ -93,24 +46,24 @@ pub fn open_recycle_bin() {
 /// Launches common Windows taskbar/system tools cleanly on an STA COM thread:
 /// `"taskmgr"` (Task Manager), `"terminal"` (Windows Terminal -> PowerShell fallback),
 /// `"settings"` (Windows Settings), `"control"` (Control Panel), `"devmgmt"` (Device Manager).
+pub fn system_tool_target(tool: &str) -> Option<String> {
+    Some(match tool {
+        "taskmgr" => "taskmgr.exe".into(),
+        "settings" => "ms-settings:".into(),
+        "control" => "control.exe".into(),
+        "devmgmt" => "devmgmt.msc".into(),
+        "terminal" => std::env::var_os("LOCALAPPDATA")
+            .map(|p| Path::new(&p).join("Microsoft\\WindowsApps\\wt.exe"))
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "powershell.exe".into()),
+        _ => return None,
+    })
+}
+
 pub fn launch_system_tool(tool: &str) {
-    match tool {
-        "taskmgr" => shell_open("taskmgr.exe", ""),
-        "settings" => shell_open("ms-settings:", ""),
-        "control" => shell_open("control.exe", ""),
-        "devmgmt" => shell_open("devmgmt.msc", ""),
-        "terminal" => {
-            // Prefer Windows Terminal (`wt.exe`) if installed; gracefully fall back to PowerShell.
-            let has_wt = std::env::var_os("LOCALAPPDATA")
-                .map(|p| Path::new(&p).join("Microsoft\\WindowsApps\\wt.exe").exists())
-                .unwrap_or(false);
-            if has_wt {
-                shell_open("wt.exe", "");
-            } else {
-                shell_open("powershell.exe", "");
-            }
-        }
-        _ => {}
+    if let Some(target) = system_tool_target(tool) {
+        shell_open(&target, "");
     }
 }
 

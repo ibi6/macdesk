@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedShortcut {
     pub target_path: String,
+    pub arguments: String,
     pub icon_path: String,
     pub icon_index: i32,
 }
@@ -97,8 +98,11 @@ pub fn resolve_shortcut(lnk_path: &str) -> Option<ResolvedShortcut> {
                 }
             }
 
+            let mut arguments = [0u16; 32768];
+            let _ = link.GetArguments(&mut arguments);
             Some(ResolvedShortcut {
                 target_path: target,
+                arguments: from_wide_slice(&arguments),
                 icon_path,
                 icon_index: icon_idx,
             })

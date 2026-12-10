@@ -16,6 +16,7 @@ pub enum AppAction {
     ToggleDownloadsPopover(f32),
     ToggleFolderBox { title: String, path: String, anchor_x: f32 },
     TogglePowerMenu { centered: bool },
+    ToggleAppMenu(f32),
     ToggleLaunchpad,
     ToggleSwitcher,
     ToggleStageWall,

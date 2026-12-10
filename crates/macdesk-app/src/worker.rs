@@ -34,7 +34,7 @@ use macdesk_win32::traybridge::{
     click_tray_item, list_tray_items, read_win11_notify_icon_snapshot,
 };
 use macdesk_win32::updater::{check_github_update, download_release_asset};
-use macdesk_win32::util::{is_os_dark_mode, shell_open};
+use macdesk_win32::util::is_os_dark_mode;
 use macdesk_win32::wallpapers::{
     apply_wallpaper, build_frosted_wallpaper_bgra_with_blur, current_wallpaper, discover_wallpapers,
     extract_wallpaper_thumb_bgra, pick_file_dialog, pick_folder_dialog,
@@ -168,7 +168,7 @@ pub enum WorkerCommand {
     SetAppMute(String, bool),
     SetBrightness(u8),
     MediaCmd(&'static str),
-    LaunchApp(String),
+    LaunchApp { path: String, args: String },
     EmptyRecycleBin,
     SuppressOsd(bool),
     DismissNotif(i64),
@@ -201,6 +201,7 @@ pub enum WorkerEvent {
     ProxyUpdated(Box<ProxyStatus>),
     TrayUpdated(Vec<TrayAppItem>),
     TrayActionUnavailable(String),
+    AppLaunchFailed { name: String, reason: String },
     DownloadsUpdated(Vec<String>),
     FolderBoxLoaded { path: String, entries: Vec<(String, bool)> },
     RecommendedPinsReady(Vec<DockPin>),
@@ -874,11 +875,27 @@ impl BackgroundRuntime {
                                         let _ = SetEvent(HANDLE(media_wake_raw as *mut _));
                                     }
                                 }
-                                WorkerCommand::LaunchApp(p) => {
+                                WorkerCommand::LaunchApp { path: p, args } => {
                                     // Smartly wake already-running tray apps (WeChat/Weixin/QQ/DingTalk/Feishu/etc.)
                                     // instead of spawning a duplicate login window!
-                                    if !macdesk_win32::traybridge::try_wake_running_app(&p) {
-                                        shell_open(&p, "");
+                                    if !args.is_empty() || !macdesk_win32::traybridge::try_wake_running_app(&p) {
+                                        let log = log_c.clone();
+                                        let events = ev_tx.clone();
+                                        let wake = notify_bg.clone();
+                                        let name = macdesk_win32::util::friendly_app_name(&p, &p);
+                                        macdesk_win32::launch::launch_async(&p, &args, move |result| {
+                                            match result {
+                                                Ok(outcome) => log.info("launch", format!("启动成功: {} (pid={}, packaged={})", outcome.target, outcome.pid, outcome.packaged)),
+                                                Err(err) => {
+                                                    log.warn("launch", format!("启动失败: {name}: {err:#}"));
+                                                    let _ = events.send(WorkerEvent::AppLaunchFailed {
+                                                        name,
+                                                        reason: format!("{err:#}"),
+                                                    });
+                                                    wake();
+                                                }
+                                            }
+                                        });
                                     }
                                 }
                                 WorkerCommand::EmptyRecycleBin => {

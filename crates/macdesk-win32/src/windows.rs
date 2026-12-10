@@ -1072,22 +1072,31 @@ pub fn scan_desktop_windows(
         }
     }
 
+    let active_class = get_window_class(fg_hwnd);
+    let active_exe_path = unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(fg_hwnd, Some(&mut pid));
+        query_exe_path(pid)
+    };
     let (active_app_name, active_window_title) = ctx
         .windows
         .iter()
         .find(|w| w.hwnd == fg_id)
         .map(|w| (w.app_name.clone(), w.title.clone()))
-        .unwrap_or_else(|| ("访达".into(), String::new()));
+        .unwrap_or_else(|| {
+            if matches!(active_class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+                ("访达".into(), String::new())
+            } else {
+                let title = get_window_title(fg_hwnd);
+                (friendly_app_name(&active_exe_path, &title), title)
+            }
+        });
 
     WindowScanResult {
         windows: ctx.windows,
         active_hwnd: fg_id,
-        active_class: get_window_class(fg_hwnd),
-        active_exe_path: unsafe {
-            let mut pid = 0;
-            GetWindowThreadProcessId(fg_hwnd, Some(&mut pid));
-            query_exe_path(pid)
-        },
+        active_class,
+        active_exe_path,
         active_app_name,
         active_window_title,
         fullscreen_active: ctx.fullscreen_active,
