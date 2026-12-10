@@ -27,6 +27,11 @@ pub fn should_hide_menubar(hide_mode: &str, primary_has_maximized: bool) -> bool
     }
 }
 
+fn menubar_obstructs_foreground(cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+    snap.foreground_overlaps_menubar
+        && macdesk_core::config::should_reserve_menubar_work_area(&cfg.menubar)
+}
+
 fn cjk_text_width(s: &str, ascii_w: f32, wide_w: f32) -> f32 {
     s.chars()
         .map(|ch| if ch.is_ascii() { ascii_w } else { wide_w })
@@ -114,7 +119,7 @@ impl MenuBarView {
         snap: &AppSnapshot,
         top_popover_open: bool,
     ) {
-        if !cfg.menubar.enabled || snap.shell_suspended() {
+        if !cfg.menubar.enabled || snap.shell_suspended() || menubar_obstructs_foreground(cfg, snap) {
             self.hide_spring.snap(1.0);
             self.edge_dwell_since = None;
             self.pointer_in_aura = false;
@@ -148,7 +153,7 @@ impl MenuBarView {
         snap: &AppSnapshot,
         top_popover_open: bool,
     ) {
-        if !cfg.menubar.enabled || snap.shell_suspended() {
+        if !cfg.menubar.enabled || snap.shell_suspended() || menubar_obstructs_foreground(cfg, snap) {
             self.edge_dwell_since = None;
             self.pointer_in_aura = false;
             self.win.set_click_through(true);
@@ -365,7 +370,7 @@ impl MenuBarView {
         snap: &AppSnapshot,
         theme: &Theme,
     ) {
-        if !cfg.menubar.enabled || snap.shell_suspended() {
+        if !cfg.menubar.enabled || snap.shell_suspended() || menubar_obstructs_foreground(cfg, snap) {
             self.win.hide_and_release();
             self.dirty = false;
             return;
@@ -493,11 +498,7 @@ impl MenuBarView {
                 snap.ai_quota.compact_text.clone()
             };
             let w_ai = (cjk_text_width(&label, 7.4, 11.6) + 20.0).clamp(76.0, 158.0);
-            let c = if snap.ai_quota.is_low {
-                Some(theme.danger)
-            } else {
-                Some(theme.purple)
-            };
+            let c = snap.ai_quota.primary_is_low.then_some(theme.danger);
             right_blocks.push(RightBlock::Text {
                 w: w_ai,
                 label,

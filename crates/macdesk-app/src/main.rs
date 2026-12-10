@@ -159,7 +159,21 @@ fn run() -> anyhow::Result<()> {
         });
     let open_settings_on_start = args.iter().any(|a| a == "--settings");
     let wait_relaunch = args.iter().any(|a| a == "--relaunch");
-    let is_test_run = smoke_test_secs.is_some() || bench_dock;
+    let test_data_dir = args.windows(2).find(|pair| pair[0] == "--test-data-dir")
+        .map(|pair| std::path::PathBuf::from(&pair[1]));
+    // Exercise the actual desktop integration for a bounded smoke run, with separate config
+    // and the normal single-instance lock and crash recovery.
+    let desktop_test = args.iter().any(|a| a == "--test-desktop");
+    if desktop_test {
+        let isolated_dir = test_data_dir.as_ref().and_then(|dir| dir.canonicalize().ok());
+        let live_dir = ConfigStore::default_data_dir().canonicalize().ok();
+        anyhow::ensure!(
+            smoke_test_secs.is_some_and(|secs| (5..=300).contains(&secs))
+                && isolated_dir.is_some() && isolated_dir != live_dir && !bench_dock,
+            "--test-desktop requires --smoke-test (5-300 seconds) and an existing isolated --test-data-dir"
+        );
+    }
+    let is_test_run = (smoke_test_secs.is_some() || bench_dock) && !desktop_test;
 
     // 2. Single-instance OS mutex (isolated for automated benchmark / smoke runs so live shell stays untouched!)
     let mutex_str = if is_test_run {
@@ -189,11 +203,11 @@ fn run() -> anyhow::Result<()> {
     };
 
     // 3. Load config + write-once original Windows state snapshot
-    let data_dir = if is_test_run {
-        args.windows(2).find(|pair| pair[0] == "--test-data-dir")
-            .map(|pair| std::path::PathBuf::from(&pair[1]))
-            .unwrap_or_else(ConfigStore::default_data_dir)
-    } else { ConfigStore::default_data_dir() };
+    let data_dir = if is_test_run || desktop_test {
+        test_data_dir.unwrap_or_else(ConfigStore::default_data_dir)
+    } else {
+        ConfigStore::default_data_dir()
+    };
     let mut cfg_store = ConfigStore::load_from(data_dir)?;
     let logger = Arc::new(Logger::new(
         cfg_store.data_dir().join("logs"),
@@ -285,7 +299,7 @@ fn run() -> anyhow::Result<()> {
         popovers.win.expose_test_window();
         overlays.win.expose_test_window();
     }
-    if is_test_run && open_settings_on_start {
+    if (is_test_run || desktop_test) && open_settings_on_start {
         // Expose only the isolated settings test window to native accessibility tools.
         // Normal desktop surfaces remain tool windows and keep their existing behavior.
         unsafe {
@@ -513,6 +527,9 @@ fn run() -> anyhow::Result<()> {
     let mut last_ui_activity = Instant::now();
     let mut backdrop_due_at = None;
     let mut last_wa_check = Instant::now();
+    let mut work_area_recheck_at: Option<Instant> = None;
+    let mut refit_after_recheck = false;
+    let mut last_obstruction_refit: Option<(isize, Instant)> = None;
     let mut post_boot_wa_done = false;
     let mut first_cursor_sync = true;
     let mut prev_any_animating = false;
@@ -603,7 +620,22 @@ fn run() -> anyhow::Result<()> {
                     let s = *scan;
                     let next_fs = s.fullscreen_active;
                     let fs_changed = next_fs != snap.fullscreen_active;
+                    let newly_obstructed = s.foreground_overlaps_menubar
+                        && (!snap.foreground_overlaps_menubar || s.active_hwnd != snap.active_hwnd);
+                    if !is_test_run && newly_obstructed && !next_fs
+                        && last_obstruction_refit.is_none_or(|(hwnd, when)| {
+                            hwnd != s.active_hwnd || when.elapsed() >= Duration::from_secs(2)
+                        })
+                    {
+                        last_obstruction_refit = Some((s.active_hwnd, Instant::now()));
+                        work_area_recheck_at.get_or_insert(Instant::now() + Duration::from_millis(120));
+                        refit_after_recheck = true;
+                    }
+                    if !is_test_run && fs_changed && !next_fs {
+                        work_area_recheck_at.get_or_insert(Instant::now() + Duration::from_millis(120));
+                    }
                     let mb_changed = s.active_app_name != snap.active_app_name
+                        || s.foreground_overlaps_menubar != snap.foreground_overlaps_menubar
                         || fs_changed
                         || s.primary_has_maximized != snap.primary_has_maximized;
                     let dock_changed = s.active_hwnd != snap.active_hwnd
@@ -653,6 +685,7 @@ fn run() -> anyhow::Result<()> {
                     }
                     snap.fullscreen_active = next_fs;
                     snap.primary_has_maximized = s.primary_has_maximized;
+                    snap.foreground_overlaps_menubar = s.foreground_overlaps_menubar;
                     snap.dock_overlapped = s.dock_overlapped;
                     snap.windows = s.windows;
 
@@ -915,7 +948,7 @@ fn run() -> anyhow::Result<()> {
                         latest_relay_providers.clone(),
                     );
                     let changed = merged.compact_text != snap.ai_quota.compact_text
-                        || merged.is_low != snap.ai_quota.is_low
+                        || merged.primary_is_low != snap.ai_quota.primary_is_low
                         || merged.providers.len() != snap.ai_quota.providers.len();
                     snap.ai_quota = merged;
                     // A "name only" top-bar label stays constant while quota values change.
@@ -950,7 +983,7 @@ fn run() -> anyhow::Result<()> {
                         latest_relay_providers.clone(),
                     );
                     let changed = merged.compact_text != snap.ai_quota.compact_text
-                        || merged.is_low != snap.ai_quota.is_low
+                        || merged.primary_is_low != snap.ai_quota.primary_is_low
                         || merged.providers.len() != snap.ai_quota.providers.len();
                     snap.ai_quota = merged;
                     island.mark_state_dirty();
@@ -3126,6 +3159,9 @@ fn run() -> anyhow::Result<()> {
                     settings.dirty = true;
                 }
                 AppAction::OsSettingChanged => {
+                    if !is_test_run {
+                        work_area_recheck_at.get_or_insert(Instant::now() + Duration::from_millis(120));
+                    }
                     let should_refresh = last_os_env_refresh
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
                     if should_refresh {
@@ -3135,6 +3171,9 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::DisplayMetricsChanged => {
                     refresh_secondary_docks = true;
+                    if !is_test_run {
+                        work_area_recheck_at.get_or_insert(Instant::now() + Duration::from_millis(120));
+                    }
                     // Live 4K / High-DPI / Resolution hot-reflow (e.g. switching 150% <-> 200%
                     // DPI, hot-plugging a 4K display, or returning from a 1080p fullscreen game!).
                     // Deduplicate duplicate OS WM_DISPLAYCHANGE broadcasts when metrics didn't change!
@@ -3177,6 +3216,9 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::ExplorerRestarted => {
                     refresh_secondary_docks = true;
+                    if !is_test_run {
+                        work_area_recheck_at.get_or_insert(Instant::now() + Duration::from_millis(120));
+                    }
                     logger.info("lifecycle", "检测到 Explorer 重启 (TaskbarCreated)，自动重建托盘与工作区");
                     if !is_test_run {
                         drop(own_tray.take());
@@ -3226,6 +3268,10 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::PowerResume => {
+                    if !is_test_run {
+                        work_area_recheck_at.get_or_insert(Instant::now() + Duration::from_millis(120));
+                        refresh_secondary_docks = true;
+                    }
                     logger.info("lifecycle", "检测到系统休眠唤醒，恢复夜览色温与显示器缓存");
                     reset_hook_state();
                     if !is_test_run && cfg_store.data.night_shift.enabled {
@@ -3306,17 +3352,12 @@ fn run() -> anyhow::Result<()> {
                     );
                     if !is_test_run && cur_appbar_sig != last_appbar_sig {
                         last_appbar_sig = cur_appbar_sig;
-                        let (_, wa_before) = get_primary_monitor_rects();
                         sync_appbars(
                             &cfg_store.data,
                             menubar.win.dpi_scale,
                             &own_hwnd_set,
                             false, snap.native_compatibility,
                         );
-                        let (_, wa_after) = get_primary_monitor_rects();
-                        if wa_before != wa_after && !snap.native_compatibility {
-                            refit_maximized_windows_to_work_area(&own_hwnd_set, &cfg_store.data.compatibility);
-                        }
                     }
                     let osd_changed = cfg_store.data.osd.replace_native != last_osd_replace;
                     let keys_changed = cfg_store.data.keys != last_keys_cfg;
@@ -3818,6 +3859,20 @@ fn run() -> anyhow::Result<()> {
                 }
             }
         }
+        if work_area_recheck_at.is_some_and(|due| Instant::now() >= due) {
+            work_area_recheck_at = None;
+            let refit = std::mem::take(&mut refit_after_recheck);
+            if !snap.shell_suspended() && !stage_wall.open && !session_locked {
+                last_wa_check = Instant::now();
+                sync_appbars(
+                    &cfg_store.data,
+                    menubar.win.dpi_scale,
+                    &own_hwnd_set,
+                    refit && should_reserve_menubar_work_area(&cfg_store.data.menubar),
+                    false,
+                );
+            }
+        }
         if !post_boot_wa_done
             && !snap.native_compatibility
             && !is_test_run
@@ -4087,6 +4142,9 @@ fn run() -> anyhow::Result<()> {
                     }
                     if let Some(due) = backdrop_due_at {
                         ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().clamp(1, 160) as u32);
+                    }
+                    if let Some(due) = work_area_recheck_at {
+                        ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().max(1) as u32);
                     }
                     if !post_boot_wa_done && !is_test_run {
                         ms = ms.min(100);

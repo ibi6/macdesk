@@ -327,6 +327,7 @@ pub struct AppSnapshot {
     pub active_window_title: String,
     pub fullscreen_active: bool,
     pub primary_has_maximized: bool,
+    pub foreground_overlaps_menubar: bool,
     pub dock_overlapped: bool,
     pub windows: Vec<WindowInfo>,
     pub audio: AudioState,

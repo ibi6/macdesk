@@ -1745,7 +1745,7 @@ impl StageWallView {
                 c.fill_rounded_rect(
                     badge_r,
                     6.0,
-                    if snap.ai_quota.is_low {
+                    if snap.ai_quota.primary_is_low {
                         pal.red.with_alpha(0.28)
                     } else {
                         pal.gold_soft
@@ -1756,7 +1756,7 @@ impl StageWallView {
                     badge_r.inset(3.0, 0.0),
                     9.2,
                     TextWeight::Bold,
-                    if snap.ai_quota.is_low { pal.red } else { pal.gold },
+                    if snap.ai_quota.primary_is_low { pal.red } else { pal.gold },
                     TextAlign::Center,
                     false,
                     true,

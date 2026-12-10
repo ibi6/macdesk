@@ -1428,7 +1428,7 @@ pub fn render_widget_card(
                     RectF::new(card.x + 14.0, card.y + 34.0, card.w - 28.0, 26.0),
                     17.0,
                     TextWeight::Bold,
-                    if snap.ai_quota.is_low { theme.danger } else { theme.text },
+                    if snap.ai_quota.primary_is_low { theme.danger } else { theme.text },
                     TextAlign::Left,
                     false,
                     true,
@@ -1491,7 +1491,7 @@ pub fn render_widget_card(
                     RectF::new(card.x + 14.0, card.y + 38.0, card.w - 28.0, 26.0),
                     if is_wide { 17.0 } else { 14.5 },
                     TextWeight::Bold,
-                    if snap.ai_quota.is_low { theme.danger } else { theme.text },
+                    if snap.ai_quota.primary_is_low { theme.danger } else { theme.text },
                     TextAlign::Left,
                     false,
                     true,
@@ -1527,7 +1527,7 @@ pub fn render_widget_card(
                 c.fill_rounded_rect(
                     RectF::new(bar.x, bar.y, bar.w * pct.clamp(0.0, 1.0), bar.h),
                     2.75,
-                    if snap.ai_quota.is_low { theme.danger } else { theme.purple },
+                    if snap.ai_quota.primary_is_low { theme.danger } else { theme.purple },
                 );
             }
         }

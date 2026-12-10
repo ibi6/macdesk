@@ -1929,6 +1929,7 @@ fn compute_window_scan_sig(scan: &WindowScanResult) -> u64 {
     scan.active_window_title.hash(&mut h);
     scan.fullscreen_active.hash(&mut h);
     scan.primary_has_maximized.hash(&mut h);
+    scan.foreground_overlaps_menubar.hash(&mut h);
     scan.dock_overlapped.hash(&mut h);
     scan.windows.len().hash(&mut h);
     for w in &scan.windows {

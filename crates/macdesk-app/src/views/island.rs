@@ -427,7 +427,7 @@ impl DynamicIslandView {
             note: cfg.island.note.clone(),
             ai_compact_text: snap.ai_quota.compact_text.clone(),
             ai_has_data: snap.ai_quota.has_data,
-            ai_is_low: snap.ai_quota.is_low,
+            ai_is_low: snap.ai_quota.primary_is_low,
         }
     }
 

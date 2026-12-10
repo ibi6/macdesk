@@ -40,7 +40,7 @@ pub struct AiProviderQuota {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AiQuotaSnapshot {
     pub has_data: bool,
-    pub is_low: bool,
+    pub primary_is_low: bool,
     pub compact_text: String,
     pub primary_pct: Option<u8>,
     pub primary_badge: String,
@@ -511,6 +511,35 @@ mod display_preferences_tests {
     use super::*;
 
     #[test]
+    fn compact_quota_only_warns_for_its_displayed_source() {
+        let mut cfg = AiQuotaConfig::default();
+        cfg.primary_provider = "codex".into();
+        let codex = AiProviderQuota {
+            id: "codex".into(),
+            label: "Codex".into(),
+            source_kind: "codex".into(),
+            used_pct: Some(0.0),
+            remaining_pct: Some(100.0),
+            ..Default::default()
+        };
+        let other = AiProviderQuota {
+            id: "antigravity".into(),
+            source_kind: "antigravity".into(),
+            status: "low".into(),
+            remaining_pct: Some(8.0),
+            ..Default::default()
+        };
+        let providers = vec![codex, other];
+        let full = build_ai_quota_snapshot(&cfg, providers.clone(), 0);
+        assert_eq!(full.compact_text, "Codex 余100%");
+        assert!(!full.primary_is_low);
+
+        cfg.primary_provider = "antigravity".into();
+        cfg.show_used_pct = true;
+        assert!(build_ai_quota_snapshot(&cfg, providers, 0).primary_is_low);
+    }
+
+    #[test]
     fn custom_order_primary_and_visibility_survive_snapshot_rebuilds() {
         let codex = AiProviderQuota { id: "codex".into(), label: "Codex".into(), source_kind: "codex".into(), remaining_pct: Some(64.0), logged_in: true, ..Default::default() };
         let claude = AiProviderQuota { id: "claude".into(), label: "Claude".into(), source_kind: "claude".into(), windows: vec![AiQuotaWindow::default()], ..Default::default() };
@@ -563,7 +592,6 @@ pub fn build_ai_quota_snapshot(
     providers.retain(|p| !cfg.hidden_providers.contains(&p.id));
 
     let has_data = !providers.is_empty();
-    let is_low = providers.iter().any(|p| p.status == "low");
 
     // Pick the richest live provider: real quota windows -> live relay balance -> logged-in tool -> first available
     let primary = providers.iter().find(|p| p.id == cfg.primary_provider)
@@ -579,6 +607,20 @@ pub fn build_ai_quota_snapshot(
         .or_else(|| providers.iter().find(|p| p.used_pct.is_some()))
         .or_else(|| providers.iter().find(|p| p.logged_in))
         .or_else(|| providers.first()));
+
+    let primary_is_low = primary.is_some_and(|p| {
+        if !p.windows.is_empty() {
+            p.windows.iter().take(2).any(|w| {
+                !w.expired && w.remaining_pct <= f64::from(cfg.low_threshold)
+            })
+        } else if p.source_kind == "relay" && p.remaining_usd.is_some() {
+            p.status == "low"
+        } else {
+            p.remaining_pct
+                .or_else(|| p.used_pct.map(|used| 100.0 - used))
+                .is_some_and(|remaining| remaining <= f64::from(cfg.low_threshold))
+        }
+    });
 
     let (compact_text, primary_pct, primary_badge, primary_subtitle) = if let Some(p) = primary {
         let tag: String = if p.source_kind == "relay" {
@@ -697,7 +739,7 @@ pub fn build_ai_quota_snapshot(
 
     AiQuotaSnapshot {
         has_data,
-        is_low,
+        primary_is_low,
         compact_text,
         primary_pct,
         primary_badge,

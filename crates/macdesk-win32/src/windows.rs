@@ -100,6 +100,7 @@ pub struct WindowScanResult {
     pub active_window_title: String,
     pub fullscreen_active: bool,
     pub primary_has_maximized: bool,
+    pub foreground_overlaps_menubar: bool,
     pub dock_overlapped: bool,
 }
 
@@ -967,6 +968,7 @@ pub fn scan_desktop_windows(
     dock_zone_h: i32,
 ) -> WindowScanResult {
     let (mon_rect, _) = get_primary_monitor_rects();
+    let primary_hmon = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let self_pid = unsafe { GetCurrentProcessId() };
     let fg_hwnd = unsafe { GetForegroundWindow() };
     let fg_id = hwnd_to_isize(fg_hwnd);
@@ -982,10 +984,12 @@ pub fn scan_desktop_windows(
         fg_id: isize,
         fg_root_owner: isize,
         mon_rect: ScreenRect,
+        primary_hmon: HMONITOR,
         top_bar_h: i32,
         dock_zone_h: i32,
         windows: Vec<WindowInfo>,
         primary_has_maximized: bool,
+        foreground_overlaps_menubar: bool,
         dock_overlapped: bool,
         fullscreen_active: bool,
     }
@@ -1138,9 +1142,14 @@ pub fn scan_desktop_windows(
                     if r.width() < 48 || r.height() < 48 || r.right <= -10000 || r.bottom <= -10000 {
                         return BOOL(1);
                     }
-                    let is_true_fullscreen = fullscreen_geometry(
-                        visible_window_rect(hwnd).unwrap_or(r), ctx.mon_rect, maximized, style,
-                    );
+                    let visible_rect = visible_window_rect(hwnd).unwrap_or(r);
+                    let is_true_fullscreen = fullscreen_geometry(visible_rect, ctx.mon_rect, maximized, style);
+                    if maximized && ctx.top_bar_h > 0 && (hid == ctx.fg_id || hid == ctx.fg_root_owner)
+                        && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == ctx.primary_hmon
+                        && visible_rect.top < ctx.mon_rect.top + ctx.top_bar_h - 4
+                    {
+                        ctx.foreground_overlaps_menubar = true;
+                    }
                     if is_true_fullscreen && (hid == ctx.fg_id || (ctx.fg_root_owner != 0 && hid == ctx.fg_root_owner)) {
                         ctx.fullscreen_active = true;
                     }
@@ -1197,10 +1206,12 @@ pub fn scan_desktop_windows(
         fg_id,
         fg_root_owner,
         mon_rect,
+        primary_hmon,
         top_bar_h,
         dock_zone_h,
         windows: Vec::with_capacity(32),
         primary_has_maximized: false,
+        foreground_overlaps_menubar: false,
         dock_overlapped: false,
         fullscreen_active: false,
     };
@@ -1253,6 +1264,7 @@ pub fn scan_desktop_windows(
         active_window_title,
         fullscreen_active: ctx.fullscreen_active,
         primary_has_maximized: ctx.primary_has_maximized,
+        foreground_overlaps_menubar: ctx.foreground_overlaps_menubar,
         dock_overlapped: ctx.dock_overlapped,
     }
 }
@@ -2267,6 +2279,10 @@ pub fn register_appbar(hwnd_id: isize, top: bool, thickness: i32) {
 /// or bottom Dock (e.g. apps maximized before MacDesk started, or custom-chrome WebView2/Electron windows).
 /// Uses non-blocking `ShowWindowAsync` so a slow/hung third-party app can NEVER stall MacDesk!
 pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>, compatibility: &macdesk_core::config::CompatibilityConfig) {
+    static REFIT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if REFIT_IN_FLIGHT.load(Ordering::Acquire) {
+        return;
+    }
     let (_, wa) = get_primary_monitor_rects();
     let primary_hmon =
         unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).0 as isize };
@@ -2327,7 +2343,7 @@ pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>, compatib
     unsafe {
         let _ = EnumWindows(Some(proc), LPARAM(&mut ctx as *mut Ctx as isize));
     }
-    if ctx.targets.is_empty() {
+    if ctx.targets.is_empty() || REFIT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return;
     }
     let targets = ctx.targets;
@@ -2361,6 +2377,7 @@ pub fn refit_maximized_windows_to_work_area(own_hwnds: &HashSet<isize>, compatib
                 std::thread::sleep(std::time::Duration::from_millis(24));
             }
         }
+        REFIT_IN_FLIGHT.store(false, Ordering::Release);
     });
 }
 
