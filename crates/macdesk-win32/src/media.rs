@@ -350,26 +350,44 @@ fn normalize_label(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+fn normalize_artists<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut artists: Vec<_> = names.into_iter()
+        .flat_map(|name| name.split(" / "))
+        .flat_map(|name| name.split(['、', '；']))
+        .map(normalize_label)
+        .filter(|name| !name.is_empty())
+        .collect();
+    artists.sort_unstable();
+    artists.dedup();
+    artists
+}
+
 fn ranked_recordings<T>(track: &MediaState, mut recordings: Vec<Recording<T>>) -> Vec<T> {
     let title = normalize_label(&track.title);
-    let artist = normalize_label(&track.artist);
+    let artists = normalize_artists([track.artist.as_str()]);
     let known_duration = track.has_lyrics_duration();
     recordings.retain(|recording| {
         recording.duration.is_finite() && recording.duration > 0.0
             && normalize_label(&recording.title) == title
-            && (artist.is_empty() || recording.artists.iter().any(|name| normalize_label(name) == artist))
             && (!known_duration || (track.dur_sec - recording.duration).abs() <= 3.0)
+            && (artists.is_empty() || {
+                let credited = normalize_artists(recording.artists.iter().map(String::as_str));
+                if artists.len() == 1 {
+                    credited.contains(&artists[0])
+                } else {
+                    credited == artists
+                }
+            })
     });
     let Some(first) = recordings.first() else {
         return Vec::new();
     };
 
     // Incomplete browser metadata is useful only if it points to one artist or version.
-    if artist.is_empty() {
-        let names: Vec<_> = first.artists.iter().map(|name| normalize_label(name)).collect();
-        if names.is_empty() || names.iter().any(|name| name.is_empty())
-            || recordings.iter().any(|recording| !recording.artists.iter()
-                .map(|name| normalize_label(name)).eq(names.iter().cloned()))
+    if artists.is_empty() {
+        let names = normalize_artists(first.artists.iter().map(String::as_str));
+        if names.is_empty() || recordings.iter().any(|recording|
+            normalize_artists(recording.artists.iter().map(String::as_str)) != names)
         {
             return Vec::new();
         }
@@ -503,6 +521,22 @@ mod lyrics_tests {
             ..MediaState::default()
         };
         let lyrics = lookup_synced_lyrics(&track).unwrap().expect("known browser recording");
+        assert!(lyrics.line_at(50.0).is_some());
+    }
+
+    #[test]
+    #[ignore = "depends on live NetEase Music availability"]
+    fn fetches_synced_lyrics_for_a_browser_track_with_multiple_artists() {
+        let track = MediaState {
+            active: true,
+            kind: MediaKind::Music,
+            app_name: "msedge.exe".into(),
+            title: "营火Feat.万妮达Vinida Weng".into(),
+            artist: "JinJiBeWater_隼 / 万妮达Vinida Weng".into(),
+            dur_sec: 189.779458,
+            ..MediaState::default()
+        };
+        let lyrics = lookup_synced_lyrics(&track).unwrap().expect("known duet");
         assert!(lyrics.line_at(50.0).is_some());
     }
 }
