@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, OpenIcon, PostMessageW, PostThreadMessageW,
     RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW,
     SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SwitchToThisWindow, SystemParametersInfoW, TranslateMessage, ASFW_ANY,
+    SystemParametersInfoW, TranslateMessage, ASFW_ANY,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOTOWNER,
     GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HSHELL_REDRAW,
@@ -72,7 +72,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_QUIT,
     WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_USER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    WPF_RESTORETOMAXIMIZED, WS_SYSMENU, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1361,15 +1361,23 @@ unsafe fn restore_iconic_or_hidden_hwnd(w: HWND) {
         let hung = IsHungAppWindow(w).as_bool();
         let iconic = IsIconic(w).as_bool();
         if iconic {
-            // Delphi TApplication (e.g. AIDA64) specifically listens for WM_SYSCOMMAND(SC_RESTORE)
-            // + WM_QUERYOPEN (via OpenIcon) to invoke Application.Restore() and un-hide its TForm!
-            // Always prefer non-blocking async calls when a target window might be busy/hung so
-            // a stalled third-party app can NEVER freeze MacDesk's UI thread!
-            let _ = PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
-            let _ = ShowWindowAsync(w, SW_RESTORE);
-            if !hung {
-                let _ = OpenIcon(w);
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let restore_maximized = GetWindowPlacement(w, &mut placement).is_ok()
+                && ((placement.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0
+                    || placement.showCmd == SW_SHOWMAXIMIZED.0 as u32);
+            // SW_RESTORE honors Windows' saved maximize state. A second SC_RESTORE/OpenIcon
+            // can run after restoration and turn that maximized window back into a normal one.
+            // Only the hidden Delphi TApplication owner needs the VCL compatibility messages.
+            if !restore_maximized && get_window_class(w) == "TApplication" {
+                let _ = PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                if !hung {
+                    let _ = OpenIcon(w);
+                }
             }
+            let _ = ShowWindowAsync(w, SW_RESTORE);
         } else if !IsWindowVisible(w).as_bool() {
             let _ = ShowWindowAsync(w, SW_SHOW);
         }
@@ -1463,20 +1471,10 @@ pub fn focus_window(hwnd_id: isize) -> bool {
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
 
-        // Fallback 1: Native Windows taskbar API (`SwitchToThisWindow`) handles iconic restore & WS_EX_NOACTIVATE
-        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
-            SwitchToThisWindow(hwnd, true);
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                if !target_hung {
-                    let _ = OpenIcon(hwnd);
-                }
-            }
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-        }
-
-        // Fallback 2: Non-blocking Z-order raise for stubborn Chromium/WebView2/multi-window apps
+        // Restoration was requested exactly once above. SwitchToThisWindow (or a second
+        // SW_RESTORE after an async restore) can unmaximize the window again. Foreground
+        // retries must only change Z-order, never the saved window placement.
+        // Non-blocking Z-order raise for stubborn Chromium/WebView2/multi-window apps.
         if GetForegroundWindow() != hwnd && !IsIconic(hwnd).as_bool() {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let was_topmost = (ex & WS_EX_TOPMOST.0) != 0;
@@ -3133,6 +3131,149 @@ pub fn primary_bottom_taskbar_height_px() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_minimized_windows_preserves_native_maximized_state() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PM_REMOVE, PeekMessageW, WS_OVERLAPPEDWINDOW,
+        };
+
+        unsafe {
+            let class = to_wide("STATIC");
+            let title = to_wide("MacDesk restore regression fixture");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create native regression window");
+            struct WindowGuard(HWND);
+            impl Drop for WindowGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+            let _guard = WindowGuard(hwnd);
+            for maximized in [false, true] {
+                let _ = ShowWindow(
+                    hwnd,
+                    if maximized {
+                        SW_SHOWMAXIMIZED
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                assert!(IsIconic(hwnd).as_bool());
+                assert!(focus_window(hwnd_to_isize(hwnd)));
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+                assert!(!IsIconic(hwnd).as_bool(), "window must restore");
+                assert_eq!(
+                    IsZoomed(hwnd).as_bool(),
+                    maximized,
+                    "restore must retain pre-minimize state"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foreground_handoff_preserves_maximize_state_across_window_threads() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::spawn(move || unsafe {
+            let class = to_wide("STATIC");
+            let title = to_wide("MacDesk async restore regression fixture");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create async regression window");
+            sender.send(hwnd_to_isize(hwnd)).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = DispatchMessageW(&msg);
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    break;
+                }
+            }
+        });
+        struct WindowThreadGuard(isize, Option<std::thread::JoinHandle<()>>);
+        impl Drop for WindowThreadGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd_from_isize(self.0)),
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                if let Some(thread) = self.1.take() {
+                    thread.join().unwrap();
+                }
+            }
+        }
+        let window_id = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _guard = WindowThreadGuard(window_id, Some(thread));
+        let wait_for = |condition: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !condition() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "native async window transition timed out"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        unsafe {
+            let hwnd = hwnd_from_isize(window_id);
+            for maximized in [false, true] {
+                let _ = ShowWindowAsync(
+                    hwnd,
+                    if maximized {
+                        SW_SHOWMAXIMIZED
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+                wait_for(&|| {
+                    IsWindowVisible(hwnd).as_bool() && IsZoomed(hwnd).as_bool() == maximized
+                });
+                let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                wait_for(&|| IsIconic(hwnd).as_bool());
+                assert!(focus_window(window_id));
+                wait_for(&|| !IsIconic(hwnd).as_bool());
+                assert_eq!(IsZoomed(hwnd).as_bool(), maximized);
+            }
+        }
+    }
 
     #[test]
     fn hud_overlay_filter_blocks_gamepp_and_rtss_without_blocking_normal_apps() {

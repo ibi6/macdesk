@@ -199,6 +199,7 @@ pub enum WorkerEvent {
     WeatherUpdated { key: String, weather: Box<WeatherSnapshot> },
     ProxyUpdated(Box<ProxyStatus>),
     TrayUpdated(Vec<TrayAppItem>),
+    TrayActionUnavailable(String),
     DownloadsUpdated(Vec<String>),
     FolderBoxLoaded { path: String, entries: Vec<(String, bool)> },
     RecommendedPinsReady(Vec<DockPin>),
@@ -906,7 +907,11 @@ impl BackgroundRuntime {
                                     d.save();
                                 }
                                 WorkerCommand::ClickTrayItem { item, right_click } => {
-                                    click_tray_item(&item, right_click);
+                                    if !click_tray_item(&item, right_click) {
+                                        log_c.warn("tray", format!("无法转发原生托盘操作: {}", item.title));
+                                        let _ = ev_tx.send(WorkerEvent::TrayActionUnavailable(item.title));
+                                        notify();
+                                    }
                                 }
                                 WorkerCommand::SetTempTaskbarVisible(vis) => {
                                     temp_tb_c.store(vis, Ordering::Relaxed);

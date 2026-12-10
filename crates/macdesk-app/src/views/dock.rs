@@ -4,7 +4,7 @@ use macdesk_core::dock_metrics::{
     compute_dock_win_height, compute_item_magnification, effective_dock_hide_mode,
     should_reserve_dock_work_area, DockHideMode, Spring,
 };
-use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind};
+use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind, WindowInfo};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
@@ -24,6 +24,18 @@ struct DragPinState {
 struct LayoutEntry {
     entry: DockAppEntry,
     rect: RectF,
+}
+
+fn preferred_dock_window(
+    windows: &[WindowInfo],
+    foreground: Option<isize>,
+    last_active: Option<isize>,
+) -> Option<&WindowInfo> {
+    foreground
+        .and_then(|hwnd| windows.iter().find(|window| window.hwnd == hwnd))
+        .or_else(|| last_active.and_then(|hwnd| windows.iter().find(|window| window.hwnd == hwnd)))
+        .or_else(|| windows.iter().find(|window| !window.minimized))
+        .or_else(|| windows.first())
 }
 
 /// True 180Hz GPU DirectComposition macOS Dock with Gaussian Wave magnification,
@@ -52,6 +64,7 @@ pub struct DockView {
     bounce_times: HashMap<String, Instant>,
     drag_pin: Option<DragPinState>,
     running_order: Vec<String>,
+    last_active_by_exe: HashMap<String, isize>,
     cached_entries: Vec<DockAppEntry>,
     cached_entries_sig: u64,
     eff_dock_scratch: macdesk_core::config::DockConfig,
@@ -111,6 +124,7 @@ impl DockView {
             bounce_times: HashMap::new(),
             drag_pin: None,
             running_order: Vec::new(),
+            last_active_by_exe: HashMap::new(),
             cached_entries: Vec::new(),
             cached_entries_sig: 0,
             eff_dock_scratch: macdesk_core::config::DockConfig::default(),
@@ -397,23 +411,28 @@ impl DockView {
     fn activate_entry(&mut self, entry: &DockAppEntry, anchor_x: f32, actions: &mut Vec<AppAction>) {
         self.bounce_times.insert(entry.uid.clone(), Instant::now());
         self.dirty = true;
+        let foreground = entry.windows.iter()
+            .find(|window| is_window_foreground(window.hwnd))
+            .map(|window| window.hwnd);
+        let last_active = entry.windows.iter()
+            .find(|window| {
+                self.last_active_by_exe.get(&window.exe_path.to_ascii_lowercase()) == Some(&window.hwnd)
+            })
+            .map(|window| window.hwnd);
+        let preferred_hwnd = preferred_dock_window(&entry.windows, foreground, last_active)
+            .map(|window| window.hwnd);
         match entry.kind {
             DockEntryKind::Finder => {
                 if entry.windows.is_empty() {
                     actions.push(AppAction::OpenFinder);
                 } else {
-                    let fg_pos = entry
-                        .windows
-                        .iter()
-                        .position(|w| is_window_foreground(w.hwnd));
                     actions.push(AppAction::ClosePopovers);
-                    match fg_pos {
+                    match foreground {
                         Some(_) if entry.windows.len() > 1 => {
                             let hwnds: Vec<isize> = entry.windows.iter().map(|w| w.hwnd).collect();
                             actions.push(AppAction::CycleAppWindow { hwnds, delta: 1 });
                         }
-                        Some(_) => actions.push(AppAction::FocusWindow(entry.windows[0].hwnd)),
-                        None => actions.push(AppAction::FocusWindow(entry.windows[0].hwnd)),
+                        _ => actions.push(AppAction::FocusWindow(preferred_hwnd.unwrap())),
                     }
                 }
             }
@@ -432,11 +451,10 @@ impl DockView {
             DockEntryKind::Settings => actions.push(AppAction::OpenSettings(0)),
             DockEntryKind::App => {
                 if entry.windows.len() > 1 {
-                    let any_fg = entry.windows.iter().any(|w| is_window_foreground(w.hwnd));
-                    if !any_fg {
+                    if foreground.is_none() {
                         // Clicking an inactive multi-window app immediately brings its most recent window to the very front!
                         actions.push(AppAction::ClosePopovers);
-                        actions.push(AppAction::FocusWindow(entry.windows[0].hwnd));
+                        actions.push(AppAction::FocusWindow(preferred_hwnd.unwrap()));
                     } else {
                         // Already active -> cycle to the next window AND show the live preview deck so user can pick directly
                         let hwnds_only: Vec<isize> =
@@ -850,6 +868,13 @@ impl DockView {
     }
 
     fn build_entries(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> Vec<DockAppEntry> {
+        let live_hwnds: HashSet<isize> = snap.windows.iter().map(|window| window.hwnd).collect();
+        self.last_active_by_exe.retain(|_, hwnd| live_hwnds.contains(hwnd));
+        for window in &snap.windows {
+            if window.is_active {
+                self.last_active_by_exe.insert(window.exe_path.to_ascii_lowercase(), window.hwnd);
+            }
+        }
         let mut entries = Vec::with_capacity(24);
         let explorer_wins: Vec<_> = snap
             .windows
@@ -1575,6 +1600,42 @@ fn compute_dock_fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_prefers_live_foreground_then_last_active_window_over_enum_order() {
+        let windows = vec![
+            WindowInfo {
+                hwnd: 1,
+                ..Default::default()
+            },
+            WindowInfo {
+                hwnd: 2,
+                minimized: true,
+                ..Default::default()
+            },
+            WindowInfo {
+                hwnd: 3,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            preferred_dock_window(&windows, Some(3), Some(2))
+                .unwrap()
+                .hwnd,
+            3
+        );
+        assert_eq!(
+            preferred_dock_window(&windows, None, Some(2)).unwrap().hwnd,
+            2
+        );
+        assert_eq!(
+            preferred_dock_window(&windows, None, Some(99))
+                .unwrap()
+                .hwnd,
+            1
+        );
+        assert!(preferred_dock_window(&[], None, None).is_none());
+    }
 
     #[test]
     fn dock_auto_fits_36_icons_without_overflow_and_aligns_bottom_at_200_dpi() {

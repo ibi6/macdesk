@@ -854,6 +854,13 @@ fn run() -> anyhow::Result<()> {
                         }
                     }
                 }
+                WorkerEvent::TrayActionUnavailable(title) => {
+                    overlays.open(ActiveOverlay::Notice {
+                        title: format!("请从 Windows 原生托盘操作{title}"),
+                        subtitle: "可从程序坞右键菜单临时显示 Windows 任务栏，再操作原生托盘图标".into(),
+                        expires_at: Instant::now() + Duration::from_millis(4800),
+                    });
+                }
                 WorkerEvent::TrayUpdated(items) => {
                     snap.tray_items = items;
                     if !cfg_store.data.tray.pinned_apps.is_empty() {
@@ -1569,6 +1576,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::ClosePopovers => popovers.close(),
                 AppAction::TrayClick { item, right_click } => {
+                    popovers.close();
                     bg.send(WorkerCommand::ClickTrayItem { item, right_click });
                 }
                 AppAction::SetTrayViewMode(mode) => {

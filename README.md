@@ -1,12 +1,12 @@
 <div align="center">
   <img src="assets/macdesk.png" width="84" height="84" alt="MacDesk Logo" />
   <h1>MacDesk</h1>
-  <p><strong>纯 Rust + DirectComposition 180Hz 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
+  <p><strong>纯 Rust + DirectComposition 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
     <img src="https://img.shields.io/badge/Version-v1.7.3-007aff?style=flat-square" alt="Version v1.7.3" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
-    <img src="https://img.shields.io/badge/Binary-~1.6%20MB-34c759?style=flat-square" alt="Binary ~1.6 MB" />
+    <img src="https://img.shields.io/badge/UI-No%20WebView-34c759?style=flat-square" alt="原生界面，无 WebView" />
     <img src="https://img.shields.io/badge/License-MIT-34c759?style=flat-square" alt="MIT License" />
   </p>
   <p>
@@ -21,13 +21,17 @@
 
 <br />
 
-MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + 原生 GPU 渲染管线（Direct3D 11 + DXGI Flip-Model + DirectComposition + Direct2D 1.1 + DirectWrite）** 的彻底重构。零 Chromium、零 Node.js、零 WebView2、零 .NET CLR，毫秒级冷启动，在保持 **~1.6 MB 体积** 与 **~18–26 MB 常驻内存** 的同时，提供原生 180Hz 丝滑液态玻璃桌面体验。
+MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + Windows 原生绘图管线（Direct3D 11 + DXGI + DirectComposition + Direct2D 1.1 + DirectWrite）** 的重构。界面运行时不依赖 Chromium、Node.js、WebView2 或 .NET CLR。程序依托 Explorer 提供桌面外壳与效率功能，不替换 Windows 桌面或资源管理器。
+
+默认使用 Windows 内置 **WARP 软件渲染**，也可在设置中切换匹配主显示器的硬件 GPU。界面按需重绘，动画随 DWM 刷新节奏推进；WARP 路径另有动画节流。实际帧率、内存和程序体积随显示器、渲染模式、开启的模块及构建选项变化，不能将历史的 18–26 MB / 180Hz 数字视为当前版本在所有环境下的保证。
 
 > 原 Electron + C# v1.2.0 历史代码完整保留在 [`legacy-electron`](https://github.com/ibi6/macdesk/tree/legacy-electron) 分支。
 
 ---
 
 ## v1.3.0 纯 Rust 重构亮点
+
+以下为 v1.3.0 发布时期的历史对比，未代表当前版本重新实测的结果。当前社区反馈的核对、修复及待验证项见[社区反馈记录](docs/community-feedback-2026-12-10.md)。
 
 | 指标 | Electron v1.2.0 | Pure Rust v1.3.0 |
 | :--- | :--- | :--- |
@@ -43,7 +47,7 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + 原生 GPU 渲染管线（
 
 | 模块 | 简介 |
 | :--- | :--- |
-| **程序坞 (Dock)** | 180Hz 高斯波浪弹簧放大、纯 Rust 高清圆角图标规整、标准 macOS 三区隔离（固定应用 \| 临时运行 \| 系统工具）、程序坞直接拖拽排序、全盘推荐应用一键补全、可靠跨进程前台置顶聚焦、多窗口角标与 DWM 实时缩略图预览、完整 macOS 右键上下文菜单（支持一键直达任务管理器 / 终端 / 显示桌面 / Windows 设置 / 临时任务栏）与全屏游戏自动避让。 |
+| **程序坞 (Dock)** | 高斯波浪弹簧放大、纯 Rust 高清圆角图标规整、标准 macOS 三区隔离（固定应用 \| 临时运行 \| 系统工具）、程序坞直接拖拽排序、全盘推荐应用一键补全、跨进程前台置顶聚焦、多窗口角标与 DWM 实时缩略图预览、完整 macOS 右键上下文菜单（支持一键直达任务管理器 / 终端 / 显示桌面 / Windows 设置 / 临时任务栏）与全屏游戏自动避让。 |
 | **灵动岛 (Dynamic Island)** | 分翼悬浮 / 顶栏下方 / 顶部刘海三种形态；内置 SMTC 媒体播放控制、番茄专注钟、文件暂存架（支持 OLE 拖出至微信/QQ/桌面）、通知角标与麦克风/摄像头隐私指示灯、音量/亮度 OSD 接管（同时彻底屏蔽 Win10 原生黑框 OSD）。 |
 | **顶部菜单栏与控制中心** | 分翼悬浮玻璃顶栏 + 顶/底安全工作区预留（最大化窗口完整露出标题栏与关闭按钮，退出/崩溃自动还原）、实时 CPU/内存/网速/电量/代理延迟/AI 额度显示、控制中心矢量图标快捷磁贴、CoreAudio 主音量与独立应用混音器（滚轮微调 + 百分比显示）、笔记本原生 `\\.\LCD` <1ms 硬件亮度 + 外接屏 DDC/CI、护眼夜览与 Win10 任务栏彻底隐藏。 |
 | **系统后台托盘** | 直接读取 Explorer 通知区与溢出区真实 `HICON` 图标（黑白双底精准 Alpha 抠图），自动过滤冗余系统图标；支持**列表 / 网格双视图**、滚轮翻页、**左键唤起窗口 + 右键呼出应用原生托盘菜单**。 |

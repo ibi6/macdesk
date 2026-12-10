@@ -1,13 +1,13 @@
 use crate::icons::resolve_shortcut;
 use crate::util::{
-    friendly_app_name, from_wide_slice, hwnd_from_isize, hwnd_to_isize, shell_open, to_wide,
+    friendly_app_name, from_wide_slice, hwnd_from_isize, hwnd_to_isize, to_wide,
 };
 use macdesk_core::state::TrayAppItem;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::System::Com::{CLSIDFromString, CoTaskMemFree};
+use windows::Win32::System::Com::{CLSIDFromString, CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
@@ -25,13 +25,18 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderPath, Shell_NotifyIconW, KNOWN_FOLDER_FLAG, NIF_ICON, NIF_MESSAGE, NIF_TIP,
     NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationElement3,
+    IUIAutomationInvokePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
+    UIA_InvokePatternId,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, LoadIconW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
-    ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, IDI_APPLICATION, SMTO_ABORTIFHUNG,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, IDI_APPLICATION, SMTO_ABORTIFHUNG,
+    WM_CONTEXTMENU, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_SYSMENU,
 };
@@ -1209,16 +1214,7 @@ unsafe fn activate_restored_window(hwnd: HWND, pid: u32) {
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
-        let cmd = if IsIconic(hwnd).as_bool() {
-            SW_RESTORE
-        } else {
-            SW_SHOWNORMAL
-        };
-        let _ = ShowWindowAsync(hwnd, cmd);
-        if !IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_SHOW);
-        }
-        // Use full AttachThreadInput + SwitchToThisWindow foreground handoff so waking
+        // Use the shared AttachThreadInput + Z-order foreground handoff so waking
         // hidden tray apps from the background worker thread NEVER gets stuck behind another app!
         crate::windows::focus_window(hwnd_to_isize(hwnd));
     }
@@ -1347,8 +1343,17 @@ pub fn try_wake_running_app(path: &str) -> bool {
             .iter()
             .find(|it| !it.is_system && wake_exe_matches(&it.exe_path, &target_exe_low, target_norm))
         {
-            click_tray_item(item, false);
-            return true;
+            let sent = click_tray_item(item, false);
+            if sent {
+                // Dock activation may additionally restore an app's main window. Native tray
+                // clicks must never use foreground ownership as evidence that a click failed:
+                // screenshot tools and background utilities intentionally don't take focus.
+                std::thread::sleep(std::time::Duration::from_millis(75));
+                if !is_pid_foreground(item.pid) && !try_restore_pid_window(item.pid) {
+                    let _ = try_restore_matching_exe_window(&target_exe_low, target_norm);
+                }
+                return true;
+            }
         }
     }
 
@@ -1371,25 +1376,117 @@ fn is_pid_foreground(pid: u32) -> bool {
     }
 }
 
-pub fn click_tray_item(item: &TrayAppItem, right_click: bool) {
+fn tray_click_events(version: u32, right_click: bool) -> &'static [u32] {
+    match (version == 4, right_click) {
+        (true, true) => &[WM_CONTEXTMENU],
+        (false, true) => &[WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP],
+        (true, false) => &[WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
+        (false, false) => &[WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP],
+    }
+}
+
+fn native_tray_name_matches(name: &str, item: &TrayAppItem) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && [&item.tooltip, &item.title].iter().any(|candidate| {
+            name.eq_ignore_ascii_case(candidate.trim())
+                || candidate
+                    .lines()
+                    .next()
+                    .is_some_and(|line| name.eq_ignore_ascii_case(line.trim()))
+        })
+}
+
+/// Win11 XAML icons have no readable legacy callback. Invoke the actual Explorer icon
+/// when its accessible button is available; never substitute launching its executable.
+fn invoke_native_tray_icon(item: &TrayAppItem, right_click: bool) -> bool {
     unsafe {
-        let hwnd = hwnd_from_isize(item.hwnd);
-        // Win11 XAML-discovered tray items have `callback_msg == 0` (no legacy ToolbarWindow32 target).
-        // Wake their hidden/background main window directly (with multi-process sibling PID + launch fallback)!
-        if item.callback_msg == 0 || hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
-            if !try_restore_pid_window(item.pid) {
-                let mut woke = false;
-                if !item.exe_path.is_empty() {
-                    let low = item.exe_path.to_ascii_lowercase();
-                    let stem = exe_stem_lower(&item.exe_path);
-                    let norm = normalize_wake_app_stem(&stem);
-                    woke = try_restore_matching_exe_window(&low, norm);
+        let Ok(automation) =
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        if let Ok(options) = automation.cast::<IUIAutomation2>() {
+            let _ = options.SetConnectionTimeout(300);
+            let _ = options.SetTransactionTimeout(500);
+            let _ = options.SetAutoSetFocus(false);
+        }
+        let Ok(condition) = automation.CreateTrueCondition() else {
+            return false;
+        };
+        let mut matches: Vec<IUIAutomationElement> = Vec::new();
+        for class in [
+            "Shell_TrayWnd",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+        ] {
+            let class_name = to_wide(class);
+            let Ok(mut hwnd) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) else {
+                continue;
+            };
+            if class == "Shell_TrayWnd" {
+                // Never search taskbar app buttons: invoking one would launch/focus an app,
+                // which is precisely the behavior a native tray gesture must not substitute.
+                let notify_class = to_wide("TrayNotifyWnd");
+                let Ok(notify) = FindWindowExW(
+                    Some(hwnd),
+                    None,
+                    PCWSTR(notify_class.as_ptr()),
+                    PCWSTR::null(),
+                ) else {
+                    continue;
+                };
+                hwnd = notify;
+            }
+            let Ok(root) = automation.ElementFromHandle(hwnd) else {
+                continue;
+            };
+            let Ok(elements) = root.FindAll(TreeScope_Descendants, &condition) else {
+                continue;
+            };
+            for index in 0..elements.Length().unwrap_or(0).min(512) {
+                let Ok(element) = elements.GetElement(index) else {
+                    continue;
+                };
+                if element.CurrentControlType().ok() != Some(UIA_ButtonControlTypeId) {
+                    continue;
                 }
-                if !woke && !right_click && !item.exe_path.is_empty() {
-                    shell_open(&item.exe_path, "");
+                let Ok(name) = element.CurrentName() else {
+                    continue;
+                };
+                if native_tray_name_matches(&name.to_string(), item)
+                    && !matches.iter().any(|previous| {
+                        automation
+                            .CompareElements(previous, &element)
+                            .is_ok_and(|same| same.as_bool())
+                    })
+                {
+                    matches.push(element);
                 }
             }
-            return;
+        }
+        // An ambiguous tooltip must never trigger a different app's action.
+        if matches.len() != 1 {
+            return false;
+        }
+        if right_click {
+            matches[0]
+                .cast::<IUIAutomationElement3>()
+                .is_ok_and(|element| element.ShowContextMenu().is_ok())
+        } else {
+            matches[0]
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .is_ok_and(|pattern| pattern.Invoke().is_ok())
+        }
+    }
+}
+
+/// Sends the native tray gesture once. App activation and executable launching are separate actions.
+pub fn click_tray_item(item: &TrayAppItem, right_click: bool) -> bool {
+    unsafe {
+        let hwnd = hwnd_from_isize(item.hwnd);
+        if item.callback_msg == 0 || hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return invoke_native_tray_icon(item, right_click);
         }
         let mut pid = item.pid;
         if pid == 0 {
@@ -1398,7 +1495,9 @@ pub fn click_tray_item(item: &TrayAppItem, right_click: bool) {
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
-        let _ = SetForegroundWindow(hwnd);
+        if right_click {
+            let _ = SetForegroundWindow(hwnd);
+        }
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -1406,50 +1505,18 @@ pub fn click_tray_item(item: &TrayAppItem, right_click: bool) {
         let wp_v4 = WPARAM(make_word_pair(pt.x, pt.y));
         let is_v4 = item.u_version == 4;
 
-        let post_ev = |ev: u32| {
-            if item.callback_msg == 0 {
-                return;
-            }
-            if is_v4 {
+        for &ev in tray_click_events(item.u_version, right_click) {
+            let sent = if is_v4 {
                 let lp = LPARAM(make_word_pair(ev as i32, item.uid as i32) as isize);
-                let _ = PostMessageW(Some(hwnd), item.callback_msg, wp_v4, lp);
+                PostMessageW(Some(hwnd), item.callback_msg, wp_v4, lp)
             } else {
-                let _ = PostMessageW(Some(hwnd), item.callback_msg, wp_v3, LPARAM(ev as isize));
-            }
-        };
-
-        if right_click {
-            post_ev(WM_MOUSEMOVE);
-            post_ev(WM_RBUTTONDOWN);
-            post_ev(WM_RBUTTONUP);
-            if is_v4 {
-                post_ev(WM_CONTEXTMENU);
-            }
-        } else {
-            // Send single-click first so toggle-style tray apps (WeChat / QQ / Clash / NetEase Music)
-            // don't open on LBUTTONUP and immediately re-hide on a redundant LBUTTONDBLCLK!
-            post_ev(WM_MOUSEMOVE);
-            post_ev(WM_LBUTTONDOWN);
-            post_ev(WM_LBUTTONUP);
-            if is_v4 {
-                post_ev(NIN_SELECT);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(75));
-            if !is_pid_foreground(pid) {
-                // Retry with double-click for legacy Win32 tray apps that only wake on DBLCLK
-                post_ev(WM_LBUTTONDBLCLK);
-                std::thread::sleep(std::time::Duration::from_millis(65));
-                if !is_pid_foreground(pid) && !try_restore_pid_window(pid) {
-                    // Multi-process apps (Weixin 4.0 / QQNT) may host their main window on a sibling PID!
-                    if !item.exe_path.is_empty() {
-                        let low = item.exe_path.to_ascii_lowercase();
-                        let stem = exe_stem_lower(&item.exe_path);
-                        let norm = normalize_wake_app_stem(&stem);
-                        let _ = try_restore_matching_exe_window(&low, norm);
-                    }
-                }
+                PostMessageW(Some(hwnd), item.callback_msg, wp_v3, LPARAM(ev as isize))
+            };
+            if sent.is_err() {
+                return false;
             }
         }
+        true
     }
 }
 
@@ -1506,6 +1573,103 @@ impl Drop for OwnTrayIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_tray_click_never_escalates_to_double_click_or_app_activation() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, WM_APP, WM_LBUTTONDBLCLK,
+            WS_OVERLAPPEDWINDOW,
+        };
+
+        unsafe {
+            let class = to_wide("STATIC");
+            let title = to_wide("MacDesk native tray callback fixture");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create native callback window");
+            struct WindowGuard(HWND);
+            impl Drop for WindowGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+            let _guard = WindowGuard(hwnd);
+            let callback = WM_APP + 71;
+            for version in [0, 4] {
+                for right_click in [false, true] {
+                    let item = TrayAppItem {
+                        hwnd: hwnd_to_isize(hwnd),
+                        uid: 42,
+                        callback_msg: callback,
+                        u_version: version,
+                        pid: GetCurrentProcessId(),
+                        ..Default::default()
+                    };
+                    assert!(click_tray_item(&item, right_click));
+                    let mut msg = MSG::default();
+                    let mut events = Vec::new();
+                    while PeekMessageW(&mut msg, Some(hwnd), callback, callback, PM_REMOVE)
+                        .as_bool()
+                    {
+                        let event = if version == 4 {
+                            assert_eq!((msg.lParam.0 as u32) >> 16, 42);
+                            (msg.lParam.0 as u32) & 0xffff
+                        } else {
+                            assert_eq!(msg.wParam.0, 42);
+                            msg.lParam.0 as u32
+                        };
+                        events.push(event);
+                    }
+                    assert!(
+                        !events.contains(&WM_LBUTTONDBLCLK),
+                        "single click must never become double click"
+                    );
+                    let action = if right_click {
+                        if version == 4 {
+                            WM_CONTEXTMENU
+                        } else {
+                            WM_RBUTTONUP
+                        }
+                    } else {
+                        WM_LBUTTONUP
+                    };
+                    assert_eq!(events.iter().filter(|&&event| event == action).count(), 1);
+                    assert!(
+                        !IsWindowVisible(hwnd).as_bool(),
+                        "tray gesture must not restore a main window"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_tray_name_matching_requires_an_exact_tooltip_or_title() {
+        let item = TrayAppItem {
+            title: "PixPin".into(),
+            tooltip: "PixPin\n单击截图".into(),
+            ..Default::default()
+        };
+        assert!(native_tray_name_matches("PixPin", &item));
+        assert!(native_tray_name_matches("PixPin\n单击截图", &item));
+        assert!(!native_tray_name_matches("PixPin Helper", &item));
+        assert!(!native_tray_name_matches("Pin", &item));
+        assert!(!native_tray_name_matches("", &item));
+    }
 
     #[test]
     fn wechat_weixin_and_qq_aliases_match_excluding_helpers() {
