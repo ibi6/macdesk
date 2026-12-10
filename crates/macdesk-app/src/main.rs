@@ -3703,6 +3703,14 @@ fn run() -> anyhow::Result<()> {
                 if cfg_store.data.menubar.show_seconds || minute_changed {
                     menubar.dirty = true;
                 }
+                // Wide/large clock widgets paint a live `:SS` counter — repaint them on every tick,
+                // otherwise the digits only move when a hover/drag event invalidates the slot.
+                if cfg_store.data.widgets.enabled && widgets.clock_shows_seconds() {
+                    widgets.mark_kind_dirty("clock");
+                }
+                if widget_gallery.open && widget_gallery.preview_shows_seconds() {
+                    widget_gallery.dirty = true;
+                }
                 if minute_changed {
                     let has_time_widget = if cfg_store.data.widgets.items.is_empty() {
                         cfg_store.data.widgets.clock || cfg_store.data.widgets.calendar
@@ -4220,13 +4228,21 @@ fn run() -> anyhow::Result<()> {
                     let approx_unix_ms =
                         clock_anchor_unix_ms + clock_anchor_instant.elapsed().as_millis() as i64;
                     let sub_ms = (approx_unix_ms.rem_euclid(1000) as u32).min(999);
-                    let mut ms: u32 = if cfg_store.data.menubar.show_seconds && !stage_wall.open {
-                        1000u32.saturating_sub(sub_ms).max(20)
-                    } else {
-                        let rem_sec =
-                            59u32.saturating_sub(((approx_unix_ms / 1000).rem_euclid(60)) as u32);
-                        (rem_sec * 1000 + 1000u32.saturating_sub(sub_ms)).clamp(50, 60_000)
-                    };
+                    // Wide/large clock widgets and the gallery's clock preview render `:SS`,
+                    // so they need the same 1 Hz sub-second wakeup the menubar seconds clock uses.
+                    let widget_seconds = (cfg_store.data.widgets.enabled
+                        && widgets.clock_shows_seconds())
+                        || widget_gallery.preview_shows_seconds();
+                    let mut ms: u32 =
+                        if (cfg_store.data.menubar.show_seconds || widget_seconds)
+                            && !stage_wall.open
+                        {
+                            1000u32.saturating_sub(sub_ms).max(20)
+                        } else {
+                            let rem_sec = 59u32
+                                .saturating_sub(((approx_unix_ms / 1000).rem_euclid(60)) as u32);
+                            (rem_sec * 1000 + 1000u32.saturating_sub(sub_ms)).clamp(50, 60_000)
+                        };
                     if !stage_wall.open {
                         if let Some(d) = menubar.next_deadline_ms() {
                             ms = ms.min(d);

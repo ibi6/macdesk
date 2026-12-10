@@ -113,6 +113,11 @@ pub fn next_widget_size(size: &str) -> &'static str {
     }
 }
 
+/// `wide` (2×1) and `large` (2×2) clock cards print a live `:SS` counter; `small` (1×1) shows `HH:MM`.
+pub fn size_shows_clock_seconds(size: &str) -> bool {
+    matches!(size, "wide" | "large")
+}
+
 pub fn next_widget_accent(accent: &str) -> &'static str {
     match accent {
         "" => "blue",
@@ -352,6 +357,15 @@ impl WidgetsView {
         if any {
             self.dirty = true;
         }
+    }
+
+    /// True when a live clock widget paints a seconds counter (`wide` / `large` presets).
+    /// Those slots must be invalidated every second instead of only on minute rollover,
+    /// otherwise the digits stay frozen until a hover event happens to repaint them.
+    pub fn clock_shows_seconds(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.kind == "clock" && size_shows_clock_seconds(&s.size) && s.win.visible)
     }
 
     pub fn set_monitor(&mut self, monitor: ScreenRect) {
@@ -2425,6 +2439,14 @@ mod tests {
         // Verify spill happened into column 2 (left of column 1)
         let min_x = occupied.iter().map(|r| r.0).fold(f32::INFINITY, f32::min);
         assert!(min_x < screen_w - 400.0, "expected second column spill, min_x={min_x}");
+    }
+
+    #[test]
+    fn only_wide_and_large_clock_cards_render_seconds() {
+        assert!(!size_shows_clock_seconds("small"));
+        assert!(size_shows_clock_seconds("wide"));
+        assert!(size_shows_clock_seconds("large"));
+        assert!(!size_shows_clock_seconds(""));
     }
 
     #[test]

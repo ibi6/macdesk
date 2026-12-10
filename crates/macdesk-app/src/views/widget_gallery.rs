@@ -211,6 +211,15 @@ impl WidgetGalleryView {
         }
     }
 
+    /// Mirrors `WidgetsView::clock_shows_seconds` for the live preview card:
+    /// a clock preview at `wide`/`large` renders `:SS` and needs a 1 Hz repaint.
+    pub fn preview_shows_seconds(&self) -> bool {
+        self.open
+            && GALLERY
+                .get(self.selected)
+                .is_some_and(|g| g.kind == "clock" && self.chosen_size != "small")
+    }
+
     pub fn next_deadline_ms(&self) -> Option<u32> {
         let (_, at) = self.last_added?;
         let rem = Duration::from_millis(1500).saturating_sub(at.elapsed());
