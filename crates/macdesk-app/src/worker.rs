@@ -1234,7 +1234,9 @@ impl BackgroundRuntime {
                         let need_live_stats = !is_locked
                             && (cfg.menubar.show_stats
                                 || cfg.menubar.show_net_speed
-                                || cfg.widgets.enabled);
+                                || cfg.widgets.enabled
+                                || (cfg.dock.enabled && cfg.dock.meters.shown_on(false))
+                                || (cfg.dock.secondary_enabled && cfg.dock.meters.shown_on(true)));
                         let stats_interval_ms: u64 = if is_fullscreen { 5_000 } else { 1_500 };
                         let probe_interval = foreground_probe_interval_ms(&cfg, is_locked, is_fullscreen);
 

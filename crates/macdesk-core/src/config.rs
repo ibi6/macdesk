@@ -147,6 +147,7 @@ pub struct DockConfig {
     pub secondary_enabled: bool,
     pub secondary: SecondaryDockConfig,
     pub launch_on_source_monitor: bool,
+    pub meters: DockMetersConfig,
     pub icon_size: f32,
     pub magnify: bool,
     pub magnify_size: f32,
@@ -182,6 +183,7 @@ impl Default for DockConfig {
             secondary_enabled: false,
             secondary: SecondaryDockConfig::default(),
             launch_on_source_monitor: true,
+            meters: DockMetersConfig::default(),
             icon_size: 50.0,
             magnify: true,
             magnify_size: 84.0,
@@ -220,6 +222,52 @@ pub struct SecondaryDockConfig {
     pub hide_mode: Option<String>,
     pub show_preview: Option<bool>,
     pub show_running: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DockMetersConfig {
+    pub cpu: bool,
+    pub memory: bool,
+    pub style: DockMeterStyle,
+    pub position: DockMeterPosition,
+    pub displays: DockMeterDisplays,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DockMeterStyle {
+    #[default]
+    Rings,
+    Bars,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DockMeterPosition {
+    Left,
+    #[default]
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DockMeterDisplays {
+    #[default]
+    Primary,
+    Secondary,
+    Both,
+}
+
+impl DockMetersConfig {
+    pub fn shown_on(self, secondary: bool) -> bool {
+        (self.cpu || self.memory)
+            && match self.displays {
+                DockMeterDisplays::Primary => !secondary,
+                DockMeterDisplays::Secondary => secondary,
+                DockMeterDisplays::Both => true,
+            }
+    }
 }
 
 impl DockConfig {

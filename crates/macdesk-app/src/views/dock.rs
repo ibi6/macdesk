@@ -1,11 +1,12 @@
+use super::dock_meters;
 use crate::actions::AppAction;
-use macdesk_core::config::{DockConfig, MacDeskConfig};
+use macdesk_core::config::{DockConfig, DockMeterPosition, MacDeskConfig};
 use macdesk_core::dock_metrics::{
     compute_dock_win_height, compute_item_magnification, effective_dock_hide_mode,
     effective_dock_hover_style, should_reserve_dock_work_area, DockHideMode, DockHoverStyle,
     ScreenRect, Spring,
 };
-use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind, WindowInfo};
+use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind, SystemStats, WindowInfo};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
@@ -87,6 +88,8 @@ pub struct DockView {
     last_hide_shift_base: f32,
     layout: Vec<LayoutEntry>,
     shelf_rect: RectF,
+    meters_rect: Option<RectF>,
+    meters_hovered: bool,
     pub settings_running: bool,
     pub dirty: bool,
 }
@@ -167,6 +170,8 @@ impl DockView {
             last_hide_shift_base: (cfg.icon_size + cfg.bottom_offset + 46.0).max(74.0),
             layout: Vec::new(),
             shelf_rect: RectF::default(),
+            meters_rect: None,
+            meters_hovered: false,
             settings_running: false,
             dirty: true,
         })
@@ -221,12 +226,40 @@ impl DockView {
     }
 
     fn clear_hover(&mut self) {
+        self.sync_meters_hover(false);
         self.hovered_uid = None;
         self.hover_started_at = None;
         self.preview_triggered_uid = None;
     }
 
+    pub fn on_meter_sample(&mut self, cfg: &DockConfig, old: &SystemStats, new: &SystemStats) {
+        if cfg.enabled && cfg.meters.shown_on(self.secondary)
+            && self.win.visible && !self.is_hidden_or_hiding()
+            && ((cfg.meters.cpu && old.cpu_pct != new.cpu_pct)
+                || (cfg.meters.memory && old.ram_pct != new.ram_pct))
+        {
+            self.dirty = true;
+        }
+    }
+
+    fn hit_test_meters(&self, x: f32, y: f32) -> bool {
+        self.meters_rect.is_some_and(|rect| {
+            self.hide_spring.value < 0.35
+                && rect.contains(x, y - self.hide_spring.value * self.last_hide_shift_base)
+        })
+    }
+
+    fn sync_meters_hover(&mut self, hovered: bool) {
+        if self.meters_hovered != hovered {
+            self.meters_hovered = hovered;
+            self.dirty = true;
+        }
+    }
+
     fn hit_test_icon(&self, x: f32, y: f32) -> Option<usize> {
+        if self.hit_test_meters(x, y) {
+            return None;
+        }
         let y = y - self.hide_spring.value * self.last_hide_shift_base;
         if let Some(index) = self
             .layout
@@ -510,7 +543,15 @@ impl DockView {
             || rising_under_cursor;
 
         if should_hover {
-            self.track_pointer(local_x, dock);
+            let meter_hover = inside_interactive && self.drag_pin.is_none()
+                && self.hit_test_meters(local_x, local_y);
+            self.sync_meters_hover(meter_hover);
+            if meter_hover {
+                self.prox_spring.set_target(0.0);
+                self.pointer_inside = true;
+            } else {
+                self.track_pointer(local_x, dock);
+            }
             if inside_interactive && self.hide_spring.value < 0.35 && self.drag_pin.is_none() {
                 let next_hov = self.hit_test_icon(local_x, local_y);
                 self.sync_hovered_icon(next_hov);
@@ -664,6 +705,7 @@ impl DockView {
                             continue;
                         }
                     }
+                    self.sync_meters_hover(self.hit_test_meters(x, y));
                     let next_hov = self.hit_test_icon(x, y);
                     self.sync_hovered_icon(next_hov);
                 }
@@ -681,6 +723,11 @@ impl DockView {
                     y,
                     button: MouseButton::Left,
                 } => {
+                    if self.hit_test_meters(x, y) {
+                        actions.push(AppAction::ClosePopovers);
+                        actions.push(AppAction::LaunchSystemTool("taskmgr"));
+                        continue;
+                    }
                     if let Some((entry, cx)) = self.hit_test_icon(x, y)
                         .map(|index| &self.layout[index])
                         .map(|it| (it.entry.clone(), it.rect.cx()))
@@ -718,6 +765,11 @@ impl DockView {
                     y,
                     button: MouseButton::Right,
                 } => {
+                    if self.hit_test_meters(x, y) {
+                        actions.push(AppAction::ClosePopovers);
+                        actions.push(AppAction::OpenDockMeters);
+                        continue;
+                    }
                     // Never delete immediately on right-click! Always open a rich macOS context menu!
                     // Keep exact horizontal icon bounds so right-clicking dividers/margins opens the Dock system menu.
                     let y = y - self.hide_spring.value * self.last_hide_shift_base;
@@ -806,6 +858,11 @@ impl DockView {
         let previous_hide = self.hide_spring.value;
         animating |= self.hide_spring.step(dt);
         if self.hide_spring.value != previous_hide {
+            if previous_hide >= 0.45 && self.hide_spring.value < 0.45
+                && dock.meters.shown_on(self.secondary)
+            {
+                redraw_needed = true;
+            }
             // Pure hardware DirectComposition vertical slide (0.00ms D2D redraw when only sliding!)
             let hide_shift = self.hide_spring.value * self.last_hide_shift_base;
             if !self.win.set_visual_offset(0.0, hide_shift) {
@@ -1241,6 +1298,8 @@ impl DockView {
         theme: &Theme,
     ) {
         if !dock.enabled || snap.shell_suspended() {
+            self.meters_rect = None;
+            self.meters_hovered = false;
             self.win.hide_and_release();
             self.dirty = false;
             return;
@@ -1284,7 +1343,15 @@ impl DockView {
 
         // Auto-fit icon size & gap smoothly when 20-35+ apps are pinned/running so icons NEVER
         // clip past the screen edges on any DPI or ultrawide/compact display!
-        let (fit, base, gap) = compute_dock_fit(n, raw_base, raw_gap, div_total, log_screen_w);
+        let meters_width = if dock.meters.shown_on(self.secondary) {
+            dock_meters::width(dock.meters)
+        } else {
+            0.0
+        };
+        let meters_gap = if meters_width > 0.0 && n > 0 { 14.0 } else { 0.0 };
+        let meters_span = meters_width + meters_gap;
+        let meters_on_left = dock.meters.position == DockMeterPosition::Left;
+        let (fit, base, mut gap) = compute_dock_fit(n, raw_base, raw_gap, div_total, log_screen_w - meters_span);
         // Zero-allocation scalar update on scratch DockConfig (eliminates cloning cfg.dock at 180Hz!)
         self.eff_dock_scratch.icon_size = base;
         self.eff_dock_scratch.icon_gap = gap;
@@ -1304,7 +1371,8 @@ impl DockView {
         let hide_shift_base = base + bottom_off + 46.0;
         self.last_hide_shift_base = hide_shift_base;
         let hide_shift = self.hide_spring.value * hide_shift_base;
-        let rest_total_w = n as f32 * base + (n.saturating_sub(1)) as f32 * gap + div_total;
+        let rest_total_w = n as f32 * base + (n.saturating_sub(1)) as f32 * gap
+            + div_total + meters_span;
 
         // Tight-crop Dock SwapChain width to the actual Dock shelf + magnification/tooltip headroom
         // (quantized in 64px steps so it NEVER resizes during 180Hz hover animations, cutting pixel fill by ~50%!)
@@ -1349,6 +1417,7 @@ impl DockView {
         let win_w = self.win.width as f32;
         let win_h = self.win.height as f32;
         let rest_start_x = (win_w - rest_total_w) * 0.5;
+        let apps_start_x = rest_start_x + if meters_on_left { meters_span } else { 0.0 };
         let shelf_pad_x = 14.0;
         self.rest_shelf_span = (
             (rest_start_x - shelf_pad_x).max(0.0),
@@ -1356,7 +1425,7 @@ impl DockView {
         );
 
         self.icon_geometry.clear();
-        let mut total_w = div_total;
+        let mut total_w = div_total + meters_span;
         for i in 0..n {
             let mut extra_before = 0.0;
             if run_divider_idx.is_some_and(|d| i >= d) {
@@ -1365,7 +1434,7 @@ impl DockView {
             if sys_divider_idx.is_some_and(|d| i >= d) {
                 extra_before += div_gap;
             }
-            let rcx = rest_start_x + i as f32 * (base + gap) + extra_before + base * 0.5;
+            let rcx = apps_start_x + i as f32 * (base + gap) + extra_before + base * 0.5;
             let (sz, lift) = compute_item_magnification(
                 rcx,
                 self.smooth_mouse_x,
@@ -1387,7 +1456,7 @@ impl DockView {
             let allowed = (max_total_w - rest_total_w).max(0.0);
             if excess > 0.5 {
                 let k = (allowed / excess).clamp(0.0, 1.0);
-                total_w = div_total;
+                total_w = div_total + meters_span;
                 for (i, (sz, lift)) in self.icon_geometry.iter_mut().enumerate() {
                     *sz = base + (*sz - base) * k;
                     *lift *= k;
@@ -1399,7 +1468,23 @@ impl DockView {
             }
         }
 
-        let shelf_h = base + 18.0;
+        let content_limit = win_w - shelf_pad_x * 2.0 - 16.0;
+        if meters_width > 0.0 && total_w > content_limit {
+            let fixed_width = div_total + meters_span;
+            let scale = (content_limit - fixed_width) / (total_w - fixed_width);
+            for (size, lift) in &mut self.icon_geometry {
+                *size *= scale;
+                *lift *= scale;
+            }
+            gap *= scale;
+            total_w = content_limit;
+        }
+
+        let shelf_h = if meters_width > 0.0 {
+            (base + 18.0).max(dock_meters::HEIGHT + 8.0)
+        } else {
+            base + 18.0
+        };
         let shelf_w = if full_backdrop {
             win_w
         } else {
@@ -1410,7 +1495,24 @@ impl DockView {
         let shelf_rect = RectF::new(shelf_x, shelf_y_rest, shelf_w, shelf_h);
         self.shelf_rect = shelf_rect;
 
-        let mut cur_x = (win_w - total_w) * 0.5;
+        let content_x = (win_w - total_w) * 0.5;
+        let mut cur_x = content_x + if meters_on_left { meters_span } else { 0.0 };
+        self.meters_rect = (meters_width > 0.0).then(|| {
+            let ideal_x = if meters_on_left {
+                content_x
+            } else {
+                content_x + total_w - meters_width
+            };
+            // Retain the meter's position on the visible shelf even with a very full Dock.
+            let x = ideal_x.clamp(shelf_rect.x + 7.0, (shelf_rect.right() - 7.0 - meters_width).max(shelf_rect.x + 7.0));
+            RectF::new(x, shelf_rect.cy() - dock_meters::HEIGHT * 0.5, meters_width, dock_meters::HEIGHT)
+        });
+        let meter_divider = self.meters_rect.filter(|_| meters_gap > 0.0).map(|rect| {
+            if meters_on_left { rect.right() + meters_gap * 0.5 } else { rect.x - meters_gap * 0.5 }
+        });
+        if self.meters_rect.is_none() {
+            self.meters_hovered = false;
+        }
         let base_bottom_y = shelf_y_rest + shelf_h - 10.0;
         let mut divider_xs = [None, None];
         let now = Instant::now();
@@ -1464,7 +1566,7 @@ impl DockView {
             }
 
             // Authentic macOS 3-Zone vertical glass dividers (Pinned Apps | Running Apps | System Utilities)
-            for dx in divider_xs.into_iter().flatten() {
+            for dx in divider_xs.into_iter().flatten().chain(meter_divider) {
                 if theme.dark {
                     c.draw_line(
                         dx + 1.0,
@@ -1483,6 +1585,10 @@ impl DockView {
                     theme.glass_divider.with_alpha(if theme.dark { 0.30 } else { 0.24 }),
                     1.0,
                 );
+            }
+
+            if let Some(rect) = self.meters_rect {
+                dock_meters::draw(c, rect, dock.meters, snap.stats.cpu_pct, snap.stats.ram_pct, self.meters_hovered, theme);
             }
 
             // Native Windows 11 system icons are extracted asynchronously on `macdesk-cmd-worker`
@@ -1719,6 +1825,47 @@ fn compute_dock_fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meters_keep_their_hit_region_when_the_dock_is_full() -> anyhow::Result<()> {
+        use macdesk_core::config::{DockMeterDisplays, DockMeterStyle, DockPin};
+        use macdesk_gfx::device::RendererMode;
+
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.dock.meters.cpu = true;
+        cfg.dock.meters.memory = true;
+        cfg.pins = (0..32).map(|i| DockPin {
+            id: format!("pin-{i}"),
+            name: format!("App {i}"),
+            path: format!("app{i}.exe"),
+            ..Default::default()
+        }).collect();
+        let mut dock = DockView::new(960, 720, &cfg)?;
+        let snap = AppSnapshot::default();
+        for (style, position) in [
+            (DockMeterStyle::Rings, DockMeterPosition::Left),
+            (DockMeterStyle::Bars, DockMeterPosition::Right),
+        ] {
+            cfg.dock.meters.style = style;
+            cfg.dock.meters.position = position;
+            dock.render(&gpu, &cfg, &cfg.dock, &snap, &Theme::LIGHT);
+            let meters = dock.meters_rect.unwrap();
+            assert!(dock.shelf_rect.contains(meters.x, meters.y));
+            assert!(dock.shelf_rect.contains(meters.right(), meters.bottom()));
+            assert!(dock.hit_test_meters(meters.cx(), meters.cy()));
+            assert_eq!(dock.hit_test_icon(meters.cx(), meters.cy()), None);
+            if position == DockMeterPosition::Left {
+                assert!(meters.right() < dock.layout.first().unwrap().rect.x);
+            } else {
+                assert!(dock.layout.last().unwrap().rect.right() < meters.x);
+            }
+        }
+        cfg.dock.meters.displays = DockMeterDisplays::Secondary;
+        dock.render(&gpu, &cfg, &cfg.dock, &snap, &Theme::LIGHT);
+        assert!(dock.meters_rect.is_none());
+        Ok(())
+    }
 
     #[test]
     fn disabled_motion_keeps_hover_and_clicks_without_repainting_on_each_move() -> anyhow::Result<()> {

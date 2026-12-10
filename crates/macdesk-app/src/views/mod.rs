@@ -1,4 +1,5 @@
 pub mod dock;
+mod dock_meters;
 pub mod island;
 mod media_controls;
 pub mod menubar;

@@ -758,6 +758,10 @@ fn run() -> anyhow::Result<()> {
                         || ((cfg_store.data.menubar.show_net_speed
                             || (cfg_store.data.menubar.secondary.enabled && cfg_store.data.menubar.secondary.show_net_speed)) && net_text_changed);
                     let dock_changed = next.recycle_count != snap.stats.recycle_count;
+                    dock.on_meter_sample(&cfg_store.data.dock, &snap.stats, &next);
+                    for secondary in &mut secondary_docks {
+                        secondary.on_meter_sample(&secondary_config, &snap.stats, &next);
+                    }
                     let has_stats_widget = if cfg_store.data.widgets.items.is_empty() {
                         cfg_store.data.widgets.stats
                     } else {
@@ -1709,6 +1713,7 @@ fn run() -> anyhow::Result<()> {
                     bg.send(WorkerCommand::LoadWallpapers);
                     bg.send(WorkerCommand::LoadLogs);
                 }
+                AppAction::OpenDockMeters => settings.open_dock_meters(),
                 AppAction::ToggleControlCenter(ax) => {
                     popovers.toggle_on_dock_monitor(ActivePopover::ControlCenter { anchor_x: ax }, dock_monitor);
                     if matches!(popovers.active, ActivePopover::ControlCenter { .. }) {

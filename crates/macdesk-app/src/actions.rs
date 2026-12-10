@@ -12,6 +12,7 @@ pub enum AppAction {
     },
     // Window & shell toggles
     OpenSettings(usize),
+    OpenDockMeters,
     ToggleControlCenter(f32),
     ToggleCalendar(f32),
     ToggleNotifications(f32),

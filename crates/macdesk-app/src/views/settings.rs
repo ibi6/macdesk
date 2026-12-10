@@ -1,5 +1,9 @@
+use super::dock_meters;
 use crate::actions::AppAction;
-use macdesk_core::config::{format_hotkey_combo, KeysConfig, MacDeskConfig, SecondaryTaskbarMode};
+use macdesk_core::config::{
+    format_hotkey_combo, DockMeterDisplays, DockMeterPosition, DockMeterStyle, KeysConfig,
+    MacDeskConfig, SecondaryTaskbarMode,
+};
 use macdesk_core::state::AppSnapshot;
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
@@ -13,6 +17,7 @@ use macdesk_win32::updater::{GITHUB_ISSUES_URL, GITHUB_RELEASES_URL, GITHUB_REPO
 enum SettingHit {
     Tab(usize),
     DisplayBarTab(bool),
+    DockMetersTab(bool),
     Close,
     Minimize,
     ToggleMaximize,
@@ -39,6 +44,7 @@ pub struct SettingsView {
     pub minimized: bool,
     pub active_tab: usize,
     display_bar_tab: bool,
+    dock_meters_tab: bool,
     needs_front: bool,
     maximized: bool,
     content_scale: f32,
@@ -85,6 +91,7 @@ impl SettingsView {
             minimized: false,
             active_tab: 0,
             display_bar_tab: false,
+            dock_meters_tab: false,
             needs_front: false,
             maximized: false,
             content_scale: 1.0,
@@ -117,6 +124,11 @@ impl SettingsView {
         self.fit_monitor(false);
         self.last_hover_sig = None;
         self.dirty = true;
+    }
+
+    pub fn open_dock_meters(&mut self) {
+        self.open_tab(2);
+        self.dock_meters_tab = true;
     }
 
     fn stop_recording(&mut self) {
@@ -345,6 +357,10 @@ impl SettingsView {
                                 self.display_bar_tab = enabled;
                                 self.dirty = true;
                             }
+                            SettingHit::DockMetersTab(open) => {
+                                self.dock_meters_tab = open;
+                                self.dirty = true;
+                            }
                             SettingHit::Close => self.close(),
                             SettingHit::Minimize => self.minimize(),
                             SettingHit::ToggleMaximize => {
@@ -450,6 +466,8 @@ impl SettingsView {
             }
             "desktopIcons" => actions.push(AppAction::ToggleDesktopIcons),
             "dock.enabled" => cfg.dock.enabled = !cfg.dock.enabled,
+            "dock.meters.cpu" => cfg.dock.meters.cpu = !cfg.dock.meters.cpu,
+            "dock.meters.memory" => cfg.dock.meters.memory = !cfg.dock.meters.memory,
             "dock.secondaryEnabled" => cfg.dock.secondary_enabled = !cfg.dock.secondary_enabled,
             "dock.reserve" => cfg.dock.reserve = !cfg.dock.reserve,
             "dock.magnify" => cfg.dock.magnify = !cfg.dock.magnify,
@@ -565,6 +583,21 @@ impl SettingsView {
             },
             "widgets.display" => cfg.widgets.on_secondary_display = val == "secondary",
             "dock.launchMonitor" => cfg.dock.launch_on_source_monitor = val == "dock",
+            "dock.meters.style" => cfg.dock.meters.style = if val == "bars" {
+                DockMeterStyle::Bars
+            } else {
+                DockMeterStyle::Rings
+            },
+            "dock.meters.position" => cfg.dock.meters.position = if val == "left" {
+                DockMeterPosition::Left
+            } else {
+                DockMeterPosition::Right
+            },
+            "dock.meters.displays" => cfg.dock.meters.displays = match val.as_str() {
+                "secondary" => DockMeterDisplays::Secondary,
+                "both" => DockMeterDisplays::Both,
+                _ => DockMeterDisplays::Primary,
+            },
             "menubar.secondary.hideMode" => cfg.menubar.secondary.hide_mode = val,
             "dock.secondary.hideMode" => cfg.dock.secondary.hide_mode = (val != "inherit").then_some(val),
             "dock.secondary.showRunning" => cfg.dock.secondary.show_running = match val.as_str() {
@@ -671,6 +704,7 @@ impl SettingsView {
 
         let active_tab = self.active_tab;
         let display_bar_tab = self.display_bar_tab;
+        let dock_meters_tab = self.dock_meters_tab;
         let ai_scroll = self.ai_scroll.min(snap.ai_quota.all_providers.len().saturating_sub(Self::AI_PROVIDER_ROWS));
         self.ai_scroll = ai_scroll;
         let hover_pos = self.hover_pos;
@@ -806,6 +840,14 @@ impl SettingsView {
                 TextAlign::Left,
             );
 
+            if active_tab == 2 {
+                for (index, (label, show_meters)) in [("外观与图标", false), ("性能仪表", true)].into_iter().enumerate() {
+                    let r = RectF::new(content.right() - 326.0 + index as f32 * 106.0, content.y + 3.0, 102.0, 26.0);
+                    draw_pill_button(c, r, label, dock_meters_tab == show_meters,
+                        hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
+                    hits.push((r, SettingHit::DockMetersTab(show_meters)));
+                }
+            }
             if active_tab == 12 {
                 for (index, (label, show_bar)) in [("程序坞与任务栏", false), ("副屏顶栏与组件", true)].into_iter().enumerate() {
                     let r = RectF::new(content.right() - 326.0 + index as f32 * 106.0, content.y + 3.0, 102.0, 26.0);
@@ -1157,6 +1199,50 @@ impl SettingsView {
                         );
                         fb.hits.push((card, SettingHit::Action(AppAction::ApplyWallpaper(w.path.clone()))));
                     }
+                }
+                2 if dock_meters_tab => {
+                    let meters = cfg.dock.meters;
+                    let preview = RectF::new(content.x, fb.row_y, content.w, 122.0);
+                    draw_settings_card(c, preview, 14.0, theme, 1.0);
+                    c.draw_text("样式预览", RectF::new(preview.x + 16.0, preview.y + 10.0, 128.0, 18.0),
+                        11.5, TextWeight::Medium, theme.text_muted, TextAlign::Left);
+                    let meter_width = dock_meters::width(meters);
+                    let app_width = 126.0;
+                    let divider_gap = if meter_width > 0.0 { 16.0 } else { 0.0 };
+                    let shelf_width = app_width + meter_width + divider_gap + 26.0;
+                    let shelf = RectF::new(preview.cx() - shelf_width * 0.5, preview.y + 42.0, shelf_width, 60.0);
+                    c.draw_liquid_glass(shelf, 18.0, theme, false);
+                    let on_left = meters.position == DockMeterPosition::Left;
+                    let apps_x = shelf.x + 13.0 + if on_left { meter_width + divider_gap } else { 0.0 };
+                    c.draw_finder_icon(RectF::new(apps_x, shelf.y + 11.0, 38.0, 38.0));
+                    c.draw_launchpad_icon(RectF::new(apps_x + 44.0, shelf.y + 11.0, 38.0, 38.0));
+                    c.draw_downloads_icon(RectF::new(apps_x + 88.0, shelf.y + 11.0, 38.0, 38.0));
+                    if meter_width > 0.0 {
+                        let meter_x = if on_left { shelf.x + 13.0 } else { shelf.right() - 13.0 - meter_width };
+                        let rect = RectF::new(meter_x, shelf.cy() - dock_meters::HEIGHT * 0.5, meter_width, dock_meters::HEIGHT);
+                        let divider_x = if on_left { rect.right() + 8.0 } else { rect.x - 8.0 };
+                        c.draw_line(divider_x, shelf.y + 12.0, divider_x, shelf.bottom() - 12.0, theme.glass_divider, 0.8);
+                        dock_meters::draw(c, rect, meters, 37, 64, false, theme);
+                    }
+                    fb.row_y += 134.0;
+                    fb.add_toggle("CPU 使用率", "显示处理器当前占用", meters.cpu, "dock.meters.cpu");
+                    fb.add_toggle("内存使用率", "显示物理内存当前占用", meters.memory, "dock.meters.memory");
+                    let style = if meters.style == DockMeterStyle::Bars { "bars" } else { "rings" };
+                    fb.add_compact_choices("样式", style, "dock.meters.style",
+                        &[("环形仪表", "rings"), ("横向条形", "bars")]);
+                    let position = if meters.position == DockMeterPosition::Left { "left" } else { "right" };
+                    fb.add_compact_choices("在程序坞中的位置", position, "dock.meters.position",
+                        &[("最左侧", "left"), ("最右侧", "right")]);
+                    let displays = match meters.displays {
+                        DockMeterDisplays::Primary => "primary",
+                        DockMeterDisplays::Secondary => "secondary",
+                        DockMeterDisplays::Both => "both",
+                    };
+                    fb.add_compact_choices("显示屏幕", displays, "dock.meters.displays",
+                        &[("仅主屏", "primary"), ("仅副屏", "secondary"), ("主屏与副屏", "both")]);
+                    c.draw_text("点击仪表打开任务管理器，右键返回本页。",
+                        RectF::new(content.x + 3.0, fb.row_y + 1.0, content.w - 6.0, 18.0),
+                        11.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
                 }
                 2 => {
                     let top_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
