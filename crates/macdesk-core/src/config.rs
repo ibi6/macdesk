@@ -21,7 +21,7 @@ pub struct MacDeskConfig {
     pub icon_style: String,  // macos | win11 (system Dock icons & labels)
     pub solid_settings: bool, // keep Settings window calm & opaque regardless of Dock glass opacity
     pub brand_style: String, // clean | classic
-    pub renderer: String,    // warp | hw
+    pub renderer: String,    // warp | hw | low-memory
     pub launch_at_login: bool,
     pub dock: DockConfig,
     pub menubar: MenuBarConfig,

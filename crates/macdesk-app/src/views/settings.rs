@@ -1071,7 +1071,9 @@ impl SettingsView {
                     fb.sliders.push(SliderHit { rect: ns_tr, key: "nightShift.warmth", min: 10.0, max: 90.0 });
                     fb.row_y += 54.0;
 
-                    fb.add_compact_choices("图形渲染引擎", &cfg.renderer, "renderer", &[("软件省电 (WARP)", "warp"), ("硬件 GPU (重启生效)", "hw")]);
+                    fb.add_compact_choices("图形渲染（重启生效）", &cfg.renderer, "renderer", &[
+                        ("低内存", "low-memory"), ("软件 WARP", "warp"), ("硬件 GPU", "hw"),
+                    ]);
 
                     // Administrator privilege status + 1-click UAC restart for controlling elevated windows (e.g. AIDA64)
                     let elev_card = RectF::new(content.x, fb.row_y, content.w, 48.0);

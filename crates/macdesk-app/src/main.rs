@@ -39,7 +39,7 @@ use macdesk_win32::keyhook::{
     configure_hotkeys, reset_hook_state, set_fullscreen_bypass, set_native_compatibility_bypass, set_hotkey_wake_target,
     spawn_keyboard_hook_thread, stop_keyboard_hook_thread, HotkeyEvent,
 };
-use macdesk_win32::net_stats::{query_self_telemetry, ProcessTelemetry};
+use macdesk_win32::net_stats::{query_self_telemetry, reclaim_idle_working_set, ProcessTelemetry};
 use macdesk_win32::osd_suppress::{
     restart_osd_hook_for_explorer, set_taskbar_guard_hidden, stop_osd_hook_thread,
     suppress_win10_native_osd, CrashGuardHandle,
@@ -111,6 +111,9 @@ fn media_track(media: &macdesk_core::state::MediaState) -> (String, String, Stri
 const BACKDROP_SETTLE_DELAY: Duration = Duration::from_millis(160);
 const GPU_TRIM_IDLE_DELAY: Duration = Duration::from_millis(1500);
 const GPU_TRIM_MIN_INTERVAL: Duration = Duration::from_secs(10);
+const LOW_MEMORY_IDLE_DELAY: Duration = Duration::from_secs(20);
+const LOW_MEMORY_RECLAIM_INTERVAL: Duration = Duration::from_secs(90);
+const LOW_MEMORY_WORKING_SET_MIB: f32 = 36.0;
 
 fn gpu_trim_deadline(
     pending: bool,
@@ -264,6 +267,7 @@ fn run() -> anyhow::Result<()> {
         .or_else(|| RendererMode::from_str_opt(&cfg_store.data.renderer))
         .unwrap_or(RendererMode::Warp);
     let mut gpu = GpuDevice::new_with_mode(renderer_mode)?;
+    let low_memory = gpu.renderer_mode == RendererMode::LowMemory;
     logger.info(
         "boot",
         format!(
@@ -527,6 +531,9 @@ fn run() -> anyhow::Result<()> {
     let mut last_stage_stats_paint = Instant::now() - Duration::from_secs(10);
     let mut trim_pending = false;
     let mut last_trim_at = None;
+    let mut reclaim_pending = low_memory;
+    let mut last_memory_reclaim_at: Option<Instant> = None;
+    let mut last_memory_activity = Instant::now();
     let mut last_ui_activity = Instant::now();
     let mut backdrop_due_at = None;
     let mut last_wa_check = Instant::now();
@@ -4027,6 +4034,7 @@ fn run() -> anyhow::Result<()> {
                     | ActiveOverlay::RelayEditor { .. });
         if was_heavy_open && !heavy_open {
             trim_pending = true;
+            reclaim_pending |= low_memory;
             last_ui_activity = now;
         }
         was_heavy_open = heavy_open;
@@ -4052,6 +4060,25 @@ fn run() -> anyhow::Result<()> {
                         gpu.cached_bitmap_count()
                     ),
                 );
+            }
+        }
+        if panel_open || any_animating || had_hotkey || raw_click {
+            last_memory_activity = now;
+        }
+        let reclaim_due_at = if reclaim_pending && !panel_open && !session_locked && !snap.shell_suspended() {
+            let idle_at = last_memory_activity + LOW_MEMORY_IDLE_DELAY;
+            Some(last_memory_reclaim_at.map_or(idle_at, |t| idle_at.max(t + LOW_MEMORY_RECLAIM_INTERVAL)))
+        } else {
+            None
+        };
+        if reclaim_due_at.is_some_and(|due| now >= due) {
+            reclaim_pending = false;
+            if query_self_telemetry().working_set_mb > LOW_MEMORY_WORKING_SET_MIB {
+                gpu.trim_gpu_memory();
+                if reclaim_idle_working_set() {
+                    last_memory_reclaim_at = Some(Instant::now());
+                    logger.debug("perf", "低内存模式已释放空闲工作集");
+                }
             }
         }
         if backdrop_due_at.is_some_and(|due| now >= due) {
@@ -4173,7 +4200,7 @@ fn run() -> anyhow::Result<()> {
                 // On 180Hz/240Hz monitors with software WARP, pace continuous spring animations
                 // smoothly to ~90Hz (~11ms) so 16 WARP CPU threads never thrash while Hardware GPU
                 // runs at full native 180Hz+ VSync!
-                if gpu.renderer_mode == RendererMode::Warp && any_animating {
+                if matches!(gpu.renderer_mode, RendererMode::Warp | RendererMode::LowMemory) && any_animating {
                     let elapsed = last_warp_anim_at.elapsed();
                     if elapsed < Duration::from_millis(10) {
                         let rem = (Duration::from_millis(10) - elapsed).as_millis().clamp(1, 10) as u32;
@@ -4250,6 +4277,9 @@ fn run() -> anyhow::Result<()> {
                     }
                     if let Some(due) = trim_due_at.filter(|_| trim_pending) {
                         ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().clamp(20, 1000) as u32);
+                    }
+                    if let Some(due) = reclaim_due_at.filter(|_| reclaim_pending) {
+                        ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().clamp(20, 2000) as u32);
                     }
                     if let Some(due) = backdrop_due_at {
                         ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().clamp(1, 160) as u32);

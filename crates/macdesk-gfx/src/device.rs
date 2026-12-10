@@ -41,6 +41,8 @@ pub enum RendererMode {
     /// Zero hardware GPU drivers (Windows built-in SIMD WARP software D3D11 + DirectComposition):
     /// eliminates dual-GPU driver loading, cross-adapter PCIe copies, and dGPU wakeups on battery!
     Warp,
+    /// Software rendering with explicit lower memory use in the shell.
+    LowMemory,
     /// Single hardware GPU strictly matched to the adapter that owns the primary desktop monitor
     /// (fixes dual-GPU cross-adapter copies on Optimus/MUX laptops with external displays).
     MatchedHardware,
@@ -50,6 +52,7 @@ impl RendererMode {
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "warp" | "cpu" | "software" => Some(Self::Warp),
+            "low-memory" => Some(Self::LowMemory),
             "hw" | "hardware" | "matched" | "gpu" => Some(Self::MatchedHardware),
             _ => None,
         }
@@ -264,7 +267,7 @@ impl GpuDevice {
             let mut actual_mode = mode;
 
             match mode {
-                RendererMode::Warp => {
+                RendererMode::Warp | RendererMode::LowMemory => {
                     D3D11CreateDevice(
                         None,
                         D3D_DRIVER_TYPE_WARP,
@@ -342,6 +345,7 @@ impl GpuDevice {
                 .unwrap_or_else(|| "Unknown".into());
             let renderer_name = match actual_mode {
                 RendererMode::Warp => format!("WARP ({adapter_desc})"),
+                RendererMode::LowMemory => format!("LowMemory WARP ({adapter_desc})"),
                 RendererMode::MatchedHardware => format!("MatchedGPU ({adapter_desc})"),
             };
 

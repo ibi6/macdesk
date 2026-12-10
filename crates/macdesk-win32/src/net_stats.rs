@@ -7,7 +7,9 @@ use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
@@ -241,6 +243,10 @@ pub fn query_self_telemetry() -> ProcessTelemetry {
         }
     }
     out
+}
+
+pub fn reclaim_idle_working_set() -> bool {
+    unsafe { EmptyWorkingSet(GetCurrentProcess()).is_ok() }
 }
 
 /// Returns the process's TRUE Private Commit (`PrivateUsage`) in MB (without unnecessary IO counter syscall).
