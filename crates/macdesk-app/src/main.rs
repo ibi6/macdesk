@@ -108,6 +108,23 @@ fn media_track(media: &macdesk_core::state::MediaState) -> (String, String, Stri
     (media.app_name.clone(), media.title.clone(), media.artist.clone())
 }
 
+const BACKDROP_SETTLE_DELAY: Duration = Duration::from_millis(160);
+const GPU_TRIM_IDLE_DELAY: Duration = Duration::from_millis(1500);
+const GPU_TRIM_MIN_INTERVAL: Duration = Duration::from_secs(10);
+
+fn gpu_trim_deadline(
+    pending: bool,
+    panel_open: bool,
+    last_activity: Instant,
+    last_trim: Option<Instant>,
+) -> Option<Instant> {
+    if !pending || panel_open {
+        return None;
+    }
+    let idle_until = last_activity + GPU_TRIM_IDLE_DELAY;
+    Some(last_trim.map_or(idle_until, |time| idle_until.max(time + GPU_TRIM_MIN_INTERVAL)))
+}
+
 fn run() -> anyhow::Result<()> {
     // 1. Per-Monitor DPI v2 & STA COM init for Direct2D/DirectWrite/OLE
     let com_initialized = unsafe {
@@ -499,7 +516,10 @@ fn run() -> anyhow::Result<()> {
     let mut was_heavy_open = false;
     let mut prev_stage_open = false;
     let mut last_stage_stats_paint = Instant::now() - Duration::from_secs(10);
-    let mut trim_due_at: Option<Instant> = None;
+    let mut trim_pending = false;
+    let mut last_trim_at = None;
+    let mut last_ui_activity = Instant::now();
+    let mut backdrop_due_at = None;
     let mut last_wa_check = Instant::now();
     let mut post_boot_wa_done = false;
     let mut first_cursor_sync = true;
@@ -1143,7 +1163,10 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
-                WorkerEvent::BackdropReady(bmp) => {
+                WorkerEvent::BackdropReady { blur, bmp } => {
+                    if blur != cfg_store.data.glass_blur {
+                        continue;
+                    }
                     if gpu.set_frosted_wallpaper(bmp.width, bmp.height, &bmp.pixels) {
                         menubar.dirty = true;
                         mark_docks_dirty(&mut dock, &mut secondary_docks);
@@ -1376,6 +1399,9 @@ fn run() -> anyhow::Result<()> {
         // with no popovers/animations active), coalesce to 60Hz (16ms) to slash idle CPU wakeups by >90%,
         // while keeping screen edges, clicks, hover & animations at zero-latency 180Hz!
         let (raw_mouse_ev, raw_click) = take_raw_mouse_flags();
+        if raw_mouse_ev || raw_click || had_hotkey || has_any_window_event() {
+            last_ui_activity = Instant::now();
+        }
         // Zero-cost wake-on-mouse-activity: if any plugged-in 2.4G wireless mouse was asleep on
         // the last scan, schedule ONE debounced re-poll ~900ms after the user moves/clicks so we
         // catch the fresh battery reading while its RF radio is actively awake!
@@ -1816,7 +1842,7 @@ fn run() -> anyhow::Result<()> {
                         bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));
                     }
                     if cfg_store.data.glass_blur != prev_blur {
-                        bg.send(WorkerCommand::RebuildBackdrop(cfg_store.data.glass_blur));
+                        backdrop_due_at = Some(Instant::now());
                     }
                     queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
@@ -2692,7 +2718,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::SetGlassBlur(blur_pct) => {
                     cfg_store.data.glass_blur = blur_pct.min(100);
-                    bg.send(WorkerCommand::RebuildBackdrop(cfg_store.data.glass_blur));
+                    backdrop_due_at = Some(Instant::now() + BACKDROP_SETTLE_DELAY);
                     menubar.dirty = true;
                     mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
@@ -3826,32 +3852,46 @@ fn run() -> anyhow::Result<()> {
                 }
             }
         }
-        // Honest GPU/DXGI resource trim ONLY when closing heavy overlays (NO K32EmptyWorkingSet page-eviction thrashing!)
+        // Ordinary menus release their surfaces on close. Trim shared caches only
+        // after a larger view closes and the desktop has stopped receiving input.
         let heavy_open = (settings.open && !settings.minimized)
             || stage_wall.open
             || widget_gallery.open
-            || overlays.active != ActiveOverlay::None
-            || !popovers.active.is_none();
+            || matches!(overlays.active,
+                ActiveOverlay::Launchpad | ActiveOverlay::WidgetEditor { .. }
+                    | ActiveOverlay::RelayEditor { .. });
         if was_heavy_open && !heavy_open {
-            trim_due_at = Some(now + Duration::from_millis(900));
-        } else if heavy_open {
-            trim_due_at = None;
+            trim_pending = true;
+            last_ui_activity = now;
         }
         was_heavy_open = heavy_open;
 
+        if any_animating {
+            last_ui_activity = now;
+        }
+        let panel_open = heavy_open || !popovers.active.is_none()
+            || overlays.active != ActiveOverlay::None || island.expanded;
+        let trim_due_at = gpu_trim_deadline(trim_pending, panel_open, last_ui_activity, last_trim_at);
         if trim_due_at.is_some_and(|t| now >= t) {
-            trim_due_at = None;
+            trim_pending = false;
+            last_trim_at = Some(now);
             gpu.trim_gpu_memory();
-            let tel = query_self_telemetry();
-            logger.debug(
-                "perf",
-                format!(
-                    "关窗后 DXGI Trim: PrivateCommit={:.1} MB | WorkingSet={:.1} MB | 纹理={}",
-                    tel.private_commit_mb,
-                    tel.working_set_mb,
-                    gpu.cached_bitmap_count()
-                ),
-            );
+            if logger.is_debug() {
+                let tel = query_self_telemetry();
+                logger.debug(
+                    "perf",
+                    format!(
+                        "空闲 DXGI Trim: PrivateCommit={:.1} MB | WorkingSet={:.1} MB | 纹理={}",
+                        tel.private_commit_mb,
+                        tel.working_set_mb,
+                        gpu.cached_bitmap_count()
+                    ),
+                );
+            }
+        }
+        if backdrop_due_at.is_some_and(|due| now >= due) {
+            backdrop_due_at = None;
+            bg.send(WorkerCommand::RebuildBackdrop(cfg_store.data.glass_blur));
         }
         if !auto_update_checked
             && !is_test_run
@@ -4038,8 +4078,11 @@ fn run() -> anyhow::Result<()> {
                         let rem = Duration::from_millis(220).saturating_sub(since.elapsed());
                         ms = ms.min(rem.as_millis().clamp(20, 220) as u32);
                     }
-                    if let Some(due) = trim_due_at {
+                    if let Some(due) = trim_due_at.filter(|_| trim_pending) {
                         ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().clamp(20, 1000) as u32);
+                    }
+                    if let Some(due) = backdrop_due_at {
+                        ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().clamp(1, 160) as u32);
                     }
                     if !post_boot_wa_done && !is_test_run {
                         ms = ms.min(100);
@@ -4153,6 +4196,25 @@ fn detect_hot_corner_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_trim_waits_for_closed_panels_idle_input_and_the_previous_trim() {
+        let now = Instant::now();
+        assert_eq!(gpu_trim_deadline(false, false, now, None), None);
+        assert_eq!(gpu_trim_deadline(true, true, now, None), None);
+        assert_eq!(
+            gpu_trim_deadline(true, false, now, None),
+            Some(now + GPU_TRIM_IDLE_DELAY)
+        );
+        assert_eq!(
+            gpu_trim_deadline(true, false, now + Duration::from_secs(2), Some(now)),
+            Some(now + GPU_TRIM_MIN_INTERVAL)
+        );
+        assert_eq!(
+            gpu_trim_deadline(true, false, now + Duration::from_secs(12), Some(now)),
+            Some(now + Duration::from_secs(12) + GPU_TRIM_IDLE_DELAY)
+        );
+    }
 
     #[test]
     fn hot_corners_never_trigger_on_secondary_monitors() {

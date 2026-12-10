@@ -212,7 +212,7 @@ pub enum WorkerEvent {
     OsEnvUpdated { dark_mode: bool, desktop_icons_visible: bool, current_wallpaper: String },
     LogsUpdated { lines: Vec<String>, file_size_kb: u64, log_file_path: String },
     IconReady(String, Arc<IconBitmap>),
-    BackdropReady(Arc<IconBitmap>),
+    BackdropReady { blur: u8, bmp: Arc<IconBitmap> },
     PruneTrayIcons(HashSet<String>),
     VolumeOsd { volume: u8, muted: bool },
     BrightnessOsd { brightness: u8 },
@@ -593,7 +593,7 @@ impl BackgroundRuntime {
                                     if changed {
                                         if let Some(bmp) = build_frosted_wallpaper_bgra_with_blur(&wall, mw, mh, blur_pct) {
                                             *bsig_c.lock() = Some(sig);
-                                            let _ = ev_tx.send(WorkerEvent::BackdropReady(Arc::new(bmp)));
+                                            let _ = ev_tx.send(WorkerEvent::BackdropReady { blur: blur_pct, bmp: Arc::new(bmp) });
                                         }
                                     }
                                     notify();
@@ -632,7 +632,7 @@ impl BackgroundRuntime {
                                     let sig = wallpaper_backdrop_sig(&wall, mw, mh, blur_pct);
                                     if let Some(bmp) = build_frosted_wallpaper_bgra_with_blur(&wall, mw, mh, blur_pct) {
                                         *bsig_c.lock() = Some(sig);
-                                        let _ = ev_tx.send(WorkerEvent::BackdropReady(Arc::new(bmp)));
+                                        let _ = ev_tx.send(WorkerEvent::BackdropReady { blur: blur_pct, bmp: Arc::new(bmp) });
                                     }
                                     let ai_cfg = cfg_c.lock().ai_quota.clone();
                                     if ai_cfg.enabled {
@@ -758,7 +758,7 @@ impl BackgroundRuntime {
                                         if let Some(bg) = build_frosted_wallpaper_bgra_with_blur(&path, mw, mh, blur_pct) {
                                             *bsig_c.lock() = Some(sig);
                                             let _ = ev_tx
-                                                .send(WorkerEvent::BackdropReady(Arc::new(bg)));
+                                                .send(WorkerEvent::BackdropReady { blur: blur_pct, bmp: Arc::new(bg) });
                                         }
                                         let _ = ev_tx.send(WorkerEvent::WallpaperApplied(path));
                                         notify();
@@ -767,7 +767,7 @@ impl BackgroundRuntime {
                                 WorkerCommand::PickLocalWallpaper => {
                                     let ev_tx2 = ev_tx.clone();
                                     let bsig2 = bsig_c.clone();
-                                    let blur_pct = cfg_c.lock().glass_blur;
+                                    let cfg_2 = cfg_c.clone();
                                     let notify2 = notify_bg.clone();
                                     std::thread::spawn(move || {
                                         if let Some(picked) = pick_file_dialog(
@@ -791,14 +791,16 @@ impl BackgroundRuntime {
                                                 let (mon, _) = get_primary_monitor_rects();
                                                 let mw = mon.width().max(1280);
                                                 let mh = mon.height().max(720);
+                                                let blur_pct = cfg_2.lock().glass_blur;
                                                 let sig = wallpaper_backdrop_sig(&picked, mw, mh, blur_pct);
                                                 if let Some(bg) =
                                                     build_frosted_wallpaper_bgra_with_blur(&picked, mw, mh, blur_pct)
                                                 {
                                                     *bsig2.lock() = Some(sig);
-                                                    let _ = ev_tx2.send(WorkerEvent::BackdropReady(
-                                                        Arc::new(bg),
-                                                    ));
+                                                    let _ = ev_tx2.send(WorkerEvent::BackdropReady {
+                                                        blur: blur_pct,
+                                                        bmp: Arc::new(bg),
+                                                    });
                                                 }
                                                 let _ = ev_tx2
                                                     .send(WorkerEvent::WallpaperApplied(picked));
@@ -1047,9 +1049,10 @@ impl BackgroundRuntime {
                                     let mh = mon.height().max(720);
                                     let sig = wallpaper_backdrop_sig(&wall, mw, mh, blur_pct);
                                     if bsig_c.lock().as_ref() != Some(&sig) {
+                                        log_c.debug("perf", format!("重建壁纸模糊: {blur_pct}%"));
                                         if let Some(bmp) = build_frosted_wallpaper_bgra_with_blur(&wall, mw, mh, blur_pct) {
                                             *bsig_c.lock() = Some(sig);
-                                            let _ = ev_tx.send(WorkerEvent::BackdropReady(Arc::new(bmp)));
+                                            let _ = ev_tx.send(WorkerEvent::BackdropReady { blur: blur_pct, bmp: Arc::new(bmp) });
                                             notify();
                                         }
                                     }
@@ -1172,7 +1175,7 @@ impl BackgroundRuntime {
                         build_frosted_wallpaper_bgra_with_blur(&init_wall, mw, mh, init_blur)
                     {
                         *bsig_h.lock() = Some(init_sig);
-                        let _ = ev_tx_h.send(WorkerEvent::BackdropReady(Arc::new(bg_bmp)));
+                        let _ = ev_tx_h.send(WorkerEvent::BackdropReady { blur: init_blur, bmp: Arc::new(bg_bmp) });
                         notify_h();
                     }
 
