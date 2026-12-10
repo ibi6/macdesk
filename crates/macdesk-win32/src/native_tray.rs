@@ -13,7 +13,7 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, FindWindowExW, GetDlgCtrlID, GetWindowThreadProcessId, IsWindowVisible,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SendMessageTimeoutW, ShowWindowAsync,
 };
 use windows::core::{Interface, PCWSTR};
 
@@ -23,10 +23,18 @@ enum Lookup<T> {
     Ambiguous,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverflowReveal {
+    Unavailable,
+    AlreadyVisible,
+    Requested,
+}
+
 trait TrayAccess {
     type Icon;
     fn lookup(&mut self, item: &TrayAppItem) -> Lookup<Self::Icon>;
-    fn reveal_overflow(&mut self) -> bool;
+    fn reveal_overflow(&mut self, explicit: bool) -> OverflowReveal;
+    fn dismiss_overflow(&mut self);
     fn invoke(&mut self, icon: Self::Icon, right: bool) -> bool;
     fn settle(&mut self) {}
 }
@@ -37,7 +45,8 @@ fn dispatch<A: TrayAccess>(access: &mut A, item: &TrayAppItem, right: bool) -> b
         Lookup::Ambiguous => return false,
         Lookup::Missing => {}
     }
-    if !access.reveal_overflow() {
+    let reveal = access.reveal_overflow(false);
+    if reveal == OverflowReveal::Unavailable {
         return false;
     }
     for attempt in 0..6 {
@@ -45,10 +54,18 @@ fn dispatch<A: TrayAccess>(access: &mut A, item: &TrayAppItem, right: bool) -> b
             access.settle();
         }
         match access.lookup(item) {
-            Lookup::Found(icon) => return access.invoke(icon, right),
-            Lookup::Ambiguous => return false,
+            Lookup::Found(icon) => {
+                if access.invoke(icon, right) {
+                    return true;
+                }
+                break;
+            }
+            Lookup::Ambiguous => break,
             Lookup::Missing => {}
         }
+    }
+    if reveal == OverflowReveal::Requested {
+        access.dismiss_overflow();
     }
     false
 }
@@ -70,12 +87,50 @@ fn is_chevron(class: &str, id: &str, name: &str) -> bool {
             ))
 }
 
+const OVERFLOW_CLASSES: [&str; 2] = [
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+];
+
+fn primary_taskbar() -> Option<HWND> {
+    let class = to_wide("Shell_TrayWnd");
+    unsafe { FindWindowExW(None, None, PCWSTR(class.as_ptr()), PCWSTR::null()).ok() }
+}
+
+fn visible_overflow() -> Option<HWND> {
+    unsafe {
+        let mut shell_pid = 0;
+        GetWindowThreadProcessId(primary_taskbar()?, Some(&mut shell_pid));
+        if shell_pid == 0 {
+            return None;
+        }
+        for class in OVERFLOW_CLASSES {
+            let class = to_wide(class);
+            let mut previous = None;
+            for _ in 0..16 {
+                let Ok(hwnd) = FindWindowExW(None, previous, PCWSTR(class.as_ptr()), PCWSTR::null())
+                else {
+                    break;
+                };
+                previous = Some(hwnd);
+                if IsWindowVisible(hwnd).as_bool() {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == shell_pid {
+                        return Some(hwnd);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 fn classic_chevron() -> Option<HWND> {
     unsafe {
-        let shell = to_wide("Shell_TrayWnd");
         let notify = to_wide("TrayNotifyWnd");
         let button = to_wide("Button");
-        let shell = FindWindowExW(None, None, PCWSTR(shell.as_ptr()), PCWSTR::null()).ok()?;
+        let shell = primary_taskbar()?;
         let notify =
             FindWindowExW(Some(shell), None, PCWSTR(notify.as_ptr()), PCWSTR::null()).ok()?;
         let mut shell_pid = 0;
@@ -171,8 +226,8 @@ impl UiaTrayAccess {
             let mut matches: Vec<IUIAutomationElement> = Vec::new();
             for (root_class, overflow) in [
                 ("Shell_TrayWnd", false),
-                ("NotifyIconOverflowWindow", true),
-                ("TopLevelWindowForOverflowXamlIsland", true),
+                (OVERFLOW_CLASSES[0], true),
+                (OVERFLOW_CLASSES[1], true),
                 ("XamlExplorerHostIslandWindow", false),
                 ("XamlExplorerHostIslandWindow_WASDK", false),
             ] {
@@ -293,50 +348,57 @@ impl TrayAccess for UiaTrayAccess {
             _ => Lookup::Ambiguous,
         }
     }
-    fn reveal_overflow(&mut self) -> bool {
+    fn reveal_overflow(&mut self, explicit: bool) -> OverflowReveal {
         if Instant::now() >= self.deadline {
-            return false;
+            return OverflowReveal::Unavailable;
+        }
+        if visible_overflow().is_some() {
+            return OverflowReveal::AlreadyVisible;
+        }
+        if !explicit
+            && !primary_taskbar().is_some_and(|bar| unsafe { IsWindowVisible(bar).as_bool() })
+        {
+            return OverflowReveal::Unavailable;
         }
         unsafe {
-            for class in [
-                "NotifyIconOverflowWindow",
-                "TopLevelWindowForOverflowXamlIsland",
-            ] {
-                let class = to_wide(class);
-                if let Ok(hwnd) = FindWindowExW(None, None, PCWSTR(class.as_ptr()), PCWSTR::null())
-                {
-                    if IsWindowVisible(hwnd).as_bool() {
-                        return true;
-                    }
-                }
-            }
-            // A hidden Shell_TrayWnd exposes an empty UIA tree on Windows 10.
-            // Target only its actual chevron Button, never a taskbar application button.
+            // Explorer can put the classic popup at the screen origin if its anchor is hidden.
+            // The explicit action restores the taskbar separately before it asks to open it.
             if let Some(button) = classic_chevron() {
                 let clicked = click_classic_chevron(button);
                 if let Some(log) = &self.logger {
                     log.debug("tray", format!("classic chevron clicked={clicked}"));
                 }
-                return clicked;
+                return if clicked {
+                    OverflowReveal::Requested
+                } else {
+                    OverflowReveal::Unavailable
+                };
             }
             let mut matches = self.find(None);
             if let Some(log) = &self.logger {
                 log.debug("tray", format!("UIA chevron matches={}", matches.len()));
             }
             if matches.len() != 1 {
-                return false;
+                return OverflowReveal::Unavailable;
             }
             let chevron = matches.pop().unwrap();
             if Instant::now() >= self.deadline {
-                return false;
+                return OverflowReveal::Unavailable;
+            }
+            if visible_overflow().is_some() {
+                return OverflowReveal::AlreadyVisible;
             }
             if let Ok(pattern) = chevron.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                 UIA_ExpandCollapsePatternId,
             ) {
                 if pattern.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Expanded) {
-                    return true;
+                    return OverflowReveal::AlreadyVisible;
                 }
-                return pattern.Expand().is_ok();
+                return if pattern.Expand().is_ok() {
+                    OverflowReveal::Requested
+                } else {
+                    OverflowReveal::Unavailable
+                };
             }
             // Invoke only once: repeated toggles would close an overflow that just opened.
             let invoked = chevron
@@ -345,7 +407,17 @@ impl TrayAccess for UiaTrayAccess {
             if let Some(log) = &self.logger {
                 log.debug("tray", format!("UIA chevron invoked={invoked}"));
             }
-            invoked
+            if invoked {
+                OverflowReveal::Requested
+            } else {
+                OverflowReveal::Unavailable
+            }
+        }
+    }
+    fn dismiss_overflow(&mut self) {
+        if let Some(hwnd) = visible_overflow() {
+            // Post the visibility change without waiting on Explorer's UI thread.
+            unsafe { let _ = ShowWindowAsync(hwnd, SW_HIDE); }
         }
     }
     fn invoke(&mut self, icon: Self::Icon, right: bool) -> bool {
@@ -471,24 +543,15 @@ fn reveal_on_uia_thread(logger: Arc<Logger>) -> bool {
             deadline,
             logger: Some(logger),
         };
-        if !access.reveal_overflow() {
+        if access.reveal_overflow(true) == OverflowReveal::Unavailable {
             return false;
         }
         for attempt in 0..6 {
             if attempt > 0 {
                 access.settle();
             }
-            for class in [
-                "NotifyIconOverflowWindow",
-                "TopLevelWindowForOverflowXamlIsland",
-            ] {
-                let class = to_wide(class);
-                if let Ok(hwnd) = FindWindowExW(None, None, PCWSTR(class.as_ptr()), PCWSTR::null())
-                {
-                    if IsWindowVisible(hwnd).as_bool() {
-                        return true;
-                    }
-                }
+            if visible_overflow().is_some() {
+                return true;
             }
         }
         false
@@ -521,9 +584,12 @@ mod tests {
             self.events.push("find");
             self.responses.pop_front().unwrap_or(Lookup::Missing)
         }
-        fn reveal_overflow(&mut self) -> bool {
+        fn reveal_overflow(&mut self, _: bool) -> OverflowReveal {
             self.events.push("expand");
-            true
+            OverflowReveal::Requested
+        }
+        fn dismiss_overflow(&mut self) {
+            self.events.push("dismiss");
         }
         fn invoke(&mut self, icon: u32, right: bool) -> bool {
             assert_eq!(icon, 7);
@@ -570,7 +636,8 @@ mod tests {
                 .count(),
             1
         );
-        assert!(fake.events.len() <= 8);
+        assert_eq!(fake.events.last(), Some(&"dismiss"));
+        assert!(fake.events.len() <= 9);
         assert!(!is_chevron("Button", "SystemTrayIcon", "PixPin"));
         assert!(is_chevron("SystemTray.ChevronIconView", "", ""));
     }
