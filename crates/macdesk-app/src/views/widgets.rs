@@ -2,6 +2,7 @@ use crate::actions::AppAction;
 use super::media_controls::{draw_media_tile, draw_transport};
 use chrono::{Datelike, Local, NaiveDate};
 use macdesk_core::config::{MacDeskConfig, WidgetItemConfig};
+use macdesk_core::dock_metrics::ScreenRect;
 use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::lunar::solar_to_lunar;
 use macdesk_core::state::{AppSnapshot, PeripheralBattery, PeripheralKind};
@@ -293,8 +294,9 @@ struct WidgetSlot {
 pub struct WidgetsView {
     pub test_windows: bool,
     slots: Vec<WidgetSlot>,
-    screen_w: i32,
-    screen_h: i32,
+    monitor: ScreenRect,
+    monitor_dpi: Option<f32>,
+    monitor_changed: bool,
     pub dirty: bool,
 }
 
@@ -303,8 +305,9 @@ impl WidgetsView {
         Ok(Self {
             test_windows: false,
             slots: Vec::with_capacity(8),
-            screen_w,
-            screen_h,
+            monitor: ScreenRect { left: 0, top: 0, right: screen_w, bottom: screen_h },
+            monitor_dpi: None,
+            monitor_changed: true,
             dirty: true,
         })
     }
@@ -351,14 +354,21 @@ impl WidgetsView {
         }
     }
 
-    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
-        self.screen_w = screen_w;
-        self.screen_h = screen_h;
-        for s in &mut self.slots {
-            s.win.refresh_dpi_scale();
-            s.dirty = true;
+    pub fn set_monitor(&mut self, monitor: ScreenRect) {
+        let dpi = macdesk_win32::windows::monitor_dpi_scale(monitor);
+        if self.monitor == monitor && self.monitor_dpi == dpi {
+            return;
         }
-        self.dirty = true;
+        self.monitor = monitor;
+        self.monitor_dpi = dpi;
+        self.monitor_changed = true;
+        for slot in &mut self.slots {
+            if slot.press_start_screen.take().is_some() {
+                slot.win.release_capture();
+            }
+            slot.dragging = false;
+        }
+        self.mark_all_dirty();
     }
 
     pub fn reset_positions(&mut self, cfg: &mut MacDeskConfig) {
@@ -380,15 +390,10 @@ impl WidgetsView {
         }
     }
 
-    /// After resizing a widget (e.g. `1x1` -> `2x2`), clamps it inside the primary desktop
+    /// After resizing a widget (e.g. `1x1` -> `2x2`), clamps it inside the widget display
     /// and relocates it to the nearest clean non-overlapping slot if it would now cover a neighbor!
     pub fn relocate_if_overlapping(&mut self, cfg: &mut MacDeskConfig, id: &str, dpi_hint: f32) {
-        let dpi = self
-            .slots
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.win.dpi_scale.max(0.5))
-            .unwrap_or_else(|| dpi_hint.max(0.5));
+        let dpi = self.monitor_dpi.unwrap_or(dpi_hint).max(0.5);
         let Some(target_idx) = cfg.widgets.items.iter().position(|w| w.id == id) else {
             return;
         };
@@ -426,8 +431,8 @@ impl WidgetsView {
         }
 
         if neighbors.iter().any(|&o| rects_overlap(cur_rect, o, 4.0)) {
-            let log_screen_w = self.screen_w as f32 / dpi;
-            let log_screen_h = self.screen_h as f32 / dpi;
+            let log_screen_w = self.monitor.width() as f32 / dpi;
+            let log_screen_h = self.monitor.height() as f32 / dpi;
             let (lx, ly) = find_free_widget_slot(&target_size, log_screen_w, log_screen_h, &neighbors);
             let (nx, ny) = self.clamp_phys_pos(
                 dpi,
@@ -449,14 +454,15 @@ impl WidgetsView {
         let phys_w = (win_w as f32 * dpi).round() as i32;
         let phys_h = (win_h as f32 * dpi).round() as i32;
         let min_x = 4;
-        let max_x = (self.screen_w - phys_w - 4).max(min_x);
+        let max_x = (self.monitor.width() - phys_w - 4).max(min_x);
         let min_y = (34.0 * dpi).round() as i32;
-        let max_y = (self.screen_h - phys_h - (8.0 * dpi).round() as i32).max(min_y);
+        let max_y = (self.monitor.height() - phys_h - (8.0 * dpi).round() as i32).max(min_y);
         (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
     }
 
     fn sync_slots(&mut self, cfg: &mut MacDeskConfig, dpi_hint: f32) -> bool {
         let mut positions_assigned = false;
+        let monitor_changed = std::mem::take(&mut self.monitor_changed);
 
         // Drop slots whose widget was removed from config
         let valid_ids: std::collections::HashSet<&str> = cfg
@@ -468,8 +474,8 @@ impl WidgetsView {
             .collect();
         self.slots.retain(|s| valid_ids.contains(s.id.as_str()));
 
-        // Use real primary-monitor DPI scale (never fall back to 1.0 on 4K/150% screens!)
-        let dpi = dpi_hint.max(0.5);
+        // Saved positions are physical pixels relative to the selected monitor's origin.
+        let dpi = self.monitor_dpi.unwrap_or(dpi_hint).max(0.5);
         if let Some(previous) = cfg.widgets.position_scale.filter(|value| *value > 0.0) {
             if (previous - dpi).abs() > 0.001 {
                 for item in &mut cfg.widgets.items {
@@ -479,8 +485,8 @@ impl WidgetsView {
             }
         }
         cfg.widgets.position_scale = Some(dpi);
-        let log_screen_w = self.screen_w as f32 / dpi;
-        let log_screen_h = self.screen_h as f32 / dpi;
+        let log_screen_w = self.monitor.width() as f32 / dpi;
+        let log_screen_h = self.monitor.height() as f32 / dpi;
 
         // Gather already-positioned widgets so new/unpositioned widgets never overlap them
         let mut occupied: Vec<(f32, f32, f32, f32)> = Vec::new();
@@ -507,36 +513,32 @@ impl WidgetsView {
                 positions_assigned = true;
             }
 
-            let target_x = item.x.unwrap_or(20);
-            let target_y = item.y.unwrap_or(46);
-            let sw = self.screen_w;
-            let sh = self.screen_h;
+            let (x, y) = self.clamp_phys_pos(
+                dpi, win_w, win_h, item.x.unwrap_or(20), item.y.unwrap_or(46),
+            );
+            let x = self.monitor.left + x;
+            let y = self.monitor.top + y;
 
             if let Some(slot) = self.slots.iter_mut().find(|s| s.id == item.id) {
-                let s_dpi = slot.win.dpi_scale.max(0.5);
-                let phys_w = (win_w as f32 * s_dpi).round() as i32;
-                let phys_h = (win_h as f32 * s_dpi).round() as i32;
-                let max_x = (sw - phys_w - 4).max(4);
-                let min_y = (34.0 * s_dpi).round() as i32;
-                let max_y = (sh - phys_h - (8.0 * s_dpi).round() as i32).max(min_y);
-                let cx = target_x.clamp(4, max_x);
-                let cy = target_y.clamp(min_y, max_y);
                 if slot.size != item.size
                     || slot.kind != item.kind
                     || slot.win.width != win_w
                     || slot.win.height != win_h
-                    || (!slot.dragging && (slot.win.x != cx || slot.win.y != cy))
+                    || (!slot.dragging && (slot.win.x != x || slot.win.y != y))
                 {
                     slot.kind = item.kind.clone();
                     slot.size = item.size.clone();
-                    slot.win.set_bounds(cx, cy, win_w, win_h);
+                    slot.win.set_bounds(x, y, win_w, win_h);
+                    slot.dirty = true;
+                }
+                if monitor_changed && slot.win.refresh_dpi_scale() {
                     slot.dirty = true;
                 }
             } else if let Ok(mut win) = ComposedWindow::new(
                 &format!("MacDesk Widget {}", item.id),
                 WindowSpec {
-                    x: target_x,
-                    y: target_y,
+                    x,
+                    y,
                     width: win_w,
                     height: win_h,
                     topmost: false,
@@ -548,8 +550,6 @@ impl WidgetsView {
                 // Single-buffered IDCompositionSurface cuts Desktop Widget pixel memory by 50%!
                 if self.test_windows { win.expose_test_window(); }
                 win.set_single_buffered(true);
-                let (cx, cy) = self.clamp_phys_pos(dpi, win_w, win_h, target_x, target_y);
-                win.set_bounds(cx, cy, win_w, win_h);
                 win.refresh_dpi_scale();
                 self.slots.push(WidgetSlot {
                     id: item.id.clone(),
@@ -609,7 +609,7 @@ impl WidgetsView {
                                     self.dirty = true;
                                 }
                                 if slot.dragging {
-                                    let (mon, _) = macdesk_win32::windows::get_primary_monitor_rects();
+                                    let mon = self.monitor;
                                     let scale = slot.win.dpi_scale.max(0.5);
                                     let phys_w = (slot.win.width as f32 * scale).round() as i32;
                                     let phys_h = (slot.win.height as f32 * scale).round() as i32;
@@ -627,8 +627,8 @@ impl WidgetsView {
                                         if let Some(item) =
                                             cfg.widgets.items.iter_mut().find(|w| w.id == slot.id)
                                         {
-                                            item.x = Some(nx);
-                                            item.y = Some(ny);
+                                            item.x = Some(nx - mon.left);
+                                            item.y = Some(ny - mon.top);
                                         }
                                         if slot.last_drag_paint.elapsed() >= Duration::from_millis(16) {
                                             slot.last_drag_paint = Instant::now();
@@ -699,7 +699,7 @@ impl WidgetsView {
                         if slot.dragging {
                             slot.dragging = false;
                             // Smart magnetic edge snap to neighboring widgets (flush or exact 12px gap!)
-                            let (mon, _) = macdesk_win32::windows::get_primary_monitor_rects();
+                            let mon = self.monitor;
                             let scale = slot.win.dpi_scale.max(0.5);
                             let (cw, ch) = widget_card_dims(&slot.size);
                             let cur_lx = (slot.win.x - mon.left) as f32 / scale + CARD_PAD;
@@ -713,8 +713,8 @@ impl WidgetsView {
                                 if let (Some(ox), Some(oy)) = (other.x, other.y) {
                                     let (ow, oh) = widget_card_dims(&other.size);
                                     neighbors.push((
-                                        (ox - mon.left) as f32 / scale + CARD_PAD,
-                                        (oy - mon.top) as f32 / scale + CARD_PAD,
+                                        ox as f32 / scale + CARD_PAD,
+                                        oy as f32 / scale + CARD_PAD,
                                         ow,
                                         oh,
                                     ));
@@ -737,8 +737,8 @@ impl WidgetsView {
                             if let Some(item) =
                                 cfg.widgets.items.iter_mut().find(|w| w.id == slot.id)
                             {
-                                item.x = Some(fx);
-                                item.y = Some(fy);
+                                item.x = Some(fx - mon.left);
+                                item.y = Some(fy - mon.top);
                             }
                             slot.dirty = true;
                             self.dirty = true;

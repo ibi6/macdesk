@@ -143,8 +143,9 @@ pub struct DockBoxConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct DockConfig {
     pub enabled: bool,
-    /// Render a second Dock on every active non-primary monitor.
+    /// Render a Dock on every active non-primary monitor, independently of the primary Dock.
     pub secondary_enabled: bool,
+    pub secondary: SecondaryDockConfig,
     pub icon_size: f32,
     pub magnify: bool,
     pub magnify_size: f32,
@@ -178,6 +179,7 @@ impl Default for DockConfig {
         Self {
             enabled: true,
             secondary_enabled: false,
+            secondary: SecondaryDockConfig::default(),
             icon_size: 50.0,
             magnify: true,
             magnify_size: 84.0,
@@ -205,6 +207,33 @@ impl Default for DockConfig {
             custom_boxes: Vec::new(),
             hidden_apps: Vec::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SecondaryDockConfig {
+    pub icon_size: Option<f32>,
+    pub bottom_offset: Option<f32>,
+    pub hide_mode: Option<String>,
+    pub show_preview: Option<bool>,
+    pub show_running: Option<bool>,
+}
+
+impl DockConfig {
+    pub fn for_secondary(&self) -> Self {
+        let mut dock = self.clone();
+        dock.enabled = self.secondary_enabled;
+        dock.reserve = false;
+        dock.icon_size = self.secondary.icon_size.unwrap_or(self.icon_size);
+        dock.bottom_offset = self.secondary.bottom_offset.unwrap_or(self.bottom_offset);
+        if let Some(mode) = &self.secondary.hide_mode {
+            dock.hide_mode.clone_from(mode);
+            dock.auto_hide = mode == "always";
+        }
+        dock.show_preview = self.secondary.show_preview.unwrap_or(self.show_preview);
+        dock.show_running = self.secondary.show_running.unwrap_or(self.show_running);
+        dock
     }
 }
 
@@ -263,12 +292,35 @@ pub fn should_reserve_menubar_work_area(cfg: &MenuBarConfig) -> bool {
 #[serde(rename_all = "camelCase", default)]
 pub struct TaskbarConfig {
     pub mode: String, // normal | hidden | autohide
+    pub secondary_mode: SecondaryTaskbarMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SecondaryTaskbarMode {
+    #[default]
+    WithDock,
+    FollowPrimary,
+    Show,
+    Hide,
+}
+
+impl SecondaryTaskbarMode {
+    pub fn hidden(self, secondary_dock_enabled: bool, primary_hidden: bool) -> bool {
+        match self {
+            Self::WithDock => secondary_dock_enabled,
+            Self::FollowPrimary => primary_hidden,
+            Self::Show => false,
+            Self::Hide => true,
+        }
+    }
 }
 
 impl Default for TaskbarConfig {
     fn default() -> Self {
         Self {
             mode: "normal".into(),
+            secondary_mode: SecondaryTaskbarMode::WithDock,
         }
     }
 }
@@ -785,6 +837,7 @@ pub fn default_widget_items() -> Vec<WidgetItemConfig> {
 #[serde(rename_all = "camelCase", default)]
 pub struct WidgetsConfig {
     pub position_scale: Option<f32>,
+    pub on_secondary_display: bool,
     pub enabled: bool,
     pub locked: bool,
     pub items: Vec<WidgetItemConfig>,
@@ -804,6 +857,7 @@ impl Default for WidgetsConfig {
     fn default() -> Self {
         Self {
             position_scale: None,
+            on_secondary_display: false,
             enabled: true,
             locked: false,
             items: default_widget_items(),
@@ -1322,6 +1376,30 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_secondary_dock_inherits_primary_settings_and_can_be_overridden() {
+        let mut cfg: MacDeskConfig = serde_json::from_str(
+            r#"{"dock":{"enabled":false,"secondaryEnabled":true,"iconSize":54},"taskbar":{"mode":"normal"}}"#,
+        ).unwrap();
+        let inherited = cfg.dock.for_secondary();
+        assert!(inherited.enabled);
+        assert_eq!(inherited.icon_size, 54.0);
+        assert!(cfg.taskbar.secondary_mode.hidden(inherited.enabled, false));
+        assert!(!cfg.taskbar.secondary_mode.hidden(false, true));
+
+        cfg.dock.secondary.icon_size = Some(38.0);
+        cfg.dock.secondary.show_preview = Some(false);
+        cfg.dock.secondary.hide_mode = Some("always".into());
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let loaded: MacDeskConfig = serde_json::from_str(&saved).unwrap();
+        let secondary = loaded.dock.for_secondary();
+        assert_eq!(secondary.icon_size, 38.0);
+        assert!(!secondary.show_preview);
+        assert!(secondary.auto_hide);
+        assert!(!loaded.dock.auto_hide);
+        assert_eq!(loaded.dock.icon_size, 54.0);
+    }
 
     #[test]
     fn atomic_save_and_corrupt_recovery() {

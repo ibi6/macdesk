@@ -22,7 +22,7 @@ use macdesk_core::ai_quota::{merge_ai_quota_providers, AiProviderQuota};
 use macdesk_core::compatibility::{native_compatibility_app, native_system_surface, toggle_native_app};
 use macdesk_core::config::{
     should_reserve_menubar_work_area, AiRelayConfig, ConfigStore, DockPin, HotCornersConfig,
-    LaunchpadCategory, WidgetItemConfig,
+    LaunchpadCategory, MacDeskConfig, SecondaryTaskbarMode, WidgetItemConfig,
 };
 use macdesk_core::dock_metrics::{should_reserve_dock_work_area, ScreenRect};
 use macdesk_core::island_model::format_net_speed_short;
@@ -58,7 +58,7 @@ use macdesk_win32::windows::{
     power_action, primary_bottom_taskbar_height_px,
     refit_maximized_windows_to_work_area, relaunch_as_admin, restore_default_work_area,
     restore_original_system_state, set_gamma_brightness, set_keep_awake, set_night_shift,
-    set_primary_work_area_insets, set_taskbar_mode, set_taskbar_mode_explicit, show_desktop,
+    set_primary_work_area_insets, set_secondary_taskbars_hidden, set_taskbar_mode, set_taskbar_mode_explicit, show_desktop,
     snap_foreground_window, snapshot_original_system_state, toggle_pin_top, SnapLayout,
 };
 use std::collections::{HashMap, HashSet};
@@ -206,6 +206,7 @@ fn run() -> anyhow::Result<()> {
         let panic_logger = logger.clone();
         std::panic::set_hook(Box::new(move |info| {
             set_taskbar_guard_hidden(false);
+            set_secondary_taskbars_hidden(false);
             set_taskbar_mode_explicit("normal", false);
             let loc = info
                 .location()
@@ -329,26 +330,13 @@ fn run() -> anyhow::Result<()> {
     if cfg_store.data.taskbar.mode != "normal" && !is_test_run {
         set_taskbar_mode(&cfg_store.data.taskbar.mode);
     }
-    let sync_taskbar_lift =
-        |dock: &mut DockView,
-         popovers: &mut PopoverHost,
-         cfg: &macdesk_core::config::MacDeskConfig,
-         temp_tb: bool| {
-            let effective_visible = match cfg.taskbar.mode.as_str() {
-                "normal" => !temp_tb,
-                "hidden" => temp_tb,
-                _ => false,
-            };
-            let lift = if effective_visible {
-                primary_bottom_taskbar_height_px()
-            } else {
-                0
-            };
-            dock.set_taskbar_lift_px(lift);
-            popovers.set_taskbar_lift_px(lift);
-        };
+    let sync_taskbar_lift = |dock: &mut DockView, popovers: &mut PopoverHost| {
+        let lift = primary_bottom_taskbar_height_px();
+        dock.set_taskbar_lift_px(lift);
+        popovers.set_taskbar_lift_px(lift);
+    };
     if !is_test_run {
-        sync_taskbar_lift(&mut dock, &mut popovers, &cfg_store.data, false);
+        sync_taskbar_lift(&mut dock, &mut popovers);
     }
     // Reserve top MenuBar + bottom Dock work areas cleanly so maximized windows NEVER lose their
     // titlebars, search bars, or top-right minimize/maximize/close buttons!
@@ -467,8 +455,12 @@ fn run() -> anyhow::Result<()> {
         bg.register_own_hwnd(h);
     }
     let mut refresh_secondary_docks = true;
+    let mut applied_secondary_taskbar_hidden = None;
+    let mut has_secondary_display = false;
+    let mut previous_widgets_on_secondary = false;
     let mut secondary_enabled = false;
-    let mut secondary_config = cfg_store.data.dock.clone();
+    let mut previous_dock_config = cfg_store.data.dock.clone();
+    let mut secondary_config = previous_dock_config.for_secondary();
 
     let (hk_tx, hk_rx) = unbounded::<HotkeyEvent>();
     if !is_test_run {
@@ -682,9 +674,9 @@ fn run() -> anyhow::Result<()> {
                         }
                     }
 
-                    dock.sync_hide_target(&cfg_store.data, &snap);
+                    dock.sync_hide_target(&cfg_store.data, &cfg_store.data.dock, &snap);
                     for secondary in &mut secondary_docks {
-                        secondary.sync_hide_target(&cfg_store.data, &snap);
+                        secondary.sync_hide_target(&cfg_store.data, &secondary_config, &snap);
                     }
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
                     if next_fs && matches!(popovers.active, ActivePopover::DockPreview { .. }) {
@@ -1516,10 +1508,10 @@ fn run() -> anyhow::Result<()> {
                 &snap,
                 popovers.is_top_popover_open(),
             );
-            dock.update_global_cursor(gx, gy, &cfg_store.data, &snap);
+            dock.update_global_cursor(gx, gy, &cfg_store.data, &cfg_store.data.dock, &snap);
             for secondary in &mut secondary_docks {
                 let dpi = secondary.win.dpi_scale.max(0.5);
-                secondary.update_global_cursor(gx_phys as f32 / dpi, gy_phys as f32 / dpi, &cfg_store.data, &snap);
+                secondary.update_global_cursor(gx_phys as f32 / dpi, gy_phys as f32 / dpi, &cfg_store.data, &secondary_config, &snap);
             }
             island.update_global_cursor(gx, gy);
             let preview_dock = popovers.dock_monitor().and_then(|rect|
@@ -1636,7 +1628,7 @@ fn run() -> anyhow::Result<()> {
             menubar.handle_events(&mut actions);
             dock.handle_events(&cfg_store.data.dock, &mut actions);
             for secondary in &mut secondary_docks {
-                secondary.handle_events(&cfg_store.data.dock, &mut actions);
+                secondary.handle_events(&secondary_config, &mut actions);
             }
             island.handle_events(&mut actions);
             widgets.handle_events(&mut cfg_store.data, &mut actions);
@@ -1812,8 +1804,7 @@ fn run() -> anyhow::Result<()> {
                         temp_taskbar_visible = true;
                         set_taskbar_guard_hidden(false);
                         set_taskbar_mode("normal");
-                        bg.send(WorkerCommand::SetTempTaskbarVisible(true));
-                        sync_taskbar_lift(&mut dock, &mut popovers, &cfg_store.data, true);
+                        sync_taskbar_lift(&mut dock, &mut popovers);
                     }
                     bg.send(WorkerCommand::OpenNativeTray);
                 }
@@ -2533,12 +2524,7 @@ fn run() -> anyhow::Result<()> {
                             &own_hwnd_set,
                             true, snap.native_compatibility,
                         );
-                        sync_taskbar_lift(
-                            &mut dock,
-                            &mut popovers,
-                            &cfg_store.data,
-                            temp_taskbar_visible,
-                        );
+                        sync_taskbar_lift(&mut dock, &mut popovers);
                     }
                     queue_save_cfg(&bg, &cfg_store);
                     mark_docks_dirty(&mut dock, &mut secondary_docks);
@@ -2647,7 +2633,7 @@ fn run() -> anyhow::Result<()> {
                     });
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
-                    dock.sync_hide_target(&cfg_store.data, &snap);
+                    dock.sync_hide_target(&cfg_store.data, &cfg_store.data.dock, &snap);
                     menubar.dirty = true;
                     mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
@@ -2678,7 +2664,7 @@ fn run() -> anyhow::Result<()> {
                     });
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
-                    dock.sync_hide_target(&cfg_store.data, &snap);
+                    dock.sync_hide_target(&cfg_store.data, &cfg_store.data.dock, &snap);
                     menubar.dirty = true;
                     mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
@@ -2710,7 +2696,7 @@ fn run() -> anyhow::Result<()> {
                     });
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
-                    dock.sync_hide_target(&cfg_store.data, &snap);
+                    dock.sync_hide_target(&cfg_store.data, &cfg_store.data.dock, &snap);
                     menubar.dirty = true;
                     mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
@@ -2836,12 +2822,15 @@ fn run() -> anyhow::Result<()> {
                     logger.debug("taskbar", format!("切换任务栏模式 -> {mode}"));
                     let prev_mode = cfg_store.data.taskbar.mode.clone();
                     temp_taskbar_visible = false;
-                    bg.send(WorkerCommand::SetTempTaskbarVisible(false));
                     cfg_store.data.taskbar.mode = mode.clone();
                     // Only clear Windows OS auto-hide if the user explicitly switched AWAY from
                     // MacDesk's "autohide" mode to "normal"; otherwise preserve OS auto-hide & resync Explorer!
                     let explicit_disable_autohide = mode == "normal" && prev_mode == "autohide";
-                    set_taskbar_mode_explicit(&mode, explicit_disable_autohide);
+                    if !is_test_run && !snap.native_compatibility {
+                        set_taskbar_mode_explicit(&mode, explicit_disable_autohide);
+                    }
+                    pre_compat_taskbar_visible = false;
+                    refresh_secondary_docks = true;
                     if smoke_test_secs.is_none() {
                         sync_appbars(
                             &cfg_store.data,
@@ -2849,12 +2838,7 @@ fn run() -> anyhow::Result<()> {
                             &own_hwnd_set,
                             true, snap.native_compatibility,
                         );
-                        sync_taskbar_lift(
-                            &mut dock,
-                            &mut popovers,
-                            &cfg_store.data,
-                            temp_taskbar_visible,
-                        );
+                        sync_taskbar_lift(&mut dock, &mut popovers);
                     }
                     bg.send(WorkerCommand::SaveConfigDisk {
                         dir: cfg_store.data_dir().to_path_buf(),
@@ -2869,32 +2853,10 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::ToggleTaskbarTemp => {
-                    temp_taskbar_visible = !temp_taskbar_visible;
-                    if cfg_store.data.taskbar.mode == "hidden" {
-                        bg.send(WorkerCommand::SetTempTaskbarVisible(temp_taskbar_visible));
-                        if temp_taskbar_visible {
-                            // Temporarily reveal taskbar while preserving OS auto-hide & Explorer sync!
-                            set_taskbar_mode_explicit("normal", false);
-                        } else {
-                            set_taskbar_mode("hidden");
-                        }
-                    } else {
-                        // In normal/autohide mode, hotkey temporarily hides or cleanly restores
-                        // the native taskbar WITHOUT ever disabling the user's Windows auto-hide!
-                        bg.send(WorkerCommand::SetTempTaskbarVisible(!temp_taskbar_visible));
-                        if temp_taskbar_visible {
-                            set_taskbar_mode("hidden");
-                        } else {
-                            set_taskbar_mode_explicit(&cfg_store.data.taskbar.mode, false);
-                        }
-                    }
-                    if !is_test_run {
-                        sync_taskbar_lift(
-                            &mut dock,
-                            &mut popovers,
-                            &cfg_store.data,
-                            temp_taskbar_visible,
-                        );
+                    if !is_test_run && !snap.native_compatibility {
+                        temp_taskbar_visible = !temp_taskbar_visible;
+                        set_taskbar_mode(primary_taskbar_mode(&cfg_store.data, temp_taskbar_visible, has_secondary_display));
+                        sync_taskbar_lift(&mut dock, &mut popovers);
                     }
                 }
                 AppAction::ShowDesktop => show_desktop(),
@@ -3177,6 +3139,7 @@ fn run() -> anyhow::Result<()> {
                     // DPI, hot-plugging a 4K display, or returning from a 1080p fullscreen game!).
                     // Deduplicate duplicate OS WM_DISPLAYCHANGE broadcasts when metrics didn't change!
                     let (new_mon, _) = get_primary_monitor_rects();
+                    mon_rect = new_mon;
                     let next_w = new_mon.width().max(1280);
                     let next_h = new_mon.height().max(720);
                     menubar.win.refresh_dpi_scale();
@@ -3186,7 +3149,6 @@ fn run() -> anyhow::Result<()> {
                         continue;
                     }
                     last_display_metrics = next_metrics;
-                    mon_rect = new_mon;
                     screen_w = next_w;
                     screen_h = next_h;
                     menubar.update_screen_metrics(screen_w, screen_h);
@@ -3197,7 +3159,6 @@ fn run() -> anyhow::Result<()> {
                     bg.set_dpi_scale(new_dpi);
                     dock.update_screen_metrics(screen_w, screen_h);
                     island.update_screen_metrics(screen_w);
-                    widgets.update_screen_metrics(screen_w, screen_h);
                     popovers.update_screen_metrics(screen_w, screen_h);
                     overlays.update_screen_metrics(screen_w, screen_h);
                     stage_wall.update_screen_metrics(screen_w, screen_h);
@@ -3205,12 +3166,7 @@ fn run() -> anyhow::Result<()> {
                     settings.update_screen_metrics();
                     if !is_test_run {
                         sync_appbars(&cfg_store.data, new_dpi, &own_hwnd_set, false, snap.native_compatibility);
-                        sync_taskbar_lift(
-                            &mut dock,
-                            &mut popovers,
-                            &cfg_store.data,
-                            temp_taskbar_visible,
-                        );
+                        sync_taskbar_lift(&mut dock, &mut popovers);
                     }
                     bg.send(WorkerCommand::ClearDdcCache);
                     bg.send(WorkerCommand::RefreshOsEnv);
@@ -3230,22 +3186,15 @@ fn run() -> anyhow::Result<()> {
                             "MacDesk Native (Rust 180Hz)",
                         ));
                         restart_osd_hook_for_explorer();
-                        if cfg_store.data.taskbar.mode != "normal" && !temp_taskbar_visible {
-                            set_taskbar_mode(&cfg_store.data.taskbar.mode);
-                        }
                         if snap.native_compatibility {
                             set_taskbar_guard_hidden(false);
                             set_taskbar_mode("normal");
                             restore_default_work_area(get_taskbar_auto_hide());
                         } else {
+                            set_taskbar_mode(primary_taskbar_mode(&cfg_store.data, temp_taskbar_visible, has_secondary_display));
                             sync_appbars(&cfg_store.data, menubar.win.dpi_scale, &own_hwnd_set, true, snap.native_compatibility);
                         }
-                        sync_taskbar_lift(
-                            &mut dock,
-                            &mut popovers,
-                            &cfg_store.data,
-                            temp_taskbar_visible,
-                        );
+                        sync_taskbar_lift(&mut dock, &mut popovers);
                         if !cfg_store.data.tray.pinned_apps.is_empty() {
                             bg.send(WorkerCommand::LoadTray);
                         }
@@ -3304,6 +3253,7 @@ fn run() -> anyhow::Result<()> {
                     stage_wall.close();
                     if !is_test_run {
                         set_taskbar_guard_hidden(false);
+                        set_secondary_taskbars_hidden(false);
                         suppress_win10_native_osd(false);
                         set_keep_awake(false);
                         if cfg_store.data.night_shift.enabled {
@@ -3385,7 +3335,7 @@ fn run() -> anyhow::Result<()> {
                     }
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
-                    dock.sync_hide_target(&cfg_store.data, &snap);
+                    dock.sync_hide_target(&cfg_store.data, &cfg_store.data.dock, &snap);
                     menubar.dirty = true;
                     mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
@@ -3411,7 +3361,9 @@ fn run() -> anyhow::Result<()> {
                 AppAction::RestoreWindowsDefaults => {
                     // CRITICAL on Win11: disable taskbar-hide SetWinEventHook BEFORE showing Shell_TrayWnd!
                     set_taskbar_guard_hidden(false);
+                    set_secondary_taskbars_hidden(false);
                     temp_taskbar_visible = false;
+                    pre_compat_taskbar_visible = false;
                     suppress_win10_native_osd(false);
                     if let Some(orig) = &cfg_store.data.original {
                         restore_original_system_state(orig);
@@ -3422,14 +3374,10 @@ fn run() -> anyhow::Result<()> {
                         set_night_shift(false, 0);
                     }
                     cfg_store.data.taskbar.mode = "normal".into();
+                    cfg_store.data.taskbar.secondary_mode = SecondaryTaskbarMode::Show;
                     cfg_store.data.night_shift.enabled = false;
                     if !is_test_run {
-                        sync_taskbar_lift(
-                            &mut dock,
-                            &mut popovers,
-                            &cfg_store.data,
-                            temp_taskbar_visible,
-                        );
+                        sync_taskbar_lift(&mut dock, &mut popovers);
                     }
                     if let Some(ref g) = guard {
                         g.set_gamma_dirty(false);
@@ -3447,7 +3395,6 @@ fn run() -> anyhow::Result<()> {
                     );
                     queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
-                    bg.send(WorkerCommand::SetTempTaskbarVisible(false));
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
                     }
@@ -3460,46 +3407,11 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
-        let enable_secondary = !is_test_run && cfg_store.data.dock.enabled && cfg_store.data.dock.secondary_enabled;
-        if refresh_secondary_docks || enable_secondary != secondary_enabled {
-            refresh_secondary_docks = false;
-            secondary_enabled = enable_secondary;
-            if popovers.dock_monitor().is_some() {
-                popovers.close();
-            }
-            let mut old = std::mem::take(&mut secondary_docks);
-            if enable_secondary {
-                for (monitor, lift) in secondary_monitor_rects() {
-                    let result = if let Some(index) = old.iter().position(|dock| dock.monitor_rect() == monitor) {
-                        Ok(old.swap_remove(index))
-                    } else {
-                        DockView::new_for_monitor(monitor, &cfg_store.data, true)
-                    };
-                    match result {
-                        Ok(mut secondary) => {
-                            secondary.update_monitor_rect(monitor);
-                            secondary.set_taskbar_lift_px(lift);
-                            secondary.sync_hide_target(&cfg_store.data, &snap);
-                            let hwnd = secondary.win.hwnd_isize();
-                            own_hwnd_set.insert(hwnd);
-                            bg.register_own_hwnd(hwnd);
-                            secondary_docks.push(secondary);
-                        }
-                        Err(err) => logger.warn("dock", format!("无法创建副屏程序坞: {err:#}")),
-                    }
-                }
-            }
-            for secondary in old {
-                own_hwnd_set.remove(&secondary.win.hwnd_isize());
-                bg.unregister_own_hwnd(secondary.win.hwnd_isize());
-            }
-            first_cursor_sync = true;
-        }
-
-        if secondary_config != cfg_store.data.dock {
-            secondary_config = cfg_store.data.dock.clone();
+        if previous_dock_config != cfg_store.data.dock {
+            previous_dock_config.clone_from(&cfg_store.data.dock);
+            secondary_config = previous_dock_config.for_secondary();
             for secondary in &mut secondary_docks {
-                secondary.sync_hide_target(&cfg_store.data, &snap);
+                secondary.sync_hide_target(&cfg_store.data, &secondary_config, &snap);
                 secondary.dirty = true;
             }
         }
@@ -3532,13 +3444,7 @@ fn run() -> anyhow::Result<()> {
             } else {
                 temp_taskbar_visible = pre_compat_taskbar_visible;
                 if !is_test_run {
-                    set_taskbar_mode(if cfg_store.data.taskbar.mode == "hidden" {
-                        if temp_taskbar_visible { "normal" } else { "hidden" }
-                    } else if temp_taskbar_visible {
-                        "hidden"
-                    } else {
-                        &cfg_store.data.taskbar.mode
-                    });
+                    set_taskbar_mode(primary_taskbar_mode(&cfg_store.data, temp_taskbar_visible, has_secondary_display));
                     suppress_win10_native_osd(cfg_store.data.osd.replace_native);
                     sync_appbars(
                         &cfg_store.data,
@@ -3552,17 +3458,11 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
             }
-            bg.send(WorkerCommand::SetTempTaskbarVisible(temp_taskbar_visible));
-            sync_taskbar_lift(
-                &mut dock,
-                &mut popovers,
-                &cfg_store.data,
-                temp_taskbar_visible,
-            );
+            sync_taskbar_lift(&mut dock, &mut popovers);
             menubar.sync_hide_target(&cfg_store.data, &snap, false);
-            dock.sync_hide_target(&cfg_store.data, &snap);
+            dock.sync_hide_target(&cfg_store.data, &cfg_store.data.dock, &snap);
             for secondary in &mut secondary_docks {
-                secondary.sync_hide_target(&cfg_store.data, &snap);
+                secondary.sync_hide_target(&cfg_store.data, &secondary_config, &snap);
             }
             menubar.dirty = true;
             mark_docks_dirty(&mut dock, &mut secondary_docks);
@@ -3577,6 +3477,69 @@ fn run() -> anyhow::Result<()> {
                     snap.active_app_name
                 ),
             );
+        }
+
+        let enable_secondary = !is_test_run && secondary_config.enabled;
+        let hide_secondary_taskbars = !snap.native_compatibility
+            && if temp_taskbar_visible {
+                cfg_store.data.taskbar.secondary_mode == SecondaryTaskbarMode::FollowPrimary
+                    && primary_taskbar_mode(&cfg_store.data, true, has_secondary_display) == "hidden"
+            } else {
+                configured_secondary_taskbar_hidden(&cfg_store.data)
+            };
+        let taskbar_policy_changed = !is_test_run && applied_secondary_taskbar_hidden != Some(hide_secondary_taskbars);
+        if !is_test_run && running && (taskbar_policy_changed || refresh_secondary_docks) {
+            set_secondary_taskbars_hidden(hide_secondary_taskbars);
+            applied_secondary_taskbar_hidden = Some(hide_secondary_taskbars);
+        }
+        let widgets_on_secondary = cfg_store.data.widgets.on_secondary_display;
+        if refresh_secondary_docks || enable_secondary != secondary_enabled
+            || taskbar_policy_changed || widgets_on_secondary != previous_widgets_on_secondary
+        {
+            let topology_changed = refresh_secondary_docks || enable_secondary != secondary_enabled;
+            let monitors = secondary_monitor_rects(hide_secondary_taskbars, enable_secondary);
+            has_secondary_display = !monitors.is_empty();
+            let widget_monitor = if widgets_on_secondary {
+                monitors.first().map_or(mon_rect, |(rect, _)| *rect)
+            } else {
+                mon_rect
+            };
+            widgets.set_monitor(widget_monitor);
+            previous_widgets_on_secondary = widgets_on_secondary;
+            refresh_secondary_docks = false;
+            secondary_enabled = enable_secondary;
+            if (topology_changed || taskbar_policy_changed) && popovers.dock_monitor().is_some() {
+                popovers.close();
+            }
+            let mut old = std::mem::take(&mut secondary_docks);
+            if enable_secondary {
+                for (monitor, lift) in monitors {
+                    let (result, created) = if let Some(index) = old.iter().position(|dock| dock.monitor_rect() == monitor) {
+                        (Ok(old.swap_remove(index)), false)
+                    } else {
+                        (DockView::new_for_monitor(monitor, &secondary_config, true), true)
+                    };
+                    match result {
+                        Ok(mut secondary) => {
+                            secondary.update_monitor_rect(monitor);
+                            secondary.set_taskbar_lift_px(lift);
+                            secondary.sync_hide_target(&cfg_store.data, &secondary_config, &snap);
+                            let hwnd = secondary.win.hwnd_isize();
+                            if created {
+                                own_hwnd_set.insert(hwnd);
+                                bg.register_own_hwnd(hwnd);
+                            }
+                            secondary_docks.push(secondary);
+                        }
+                        Err(err) => logger.warn("dock", format!("无法创建副屏程序坞: {err:#}")),
+                    }
+                }
+            }
+            for secondary in old {
+                own_hwnd_set.remove(&secondary.win.hwnd_isize());
+                bg.unregister_own_hwnd(secondary.win.hwnd_isize());
+            }
+            first_cursor_sync = true;
         }
 
         // Advance 180Hz spring animations (NEVER inject a 50ms dt teleport spike on Frame 1 waking from 0Hz sleep!)
@@ -3644,14 +3607,14 @@ fn run() -> anyhow::Result<()> {
             });
             any_animating |=
                 menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open());
-            any_animating |= dock.tick(dt, &cfg_store.data, &mut actions);
+            any_animating |= dock.tick(dt, &cfg_store.data.dock, &mut actions);
             for secondary in &mut secondary_docks {
                 secondary.set_active_preview(if popovers.dock_monitor() == Some(secondary.monitor_rect()) {
                     popovers.dock_preview_source_uid()
                 } else {
                     None
                 });
-                any_animating |= secondary.tick(dt, &cfg_store.data, &mut actions);
+                any_animating |= secondary.tick(dt, &secondary_config, &mut actions);
             }
             any_animating |= island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
         } else {
@@ -3737,12 +3700,12 @@ fn run() -> anyhow::Result<()> {
                 secondary.dirty = true;
             }
             if secondary.dirty && !stage_wall.open {
-                secondary.render(&gpu, &cfg_store.data, &snap, &theme);
+                secondary.render(&gpu, &cfg_store.data, &secondary_config, &snap, &theme);
                 rendered_any = true;
             }
         }
         if dock.dirty && !stage_wall.open {
-            dock.render(&gpu, &cfg_store.data, &snap, &theme);
+            dock.render(&gpu, &cfg_store.data, &cfg_store.data.dock, &snap, &theme);
             rendered_any = true;
         }
         if island.dirty && !stage_wall.open {
@@ -4090,7 +4053,7 @@ fn run() -> anyhow::Result<()> {
                             ms = ms.min(d);
                         }
                         for secondary in &secondary_docks {
-                            if let Some(d) = secondary.next_deadline_ms(cfg_store.data.dock.show_preview) {
+                            if let Some(d) = secondary.next_deadline_ms(secondary_config.show_preview) {
                                 ms = ms.min(d);
                             }
                         }
@@ -4162,6 +4125,7 @@ fn run() -> anyhow::Result<()> {
     logger.info("shutdown", "MacDesk Native exiting cleanly");
     if !is_test_run && !relaunching && !end_session_restored {
         set_taskbar_guard_hidden(false);
+        set_secondary_taskbars_hidden(false);
         suppress_win10_native_osd(false);
         set_keep_awake(false);
         if cfg_store.data.night_shift.enabled {
@@ -4196,6 +4160,23 @@ fn run() -> anyhow::Result<()> {
     }
     drop(own_tray);
     Ok(())
+}
+
+fn configured_secondary_taskbar_hidden(cfg: &MacDeskConfig) -> bool {
+    cfg.taskbar.secondary_mode.hidden(cfg.dock.secondary_enabled, cfg.taskbar.mode == "hidden")
+}
+
+fn primary_taskbar_mode(cfg: &MacDeskConfig, temporary: bool, has_secondary: bool) -> &str {
+    if !temporary {
+        return &cfg.taskbar.mode;
+    }
+    if cfg.taskbar.mode == "hidden" {
+        "normal"
+    } else if has_secondary && configured_secondary_taskbar_hidden(cfg) {
+        &cfg.taskbar.mode
+    } else {
+        "hidden"
+    }
 }
 
 /// Strictly evaluates whether physical cursor coordinates `(gx_phys, gy_phys)` lie inside one of

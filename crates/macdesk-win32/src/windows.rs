@@ -135,7 +135,7 @@ pub fn get_primary_monitor_rects() -> (ScreenRect, ScreenRect) {
     (fallback, fallback)
 }
 
-pub fn secondary_monitor_rects() -> Vec<(ScreenRect, i32)> {
+pub fn secondary_monitor_rects(taskbars_hidden: bool, include_lift: bool) -> Vec<(ScreenRect, i32)> {
     unsafe extern "system" fn collect(
         hmon: HMONITOR,
         _hdc: HDC,
@@ -153,7 +153,7 @@ pub fn secondary_monitor_rects() -> Vec<(ScreenRect, i32)> {
                 top: mi.rcMonitor.top,
                 right: mi.rcMonitor.right,
                 bottom: mi.rcMonitor.bottom,
-            }, (mi.rcMonitor.bottom - mi.rcWork.bottom).max(0)));
+            }, 0));
         }
         BOOL(1)
     }
@@ -162,8 +162,42 @@ pub fn secondary_monitor_rects() -> Vec<(ScreenRect, i32)> {
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut monitors as *mut _ as isize));
     }
+    if include_lift && !monitors.is_empty() && !taskbars_hidden && !get_taskbar_auto_hide() {
+        for hwnd in secondary_taskbar_windows() {
+            let mut rect = RECT::default();
+            if unsafe { !IsWindowVisible(hwnd).as_bool() || GetWindowRect(hwnd, &mut rect).is_err() }
+                || window_region_is_empty(hwnd)
+            {
+                continue;
+            }
+            let center_x = rect.left + (rect.right - rect.left) / 2;
+            for (monitor, lift) in &mut monitors {
+                if center_x >= monitor.left && center_x < monitor.right
+                    && rect.top >= monitor.top && rect.top < monitor.bottom
+                {
+                    *lift = compute_bottom_taskbar_lift_px(
+                        monitor.height(), rect.top - monitor.top, rect.bottom - monitor.top, true, false,
+                    );
+                }
+            }
+        }
+    }
     monitors.sort_by_key(|(rect, _)| (rect.left, rect.top));
     monitors
+}
+
+pub fn monitor_dpi_scale(monitor: ScreenRect) -> Option<f32> {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let point = POINT {
+        x: monitor.left + monitor.width() / 2,
+        y: monitor.top + monitor.height() / 2,
+    };
+    let mut dpi_x = 0;
+    let mut dpi_y = 0;
+    let handle = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
+    unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.ok()?;
+    (dpi_x > 0).then_some(dpi_x as f32 / 96.0)
 }
 
 pub fn window_monitor_work_area(hwnd_id: isize) -> ScreenRect {
@@ -1922,7 +1956,7 @@ pub fn get_taskbar_auto_hide() -> bool {
     false
 }
 
-unsafe fn set_taskbar_hwnd_visible(hwnd: HWND, show: bool) {
+pub(crate) unsafe fn set_taskbar_hwnd_visible(hwnd: HWND, show: bool) {
     unsafe {
         if hwnd.0.is_null() {
             return;
@@ -2126,14 +2160,9 @@ pub fn set_taskbar_mode_explicit(mode: &str, explicit_disable_autohide: bool) {
         );
 
         if plan.hide_windows {
-            // Pure zero-broadcast non-blocking hide of the PRIMARY taskbar ONLY:
-            // Avoid SHAppBarMessage(ABM_SETSTATE) here because it synchronously forces Explorer
-            // to broadcast WM_SETTINGCHANGE to EVERY window on the desktop (200-500ms global hitch!).
-            // Instead, 0x0 clip region + ShowWindowAsync(SW_HIDE) hides Shell_TrayWnd in <0.2ms,
-            // while secondary monitors keep their native Shell_SecondaryTrayWnd intact (Issue #10)!
+            // Clip the primary taskbar without broadcasting a change to Windows auto-hide.
             TASKBAR_CLIPPED_HIDDEN.store(true, Ordering::Release);
             set_taskbar_hwnd_visible(hwnd, false);
-            ensure_secondary_taskbars_visible();
             toggle_start_buttons(false);
             return;
         }
@@ -2141,7 +2170,6 @@ pub fn set_taskbar_mode_explicit(mode: &str, explicit_disable_autohide: bool) {
         if plan.restore_windows {
             TASKBAR_CLIPPED_HIDDEN.store(false, Ordering::Release);
             set_taskbar_hwnd_visible(hwnd, true);
-            toggle_secondary_taskbars(true);
             toggle_start_buttons(true);
         }
 
@@ -2164,36 +2192,29 @@ pub fn set_taskbar_mode_explicit(mode: &str, explicit_disable_autohide: bool) {
     }
 }
 
-fn ensure_secondary_taskbars_visible() {
-    unsafe {
-        let cls = to_wide("Shell_SecondaryTrayWnd");
-        let mut after = HWND::default();
-        loop {
-            match FindWindowExW(None, Some(after), PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-                Ok(h) if !h.0.is_null() => {
-                    if !IsWindowVisible(h).as_bool() {
-                        set_taskbar_hwnd_visible(h, true);
-                    }
-                    after = h;
-                }
-                _ => break,
-            }
+fn secondary_taskbar_windows() -> impl Iterator<Item = HWND> {
+    let cls = to_wide("Shell_SecondaryTrayWnd");
+    let mut after = HWND::default();
+    std::iter::from_fn(move || {
+        let hwnd = unsafe { FindWindowExW(None, Some(after), PCWSTR(cls.as_ptr()), PCWSTR::null()) }.ok()?;
+        if hwnd.0.is_null() {
+            return None;
         }
-    }
+        after = hwnd;
+        Some(hwnd)
+    })
 }
 
-fn toggle_secondary_taskbars(show: bool) {
-    unsafe {
-        let cls = to_wide("Shell_SecondaryTrayWnd");
-        let mut after = HWND::default();
-        loop {
-            match FindWindowExW(None, Some(after), PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-                Ok(h) if !h.0.is_null() => {
-                    set_taskbar_hwnd_visible(h, show);
-                    after = h;
-                }
-                _ => break,
-            }
+/// Updates only taskbars on non-primary monitors and leaves the native auto-hide setting alone.
+pub fn set_secondary_taskbars_hidden(hidden: bool) {
+    let was_hidden = crate::osd_suppress::set_secondary_taskbar_guard_hidden(hidden);
+    for hwnd in secondary_taskbar_windows() {
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let clipped = window_region_is_empty(hwnd);
+        if hidden && visible && !clipped {
+            unsafe { set_taskbar_hwnd_visible(hwnd, false) };
+        } else if !hidden && (clipped || (was_hidden && !visible)) {
+            unsafe { set_taskbar_hwnd_visible(hwnd, true) };
         }
     }
 }
@@ -2770,6 +2791,7 @@ pub fn snapshot_original_system_state() -> OriginalSystemSnapshot {
 
 pub fn restore_original_system_state(orig: &OriginalSystemSnapshot) {
     crate::osd_suppress::set_taskbar_guard_hidden(false);
+    set_secondary_taskbars_hidden(false);
     set_gamma_brightness(100);
     set_night_shift(false, 0);
     set_keep_awake(false);

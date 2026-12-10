@@ -30,6 +30,10 @@ struct OsdState {
 static OSD_STATE: OnceLock<Mutex<OsdState>> = OnceLock::new();
 static HIDE_OSD: AtomicBool = AtomicBool::new(false);
 static HIDE_TASKBAR: AtomicBool = AtomicBool::new(false);
+// Serialize policy changes with in-flight secondary taskbar events so a queued SHOW
+// cannot re-clip the taskbar after MacDesk has restored it.
+static HIDE_SECONDARY_TASKBARS: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static CHECK_SECONDARY_TASKBARS: AtomicBool = AtomicBool::new(false);
 static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
@@ -213,11 +217,12 @@ fn restore_all_native_osd() {
     }
 }
 
-/// Only the primary monitor's native taskbar (`Shell_TrayWnd`) is replaced by MacDesk Dock;
-/// secondary monitors (`Shell_SecondaryTrayWnd`) MUST keep their native taskbars visible so
-/// multi-monitor setups never end up with a missing bottom taskbar strip (Issue #10).
-pub fn should_hide_taskbar_class(cls: &str) -> bool {
-    cls == "Shell_TrayWnd"
+fn should_hide_taskbar_class(cls: &str, primary: bool, secondary: bool) -> bool {
+    match cls {
+        "Shell_TrayWnd" => primary,
+        "Shell_SecondaryTrayWnd" => secondary,
+        _ => false,
+    }
 }
 
 unsafe extern "system" fn osd_winevent_proc(
@@ -237,12 +242,23 @@ unsafe extern "system" fn osd_winevent_proc(
     }
     let hide_osd = HIDE_OSD.load(Ordering::Relaxed);
     let hide_tb = HIDE_TASKBAR.load(Ordering::Relaxed);
-    if !hide_osd && !hide_tb {
+    let hide_secondary = CHECK_SECONDARY_TASKBARS.load(Ordering::Relaxed);
+    if !hide_osd && !hide_tb && !hide_secondary {
         return;
     }
     let exp_pid = EXPLORER_PID.load(Ordering::Relaxed);
     let cls = get_class_name(hwnd);
-    if hide_tb && should_hide_taskbar_class(&cls) {
+    if hide_secondary && cls == "Shell_SecondaryTrayWnd" {
+        let hidden = HIDE_SECONDARY_TASKBARS.lock().unwrap_or_else(|err| err.into_inner());
+        if should_hide_taskbar_class(&cls, false, *hidden)
+            && (event == EVENT_OBJECT_SHOW
+                || unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool())
+        {
+            unsafe { crate::windows::set_taskbar_hwnd_visible(hwnd, false) };
+        }
+        return;
+    }
+    if should_hide_taskbar_class(&cls, hide_tb, false) {
         unsafe {
             let empty_rgn = CreateRectRgn(0, 0, 0, 0);
             if !empty_rgn.is_invalid() {
@@ -322,7 +338,9 @@ pub fn stop_osd_hook_thread() {
 /// Re-binds the Explorer `SetWinEventHook` after `explorer.exe` crashes and restarts (`TaskbarCreated`).
 pub fn restart_osd_hook_for_explorer() {
     stop_osd_hook_thread();
-    if HIDE_OSD.load(Ordering::Relaxed) || HIDE_TASKBAR.load(Ordering::Relaxed) {
+    if HIDE_OSD.load(Ordering::Relaxed) || HIDE_TASKBAR.load(Ordering::Relaxed)
+        || CHECK_SECONDARY_TASKBARS.load(Ordering::Relaxed)
+    {
         ensure_osd_hook_thread();
         if HIDE_OSD.load(Ordering::Relaxed) {
             std::thread::spawn(scan_and_clip_all_native_osd);
@@ -350,6 +368,17 @@ pub fn set_taskbar_guard_hidden(hide: bool) {
     if hide {
         ensure_osd_hook_thread();
     }
+}
+
+pub(crate) fn set_secondary_taskbar_guard_hidden(hide: bool) -> bool {
+    let mut hidden = HIDE_SECONDARY_TASKBARS.lock().unwrap_or_else(|err| err.into_inner());
+    let previous = std::mem::replace(&mut *hidden, hide);
+    CHECK_SECONDARY_TASKBARS.store(hide, Ordering::Relaxed);
+    drop(hidden);
+    if hide {
+        ensure_osd_hook_thread();
+    }
+    previous
 }
 
 /// Spawns `macdesk-guard.exe` with inherited parent-process & clean-exit/gamma handles
@@ -487,9 +516,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn taskbar_guard_only_hides_primary_shell_tray_wnd() {
-        assert!(should_hide_taskbar_class("Shell_TrayWnd"));
-        assert!(!should_hide_taskbar_class("Shell_SecondaryTrayWnd"));
-        assert!(!should_hide_taskbar_class("Progman"));
+    fn taskbar_guard_keeps_monitor_policies_independent() {
+        assert!(should_hide_taskbar_class("Shell_TrayWnd", true, false));
+        assert!(!should_hide_taskbar_class("Shell_SecondaryTrayWnd", true, false));
+        assert!(!should_hide_taskbar_class("Shell_TrayWnd", false, true));
+        assert!(should_hide_taskbar_class("Shell_SecondaryTrayWnd", false, true));
+        assert!(!should_hide_taskbar_class("Progman", true, true));
     }
 }

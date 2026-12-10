@@ -27,7 +27,7 @@ use macdesk_win32::net_stats::{
 use macdesk_win32::notifications::{
     read_windows_notifications_if_changed, NotificationDirWatcher, WpnDbStamp,
 };
-use macdesk_win32::osd_suppress::{set_taskbar_guard_hidden, suppress_win10_native_osd};
+use macdesk_win32::osd_suppress::suppress_win10_native_osd;
 use macdesk_win32::peripherals::query_peripheral_batteries;
 use macdesk_win32::proxy::probe_proxy_status;
 use macdesk_win32::traybridge::{
@@ -176,7 +176,6 @@ pub enum WorkerCommand {
     DismissNotif(i64),
     ClearAllNotifs(i64),
     ClickTrayItem { item: TrayAppItem, right_click: bool },
-    SetTempTaskbarVisible(bool),
     CheckUpdate { current_version: String, mirror: String },
     DownloadUpdate { url: String, name: String, mirror: String },
     SaveConfigDisk { dir: PathBuf, cfg: Box<MacDeskConfig> },
@@ -255,7 +254,6 @@ impl BackgroundRuntime {
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
         let stop = Arc::new(AtomicBool::new(false));
-        let temp_tb_vis = Arc::new(AtomicBool::new(false));
         let wake_pending = Arc::new(AtomicBool::new(false));
         let session_locked = Arc::new(AtomicBool::new(false));
         let fullscreen_active = Arc::new(AtomicBool::new(false));
@@ -307,8 +305,6 @@ impl BackgroundRuntime {
 
         let mut threads: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(4);
 
-        // Sync initial event-driven taskbar hide guard inside Explorer SetWinEventHook
-        set_taskbar_guard_hidden(initial_cfg.taskbar.mode == "hidden");
 
         // Thread 0: Zero-wakeup CoreAudio IAudioEndpointVolumeCallback + IMMNotificationClient
         // (NO sleep(250ms), NO extra bridge thread — direct event push!)
@@ -335,7 +331,6 @@ impl BackgroundRuntime {
 
         // Thread 1: Pure blocking command executor & on-demand lazy data loader (0 wakeups/sec at idle!)
         {
-            let temp_tb_c = temp_tb_vis.clone();
             let shared_bri_c = shared_brightness.clone();
             let shared_rec_c = shared_recycle.clone();
             let bri_written_c = bri_written_at.clone();
@@ -985,11 +980,6 @@ impl BackgroundRuntime {
                                         notify();
                                     }
                                 }
-                                WorkerCommand::SetTempTaskbarVisible(vis) => {
-                                    temp_tb_c.store(vis, Ordering::Relaxed);
-                                    let tb_hidden = cfg_c.lock().taskbar.mode == "hidden";
-                                    set_taskbar_guard_hidden(tb_hidden && !vis);
-                                }
                                 WorkerCommand::CheckUpdate {
                                     current_version,
                                     mirror,
@@ -1045,9 +1035,6 @@ impl BackgroundRuntime {
                                     let _ = ConfigStore::save_config_to_dir(&dir, &cfg);
                                 }
                                 WorkerCommand::UpdateConfig(c) => {
-                                    let tb_hidden = c.taskbar.mode == "hidden";
-                                    let tv = temp_tb_c.load(Ordering::Relaxed);
-                                    set_taskbar_guard_hidden(tb_hidden && !tv);
                                     *cfg_c.lock() = Arc::new(*c);
                                     unsafe {
                                         let _ = SetEvent(HANDLE(hub_wake_raw as *mut _));

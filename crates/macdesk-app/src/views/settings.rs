@@ -1,5 +1,5 @@
 use crate::actions::AppAction;
-use macdesk_core::config::{format_hotkey_combo, KeysConfig, MacDeskConfig};
+use macdesk_core::config::{format_hotkey_combo, KeysConfig, MacDeskConfig, SecondaryTaskbarMode};
 use macdesk_core::state::AppSnapshot;
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
@@ -30,7 +30,7 @@ struct SliderHit {
 }
 
 /// Full Native Direct2D + DirectWrite Liquid Glass Preferences Window (zero WebView / zero Electron!):
-/// 9 Sidebar Tabs covering Appearance, Wallpaper & Desktop Studio, Dock, MenuBar, Dynamic Island,
+/// Sidebar tabs covering Appearance, Wallpaper, Dock, Displays, MenuBar, Dynamic Island,
 /// Widgets, Stage Wall & AI Quota, Shortcuts & Hot Corners, and Live Diagnostics.
 pub struct SettingsView {
     pub win: ComposedWindow,
@@ -61,7 +61,7 @@ impl SettingsView {
     const AI_PROVIDER_ROWS: usize = 6;
     const W: i32 = 856;
     const H: i32 = 608;
-    const TAB_COUNT: usize = 12;
+    const TAB_COUNT: usize = 13;
 
     pub fn new() -> anyhow::Result<Self> {
         let win = ComposedWindow::new(
@@ -404,6 +404,9 @@ impl SettingsView {
     fn apply_slider(cfg: &mut MacDeskConfig, key: &str, val: f32, actions: &mut Vec<AppAction>) {
         match key {
             "dock.iconSize" => cfg.dock.icon_size = val.round().clamp(32.0, 68.0),
+            "dock.bottomOffset" => cfg.dock.bottom_offset = val.round().clamp(0.0, 20.0),
+            "dock.secondary.iconSize" => cfg.dock.secondary.icon_size = Some(val.round().clamp(32.0, 68.0)),
+            "dock.secondary.bottomOffset" => cfg.dock.secondary.bottom_offset = Some(val.round().clamp(0.0, 20.0)),
             "dock.magnifySize" => cfg.dock.magnify_size = val.round().clamp(56.0, 112.0),
             "dock.magnifyRange" => cfg.dock.magnify_range = (val * 10.0).round() / 10.0,
             "dock.iconGap" => cfg.dock.icon_gap = val.round().clamp(2.0, 16.0),
@@ -541,6 +544,24 @@ impl SettingsView {
             "menubar.logoStyle" => cfg.menubar.logo_style = val,
             "renderer" => cfg.renderer = val,
             "taskbar.mode" => actions.push(AppAction::SetTaskbarMode(val)),
+            "taskbar.secondaryMode" => cfg.taskbar.secondary_mode = match val.as_str() {
+                "followPrimary" => SecondaryTaskbarMode::FollowPrimary,
+                "show" => SecondaryTaskbarMode::Show,
+                "hide" => SecondaryTaskbarMode::Hide,
+                _ => SecondaryTaskbarMode::WithDock,
+            },
+            "widgets.display" => cfg.widgets.on_secondary_display = val == "secondary",
+            "dock.secondary.hideMode" => cfg.dock.secondary.hide_mode = (val != "inherit").then_some(val),
+            "dock.secondary.showRunning" => cfg.dock.secondary.show_running = match val.as_str() {
+                "show" => Some(true), "hide" => Some(false), _ => None,
+            },
+            "dock.secondary.showPreview" => cfg.dock.secondary.show_preview = match val.as_str() {
+                "show" => Some(true), "hide" => Some(false), _ => None,
+            },
+            "dock.secondary.syncSize" => {
+                cfg.dock.secondary.icon_size = None;
+                cfg.dock.secondary.bottom_offset = None;
+            },
             "dock.hoverStyle" => cfg.dock.hover_style = val,
             "dock.revealSensitivity" => cfg.dock.reveal_sensitivity = val,
             "dock.hideMode" => {
@@ -630,6 +651,7 @@ impl SettingsView {
             "运行日志",
             "应用兼容性",
             "AI 显示与排序",
+            "主副屏",
         ];
 
         let active_tab = self.active_tab;
@@ -698,8 +720,9 @@ impl SettingsView {
                 TextAlign::Left,
             );
 
-            for (idx, name) in tabs.iter().enumerate() {
-                let r = RectF::new(sb.x + 12.0, sb.y + 88.0 + idx as f32 * 37.0, sb.w - 24.0, 32.0);
+            for (row, idx) in [0, 1, 2, 12, 3, 4, 5, 6, 7, 8, 9, 10, 11].into_iter().enumerate() {
+                let name = tabs[idx];
+                let r = RectF::new(sb.x + 12.0, sb.y + 88.0 + row as f32 * 34.0, sb.w - 24.0, 30.0);
                 let sel = idx == active_tab;
                 let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
                 if sel {
@@ -826,6 +849,7 @@ impl SettingsView {
                 c: &'a GlassCanvas<'b>,
                 content: RectF,
                 row_y: f32,
+                compact_spacing: f32,
                 theme: &'a Theme,
                 hover_pos: Option<(f32, f32)>,
                 hits: &'a mut Vec<(RectF, SettingHit)>,
@@ -874,7 +898,7 @@ impl SettingsView {
                         draw_pill_button(self.c, r, lbl, cur == *val, self.hover_pos.is_some_and(|(x, y)| r.contains(x, y)), self.theme);
                         self.hits.push((r, SettingHit::Choice(key, (*val).into())));
                     }
-                    self.row_y += 48.0;
+                    self.row_y += self.compact_spacing;
                 }
             }
 
@@ -882,6 +906,7 @@ impl SettingsView {
                 c,
                 content,
                 row_y: content.y + 48.0,
+                compact_spacing: 48.0,
                 theme,
                 hover_pos,
                 hits: &mut hits,
@@ -941,8 +966,6 @@ impl SettingsView {
                     draw_glass_slider(g_card.x + 14.0, "面板模糊强度", cfg.glass_blur as f32, 0.0, 100.0, "glass.blur", fb.sliders);
                     draw_glass_slider(g_card.x + 22.0 + half, "面板不透明度", cfg.glass_opacity as f32, 20.0, 100.0, "glass.opacity", fb.sliders);
                     fb.row_y += 58.0;
-
-                    fb.add_compact_choices("Windows 原生任务栏", &cfg.taskbar.mode, "taskbar.mode", &[("保持显示", "normal"), ("自动隐藏", "autohide"), ("完全隐藏", "hidden")]);
 
                     // Compact dual toggle card: Solid Settings Backdrop + Launch at Login
                     let sw_card = RectF::new(content.x, fb.row_y, content.w, 42.0);
@@ -1111,14 +1134,12 @@ impl SettingsView {
                     }
                 }
                 2 => {
-                    // Keep all Dock switches within the card as options are added.
                     let top_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
                     draw_settings_card(c, top_card, 13.0, theme, 1.0);
-                    let core_toggles: [(&str, bool, &'static str); 4] = [
-                        ("启用程序坞", cfg.dock.enabled, "dock.enabled"),
+                    let core_toggles = [
+                        ("主屏程序坞", cfg.dock.enabled, "dock.enabled"),
                         ("预留底部工作区", cfg.dock.reserve, "dock.reserve"),
                         ("悬停实时预览", cfg.dock.show_preview, "dock.showPreview"),
-                        ("启用副屏 Dock", cfg.dock.secondary_enabled, "dock.secondaryEnabled"),
                     ];
                     let seg_w = (top_card.w - 24.0) / core_toggles.len() as f32;
                     for (i, (lbl, on, key)) in core_toggles.iter().enumerate() {
@@ -1292,6 +1313,89 @@ impl SettingsView {
                             hx += cw + 6.0;
                         }
                     }
+                }
+                12 => {
+                    fb.compact_spacing = 45.0;
+                    let toggle_card = RectF::new(content.x, fb.row_y, content.w, 48.0);
+                    draw_settings_card(c, toggle_card, 12.0, theme, 1.0);
+                    let half = (toggle_card.w - 28.0) / 2.0;
+                    for (i, (label, on, key)) in [
+                        ("主屏程序坞", cfg.dock.enabled, "dock.enabled"),
+                        ("副屏程序坞", cfg.dock.secondary_enabled, "dock.secondaryEnabled"),
+                    ].into_iter().enumerate() {
+                        let x = toggle_card.x + 14.0 + half * i as f32;
+                        c.draw_text(label, RectF::new(x, toggle_card.y, half - 60.0, toggle_card.h),
+                            12.6, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        let sw = RectF::new(x + half - 54.0, toggle_card.cy() - 12.0, 42.0, 24.0);
+                        draw_mac_switch(c, sw, on, theme);
+                        fb.hits.push((sw.inset(-8.0, -6.0), SettingHit::Toggle(key)));
+                    }
+                    fb.row_y += 54.0;
+
+                    let secondary = &cfg.dock.secondary;
+                    let settings_card = RectF::new(content.x, fb.row_y, content.w, 112.0);
+                    draw_settings_card(c, settings_card, 12.0, theme, 1.0);
+                    let slider_column = (settings_card.w - 42.0) / 2.0;
+                    for (column, (title, icon, offset, icon_key, offset_key)) in [
+                        ("主屏 Dock", cfg.dock.icon_size, cfg.dock.bottom_offset, "dock.iconSize", "dock.bottomOffset"),
+                        ("副屏 Dock", secondary.icon_size.unwrap_or(cfg.dock.icon_size),
+                            secondary.bottom_offset.unwrap_or(cfg.dock.bottom_offset),
+                            "dock.secondary.iconSize", "dock.secondary.bottomOffset"),
+                    ].into_iter().enumerate() {
+                        let x = settings_card.x + 14.0 + column as f32 * (slider_column + 14.0);
+                        c.draw_text(title, RectF::new(x, settings_card.y + 6.0, slider_column - 88.0, 20.0),
+                            12.6, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        if column == 1 {
+                            let r = RectF::new(x + slider_column - 83.0, settings_card.y + 6.0, 83.0, 20.0);
+                            let inherits = secondary.icon_size.is_none() && secondary.bottom_offset.is_none();
+                            draw_pill_button(c, r, if inherits { "同步主屏" } else { "恢复同步" }, inherits,
+                                hover_pos.is_some_and(|(px, py)| r.contains(px, py)), theme);
+                            if !inherits {
+                                fb.hits.push((r, SettingHit::Choice("dock.secondary.syncSize", String::new())));
+                            }
+                        }
+                        for (row, (label, value, min, max, key)) in [
+                            ("图标大小", icon, 32.0, 68.0, icon_key),
+                            ("底部间距", offset, 0.0, 20.0, offset_key),
+                        ].into_iter().enumerate() {
+                            let y = settings_card.y + 30.0 + row as f32 * 37.0;
+                            c.draw_text(label, RectF::new(x, y, slider_column - 50.0, 16.0),
+                                11.5, TextWeight::Medium, theme.text, TextAlign::Left);
+                            c.draw_text(&format!("{:.0} px", value), RectF::new(x + slider_column - 50.0, y, 50.0, 16.0),
+                                11.5, TextWeight::SemiBold, theme.accent, TextAlign::Right);
+                            let track = RectF::new(x, y + 18.0, slider_column, 12.0);
+                            draw_mac_slider(c, track, ((value - min) / (max - min) * 100.0).clamp(0.0, 100.0), theme.accent, theme);
+                            fb.sliders.push(SliderHit { rect: track, key, min, max });
+                        }
+                    }
+                    fb.row_y += 118.0;
+
+                    let hide_choices = [("常驻显示", "never"), ("智能避让", "dodge"), ("始终隐藏", "always")];
+                    let primary_hide = if cfg.dock.auto_hide { "always" } else { &cfg.dock.hide_mode };
+                    fb.add_compact_choices("主屏 Dock 隐藏", primary_hide, "dock.hideMode", &hide_choices);
+                    fb.add_compact_choices("副屏 Dock 隐藏", secondary.hide_mode.as_deref().unwrap_or("inherit"),
+                        "dock.secondary.hideMode", &[("跟随主屏", "inherit"), hide_choices[0], hide_choices[1], hide_choices[2]]);
+                    let inherited_switch = |value| match value { Some(true) => "show", Some(false) => "hide", None => "inherit" };
+                    let switch_choices = [("跟随主屏", "inherit"), ("显示", "show"), ("隐藏", "hide")];
+                    fb.add_compact_choices("副屏 Dock 运行区", inherited_switch(secondary.show_running),
+                        "dock.secondary.showRunning", &switch_choices);
+                    fb.add_compact_choices("副屏 Dock 窗口预览", inherited_switch(secondary.show_preview),
+                        "dock.secondary.showPreview", &switch_choices);
+                    fb.add_compact_choices("Windows 主屏任务栏", &cfg.taskbar.mode, "taskbar.mode",
+                        &[("保持显示", "normal"), ("自动隐藏", "autohide"), ("完全隐藏", "hidden")]);
+                    let secondary_taskbar = match cfg.taskbar.secondary_mode {
+                        SecondaryTaskbarMode::WithDock => "withDock",
+                        SecondaryTaskbarMode::FollowPrimary => "followPrimary",
+                        SecondaryTaskbarMode::Show => "show",
+                        SecondaryTaskbarMode::Hide => "hide",
+                    };
+                    fb.add_compact_choices("Windows 副屏任务栏", secondary_taskbar, "taskbar.secondaryMode",
+                        &[("Dock 接管", "withDock"), ("跟随主屏", "followPrimary"), ("保持显示", "show"), ("完全隐藏", "hide")]);
+                    fb.add_compact_choices("桌面小组件", if cfg.widgets.on_secondary_display { "secondary" } else { "primary" },
+                        "widgets.display", &[("主屏", "primary"), ("副屏优先", "secondary")]);
+                    c.draw_text("Dock 接管会在副屏 Dock 启用时隐藏原生栏。副屏不可用时，小组件回到主屏。",
+                        RectF::new(content.x + 2.0, fb.row_y - 1.0, content.w - 4.0, 19.0),
+                        10.7, TextWeight::Normal, theme.text_muted, TextAlign::Left);
                 }
                 3 => {
                     fb.add_toggle("启用顶部菜单栏", "分翼悬浮玻璃顶栏，最大化窗口时智能融合", cfg.menubar.enabled, "menubar.enabled");

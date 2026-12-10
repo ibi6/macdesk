@@ -100,15 +100,15 @@ impl DockView {
                 right: screen_w,
                 bottom: screen_h,
             },
-            cfg,
+            &cfg.dock,
             false,
         )
     }
 
-    pub fn new_for_monitor(monitor: ScreenRect, cfg: &MacDeskConfig, secondary: bool) -> anyhow::Result<Self> {
+    pub fn new_for_monitor(monitor: ScreenRect, cfg: &DockConfig, secondary: bool) -> anyhow::Result<Self> {
         let screen_w = monitor.width().max(320);
         let screen_h = monitor.height().max(240);
-        let win_h = compute_dock_win_height(&cfg.dock);
+        let win_h = compute_dock_win_height(cfg);
         let mut win = ComposedWindow::new(
             "MacDesk Dock",
             WindowSpec {
@@ -163,7 +163,7 @@ impl DockView {
             entries_sig: None,
             icon_geometry: Vec::new(),
             eff_dock_scratch: macdesk_core::config::DockConfig::default(),
-            last_hide_shift_base: (cfg.dock.icon_size + cfg.dock.bottom_offset + 46.0).max(74.0),
+            last_hide_shift_base: (cfg.icon_size + cfg.bottom_offset + 46.0).max(74.0),
             layout: Vec::new(),
             shelf_rect: RectF::default(),
             settings_running: false,
@@ -310,11 +310,11 @@ impl DockView {
     ///   (so maximized apps like Douyin / browsers / IDEs never get their bottom controls blocked!).
     /// - `Dodge` ("智能避让"): hides whenever ANY window (floating or maximized) overlaps the Dock band.
     /// - `Always` ("自动隐藏"): always hides until summoned from the bottom edge.
-    fn wants_dock_hidden(&self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+    fn wants_dock_hidden(&self, cfg: &MacDeskConfig, dock: &DockConfig, snap: &AppSnapshot) -> bool {
         if self.secondary {
             let mon = self.monitor_rect();
             let bottom = mon.bottom - self.taskbar_lift_px;
-            let mode = effective_dock_hide_mode(&cfg.dock);
+            let mode = effective_dock_hide_mode(dock);
             return match mode {
                 DockHideMode::Always => true,
                 DockHideMode::Never | DockHideMode::Dodge => snap.windows.iter().any(|w| {
@@ -323,7 +323,7 @@ impl DockView {
                     }
                     w.rect.is_some_and(|r|
                         r.left < mon.right && r.right > mon.left && r.top < bottom
-                            && r.bottom > bottom - ((cfg.dock.icon_size + 24.0) * self.win.dpi_scale) as i32)
+                            && r.bottom > bottom - ((dock.icon_size + 24.0) * self.win.dpi_scale) as i32)
                 }),
             };
         }
@@ -343,8 +343,8 @@ impl DockView {
 
     /// Re-evaluates smart-dodge target immediately when desktop window state changes
     /// (e.g. keyboard `Win+Up` maximize or entering/exiting fullscreen without moving the mouse!).
-    pub fn sync_hide_target(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot) {
-        if snap.shell_suspended() || !cfg.dock.enabled {
+    pub fn sync_hide_target(&mut self, cfg: &MacDeskConfig, dock: &DockConfig, snap: &AppSnapshot) {
+        if snap.shell_suspended() || !dock.enabled {
             self.hide_spring.snap(1.0);
             self.prox_spring.snap(0.0);
             self.pointer_inside = false;
@@ -354,7 +354,7 @@ impl DockView {
             self.dirty = true;
             return;
         }
-        let wants_hidden = self.wants_dock_hidden(cfg, snap);
+        let wants_hidden = self.wants_dock_hidden(cfg, dock, snap);
         self.secondary_wants_hidden = wants_hidden;
         let should_hide = wants_hidden && !self.pointer_inside;
         let target_hide = if should_hide { 1.0 } else { 0.0 };
@@ -373,10 +373,11 @@ impl DockView {
         gx: f32,
         gy: f32,
         cfg: &MacDeskConfig,
+        dock: &DockConfig,
         snap: &AppSnapshot,
     ) {
         // True fullscreen (F11 / video player / game): NEVER trigger or wake Dock at bottom edge!
-        if snap.shell_suspended() || !cfg.dock.enabled {
+        if snap.shell_suspended() || !dock.enabled {
             self.edge_dwell_since = None;
             if self.pointer_inside || self.hovered_uid.is_some() || self.hide_spring.target < 0.5 {
                 self.pointer_inside = false;
@@ -403,8 +404,8 @@ impl DockView {
         let local_x = gx - win_log_x;
         let local_y = gy - win_log_y;
 
-        let base = cfg.dock.icon_size.clamp(28.0, 72.0);
-        let bottom_off = cfg.dock.bottom_offset.clamp(0.0, 20.0);
+        let base = dock.icon_size.clamp(28.0, 72.0);
+        let bottom_off = dock.bottom_offset.clamp(0.0, 20.0);
         // Use the Dock's REST (un-shifted) bounding zone for keep-alive aura while revealed OR rising,
         // so moving the cursor slightly upward toward a rising icon NEVER slams the Dock back down!
         let rest_top = (self.win_h as f32 - (base + bottom_off + 54.0)).max(0.0);
@@ -432,13 +433,17 @@ impl DockView {
         let wants_hidden = if self.secondary {
             self.secondary_wants_hidden
         } else {
-            self.wants_dock_hidden(cfg, snap)
+            self.wants_dock_hidden(cfg, dock, snap)
         };
-        let strict_dodge = snap.dock_overlapped || snap.primary_has_maximized;
+        let strict_dodge = if self.secondary {
+            self.secondary_wants_hidden && effective_dock_hide_mode(dock) != DockHideMode::Always
+        } else {
+            snap.dock_overlapped || snap.primary_has_maximized
+        };
 
         let mut edge_triggered = false;
         if wants_hidden && !in_aura {
-            let (edge_margin, req_ms, pad_x) = match cfg.dock.reveal_sensitivity.as_str() {
+            let (edge_margin, req_ms, pad_x) = match dock.reveal_sensitivity.as_str() {
                 "sensitive" => (10.0, 50u64, 180.0),
                 "strict" => (2.0, 240u64, 0.0),
                 _ => {
@@ -511,7 +516,7 @@ impl DockView {
             || rising_under_cursor;
 
         if should_hover {
-            self.track_pointer(local_x, &cfg.dock);
+            self.track_pointer(local_x, dock);
             if inside_interactive && self.hide_spring.value < 0.35 && self.drag_pin.is_none() {
                 let next_hov = self.hit_test_icon(local_x, local_y);
                 self.sync_hovered_icon(next_hov);
@@ -772,7 +777,7 @@ impl DockView {
     }
 
     /// Advances 180Hz springs & bounce animations. Returns `true` if another frame is needed immediately.
-    pub fn tick(&mut self, dt: f32, cfg: &MacDeskConfig, actions: &mut Vec<AppAction>) -> bool {
+    pub fn tick(&mut self, dt: f32, dock: &DockConfig, actions: &mut Vec<AppAction>) -> bool {
         let start = actions.len();
         let mut animating = false;
 
@@ -785,7 +790,7 @@ impl DockView {
                     self.edge_dwell_since = None;
                     self.hide_spring.set_target(0.0);
                     if let Some(lx) = self.last_local_x {
-                        self.track_pointer(lx, &cfg.dock);
+                        self.track_pointer(lx, dock);
                     }
                     animating = true;
                 }
@@ -793,7 +798,7 @@ impl DockView {
         }
 
         let mut redraw_needed = false;
-        let hover_motion = effective_dock_hover_style(&cfg.dock) != DockHoverStyle::None;
+        let hover_motion = effective_dock_hover_style(dock) != DockHoverStyle::None;
         let previous_proximity = self.prox_spring.value;
         if hover_motion {
             animating |= self.prox_spring.step(dt);
@@ -817,7 +822,7 @@ impl DockView {
         // Smooth cursor tracking for ultra-fluid wave follow at 180Hz (only while magnified/active)
         if hover_motion && (self.pointer_inside || self.prox_spring.value > 0.005) {
             if let Some(mx) = self.mouse_x {
-                let speed = (cfg.dock.magnify_speed * 1.4).clamp(16.0, 40.0);
+                let speed = (dock.magnify_speed * 1.4).clamp(16.0, 40.0);
                 let alpha = 1.0 - (-speed * dt).exp();
                 match self.smooth_mouse_x {
                     Some(prev) => {
@@ -840,12 +845,12 @@ impl DockView {
 
         // Prune finished bounces
         if !self.bounce_times.is_empty() {
-            self.bounce_times.retain(|_, t| cfg.dock.bounce && t.elapsed().as_secs_f32() < 0.65);
+            self.bounce_times.retain(|_, t| dock.bounce && t.elapsed().as_secs_f32() < 0.65);
             animating |= !self.bounce_times.is_empty();
-            redraw_needed |= cfg.dock.bounce;
+            redraw_needed |= dock.bounce;
         }
 
-        if let Some((entry, started, delay_ms)) = self.pending_preview(cfg.dock.show_preview) {
+        if let Some((entry, started, delay_ms)) = self.pending_preview(dock.show_preview) {
             if started.elapsed().as_millis() >= u128::from(delay_ms) {
                 let hwnds = entry.entry.windows.iter().map(|w| (w.hwnd, w.title.clone(), w.is_active)).collect();
                 let source_uid = entry.entry.uid.clone();
@@ -935,7 +940,7 @@ impl DockView {
         // Warm up 10 frames so caches & swapchain are steady-state
         self.prox_spring.value = 1.0;
         self.prox_spring.target = 1.0;
-        self.render(gpu, cfg, snap, theme);
+        self.render(gpu, cfg, &cfg.dock, snap, theme);
         gpu.commit_composition();
 
         let sx0 = self.shelf_rect.x + 24.0;
@@ -945,7 +950,7 @@ impl DockView {
             let mx = sx0 + (sx1 - sx0) * t;
             self.mouse_x = Some(mx);
             self.smooth_mouse_x = Some(mx);
-            self.render(gpu, cfg, snap, theme);
+            self.render(gpu, cfg, &cfg.dock, snap, theme);
             gpu.commit_composition();
         }
 
@@ -968,7 +973,7 @@ impl DockView {
                 .map(|it| it.entry.uid.clone());
 
             let t0 = Instant::now();
-            self.render(gpu, cfg, snap, theme);
+            self.render(gpu, cfg, &cfg.dock, snap, theme);
             gpu.commit_composition();
             times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -990,7 +995,7 @@ impl DockView {
         (pct(0.50), pct(0.95), pct(0.99))
     }
 
-    fn build_entries(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> Vec<DockAppEntry> {
+    fn build_entries(&mut self, cfg: &MacDeskConfig, dock: &DockConfig, snap: &AppSnapshot) -> Vec<DockAppEntry> {
         let live_hwnds: HashSet<isize> = snap.windows.iter().map(|window| window.hwnd).collect();
         self.last_active_by_exe.retain(|_, hwnd| live_hwnds.contains(hwnd));
         for window in &snap.windows {
@@ -1057,7 +1062,7 @@ impl DockView {
             });
         }
 
-        if cfg.dock.show_running {
+        if dock.show_running {
             let hidden_set: HashSet<String> = cfg
                 .dock
                 .hidden_apps
@@ -1194,7 +1199,7 @@ impl DockView {
         entries
     }
 
-    fn compute_entries_sig(&self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> u64 {
+    fn compute_entries_sig(&self, cfg: &MacDeskConfig, dock: &DockConfig, snap: &AppSnapshot) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         cfg.icon_style.hash(&mut h);
@@ -1203,7 +1208,7 @@ impl DockView {
         cfg.dock.show_downloads.hash(&mut h);
         cfg.dock.show_trash.hash(&mut h);
         cfg.dock.show_settings.hash(&mut h);
-        cfg.dock.show_running.hash(&mut h);
+        dock.show_running.hash(&mut h);
         cfg.dock.hidden_apps.len().hash(&mut h);
         for ha in &cfg.dock.hidden_apps {
             ha.hash(&mut h);
@@ -1237,18 +1242,19 @@ impl DockView {
         &mut self,
         gpu: &GpuDevice,
         cfg: &MacDeskConfig,
+        dock: &DockConfig,
         snap: &AppSnapshot,
         theme: &Theme,
     ) {
-        if !cfg.dock.enabled || snap.shell_suspended() {
+        if !dock.enabled || snap.shell_suspended() {
             self.win.hide_and_release();
             self.dirty = false;
             return;
         }
         // Keep window data in the hit-test entries. Animation only updates the rectangles.
-        let sig = self.compute_entries_sig(cfg, snap);
+        let sig = self.compute_entries_sig(cfg, dock, snap);
         if self.entries_sig != Some(sig) {
-            let entries = self.build_entries(cfg, snap);
+            let entries = self.build_entries(cfg, dock, snap);
             self.layout.clear();
             self.layout.extend(entries.into_iter().map(|entry| LayoutEntry {
                 entry,
@@ -1256,9 +1262,9 @@ impl DockView {
             }));
             self.entries_sig = Some(sig);
         }
-        let raw_base = cfg.dock.icon_size.clamp(28.0, 72.0);
+        let raw_base = dock.icon_size.clamp(28.0, 72.0);
         let raw_gap = cfg.dock.icon_gap.clamp(2.0, 16.0);
-        let bottom_off = cfg.dock.bottom_offset.clamp(0.0, 20.0);
+        let bottom_off = dock.bottom_offset.clamp(0.0, 20.0);
 
         // Authentic macOS 3-Zone Dock dividers:
         // Zone 1: Finder + Launchpad + Pinned Apps  |  Zone 2: Running Unpinned Apps  |  Zone 3: Downloads / Trash / Settings
@@ -1288,7 +1294,7 @@ impl DockView {
         // Zero-allocation scalar update on scratch DockConfig (eliminates cloning cfg.dock at 180Hz!)
         self.eff_dock_scratch.icon_size = base;
         self.eff_dock_scratch.icon_gap = gap;
-        self.eff_dock_scratch.bottom_offset = cfg.dock.bottom_offset;
+        self.eff_dock_scratch.bottom_offset = dock.bottom_offset;
         self.eff_dock_scratch.magnify = cfg.dock.magnify;
         self.eff_dock_scratch.magnify_size = if fit < 0.999 {
             (cfg.dock.magnify_size * fit).max(base + 8.0)
@@ -1443,7 +1449,7 @@ impl DockView {
         let hovered_uid = self.hovered_uid.as_deref();
         let active_preview_uid = self.active_preview_uid.as_deref();
         let layout = &self.layout;
-        let show_tooltip = cfg.dock.show_tooltip;
+        let show_tooltip = dock.show_tooltip;
         let recycle_has_items = snap.stats.recycle_count > 0;
         let shelf_radius = if full_backdrop { 0.0 } else { (shelf_h * 0.30).clamp(14.0, 22.0) };
 
@@ -1744,12 +1750,12 @@ mod tests {
             dock.dirty = false;
             dock.track_pointer(x, &cfg.dock);
             dock.sync_hovered_icon(dock.hit_test_icon(x, 40.0));
-            assert!(!dock.tick(1.0 / 144.0, &cfg, &mut actions));
+            assert!(!dock.tick(1.0 / 144.0, &cfg.dock, &mut actions));
             assert_eq!(dock.dirty, step == 0);
         }
         dock.activate_entry(&entry, 45.0, cfg.dock.bounce, &mut actions);
         assert!(matches!(&actions[..], [AppAction::LaunchPath(path)] if path == "test.exe"));
-        assert!(!dock.tick(1.0 / 144.0, &cfg, &mut actions));
+        assert!(!dock.tick(1.0 / 144.0, &cfg.dock, &mut actions));
         assert!(!dock.dirty);
         dock.set_active_preview(Some("test-app"));
         assert!(dock.dirty);
