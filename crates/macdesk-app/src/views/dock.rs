@@ -69,8 +69,8 @@ pub struct DockView {
     drag_pin: Option<DragPinState>,
     running_order: Vec<String>,
     last_active_by_exe: HashMap<String, isize>,
-    cached_entries: Vec<DockAppEntry>,
-    cached_entries_sig: u64,
+    entries_sig: Option<u64>,
+    icon_geometry: Vec<(f32, f32)>,
     eff_dock_scratch: macdesk_core::config::DockConfig,
     last_hide_shift_base: f32,
     layout: Vec<LayoutEntry>,
@@ -148,8 +148,8 @@ impl DockView {
             drag_pin: None,
             running_order: Vec::new(),
             last_active_by_exe: HashMap::new(),
-            cached_entries: Vec::new(),
-            cached_entries_sig: 0,
+            entries_sig: None,
+            icon_geometry: Vec::new(),
             eff_dock_scratch: macdesk_core::config::DockConfig::default(),
             last_hide_shift_base: (cfg.dock.icon_size + cfg.dock.bottom_offset + 46.0).max(74.0),
             layout: Vec::new(),
@@ -220,13 +220,13 @@ impl DockView {
         self.preview_triggered_uid = None;
     }
 
-    fn hit_test_icon(&self, x: f32, y: f32) -> Option<String> {
-        if let Some(it) = self
+    fn hit_test_icon(&self, x: f32, y: f32) -> Option<usize> {
+        if let Some(index) = self
             .layout
             .iter()
-            .find(|it| it.rect.inset(-4.0, -8.0).contains(x, y))
+            .position(|it| it.rect.inset(-4.0, -8.0).contains(x, y))
         {
-            return Some(it.entry.uid.clone());
+            return Some(index);
         }
         // Bridge narrow horizontal gaps between adjacent icons while inside the icon band
         // so sliding smoothly across the Dock never flickers hovered_uid / tooltip to None!
@@ -236,23 +236,24 @@ impl DockView {
             && y >= self.shelf_rect.y - 36.0
             && y <= self.shelf_rect.bottom() + 10.0
         {
-            if let Some(best) = self.layout.iter().min_by(|a, b| {
+            if let Some((index, best)) = self.layout.iter().enumerate().min_by(|(_, a), (_, b)| {
                 (a.rect.cx() - x)
                     .abs()
                     .partial_cmp(&(b.rect.cx() - x).abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             }) {
                 if (best.rect.cx() - x).abs() <= best.rect.w * 0.5 + 10.0 {
-                    return Some(best.entry.uid.clone());
+                    return Some(index);
                 }
             }
         }
         None
     }
 
-    fn sync_hovered_uid(&mut self, next_hov: Option<String>) {
-        if next_hov != self.hovered_uid {
-            self.hovered_uid = next_hov;
+    fn sync_hovered_icon(&mut self, index: Option<usize>) {
+        let next_hov = index.map(|index| self.layout[index].entry.uid.as_str());
+        if next_hov != self.hovered_uid.as_deref() {
+            self.hovered_uid = next_hov.map(str::to_owned);
             self.hover_started_at = self.hovered_uid.as_ref().map(|_| Instant::now());
             if self.hovered_uid.is_none()
                 || self.hovered_uid.as_deref() != self.preview_triggered_uid.as_deref()
@@ -487,9 +488,9 @@ impl DockView {
             }
             if inside_interactive && self.hide_spring.value < 0.35 && self.drag_pin.is_none() {
                 let next_hov = self.hit_test_icon(local_x, local_y);
-                self.sync_hovered_uid(next_hov);
+                self.sync_hovered_icon(next_hov);
             } else if self.drag_pin.is_none() {
-                self.sync_hovered_uid(None);
+                self.sync_hovered_icon(None);
             }
         } else if self.pointer_inside || self.hovered_uid.is_some() {
             self.pointer_inside = false;
@@ -638,7 +639,7 @@ impl DockView {
                         }
                     }
                     let next_hov = self.hit_test_icon(x, y);
-                    self.sync_hovered_uid(next_hov);
+                    self.sync_hovered_icon(next_hov);
                     if !was_inside || moved {
                         self.dirty = true;
                     }
@@ -1010,7 +1011,7 @@ impl DockView {
             let wins: Vec<_> = snap
                 .windows
                 .iter()
-                .filter(|w| !low.is_empty() && w.exe_path.to_ascii_lowercase() == low)
+                .filter(|w| !low.is_empty() && w.exe_path.eq_ignore_ascii_case(&low))
                 .cloned()
                 .collect();
             entries.push(DockAppEntry {
@@ -1189,11 +1190,11 @@ impl DockView {
             p.name.hash(&mut h);
             p.path.hash(&mut h);
         }
-        snap.stats.recycle_count.hash(&mut h);
         self.settings_running.hash(&mut h);
         snap.windows.len().hash(&mut h);
         for w in &snap.windows {
             w.hwnd.hash(&mut h);
+            w.title.hash(&mut h);
             w.app_name.hash(&mut h);
             w.exe_path.hash(&mut h);
             w.is_active.hash(&mut h);
@@ -1214,26 +1215,30 @@ impl DockView {
             self.dirty = false;
             return;
         }
-        // Cache DockAppEntry list across 180Hz hover/magnification frames (zero String/Vec churn!)
+        // Keep window data in the hit-test entries. Animation only updates the rectangles.
         let sig = self.compute_entries_sig(cfg, snap);
-        if sig != self.cached_entries_sig || self.cached_entries.is_empty() {
-            self.cached_entries = self.build_entries(cfg, snap);
-            self.cached_entries_sig = sig;
+        if self.entries_sig != Some(sig) {
+            let entries = self.build_entries(cfg, snap);
+            self.layout.clear();
+            self.layout.extend(entries.into_iter().map(|entry| LayoutEntry {
+                entry,
+                rect: RectF::default(),
+            }));
+            self.entries_sig = Some(sig);
         }
-        let entries = &self.cached_entries;
         let raw_base = cfg.dock.icon_size.clamp(28.0, 72.0);
         let raw_gap = cfg.dock.icon_gap.clamp(2.0, 16.0);
         let bottom_off = cfg.dock.bottom_offset.clamp(0.0, 20.0);
 
         // Authentic macOS 3-Zone Dock dividers:
         // Zone 1: Finder + Launchpad + Pinned Apps  |  Zone 2: Running Unpinned Apps  |  Zone 3: Downloads / Trash / Settings
-        let n = entries.len();
-        let run_divider_idx = entries
+        let n = self.layout.len();
+        let run_divider_idx = self.layout
             .iter()
-            .position(|e| e.kind == DockEntryKind::App && !e.pinned);
-        let sys_divider_idx = entries.iter().position(|e| {
+            .position(|item| item.entry.kind == DockEntryKind::App && !item.entry.pinned);
+        let sys_divider_idx = self.layout.iter().position(|item| {
             matches!(
-                e.kind,
+                item.entry.kind,
                 DockEntryKind::FolderBox
                     | DockEntryKind::Downloads
                     | DockEntryKind::Trash
@@ -1320,10 +1325,9 @@ impl DockView {
             (rest_start_x + rest_total_w + shelf_pad_x).min(win_w),
         );
 
-        let mut sizes = Vec::with_capacity(n);
-        let mut lifts = Vec::with_capacity(n);
+        self.icon_geometry.clear();
         let mut total_w = div_total;
-        for (i, _) in entries.iter().enumerate() {
+        for i in 0..n {
             let mut extra_before = 0.0;
             if run_divider_idx.is_some_and(|d| i >= d) {
                 extra_before += div_gap;
@@ -1338,8 +1342,7 @@ impl DockView {
                 self.prox_spring.value,
                 eff_dock,
             );
-            sizes.push(sz);
-            lifts.push(lift);
+            self.icon_geometry.push((sz, lift));
             total_w += sz;
             if i + 1 < n {
                 total_w += gap;
@@ -1355,9 +1358,9 @@ impl DockView {
             if excess > 0.5 {
                 let k = (allowed / excess).clamp(0.0, 1.0);
                 total_w = div_total;
-                for (i, sz) in sizes.iter_mut().enumerate() {
+                for (i, (sz, lift)) in self.icon_geometry.iter_mut().enumerate() {
                     *sz = base + (*sz - base) * k;
-                    lifts[i] *= k;
+                    *lift *= k;
                     total_w += *sz;
                     if i + 1 < n {
                         total_w += gap;
@@ -1380,25 +1383,23 @@ impl DockView {
 
         let mut cur_x = (win_w - total_w) * 0.5;
         let base_bottom_y = shelf_y_rest + shelf_h - 10.0;
-        let mut new_layout = Vec::with_capacity(n);
-        let mut divider_xs: Vec<f32> = Vec::with_capacity(2);
+        let mut divider_xs = [None, None];
+        let now = Instant::now();
 
-        for (i, entry) in entries.iter().enumerate() {
+        for (i, (item, &(sz, lift))) in self.layout.iter_mut().zip(&self.icon_geometry).enumerate() {
             if run_divider_idx == Some(i) {
-                divider_xs.push(cur_x + (div_gap - gap) * 0.5 + 1.0);
+                divider_xs[0] = Some(cur_x + (div_gap - gap) * 0.5 + 1.0);
                 cur_x += div_gap;
             }
             if sys_divider_idx == Some(i) {
-                divider_xs.push(cur_x + (div_gap - gap) * 0.5 + 1.0);
+                divider_xs[1] = Some(cur_x + (div_gap - gap) * 0.5 + 1.0);
                 cur_x += div_gap;
             }
-            let sz = sizes[i];
-            let lift = lifts[i];
             let bounce_dy = self
                 .bounce_times
-                .get(&entry.uid)
+                .get(&item.entry.uid)
                 .map(|t| {
-                    let s = t.elapsed().as_secs_f32();
+                    let s = now.duration_since(*t).as_secs_f32();
                     if s < 0.65 && cfg.dock.bounce {
                         -(s * std::f32::consts::PI * 3.0).sin().abs() * (1.0 - s / 0.65) * 16.0
                     } else {
@@ -1406,16 +1407,13 @@ impl DockView {
                     }
                 })
                 .unwrap_or(0.0);
-            let rect = RectF::new(cur_x, base_bottom_y - sz - lift + bounce_dy, sz, sz);
-            new_layout.push(LayoutEntry {
-                entry: entry.clone(),
-                rect,
-            });
+            item.rect = RectF::new(cur_x, base_bottom_y - sz - lift + bounce_dy, sz, sz);
             cur_x += sz + gap;
         }
 
-        let hovered_uid = self.hovered_uid.clone();
-        let active_preview_uid = self.active_preview_uid.clone();
+        let hovered_uid = self.hovered_uid.as_deref();
+        let active_preview_uid = self.active_preview_uid.as_deref();
+        let layout = &self.layout;
         let show_tooltip = cfg.dock.show_tooltip;
         let recycle_has_items = snap.stats.recycle_count > 0;
         let shelf_radius = if full_backdrop { 0.0 } else { (shelf_h * 0.30).clamp(14.0, 22.0) };
@@ -1437,21 +1435,21 @@ impl DockView {
             }
 
             // Authentic macOS 3-Zone vertical glass dividers (Pinned Apps | Running Apps | System Utilities)
-            for dx in &divider_xs {
+            for dx in divider_xs.into_iter().flatten() {
                 if theme.dark {
                     c.draw_line(
-                        *dx + 1.0,
+                        dx + 1.0,
                         shelf_rect.y + 11.0,
-                        *dx + 1.0,
+                        dx + 1.0,
                         shelf_rect.bottom() - 11.0,
                         Color::rgba(0.0, 0.0, 0.0, 0.38),
                         1.0,
                     );
                 }
                 c.draw_line(
-                    *dx,
+                    dx,
                     shelf_rect.y + 11.0,
-                    *dx,
+                    dx,
                     shelf_rect.bottom() - 11.0,
                     theme.glass_divider.with_alpha(if theme.dark { 0.30 } else { 0.24 }),
                     1.0,
@@ -1464,7 +1462,7 @@ impl DockView {
 
             // Draw icons + running dots + tooltip (pre-baked built-in vector sprites -> 1 DrawBitmap per icon at 180Hz!)
             let sprite_box = RectF::new(2.0, 2.0, 124.0, 124.0);
-            for it in &new_layout {
+            for it in layout {
                 let r = it.rect;
                 match it.entry.kind {
                     DockEntryKind::Finder => {
@@ -1621,12 +1619,13 @@ impl DockView {
 
                 // Running / Active indicator dot + crisp multi-window count badge when app has 2+ windows
                 if it.entry.windows.len() > 1 {
+                    const WINDOW_COUNTS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
                     let b_sz = 16.0;
                     let br = RectF::new(r.right() - b_sz + 2.0, r.y - 2.0, b_sz, b_sz);
                     c.fill_circle(br.cx(), br.cy(), b_sz * 0.5, theme.accent);
                     c.stroke_circle(br.cx(), br.cy(), b_sz * 0.5, Color::rgba(1.0, 1.0, 1.0, 0.85), 1.0);
                     c.draw_text(
-                        &it.entry.windows.len().min(9).to_string(),
+                        WINDOW_COUNTS[it.entry.windows.len().min(9)],
                         br,
                         9.5,
                         TextWeight::Bold,
@@ -1649,8 +1648,8 @@ impl DockView {
 
                 // Floating glass tooltip over hovered icon (skip duplicate label when live preview card is already open for this icon)
                 if show_tooltip
-                    && hovered_uid.as_deref() == Some(it.entry.uid.as_str())
-                    && active_preview_uid.as_deref() != Some(it.entry.uid.as_str())
+                    && hovered_uid == Some(it.entry.uid.as_str())
+                    && active_preview_uid != Some(it.entry.uid.as_str())
                 {
                     let tw = (it.entry.name.chars().count() as f32 * 11.0 + 24.0).clamp(58.0, 210.0);
                     let th = 26.0;
@@ -1665,7 +1664,6 @@ impl DockView {
         });
 
         let _ = self.win.set_visual_offset(0.0, hide_shift);
-        self.layout = new_layout;
         self.dirty = false;
     }
 }

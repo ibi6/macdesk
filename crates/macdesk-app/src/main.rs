@@ -600,7 +600,10 @@ fn run() -> anyhow::Result<()> {
                         || s.windows
                             .iter()
                             .zip(snap.windows.iter())
-                            .any(|(a, b)| a.hwnd != b.hwnd || a.minimized != b.minimized || a.is_active != b.is_active);
+                            .any(|(a, b)| {
+                                a.hwnd != b.hwnd || a.minimized != b.minimized || a.is_active != b.is_active
+                                    || a.title != b.title || a.app_name != b.app_name || a.exe_path != b.exe_path
+                            });
                     let stage_windows_changed = stage_wall.open && {
                         if s.windows.len() != snap.windows.len() {
                             true
