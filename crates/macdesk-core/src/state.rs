@@ -331,6 +331,7 @@ pub struct AppSnapshot {
     pub windows: Vec<WindowInfo>,
     pub audio: AudioState,
     pub media: MediaState,
+    pub media_lyric: Option<String>,
     pub stats: SystemStats,
     pub peripherals: Vec<PeripheralBattery>,
     pub notifications: Vec<NotificationItem>,

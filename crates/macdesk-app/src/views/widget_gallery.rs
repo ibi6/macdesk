@@ -50,7 +50,7 @@ const GALLERY: &[GalleryEntry] = &[
     GalleryEntry {
         kind: "media",
         name: "媒体播放卡",
-        desc: "实时同步 SMTC 曲目并支持桌面切歌",
+        desc: "显示当前曲目和同步歌词，支持桌面切歌",
         default_size: "wide",
         default_title: "正在播放",
         default_subtitle: "",

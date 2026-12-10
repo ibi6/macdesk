@@ -54,7 +54,7 @@ pub struct DynamicIslandView {
     lyrics_lookup: LyricsLookup,
     lyric_refresh_at: Option<Instant>,
     compact_media_slot: bool,
-    compact_lyric: Option<String>,
+    current_lyric: Option<String>,
     pill_rect: RectF,
     hits: Vec<Hit>,
     tab_hits: Vec<(RectF, String)>,
@@ -112,7 +112,7 @@ impl DynamicIslandView {
             lyrics_lookup: LyricsLookup::Idle,
             lyric_refresh_at: None,
             compact_media_slot: false,
-            compact_lyric: None,
+            current_lyric: None,
             pill_rect: RectF::new(156.0, 2.0, 148.0, 28.0),
             hits: Vec::new(),
             tab_hits: Vec::new(),
@@ -174,7 +174,7 @@ impl DynamicIslandView {
         if track_changed {
             self.lyrics = None;
             self.lyrics_lookup = LyricsLookup::Idle;
-            self.compact_lyric = None;
+            self.current_lyric = None;
         }
         if summary_changed {
             self.mark_state_dirty();
@@ -218,6 +218,10 @@ impl DynamicIslandView {
         }
     }
 
+    pub fn current_lyric(&self) -> Option<&str> {
+        self.current_lyric.as_deref()
+    }
+
     fn media_position(&self, media: &MediaState) -> f64 {
         media.pos_sec + if media.playing {
             self.media_sample_at.elapsed().as_secs_f64()
@@ -226,36 +230,41 @@ impl DynamicIslandView {
         }
     }
 
-    fn tick_lyrics(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot) {
-        if !self.shows_media() || !is_island_visible(&cfg.island) || snap.shell_suspended() {
+    fn tick_lyrics(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot, widget_shows_lyrics: bool) {
+        let island_shows_lyrics = self.shows_media() && is_island_visible(&cfg.island);
+        if (!island_shows_lyrics && !widget_shows_lyrics) || snap.shell_suspended() {
             self.lyric_refresh_at = None;
             return;
         }
+        let show_transport = island_shows_lyrics && self.expanded;
         let now = Instant::now();
         if self.lyric_refresh_at.is_some_and(|due| {
-            now < due && (!self.expanded || due - now <= Duration::from_millis(250))
+            now < due && (!show_transport || due - now <= Duration::from_millis(250))
         }) {
             return;
         }
         let Some(lyrics) = &self.lyrics else { return };
         let pos = self.media_position(&snap.media);
-        if !self.expanded {
-            let line = lyrics.line_at(pos).filter(|line| !line.is_empty());
-            if self.compact_lyric.as_deref() != line {
-                self.compact_lyric = line.map(str::to_owned);
-                self.dirty = true;
-            }
-        } else if snap.media.playing {
+        let line = lyrics.line_at(pos).filter(|line| !line.is_empty());
+        if self.current_lyric.as_deref() != line {
+            self.current_lyric = line.map(str::to_owned);
+            self.dirty |= island_shows_lyrics;
+        }
+        if show_transport && snap.media.playing {
             self.dirty = true;
         }
         self.lyric_refresh_at = if !snap.media.playing {
             None
-        } else if self.expanded {
-            Some(now + Duration::from_millis(250))
         } else {
-            lyrics.next_line_time(pos).map(|next| {
+            let next_line = lyrics.next_line_time(pos).map(|next| {
                 now + Duration::from_secs_f64((next - pos).max(0.001))
-            })
+            });
+            if show_transport {
+                let refresh = now + Duration::from_millis(250);
+                Some(next_line.map_or(refresh, |due| due.min(refresh)))
+            } else {
+                next_line
+            }
         };
     }
 
@@ -418,7 +427,7 @@ impl DynamicIslandView {
         }
     }
 
-    pub fn tick(&mut self, dt: f32, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+    pub fn tick(&mut self, dt: f32, cfg: &MacDeskConfig, snap: &AppSnapshot, widget_shows_lyrics: bool) -> bool {
         let mut animating = false;
         if let Some(ref osd) = self.osd_banner {
             if Instant::now() >= osd.expires_at {
@@ -446,7 +455,7 @@ impl DynamicIslandView {
             self.cached_compact_w = slot.width;
             self.compact_media_slot = slot.slot == "media";
         }
-        self.tick_lyrics(cfg, snap);
+        self.tick_lyrics(cfg, snap, widget_shows_lyrics);
 
         let (target_w, target_h) = if self.expanded {
             (436.0, 206.0)
@@ -534,6 +543,7 @@ impl DynamicIslandView {
         let media_pos = self.media_position(&st.media);
         let lyric_line = self.lyrics.as_ref().and_then(|lyrics| lyrics.line_at(media_pos));
         let has_lyrics = self.lyrics.is_some();
+        let current_lyric = self.current_lyric.as_deref();
         let hover_pos = self.hover_pos;
         let mut hits = Vec::new();
         let mut tab_hits = Vec::new();
@@ -605,7 +615,7 @@ impl DynamicIslandView {
                     };
                     c.fill_circle(pill.x + 16.0, pill.cy(), 4.0, dot_col);
                     let text = if slot.slot == "media" {
-                        self.compact_lyric.as_deref().unwrap_or(&slot.badge_text)
+                        current_lyric.unwrap_or(&slot.badge_text)
                     } else if slot.badge_text.is_empty() {
                         "MacDesk"
                     } else {
@@ -987,6 +997,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn media_widget_keeps_lyrics_in_sync_when_the_island_is_disabled() -> anyhow::Result<()> {
+        let mut island = DynamicIslandView::new(1280)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.island.enabled = false;
+        let mut snap = AppSnapshot::default();
+        snap.media.active = true;
+        snap.media.pos_sec = 2.0;
+        island.set_lyrics(macdesk_core::lyrics::Lyrics::parse("[00:01]First\n[00:05]Second").unwrap());
+        island.dirty = false;
+        island.tick_lyrics(&cfg, &snap, true);
+        assert_eq!(island.current_lyric(), Some("First"));
+        assert!(!island.dirty);
+
+        snap.media.pos_sec = 6.0;
+        island.media_updated(false, false);
+        island.tick_lyrics(&cfg, &snap, true);
+        assert_eq!(island.current_lyric(), Some("Second"));
+        island.media_updated(true, true);
+        assert_eq!(island.current_lyric(), None);
+        Ok(())
+    }
+
+    #[test]
     fn collapsed_media_shows_lyrics_and_repaints_only_when_the_line_changes() -> anyhow::Result<()> {
         let mut island = DynamicIslandView::new(1280)?;
         let cfg = MacDeskConfig::default();
@@ -995,19 +1028,19 @@ mod tests {
         snap.media.title = "Browser track".into();
         snap.media.pos_sec = 1.5;
         island.set_lyrics(macdesk_core::lyrics::Lyrics::parse("[00:01]First\n[00:05]Second").unwrap());
-        island.tick(0.01, &cfg, &snap);
+        island.tick(0.01, &cfg, &snap, false);
         assert!(island.shows_media());
-        assert_eq!(island.compact_lyric.as_deref(), Some("First"));
+        assert_eq!(island.current_lyric(), Some("First"));
 
         island.dirty = false;
         snap.media.pos_sec = 2.5;
         island.media_updated(false, false);
-        island.tick_lyrics(&cfg, &snap);
+        island.tick_lyrics(&cfg, &snap, false);
         assert!(!island.dirty);
         snap.media.pos_sec = 6.0;
         island.media_updated(false, false);
-        island.tick_lyrics(&cfg, &snap);
-        assert_eq!(island.compact_lyric.as_deref(), Some("Second"));
+        island.tick_lyrics(&cfg, &snap, false);
+        assert_eq!(island.current_lyric(), Some("Second"));
         assert!(island.dirty);
         Ok(())
     }

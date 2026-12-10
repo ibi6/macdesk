@@ -3630,6 +3630,11 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
+        let media_widget_visible = !stage_wall.open
+            && !session_locked
+            && !snap.shell_suspended()
+            && cfg_store.data.widgets.enabled
+            && cfg_store.data.widgets.items.iter().any(|widget| widget.kind == "media");
         let mut any_animating = false;
         if !stage_wall.open {
             dock.set_active_preview(if popovers.dock_monitor().is_none() {
@@ -3648,7 +3653,7 @@ fn run() -> anyhow::Result<()> {
                 });
                 any_animating |= secondary.tick(dt, &cfg_store.data, &mut actions);
             }
-            any_animating |= island.tick(dt, &cfg_store.data, &snap);
+            any_animating |= island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
         } else {
             stage_wall.tick();
         }
@@ -3658,14 +3663,18 @@ fn run() -> anyhow::Result<()> {
             && !stage_wall.open
             && !session_locked
             && !snap.shell_suspended()
-            && cfg_store.data.island.enabled
-            && island.shows_media()
+            && (media_widget_visible || (cfg_store.data.island.enabled && island.shows_media()))
             && snap.media.can_lookup_lyrics()
             && lyrics_lookup_in_flight.is_none()
             && island.begin_lyrics_lookup()
         {
             lyrics_lookup_in_flight = Some(media_track_generation);
             bg.send(WorkerCommand::LookupMediaLyrics(snap.media.clone()));
+        }
+        let widget_lyric = if media_widget_visible { island.current_lyric() } else { None };
+        if widget_lyric != snap.media_lyric.as_deref() {
+            snap.media_lyric = widget_lyric.map(str::to_owned);
+            widgets.mark_kind_dirty("media");
         }
         popovers.tick();
         widget_gallery.tick();

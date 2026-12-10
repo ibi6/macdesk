@@ -1341,8 +1341,15 @@ pub fn render_widget_card(
             }
         }
         "media" => {
+            let playback_label = if snap.media.playing {
+                "♫ 正在播放"
+            } else if snap.media.active {
+                "♫ 已暂停"
+            } else {
+                "♫ 媒体播放"
+            };
             c.draw_text(
-                "♫ 正在播放",
+                playback_label,
                 RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 18.0),
                 11.5,
                 TextWeight::SemiBold,
@@ -1373,15 +1380,18 @@ pub fn render_widget_card(
                 false,
                 true,
             );
-            if is_large {
-                let status_txt = if snap.media.playing { "正在播放中" } else { "已暂停" };
-                c.draw_text(
-                    status_txt,
-                    RectF::new(card.x + 14.0, artist_y + 30.0, card.w - 28.0, 18.0),
-                    11.5,
-                    TextWeight::SemiBold,
-                    if snap.media.playing { theme.success } else { theme.text_tertiary },
+            if let Some(lyric) = snap.media_lyric.as_deref() {
+                let lyric_y = artist_y + if is_large { 30.0 } else { 24.0 };
+                c.draw_text_ex(
+                    lyric,
+                    RectF::new(card.x + 14.0, lyric_y, card.w - 28.0,
+                        if is_large { 26.0 } else { 20.0 }),
+                    if is_large { 15.0 } else { 12.0 },
+                    TextWeight::Medium,
+                    theme.text,
                     TextAlign::Left,
+                    false,
+                    true,
                 );
             }
 
