@@ -10,7 +10,7 @@ use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
-use macdesk_win32::windows::{is_any_mouse_button_down, is_window_foreground};
+use macdesk_win32::windows::{is_any_mouse_button_down, is_window_foreground, window_belongs_to_process};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -27,16 +27,27 @@ struct LayoutEntry {
     rect: RectF,
 }
 
-fn preferred_dock_window(
-    windows: &[WindowInfo],
+fn preferred_dock_window<'a>(
+    windows: impl IntoIterator<Item = &'a WindowInfo>,
     foreground: Option<isize>,
     last_active: Option<isize>,
-) -> Option<&WindowInfo> {
-    foreground
-        .and_then(|hwnd| windows.iter().find(|window| window.hwnd == hwnd))
-        .or_else(|| last_active.and_then(|hwnd| windows.iter().find(|window| window.hwnd == hwnd)))
-        .or_else(|| windows.iter().find(|window| !window.minimized))
-        .or_else(|| windows.first())
+) -> Option<&'a WindowInfo> {
+    let mut first = None;
+    let mut visible = None;
+    let mut recent = None;
+    for window in windows {
+        if Some(window.hwnd) == foreground {
+            return Some(window);
+        }
+        if Some(window.hwnd) == last_active {
+            recent = Some(window);
+        }
+        if !window.minimized && visible.is_none() {
+            visible = Some(window);
+        }
+        first.get_or_insert(window);
+    }
+    recent.or(visible).or(first)
 }
 
 /// True 180Hz GPU DirectComposition macOS Dock with Gaussian Wave magnification,
@@ -222,6 +233,7 @@ impl DockView {
     }
 
     fn hit_test_icon(&self, x: f32, y: f32) -> Option<usize> {
+        let y = y - self.hide_spring.value * self.last_hide_shift_base;
         if let Some(index) = self
             .layout
             .iter()
@@ -482,7 +494,7 @@ impl DockView {
             let top_pad = if self.prox_spring.value > 0.05 { 36.0 } else { 10.0 };
             let interactive_zone = RectF::new(
                 self.shelf_rect.x - 10.0,
-                self.shelf_rect.y - top_pad,
+                self.shelf_rect.y + self.hide_spring.value * self.last_hide_shift_base - top_pad,
                 self.shelf_rect.w + 20.0,
                 self.shelf_rect.h + top_pad + 14.0,
             );
@@ -526,25 +538,27 @@ impl DockView {
             self.bounce_times.insert(entry.uid.clone(), Instant::now());
             self.dirty = true;
         }
-        let foreground = entry.windows.iter()
+        let windows: Vec<_> = entry.windows.iter()
+            .filter(|window| window_belongs_to_process(window.hwnd, window.pid)).collect();
+        let foreground = windows.iter()
             .find(|window| is_window_foreground(window.hwnd))
             .map(|window| window.hwnd);
-        let last_active = entry.windows.iter()
+        let last_active = windows.iter()
             .find(|window| {
                 self.last_active_by_exe.get(&window.exe_path.to_ascii_lowercase()) == Some(&window.hwnd)
             })
             .map(|window| window.hwnd);
-        let preferred_hwnd = preferred_dock_window(&entry.windows, foreground, last_active)
+        let preferred_hwnd = preferred_dock_window(windows.iter().copied(), foreground, last_active)
             .map(|window| window.hwnd);
         match entry.kind {
             DockEntryKind::Finder => {
-                if entry.windows.is_empty() {
+                if windows.is_empty() {
                     actions.push(AppAction::OpenFinder);
                 } else {
                     actions.push(AppAction::ClosePopovers);
                     match foreground {
-                        Some(_) if entry.windows.len() > 1 => {
-                            let hwnds: Vec<isize> = entry.windows.iter().map(|w| w.hwnd).collect();
+                        Some(_) if windows.len() > 1 => {
+                            let hwnds: Vec<isize> = windows.iter().map(|w| w.hwnd).collect();
                             actions.push(AppAction::CycleAppWindow { hwnds, delta: 1 });
                         }
                         _ => actions.push(AppAction::FocusWindow(preferred_hwnd.unwrap())),
@@ -565,7 +579,7 @@ impl DockView {
             DockEntryKind::Trash => actions.push(AppAction::OpenRecycleBin),
             DockEntryKind::Settings => actions.push(AppAction::OpenSettings(0)),
             DockEntryKind::App => {
-                if entry.windows.len() > 1 {
+                if windows.len() > 1 {
                     if foreground.is_none() {
                         // Clicking an inactive multi-window app immediately brings its most recent window to the very front!
                         actions.push(AppAction::ClosePopovers);
@@ -573,14 +587,12 @@ impl DockView {
                     } else {
                         // Already active -> cycle to the next window AND show the live preview deck so user can pick directly
                         let hwnds_only: Vec<isize> =
-                            entry.windows.iter().map(|w| w.hwnd).collect();
+                            windows.iter().map(|w| w.hwnd).collect();
                         actions.push(AppAction::CycleAppWindow {
                             hwnds: hwnds_only,
                             delta: 1,
                         });
-                        let preview_list = entry
-                            .windows
-                            .iter()
+                        let preview_list = windows.iter()
                             .map(|w| (w.hwnd, w.title.clone(), w.is_active))
                             .collect();
                         actions.push(AppAction::ShowDockPreview {
@@ -590,7 +602,7 @@ impl DockView {
                             hwnds: preview_list,
                         });
                     }
-                } else if let Some(w) = entry.windows.first() {
+                } else if let Some(w) = windows.first() {
                     if !w.minimized && is_window_foreground(w.hwnd) {
                         actions.push(AppAction::MinimizeWindow(w.hwnd));
                     } else {
@@ -670,10 +682,8 @@ impl DockView {
                     y,
                     button: MouseButton::Left,
                 } => {
-                    if let Some((entry, cx)) = self
-                        .layout
-                        .iter()
-                        .find(|it| it.rect.inset(-4.0, -8.0).contains(x, y))
+                    if let Some((entry, cx)) = self.hit_test_icon(x, y)
+                        .map(|index| &self.layout[index])
                         .map(|it| (it.entry.clone(), it.rect.cx()))
                     {
                         if entry.kind == DockEntryKind::App && entry.pinned {
@@ -711,6 +721,7 @@ impl DockView {
                 } => {
                     // Never delete immediately on right-click! Always open a rich macOS context menu!
                     // Keep exact horizontal icon bounds so right-clicking dividers/margins opens the Dock system menu.
+                    let y = y - self.hide_spring.value * self.last_hide_shift_base;
                     if let Some(it) = self.layout.iter().find(|it| it.rect.inset(0.0, -6.0).contains(x, y)) {
                         actions.push(AppAction::ShowDockContextMenu {
                             anchor_x: it.rect.cx() + self.win_log_x,
@@ -724,7 +735,7 @@ impl DockView {
                     }
                 }
                 WindowEvent::Wheel { x, y, delta } => {
-                    if let Some(it) = self.layout.iter().find(|it| it.rect.inset(-4.0, -8.0).contains(x, y)) {
+                    if let Some(it) = self.hit_test_icon(x, y).map(|index| &self.layout[index]) {
                         if it.entry.windows.len() > 1 {
                             let hwnds: Vec<isize> = it.entry.windows.iter().map(|w| w.hwnd).collect();
                             actions.push(AppAction::CycleAppWindow {
@@ -1397,8 +1408,7 @@ impl DockView {
         let shelf_x = (win_w - shelf_w) * 0.5;
         let shelf_y_rest = win_h - shelf_h - (if full_backdrop { 0.0 } else { bottom_off });
         let shelf_rect = RectF::new(shelf_x, shelf_y_rest, shelf_w, shelf_h);
-        // Hit-test rect includes current vertical hide slide offset
-        self.shelf_rect = RectF::new(shelf_x, shelf_y_rest + hide_shift, shelf_w, shelf_h);
+        self.shelf_rect = shelf_rect;
 
         let mut cur_x = (win_w - total_w) * 0.5;
         let base_bottom_y = shelf_y_rest + shelf_h - 10.0;
@@ -1724,7 +1734,7 @@ mod tests {
             pinned: true,
             running: false,
             active: false,
-            windows: Vec::new(),
+            windows: vec![WindowInfo { hwnd: 0, pid: u32::MAX, ..Default::default() }],
             kind: DockEntryKind::App,
         };
         dock.layout.push(LayoutEntry { rect: RectF::new(20.0, 20.0, 50.0, 50.0), entry: entry.clone() });
@@ -1748,6 +1758,8 @@ mod tests {
         assert!(!dock.dirty);
         dock.set_active_preview(None);
         assert!(dock.dirty);
+        dock.hide_spring.snap(0.25);
+        assert_eq!(dock.hit_test_icon(45.0, 40.0 + dock.last_hide_shift_base * 0.25), Some(0));
         Ok(())
     }
 

@@ -603,6 +603,7 @@ impl Default for QuickActionsConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct IslandConfig {
     pub enabled: bool,
+    pub auto_lyrics: bool,
     pub placement: String, // split | below | notch
     pub takeover_osd: bool,
     pub collapse_when_all_off: bool,
@@ -618,6 +619,7 @@ impl Default for IslandConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            auto_lyrics: true,
             placement: "split".into(),
             takeover_osd: true,
             collapse_when_all_off: true,

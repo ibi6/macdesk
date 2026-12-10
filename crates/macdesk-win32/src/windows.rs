@@ -22,10 +22,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, GetDC,
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
-    ReleaseDC, SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    ReleaseDC, SelectObject, GetWindowRgn, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
-    RDW_INVALIDATE, SRCCOPY,
+    RDW_INVALIDATE, NULLREGION, SRCCOPY,
 };
 use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
 use windows::Win32::Security::{
@@ -1385,6 +1385,14 @@ pub fn is_window_foreground(hwnd_id: isize) -> bool {
     }
 }
 
+pub fn window_belongs_to_process(hwnd_id: isize, process_id: u32) -> bool {
+    unsafe {
+        let hwnd = hwnd_from_isize(hwnd_id);
+        let mut owner = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner)) != 0 && owner == process_id
+    }
+}
+
 /// Returns `true` if MacDesk is currently running with Administrator elevation.
 pub fn is_current_process_elevated() -> bool {
     static ELEVATED: OnceLock<bool> = OnceLock::new();
@@ -2081,6 +2089,18 @@ pub fn set_taskbar_mode(mode: &str) {
     set_taskbar_mode_explicit(mode, false);
 }
 
+fn window_region_is_empty(hwnd: HWND) -> bool {
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_invalid() {
+            return false;
+        }
+        let empty = GetWindowRgn(hwnd, region) == NULLREGION;
+        let _ = DeleteObject(region.into());
+        empty
+    }
+}
+
 pub fn set_taskbar_mode_explicit(mode: &str, explicit_disable_autohide: bool) {
     // CRITICAL on Win11: disable the SetWinEventHook taskbar-hide guard BEFORE showing
     // Shell_TrayWnd so our own hook can NEVER race and re-clip/re-hide the restored taskbar!
@@ -2093,8 +2113,10 @@ pub fn set_taskbar_mode_explicit(mode: &str, explicit_disable_autohide: bool) {
         if hwnd.0.is_null() {
             return;
         }
-        let was_clipped_hidden =
-            TASKBAR_CLIPPED_HIDDEN.load(Ordering::Acquire) || !IsWindowVisible(hwnd).as_bool();
+        let was_clipped_hidden = mode != "hidden"
+            && (TASKBAR_CLIPPED_HIDDEN.load(Ordering::Acquire)
+                || !IsWindowVisible(hwnd).as_bool()
+                || window_region_is_empty(hwnd));
         let os_autohide_now = get_taskbar_auto_hide();
         let plan = plan_taskbar_transition(
             mode,
@@ -3579,6 +3601,29 @@ mod tests {
         let p = plan_taskbar_transition("normal", false, true, true);
         assert!(!p.restore_windows);
         assert_eq!(p.autohide_action, TaskbarAutoHideAction::DisableIfOn);
+    }
+
+    #[test]
+    fn visible_window_with_an_empty_region_needs_taskbar_restoration() {
+        unsafe {
+            let class = to_wide("STATIC");
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, PCWSTR(class.as_ptr()), PCWSTR::null(),
+                WS_POPUP | windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE,
+                0, 0, 50, 50, None, None, None, None,
+            ).expect("create taskbar region fixture");
+            let healthy = !window_region_is_empty(window);
+            let empty = CreateRectRgn(0, 0, 0, 0);
+            let set = SetWindowRgn(window, Some(empty), false);
+            if set == 0 {
+                let _ = DeleteObject(empty.into());
+            }
+            let visible = IsWindowVisible(window).as_bool();
+            let clipped = window_region_is_empty(window);
+            let _ = DestroyWindow(window);
+            assert!(healthy && set != 0 && visible && clipped);
+            assert!(plan_taskbar_transition("normal", clipped, false, false).restore_windows);
+        }
     }
 
     #[test]

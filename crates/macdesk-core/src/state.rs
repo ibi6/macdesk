@@ -44,11 +44,23 @@ pub enum DockEntryKind {
 pub struct MediaState {
     pub active: bool,
     pub playing: bool,
+    pub non_music: bool,
     pub title: String,
     pub artist: String,
     pub app_name: String,
     pub pos_sec: f64,
     pub dur_sec: f64,
+}
+
+impl MediaState {
+    pub fn can_lookup_lyrics(&self) -> bool {
+        let title = self.title.trim();
+        let artist = self.artist.trim();
+        self.active && !self.non_music
+            && !title.is_empty() && title.len() <= 300
+            && !artist.is_empty() && artist.len() <= 300
+            && self.dur_sec.is_finite() && self.dur_sec >= 10.0
+    }
 }
 
 #[derive(Debug, Clone, Default)]

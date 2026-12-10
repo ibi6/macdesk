@@ -16,6 +16,14 @@ struct Hit {
     action: AppAction,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum LyricsLookup {
+    #[default]
+    Idle,
+    Searching,
+    NoMatch,
+}
+
 #[derive(Clone)]
 pub struct IslandOsdBanner {
     pub label: String,
@@ -43,6 +51,7 @@ pub struct DynamicIslandView {
     last_timer_tick: Instant,
     media_sample_at: Instant,
     lyrics: Option<macdesk_core::lyrics::Lyrics>,
+    lyrics_lookup: LyricsLookup,
     lyric_refresh_at: Option<Instant>,
     pill_rect: RectF,
     hits: Vec<Hit>,
@@ -98,6 +107,7 @@ impl DynamicIslandView {
             last_timer_tick: Instant::now(),
             media_sample_at: Instant::now(),
             lyrics: None,
+            lyrics_lookup: LyricsLookup::Idle,
             lyric_refresh_at: None,
             pill_rect: RectF::new(156.0, 2.0, 148.0, 28.0),
             hits: Vec::new(),
@@ -158,6 +168,7 @@ impl DynamicIslandView {
         self.media_sample_at = Instant::now();
         if track_changed {
             self.lyrics = None;
+            self.lyrics_lookup = LyricsLookup::Idle;
         }
         if summary_changed {
             self.mark_state_dirty();
@@ -169,6 +180,33 @@ impl DynamicIslandView {
     pub fn set_lyrics(&mut self, lyrics: macdesk_core::lyrics::Lyrics) {
         self.lyrics = Some(lyrics);
         self.dirty = true;
+    }
+
+    pub fn begin_lyrics_lookup(&mut self) -> bool {
+        if self.lyrics.is_some() || self.lyrics_lookup != LyricsLookup::Idle {
+            return false;
+        }
+        self.lyrics_lookup = LyricsLookup::Searching;
+        self.dirty = true;
+        true
+    }
+
+    pub fn complete_lyrics_lookup(&mut self, lyrics: Option<macdesk_core::lyrics::Lyrics>) {
+        if self.lyrics_lookup != LyricsLookup::Searching {
+            return;
+        }
+        self.lyrics_lookup = LyricsLookup::NoMatch;
+        if self.lyrics.is_none() {
+            self.lyrics = lyrics;
+            self.dirty |= self.expanded && self.active_tab == "media";
+        }
+    }
+
+    pub fn cancel_lyrics_lookup(&mut self) {
+        if self.lyrics_lookup != LyricsLookup::Idle {
+            self.lyrics_lookup = LyricsLookup::Idle;
+            self.dirty |= self.expanded && self.active_tab == "media";
+        }
     }
 
     pub fn trigger_osd(&mut self, label: &str, pct: u8, muted: bool) {
@@ -613,7 +651,17 @@ impl DynamicIslandView {
                             false, hovered, &Theme::DARK);
                         hits.push(Hit { rect: import, action: AppAction::PickMediaLyrics });
                         c.draw_text_ex(
-                            lyric_line.unwrap_or(if has_lyrics { "等待歌词开始" } else { "支持 LRC 歌词" }),
+                            lyric_line.unwrap_or(if has_lyrics {
+                                "等待歌词开始"
+                            } else if !cfg.island.auto_lyrics || st.media.non_music {
+                                "支持 LRC 歌词"
+                            } else {
+                                match self.lyrics_lookup {
+                                    LyricsLookup::Searching => "正在匹配歌词…",
+                                    LyricsLookup::NoMatch => "未匹配到同步歌词",
+                                    LyricsLookup::Idle => "需要曲名、歌手和时长",
+                                }
+                            }),
                             RectF::new(body.x + 70.0, import.y, body.w - 144.0, import.h),
                             11.0, TextWeight::Medium, if has_lyrics { white } else { muted },
                             TextAlign::Left, false, true,

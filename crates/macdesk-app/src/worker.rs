@@ -160,6 +160,7 @@ pub enum WorkerCommand {
     PickLocalWallpaper,
     PickCustomApp { launchpad: bool },
     PickMediaLyrics((String, String, String)),
+    LookupMediaLyrics(MediaState),
     PickFolderBoxForDock,
     SetVolume(u8),
     StepVolume(i32),
@@ -223,6 +224,7 @@ pub enum WorkerEvent {
         track: (String, String, String),
         result: Result<macdesk_core::lyrics::Lyrics, String>,
     },
+    MediaLyricsMatched(Option<macdesk_core::lyrics::Lyrics>),
     PickedFolderBox(String),
     UpdateChecked(Box<UpdateStatus>),
     UpdateDownloaded(Result<String, String>),
@@ -903,6 +905,15 @@ impl BackgroundRuntime {
                                         }
                                     });
                                 }
+                                WorkerCommand::LookupMediaLyrics(track) => {
+                                    let tx = ev_tx.clone();
+                                    let notify = notify_bg.clone();
+                                    std::thread::spawn(move || {
+                                        let result = media::lookup_synced_lyrics(&track).unwrap_or_default();
+                                        let _ = tx.send(WorkerEvent::MediaLyricsMatched(result));
+                                        notify();
+                                    });
+                                }
                                 WorkerCommand::MediaCmd(act) => {
                                     media::media_control(act);
                                     unsafe {
@@ -1340,6 +1351,7 @@ impl BackgroundRuntime {
                                 let m = mw.read_state();
                                 if m.active != last_media.active
                                     || m.playing != last_media.playing
+                                    || m.non_music != last_media.non_music
                                     || m.title != last_media.title
                                     || m.artist != last_media.artist
                                     || m.app_name != last_media.app_name

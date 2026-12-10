@@ -527,6 +527,8 @@ fn run() -> anyhow::Result<()> {
     let mut woke_from_sleep = true;
     let mut smoke_baseline: Option<(Instant, ProcessTelemetry)> = None;
     let mut bench_done = false;
+    let mut lyrics_lookup_in_flight = None;
+    let mut media_track_generation = 0u64;
     let boot_at = Instant::now();
     let mut vol_override_until: Option<Instant> = None;
     let mut bri_override_until: Option<Instant> = None;
@@ -843,6 +845,9 @@ fn run() -> anyhow::Result<()> {
                     let m = *m;
                     let track_changed = m.title != snap.media.title || m.artist != snap.media.artist
                         || m.app_name != snap.media.app_name;
+                    if track_changed {
+                        media_track_generation = media_track_generation.wrapping_add(1);
+                    }
                     let summary_changed = track_changed || m.active != snap.media.active
                         || m.playing != snap.media.playing;
                     snap.media = m;
@@ -872,6 +877,14 @@ fn run() -> anyhow::Result<()> {
                                 expires_at: Instant::now() + Duration::from_secs(4),
                             }),
                         }
+                    }
+                }
+                WorkerEvent::MediaLyricsMatched(lyrics) => {
+                    if lyrics_lookup_in_flight.take() == Some(media_track_generation)
+                        && cfg_store.data.island.auto_lyrics
+                    {
+                        logger.debug("media", if lyrics.is_some() { "已自动匹配同步歌词" } else { "未匹配到同步歌词" });
+                        island.complete_lyrics_lookup(lyrics);
                     }
                 }
                 WorkerEvent::PrivacyUpdated { mic, cam } => {
@@ -3395,7 +3408,6 @@ fn run() -> anyhow::Result<()> {
                     // CRITICAL on Win11: disable taskbar-hide SetWinEventHook BEFORE showing Shell_TrayWnd!
                     set_taskbar_guard_hidden(false);
                     temp_taskbar_visible = false;
-                    bg.send(WorkerCommand::SetTempTaskbarVisible(false));
                     suppress_win10_native_osd(false);
                     if let Some(orig) = &cfg_store.data.original {
                         restore_original_system_state(orig);
@@ -3431,6 +3443,7 @@ fn run() -> anyhow::Result<()> {
                     );
                     queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    bg.send(WorkerCommand::SetTempTaskbarVisible(false));
                     if !popovers.active.is_none() {
                         popovers.dirty = true;
                     }
@@ -3634,6 +3647,22 @@ fn run() -> anyhow::Result<()> {
             any_animating |= island.tick(dt, &cfg_store.data, &snap);
         } else {
             stage_wall.tick();
+        }
+        if !cfg_store.data.island.auto_lyrics {
+            island.cancel_lyrics_lookup();
+        } else if !is_test_run
+            && !stage_wall.open
+            && !session_locked
+            && !snap.shell_suspended()
+            && cfg_store.data.island.enabled
+            && island.expanded
+            && island.active_tab == "media"
+            && snap.media.can_lookup_lyrics()
+            && lyrics_lookup_in_flight.is_none()
+            && island.begin_lyrics_lookup()
+        {
+            lyrics_lookup_in_flight = Some(media_track_generation);
+            bg.send(WorkerCommand::LookupMediaLyrics(snap.media.clone()));
         }
         popovers.tick();
         widget_gallery.tick();

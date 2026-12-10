@@ -465,6 +465,7 @@ impl SettingsView {
                 cfg.menubar.low_battery_alert = !cfg.menubar.low_battery_alert;
             }
             "island.enabled" => cfg.island.enabled = !cfg.island.enabled,
+            "island.autoLyrics" => cfg.island.auto_lyrics = !cfg.island.auto_lyrics,
             "island.takeoverOsd" => cfg.island.takeover_osd = !cfg.island.takeover_osd,
             "widgets.enabled" => cfg.widgets.enabled = !cfg.widgets.enabled,
             "widgets.clock" => cfg.widgets.clock = !cfg.widgets.clock,
@@ -1374,6 +1375,7 @@ impl SettingsView {
                     fb.add_choices("灵动岛形态", &cfg.island.placement, "island.placement", &[("分翼悬浮", "split"), ("顶栏下方", "below"), ("顶部刘海", "notch")]);
                     fb.add_toggle("接管音量 / 亮度 OSD", "调节音量或亮度时由灵动岛平滑弹出指示条", cfg.island.takeover_osd, "island.takeoverOsd");
                     fb.add_toggle("屏蔽 Win10 原生黑框 OSD", "接管媒体键并隐藏系统左上角黑色音量框", cfg.osd.replace_native, "osd.replaceNative");
+                    fb.add_toggle("自动匹配歌词", "打开媒体页时使用曲名和歌手在 LRCLIB 查找同步歌词", cfg.island.auto_lyrics, "island.autoLyrics");
                 }
                 5 => {
                     fb.add_toggle("启用桌面独立小组件", "纯玻璃卡片无遮挡：右键任意小组件可改尺寸、换配色、编辑与锁定，拖动自动磁吸对齐", cfg.widgets.enabled, "widgets.enabled");
