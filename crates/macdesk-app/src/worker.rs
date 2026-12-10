@@ -1231,12 +1231,7 @@ impl BackgroundRuntime {
                         let cfg = Arc::clone(&cfg_h.lock());
                         let is_locked = locked_h.load(Ordering::Relaxed);
                         let is_fullscreen = fs_h.load(Ordering::Relaxed);
-                        let need_live_stats = !is_locked
-                            && (cfg.menubar.show_stats
-                                || cfg.menubar.show_net_speed
-                                || cfg.widgets.enabled
-                                || (cfg.dock.enabled && cfg.dock.meters.shown_on(false))
-                                || (cfg.dock.secondary_enabled && cfg.dock.meters.shown_on(true)));
+                        let need_live_stats = needs_live_stats(&cfg, is_locked);
                         let stats_interval_ms: u64 = if is_fullscreen { 5_000 } else { 1_500 };
                         let probe_interval = foreground_probe_interval_ms(&cfg, is_locked, is_fullscreen);
 
@@ -1873,6 +1868,16 @@ impl Drop for BackgroundRuntime {
     }
 }
 
+fn needs_live_stats(cfg: &MacDeskConfig, locked: bool) -> bool {
+    !locked
+        && ((cfg.menubar.enabled && (cfg.menubar.show_stats || cfg.menubar.show_net_speed))
+            || (cfg.menubar.secondary.enabled
+                && (cfg.menubar.secondary.show_stats || cfg.menubar.secondary.show_net_speed))
+            || cfg.widgets.enabled
+            || (cfg.dock.enabled && cfg.dock.meters.shown_on(false))
+            || (cfg.dock.secondary_enabled && cfg.dock.meters.shown_on(true)))
+}
+
 fn foreground_probe_interval_ms(cfg: &MacDeskConfig, locked: bool, suspended: bool) -> Option<u64> {
     if locked {
         return None;
@@ -1881,7 +1886,9 @@ fn foreground_probe_interval_ms(cfg: &MacDeskConfig, locked: bool, suspended: bo
         return Some(500);
     }
     (cfg.menubar.enabled
+        || cfg.menubar.secondary.enabled
         || cfg.dock.enabled
+        || cfg.dock.secondary_enabled
         || cfg.island.enabled
         || cfg.widgets.enabled
         || cfg.keys.global_enabled
@@ -1892,6 +1899,32 @@ fn foreground_probe_interval_ms(cfg: &MacDeskConfig, locked: bool, suspended: bo
 #[cfg(test)]
 mod foreground_probe_tests {
     use super::*;
+    #[test]
+    fn secondary_only_shell_tracks_windows_and_samples_enabled_meters() {
+        let mut cfg = MacDeskConfig::default();
+        cfg.menubar.enabled = false;
+        cfg.dock.enabled = false;
+        cfg.island.enabled = false;
+        cfg.widgets.enabled = false;
+        cfg.keys.global_enabled = false;
+        cfg.compatibility.enabled = false;
+        assert!(!needs_live_stats(&cfg, false));
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), None);
+
+        cfg.menubar.secondary.enabled = true;
+        cfg.menubar.secondary.show_stats = true;
+        assert!(needs_live_stats(&cfg, false));
+        assert!(!needs_live_stats(&cfg, true));
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), Some(1000));
+
+        cfg.menubar.secondary.enabled = false;
+        cfg.dock.secondary_enabled = true;
+        cfg.dock.meters.cpu = true;
+        cfg.dock.meters.displays = macdesk_core::config::DockMeterDisplays::Secondary;
+        assert!(needs_live_stats(&cfg, false));
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), Some(1000));
+    }
+
     #[test]
     fn fullscreen_exit_is_observed_with_all_statistics_and_widgets_disabled() {
         let mut cfg = MacDeskConfig::default();
