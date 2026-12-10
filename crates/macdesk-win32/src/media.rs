@@ -1,4 +1,4 @@
-use macdesk_core::state::MediaState;
+use macdesk_core::state::{MediaKind, MediaState};
 use macdesk_core::lyrics::Lyrics;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +46,7 @@ struct MediaMetadata {
     title: String,
     artist: String,
     app_name: String,
-    non_music: bool,
+    kind: MediaKind,
 }
 
 impl Drop for WatchedSession {
@@ -226,8 +226,12 @@ fn read_media_metadata(session: &GlobalSystemMediaTransportControlsSession) -> O
         title: props.Title().map(|s| s.to_string()).unwrap_or_default(),
         artist: props.Artist().map(|s| s.to_string()).unwrap_or_default(),
         app_name,
-        non_music: props.PlaybackType().and_then(|kind| kind.Value())
-            .is_ok_and(|kind| matches!(kind, MediaPlaybackType::Video | MediaPlaybackType::Image)),
+        kind: match props.PlaybackType().and_then(|kind| kind.Value()).ok() {
+            Some(MediaPlaybackType::Music) => MediaKind::Music,
+            Some(MediaPlaybackType::Video) => MediaKind::Video,
+            Some(MediaPlaybackType::Image) => MediaKind::Image,
+            _ => MediaKind::Unknown,
+        },
     })
 }
 
@@ -257,7 +261,7 @@ fn read_session_state(session: &GlobalSystemMediaTransportControlsSession, metad
     MediaState {
         active: !metadata.title.is_empty() || playing,
         playing,
-        non_music: metadata.non_music,
+        kind: metadata.kind,
         title: metadata.title.clone(),
         artist: metadata.artist.clone(),
         app_name: metadata.app_name.clone(),
@@ -288,6 +292,47 @@ struct LyricsMatch {
     synced_lyrics: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct NetEaseSearch {
+    result: Option<NetEaseSearchResults>,
+}
+
+#[derive(Deserialize)]
+struct NetEaseSearchResults {
+    #[serde(default)]
+    songs: Vec<NetEaseSong>,
+}
+
+#[derive(Deserialize)]
+struct NetEaseSong {
+    id: u64,
+    name: String,
+    duration: f64,
+    artists: Vec<NetEaseArtist>,
+}
+
+#[derive(Deserialize)]
+struct NetEaseArtist {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct NetEaseLyrics {
+    lrc: Option<NetEaseLyricText>,
+}
+
+#[derive(Deserialize)]
+struct NetEaseLyricText {
+    lyric: String,
+}
+
+struct Recording<T> {
+    title: String,
+    artists: Vec<String>,
+    duration: f64,
+    value: T,
+}
+
 fn percent_encode(value: &str) -> String {
     use std::fmt::Write;
     let mut encoded = String::new();
@@ -301,42 +346,97 @@ fn percent_encode(value: &str) -> String {
     encoded
 }
 
-fn select_synced_lyrics(
-    results: Vec<LyricsMatch>,
-    title: &str,
-    artist: &str,
-    duration: f64,
-) -> Option<Lyrics> {
-    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let title = normalize(title);
-    let artist = normalize(artist);
-    results.into_iter().filter_map(|item| {
-        if normalize(&item.track_name) != title || normalize(&item.artist_name) != artist {
-            return None;
+fn normalize_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn ranked_recordings<T>(track: &MediaState, mut recordings: Vec<Recording<T>>) -> Vec<T> {
+    let title = normalize_label(&track.title);
+    let artist = normalize_label(&track.artist);
+    let known_duration = track.has_lyrics_duration();
+    recordings.retain(|recording| {
+        recording.duration.is_finite() && recording.duration > 0.0
+            && normalize_label(&recording.title) == title
+            && (artist.is_empty() || recording.artists.iter().any(|name| normalize_label(name) == artist))
+            && (!known_duration || (track.dur_sec - recording.duration).abs() <= 3.0)
+    });
+    let Some(first) = recordings.first() else {
+        return Vec::new();
+    };
+
+    // Incomplete browser metadata is useful only if it points to one artist or version.
+    if artist.is_empty() {
+        let names: Vec<_> = first.artists.iter().map(|name| normalize_label(name)).collect();
+        if names.is_empty() || names.iter().any(|name| name.is_empty())
+            || recordings.iter().any(|recording| !recording.artists.iter()
+                .map(|name| normalize_label(name)).eq(names.iter().cloned()))
+        {
+            return Vec::new();
         }
-        let offset = (duration - item.duration).abs();
-        if !offset.is_finite() || offset > 3.0 {
-            return None;
+    }
+    if known_duration {
+        recordings.sort_by(|left, right| {
+            (track.dur_sec - left.duration).abs().total_cmp(&(track.dur_sec - right.duration).abs())
+        });
+    } else {
+        let shortest = recordings.iter().map(|item| item.duration).fold(f64::INFINITY, f64::min);
+        if recordings.iter().any(|item| item.duration - shortest > 3.0) {
+            return Vec::new();
         }
-        let lyrics = Lyrics::parse(item.synced_lyrics.as_deref()?)?;
-        Some((offset, lyrics))
-    }).min_by(|left, right| left.0.total_cmp(&right.0)).map(|(_, lyrics)| lyrics)
+    }
+    recordings.into_iter().map(|recording| recording.value).collect()
+}
+
+fn lookup_lrclib(track: &MediaState) -> anyhow::Result<Option<Lyrics>> {
+    let mut url = format!("https://lrclib.net/api/search?track_name={}", percent_encode(track.title.trim()));
+    if !track.artist.trim().is_empty() {
+        url.push_str("&artist_name=");
+        url.push_str(&percent_encode(track.artist.trim()));
+    }
+    let response = crate::winhttp::http_get_text_timeout(&url, None, 3500)?;
+    let results: Vec<LyricsMatch> = serde_json::from_str(&response)?;
+    let recordings = results.into_iter().map(|item| Recording {
+        title: item.track_name,
+        artists: vec![item.artist_name],
+        duration: item.duration,
+        value: item.synced_lyrics,
+    }).collect();
+    Ok(ranked_recordings(track, recordings).into_iter().flatten()
+        .find_map(|timed| Lyrics::parse(&timed)))
+}
+
+fn lookup_netease(track: &MediaState) -> anyhow::Result<Option<Lyrics>> {
+    let keywords = format!("{} {}", track.title.trim(), track.artist.trim());
+    let query = percent_encode(keywords.trim());
+    let url = format!("https://music.163.com/api/search/get?type=1&limit=12&s={query}");
+    let response = crate::winhttp::http_get_text_timeout(&url, None, 3500)?;
+    let results: NetEaseSearch = serde_json::from_str(&response)?;
+    let recordings = results.result.into_iter().flat_map(|result| result.songs).map(|song| Recording {
+        title: song.name,
+        artists: song.artists.into_iter().map(|artist| artist.name).collect(),
+        duration: song.duration / 1000.0,
+        value: song.id,
+    }).collect();
+    for id in ranked_recordings(track, recordings).into_iter().take(2) {
+        let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=1");
+        let response = crate::winhttp::http_get_text_timeout(&url, None, 3500)?;
+        let result: NetEaseLyrics = serde_json::from_str(&response)?;
+        if let Some(lyrics) = result.lrc.and_then(|lrc| Lyrics::parse(&lrc.lyric)) {
+            return Ok(Some(lyrics));
+        }
+    }
+    Ok(None)
 }
 
 /// Look up synced lyrics by public track metadata. The caller runs this off the UI thread.
 pub fn lookup_synced_lyrics(track: &MediaState) -> anyhow::Result<Option<Lyrics>> {
-    let title = track.title.trim();
-    let artist = track.artist.trim();
     if !track.can_lookup_lyrics() {
         return Ok(None);
     }
-    let url = format!(
-        "https://lrclib.net/api/search?track_name={}&artist_name={}",
-        percent_encode(title),
-        percent_encode(artist),
-    );
-    let json = crate::winhttp::http_get_text_timeout(&url, None, 3500)?;
-    Ok(select_synced_lyrics(serde_json::from_str(&json)?, title, artist, track.dur_sec))
+    match lookup_lrclib(track) {
+        Ok(Some(lyrics)) => Ok(Some(lyrics)),
+        Ok(None) | Err(_) => lookup_netease(track),
+    }
 }
 
 #[cfg(test)]
@@ -352,9 +452,27 @@ mod lyrics_tests {
             {"trackName":"歌曲","artistName":"歌手","duration":182,"syncedLyrics":"[00:01]valid alternate"},
             {"trackName":"歌曲","artistName":"歌手","duration":180.4,"syncedLyrics":"[00:01]nearest"}
         ]"#;
-        let matched = select_synced_lyrics(serde_json::from_str(json).unwrap(), "歌曲", "歌手", 180.0).unwrap();
-        assert_eq!(matched.line_at(1.0), Some("nearest"));
-        assert!(select_synced_lyrics(serde_json::from_str(json).unwrap(), "歌曲", "歌手", 190.0).is_none());
+        let records = || serde_json::from_str::<Vec<LyricsMatch>>(json).unwrap().into_iter().map(|item| Recording {
+            title: item.track_name,
+            artists: vec![item.artist_name],
+            duration: item.duration,
+            value: item.synced_lyrics,
+        }).collect();
+        let mut track = MediaState {
+            title: "歌曲".into(),
+            artist: "歌手".into(),
+            dur_sec: 180.0,
+            ..MediaState::default()
+        };
+        let ranked = ranked_recordings(&track, records());
+        assert_eq!(ranked.into_iter().flatten().next().as_deref(), Some("[00:01]nearest"));
+        track.dur_sec = 190.0;
+        assert!(ranked_recordings(&track, records()).is_empty());
+        track.dur_sec = 0.0;
+        assert!(ranked_recordings(&track, records()).is_empty());
+        track.dur_sec = 180.0;
+        track.artist.clear();
+        assert!(ranked_recordings(&track, records()).is_empty());
         assert_eq!(percent_encode("歌 & +"), "%E6%AD%8C%20%26%20%2B");
     }
 
@@ -370,6 +488,22 @@ mod lyrics_tests {
         };
         let lyrics = lookup_synced_lyrics(&track).unwrap().expect("known recording");
         assert!(lyrics.line_at(30.0).is_some());
+    }
+
+    #[test]
+    #[ignore = "depends on live NetEase Music availability"]
+    fn fetches_synced_lyrics_for_edge_recording_missing_in_lrclib() {
+        let track = MediaState {
+            active: true,
+            kind: MediaKind::Music,
+            app_name: "msedge.exe".into(),
+            title: "时钟嘀嗒".into(),
+            artist: "哆啦慢".into(),
+            dur_sec: 204.0,
+            ..MediaState::default()
+        };
+        let lyrics = lookup_synced_lyrics(&track).unwrap().expect("known browser recording");
+        assert!(lyrics.line_at(50.0).is_some());
     }
 }
 

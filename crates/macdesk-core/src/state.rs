@@ -40,11 +40,20 @@ pub enum DockEntryKind {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaKind {
+    #[default]
+    Unknown,
+    Music,
+    Video,
+    Image,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MediaState {
     pub active: bool,
     pub playing: bool,
-    pub non_music: bool,
+    pub kind: MediaKind,
     pub title: String,
     pub artist: String,
     pub app_name: String,
@@ -53,13 +62,35 @@ pub struct MediaState {
 }
 
 impl MediaState {
+    pub fn has_lyrics_duration(&self) -> bool {
+        self.dur_sec.is_finite() && self.dur_sec >= 10.0
+    }
+
+    pub fn is_browser_source(&self) -> bool {
+        let name = self.app_name.rsplit(['\\', '/']).next().unwrap_or_default();
+        ["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "vivaldi.exe",
+            "opera.exe", "opera_gx.exe", "chromium.exe", "arc.exe", "zen.exe",
+            "Microsoft.MicrosoftEdge_8wekyb3d8bbwe!MicrosoftEdge"]
+            .iter().any(|browser| name.eq_ignore_ascii_case(browser))
+    }
+
     pub fn can_lookup_lyrics(&self) -> bool {
         let title = self.title.trim();
         let artist = self.artist.trim();
-        self.active && !self.non_music
-            && !title.is_empty() && title.len() <= 300
-            && !artist.is_empty() && artist.len() <= 300
-            && self.dur_sec.is_finite() && self.dur_sec >= 10.0
+        if !self.active || title.is_empty() || title.len() > 300 || artist.len() > 300 {
+            return false;
+        }
+        let has_duration = self.has_lyrics_duration();
+        if !self.is_browser_source() {
+            return !matches!(self.kind, MediaKind::Video | MediaKind::Image)
+                && !artist.is_empty() && has_duration;
+        }
+        match self.kind {
+            MediaKind::Image => false,
+            MediaKind::Video => !artist.is_empty() && has_duration,
+            MediaKind::Music => !artist.is_empty() || has_duration,
+            MediaKind::Unknown => !artist.is_empty(),
+        }
     }
 }
 

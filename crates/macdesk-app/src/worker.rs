@@ -1351,7 +1351,7 @@ impl BackgroundRuntime {
                                 let m = mw.read_state();
                                 if m.active != last_media.active
                                     || m.playing != last_media.playing
-                                    || m.non_music != last_media.non_music
+                                    || m.kind != last_media.kind
                                     || m.title != last_media.title
                                     || m.artist != last_media.artist
                                     || m.app_name != last_media.app_name

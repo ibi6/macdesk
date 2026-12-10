@@ -845,8 +845,12 @@ fn run() -> anyhow::Result<()> {
                     let m = *m;
                     let track_changed = m.title != snap.media.title || m.artist != snap.media.artist
                         || m.app_name != snap.media.app_name;
-                    if track_changed {
+                    let more_precise = !snap.media.has_lyrics_duration() && m.has_lyrics_duration();
+                    if track_changed || more_precise {
                         media_track_generation = media_track_generation.wrapping_add(1);
+                    }
+                    if more_precise {
+                        island.cancel_lyrics_lookup();
                     }
                     let summary_changed = track_changed || m.active != snap.media.active
                         || m.playing != snap.media.playing;
@@ -3655,8 +3659,7 @@ fn run() -> anyhow::Result<()> {
             && !session_locked
             && !snap.shell_suspended()
             && cfg_store.data.island.enabled
-            && island.expanded
-            && island.active_tab == "media"
+            && island.shows_media()
             && snap.media.can_lookup_lyrics()
             && lyrics_lookup_in_flight.is_none()
             && island.begin_lyrics_lookup()

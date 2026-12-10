@@ -38,6 +38,12 @@ impl Lyrics {
         let end = self.lines.partition_point(|(ms, _)| *ms <= position_ms);
         end.checked_sub(1).map(|index| self.lines[index].1.as_str())
     }
+
+    pub fn next_line_time(&self, seconds: f64) -> Option<f64> {
+        let position_ms = (seconds * 1000.0) as i64;
+        let next = self.lines.partition_point(|(ms, _)| *ms <= position_ms);
+        self.lines.get(next).map(|(ms, _)| *ms as f64 / 1000.0)
+    }
 }
 
 fn timestamp_ms(stamp: &str) -> Option<i64> {
@@ -60,6 +66,8 @@ mod tests {
         assert_eq!(lyrics.line_at(0.8), None);
         assert_eq!(lyrics.line_at(0.9), Some("歌词"));
         assert_eq!(lyrics.line_at(1.9), Some(""));
+        assert_eq!(lyrics.next_line_time(1.9), Some(3.4));
+        assert_eq!(lyrics.next_line_time(3.4), None);
         assert_eq!(lyrics.line_at(3.4), Some("歌词"));
         assert!(Lyrics::parse("[ar:Artist]\nNo timestamps").is_none());
     }
