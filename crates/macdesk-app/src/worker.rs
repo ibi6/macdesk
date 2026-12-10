@@ -908,7 +908,7 @@ impl BackgroundRuntime {
                                     d.save();
                                 }
                                 WorkerCommand::OpenNativeTray => {
-                                    if open_native_system_tray() {
+                                    if open_native_system_tray(log_c.clone()) {
                                         log_c.info("tray", "Windows 原生托盘已展开");
                                     } else {
                                         log_c.warn("tray", "无法展开 Windows 原生托盘，请通过原生任务栏操作");

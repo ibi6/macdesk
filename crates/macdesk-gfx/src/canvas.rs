@@ -1272,10 +1272,18 @@ impl<'a> GlassCanvas<'a> {
         wrap: bool,
         v_center: bool,
     ) {
+        self.draw_text_with_family(text, rect, size, weight, color, align, wrap, v_center, "Microsoft YaHei UI");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_with_family(
+        &self, text: &str, rect: RectF, size: f32, weight: TextWeight,
+        color: Color, align: TextAlign, wrap: bool, v_center: bool, family: &str,
+    ) {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
-        let Ok(fmt) = self.gpu.text_format(size, weight, align, wrap, v_center) else {
+        let Ok(fmt) = self.gpu.text_format_with_family(size, weight, align, wrap, v_center, family) else {
             return;
         };
         self.set_solid(color);
@@ -1327,6 +1335,14 @@ impl<'a> GlassCanvas<'a> {
         wrap: bool,
         v_center: bool,
     ) -> (f32, f32, f32) {
+        self.measure_caret_end_with_family(text, rect, size, weight, wrap, v_center, "Microsoft YaHei UI")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_caret_end_with_family(
+        &self, text: &str, rect: RectF, size: f32, weight: TextWeight,
+        wrap: bool, v_center: bool, family: &str,
+    ) -> (f32, f32, f32) {
         let line_h = (size * 1.38).max(16.0);
         let fallback_y = if v_center {
             rect.y + ((rect.h - line_h) * 0.5).max(0.0)
@@ -1338,7 +1354,7 @@ impl<'a> GlassCanvas<'a> {
         }
         let Ok(fmt) = self
             .gpu
-            .text_format(size, weight, TextAlign::Left, wrap, v_center)
+            .text_format_with_family(size, weight, TextAlign::Left, wrap, v_center, family)
         else {
             return (rect.x, fallback_y, line_h);
         };

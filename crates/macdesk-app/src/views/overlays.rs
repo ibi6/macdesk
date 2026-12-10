@@ -65,6 +65,9 @@ enum OverlayHitKind {
     EditorSetDatePreset(String),
     EditorClearBody,
     EditorSave,
+    EditorFontFamily(&'static str),
+    EditorFontSize(f32),
+    EditorFontBold,
     TodoToggleImportantInput,
     TodoAddNow,
     TodoToggleDone(usize),
@@ -104,6 +107,9 @@ pub struct OverlayHost {
     ed_title: String,
     ed_body: String,
     ed_focus_body: bool,
+    ed_font_family: String,
+    ed_font_size: f32,
+    ed_font_bold: bool,
     todo_items: Vec<TodoLine>,
     todo_input: String,
     todo_input_important: bool,
@@ -164,6 +170,9 @@ impl OverlayHost {
             ed_title: String::new(),
             ed_body: String::new(),
             ed_focus_body: false,
+            ed_font_family: "Microsoft YaHei UI".into(),
+            ed_font_size: 14.0,
+            ed_font_bold: false,
             todo_items: Vec::new(),
             todo_input: String::new(),
             todo_input_important: false,
@@ -280,6 +289,9 @@ impl OverlayHost {
     }
 
     pub fn open_widget_editor(&mut self, item: &WidgetItemConfig) {
+        self.ed_font_family = item.font_family.clone();
+        self.ed_font_size = item.font_size.clamp(11.0, 22.0);
+        self.ed_font_bold = item.font_bold;
         self.ed_title = item.title.clone();
         self.ed_body = item.subtitle.clone();
         if item.kind == "todo" {
@@ -319,6 +331,10 @@ impl OverlayHost {
 
     fn save_widget_editor(&mut self, actions: &mut Vec<AppAction>) {
         if let ActiveOverlay::WidgetEditor { widget_id, kind } = self.active.clone() {
+            if matches!(kind.as_str(), "note" | "todo") {
+                actions.push(AppAction::WidgetSetTypography { id: widget_id.clone(),
+                    family: self.ed_font_family.clone(), size: self.ed_font_size, bold: self.ed_font_bold });
+            }
             if kind == "todo" {
                 let _ = self.commit_todo_quick_add();
                 let title = if self.ed_title.trim().is_empty() {
@@ -1096,6 +1112,9 @@ impl OverlayHost {
                             OverlayHitKind::EditorSave => {
                                 self.save_widget_editor(actions);
                             }
+                            OverlayHitKind::EditorFontFamily(family) => { self.ed_font_family = family.into(); self.dirty = true; }
+                            OverlayHitKind::EditorFontSize(delta) => { self.ed_font_size = (self.ed_font_size + delta).clamp(11.0, 22.0); self.dirty = true; }
+                            OverlayHitKind::EditorFontBold => { self.ed_font_bold = !self.ed_font_bold; self.dirty = true; }
                             OverlayHitKind::TodoToggleImportantInput => {
                                 self.todo_input_important = !self.todo_input_important;
                                 self.ed_focus_body = true;
@@ -1293,8 +1312,8 @@ impl OverlayHost {
                 let (ew, eh) = match kind.as_str() {
                     "weather" => (456, 316),
                     "countdown" => (456, 296),
-                    "todo" => (492, 466),
-                    _ => (456, 372),
+                    "todo" => (492, 518),
+                    _ => (456, 424),
                 };
                 let pw = (ew as f32 * scale).round() as i32;
                 let ph = (eh as f32 * scale).round() as i32;
@@ -1368,6 +1387,9 @@ impl OverlayHost {
         let ed_title = self.ed_title.clone();
         let ed_body = self.ed_body.clone();
         let ed_focus_body = self.ed_focus_body;
+        let ed_font_family = self.ed_font_family.clone();
+        let ed_font_size = self.ed_font_size;
+        let ed_font_bold = self.ed_font_bold;
         let todo_items = self.todo_items.clone();
         let todo_input = self.todo_input.clone();
         let todo_input_important = self.todo_input_important;
@@ -2587,6 +2609,30 @@ impl OverlayHost {
 
                 // Bottom Action Bar
                 let foot_y = panel.bottom() - 44.0;
+                if matches!(kind.as_str(), "note" | "todo") {
+                    let style_y = foot_y - 40.0;
+                    let mut x = inner_x;
+                    for (label, family) in [("雅黑", "Microsoft YaHei UI"), ("系统", "Segoe UI"), ("等宽", "Consolas")] {
+                        let button = RectF::new(x, style_y, 56.0, 26.0);
+                        draw_pill_button(c, button, label, ed_font_family == family,
+                            hover_pos.is_some_and(|(hx,hy)| button.contains(hx,hy)), theme);
+                        hits.push(Hit { rect: button, kind: OverlayHitKind::EditorFontFamily(family) });
+                        x += 62.0;
+                    }
+                    for (label, delta) in [("−", -1.0), ("+", 1.0)] {
+                        let button = RectF::new(x, style_y, 26.0, 26.0);
+                        draw_pill_button(c, button, label, false, hover_pos.is_some_and(|(hx,hy)| button.contains(hx,hy)), theme);
+                        hits.push(Hit { rect: button, kind: OverlayHitKind::EditorFontSize(delta) });
+                        x += 32.0;
+                        if delta < 0.0 {
+                            c.draw_text(&format!("{ed_font_size:.0}"), RectF::new(x, style_y, 28.0, 26.0), 12.0, TextWeight::Medium, fg, TextAlign::Center);
+                            x += 34.0;
+                        }
+                    }
+                    let bold = RectF::new(x + 4.0, style_y, 56.0, 26.0);
+                    draw_pill_button(c, bold, "加粗", ed_font_bold, hover_pos.is_some_and(|(hx,hy)| bold.contains(hx,hy)), theme);
+                    hits.push(Hit { rect: bold, kind: OverlayHitKind::EditorFontBold });
+                }
                 if kind == "note" {
                     let clr_r = RectF::new(inner_x, foot_y, 78.0, 30.0);
                     let hov_clr = hover_pos.is_some_and(|(hx, hy)| clr_r.contains(hx, hy));

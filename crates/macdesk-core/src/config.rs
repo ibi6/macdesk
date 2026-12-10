@@ -459,6 +459,10 @@ pub struct AiQuotaConfig {
     pub low_threshold: u8,
     pub refresh_sec: u32,
     pub relays: Vec<AiRelayConfig>,
+    pub provider_order: Vec<String>,
+    pub hidden_providers: Vec<String>,
+    pub primary_provider: String,
+    pub compact_mode: String, // full | quota | name
 }
 
 impl Default for AiQuotaConfig {
@@ -475,6 +479,10 @@ impl Default for AiQuotaConfig {
             low_threshold: 20,
             refresh_sec: 60,
             relays: Vec::new(),
+            provider_order: Vec::new(),
+            hidden_providers: Vec::new(),
+            primary_provider: String::new(),
+            compact_mode: "full".into(),
         }
     }
 }
@@ -700,6 +708,9 @@ pub struct WidgetItemConfig {
     pub x: Option<i32>,   // independent physical desktop X (free positioning)
     pub y: Option<i32>,   // independent physical desktop Y (free positioning)
     pub accent: String,   // "" (glass) | blue | purple | green | amber | rose | teal
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_bold: bool,
 }
 
 impl Default for WidgetItemConfig {
@@ -714,6 +725,9 @@ impl Default for WidgetItemConfig {
             x: None,
             y: None,
             accent: String::new(),
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 14.0,
+            font_bold: false,
         }
     }
 }

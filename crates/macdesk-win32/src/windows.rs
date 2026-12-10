@@ -2311,8 +2311,8 @@ pub fn restore_default_work_area(taskbar_auto_hide: bool) {
 
 /// Opens the actual overflow chevron. Win+B/Enter can instead activate the first tray app.
 /// Call on a COM-initialized background thread.
-pub fn open_native_system_tray() -> bool {
-    crate::native_tray::reveal_native_tray_overflow()
+pub fn open_native_system_tray(logger: std::sync::Arc<macdesk_core::logger::Logger>) -> bool {
+    crate::native_tray::reveal_native_tray_overflow(logger)
 }
 
 /// Identifies known gaming/hardware-monitoring HUD overlay windows (such as GamePP / 游戏加加,

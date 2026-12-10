@@ -1,13 +1,20 @@
 use crate::traybridge::native_tray_name_matches;
 use crate::util::to_wide;
+use macdesk_core::logger::Logger;
 use macdesk_core::state::TrayAppItem;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsWindowVisible};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BM_CLICK, FindWindowExW, GetDlgCtrlID, GetWindowThreadProcessId, IsWindowVisible,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
+};
 use windows::core::{Interface, PCWSTR};
 
 enum Lookup<T> {
@@ -49,16 +56,74 @@ fn dispatch<A: TrayAccess>(access: &mut A, item: &TrayAppItem, right: bool) -> b
 fn is_chevron(class: &str, id: &str, name: &str) -> bool {
     class == "SystemTray.ChevronIconView"
         || id == "NotificationChevron"
+        || (class == "Button" && id == "1502")
         || ((id == "SystemTrayIcon" || class == "Button")
             && matches!(
                 name.trim(),
-                "Show hidden icons" | "显示隐藏的图标" | "显示隐藏图标" | "隐藏的图标菜单"
+                "Notification Chevron"
+                    | "NotificationChevron"
+                    | "通知 Chevron"
+                    | "Show hidden icons"
+                    | "显示隐藏的图标"
+                    | "显示隐藏图标"
+                    | "隐藏的图标菜单"
             ))
+}
+
+fn classic_chevron() -> Option<HWND> {
+    unsafe {
+        let shell = to_wide("Shell_TrayWnd");
+        let notify = to_wide("TrayNotifyWnd");
+        let button = to_wide("Button");
+        let shell = FindWindowExW(None, None, PCWSTR(shell.as_ptr()), PCWSTR::null()).ok()?;
+        let notify =
+            FindWindowExW(Some(shell), None, PCWSTR(notify.as_ptr()), PCWSTR::null()).ok()?;
+        let mut shell_pid = 0;
+        GetWindowThreadProcessId(shell, Some(&mut shell_pid));
+        let mut previous = None;
+        for _ in 0..16 {
+            let candidate = FindWindowExW(
+                Some(notify),
+                previous,
+                PCWSTR(button.as_ptr()),
+                PCWSTR::null(),
+            )
+            .ok()?;
+            previous = Some(candidate);
+            let mut pid = 0;
+            GetWindowThreadProcessId(candidate, Some(&mut pid));
+            if GetDlgCtrlID(candidate) == 1502
+                && pid == shell_pid
+                && shell_pid != 0
+                && IsWindowEnabled(candidate).as_bool()
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+fn click_classic_chevron(button: HWND) -> bool {
+    unsafe {
+        let mut result = 0;
+        SendMessageTimeoutW(
+            button,
+            BM_CLICK,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            300,
+            Some(&mut result),
+        )
+        .0 != 0
+    }
 }
 
 struct UiaTrayAccess {
     automation: IUIAutomation,
     deadline: Instant,
+    logger: Option<Arc<Logger>>,
 }
 
 impl UiaTrayAccess {
@@ -104,14 +169,14 @@ impl UiaTrayAccess {
                 }
             }
             let mut matches: Vec<IUIAutomationElement> = Vec::new();
-            for (class, overflow) in [
+            for (root_class, overflow) in [
                 ("Shell_TrayWnd", false),
                 ("NotifyIconOverflowWindow", true),
                 ("TopLevelWindowForOverflowXamlIsland", true),
                 ("XamlExplorerHostIslandWindow", false),
                 ("XamlExplorerHostIslandWindow_WASDK", false),
             ] {
-                let class = to_wide(class);
+                let class = to_wide(root_class);
                 let mut previous = None;
                 for _ in 0..16 {
                     if Instant::now() >= self.deadline {
@@ -123,18 +188,44 @@ impl UiaTrayAccess {
                         break;
                     };
                     previous = Some(hwnd);
+                    if let Some(log) = &self.logger {
+                        log.debug(
+                            "tray",
+                            format!(
+                                "UIA root={root_class} visible={}",
+                                IsWindowVisible(hwnd).as_bool()
+                            ),
+                        );
+                    }
                     if overflow && !IsWindowVisible(hwnd).as_bool() {
                         continue;
                     }
-                    let Ok(root) = self.automation.ElementFromHandle(hwnd) else {
-                        continue;
+                    let root = match self.automation.ElementFromHandle(hwnd) {
+                        Ok(root) => root,
+                        Err(error) => {
+                            if let Some(log) = &self.logger {
+                                log.debug(
+                                    "tray",
+                                    format!("UIA ElementFromHandle {root_class}: {error}"),
+                                );
+                            }
+                            continue;
+                        }
                     };
-                    let Ok(elements) =
-                        root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache)
-                    else {
-                        continue;
-                    };
+                    let elements =
+                        match root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache) {
+                            Ok(elements) => elements,
+                            Err(error) => {
+                                if let Some(log) = &self.logger {
+                                    log.debug("tray", format!("UIA FindAll {root_class}: {error}"));
+                                }
+                                continue;
+                            }
+                        };
                     let count = elements.Length().unwrap_or(0);
+                    if let Some(log) = &self.logger {
+                        log.debug("tray", format!("UIA root={root_class} elements={count}"));
+                    }
                     if count > 2048 {
                         continue;
                     }
@@ -169,6 +260,11 @@ impl UiaTrayAccess {
                         } else {
                             is_chevron(&class, &id, &name)
                         };
+                        if item.is_none() {
+                            if let Some(log) = &self.logger {
+                                log.debug("tray", format!("UIA candidate class={class:?} id={id:?} name={name:?} wanted={wanted}"));
+                            }
+                        }
                         if !wanted || (!overflow && !self.tray_ancestor(&element)) {
                             continue;
                         }
@@ -214,7 +310,19 @@ impl TrayAccess for UiaTrayAccess {
                     }
                 }
             }
+            // A hidden Shell_TrayWnd exposes an empty UIA tree on Windows 10.
+            // Target only its actual chevron Button, never a taskbar application button.
+            if let Some(button) = classic_chevron() {
+                let clicked = click_classic_chevron(button);
+                if let Some(log) = &self.logger {
+                    log.debug("tray", format!("classic chevron clicked={clicked}"));
+                }
+                return clicked;
+            }
             let mut matches = self.find(None);
+            if let Some(log) = &self.logger {
+                log.debug("tray", format!("UIA chevron matches={}", matches.len()));
+            }
             if matches.len() != 1 {
                 return false;
             }
@@ -231,9 +339,13 @@ impl TrayAccess for UiaTrayAccess {
                 return pattern.Expand().is_ok();
             }
             // Invoke only once: repeated toggles would close an overflow that just opened.
-            chevron
+            let invoked = chevron
                 .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                .is_ok_and(|pattern| pattern.Invoke().is_ok())
+                .is_ok_and(|pattern| pattern.Invoke().is_ok());
+            if let Some(log) = &self.logger {
+                log.debug("tray", format!("UIA chevron invoked={invoked}"));
+            }
+            invoked
         }
     }
     fn invoke(&mut self, icon: Self::Icon, right: bool) -> bool {
@@ -327,6 +439,7 @@ fn invoke_on_uia_thread(item: &TrayAppItem, right: bool) -> bool {
             &mut UiaTrayAccess {
                 automation,
                 deadline,
+                logger: None,
             },
             item,
             right,
@@ -334,16 +447,18 @@ fn invoke_on_uia_thread(item: &TrayAppItem, right: bool) -> bool {
     }
 }
 
-pub(crate) fn reveal_native_tray_overflow() -> bool {
-    on_uia_thread(reveal_on_uia_thread)
+pub(crate) fn reveal_native_tray_overflow(logger: Arc<Logger>) -> bool {
+    on_uia_thread(move || reveal_on_uia_thread(logger))
 }
 
-fn reveal_on_uia_thread() -> bool {
+fn reveal_on_uia_thread(logger: Arc<Logger>) -> bool {
     unsafe {
+        logger.debug("tray", "UIA 初始化");
         let deadline = Instant::now() + Duration::from_millis(2500);
         let Ok(automation) =
             CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
         else {
+            logger.debug("tray", "UIA 创建失败");
             return false;
         };
         if let Ok(options) = automation.cast::<IUIAutomation2>() {
@@ -354,6 +469,7 @@ fn reveal_on_uia_thread() -> bool {
         let mut access = UiaTrayAccess {
             automation,
             deadline,
+            logger: Some(logger),
         };
         if !access.reveal_overflow() {
             return false;
@@ -383,6 +499,17 @@ fn reveal_on_uia_thread() -> bool {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn classic_explorer_chevron_is_recognized_without_relying_on_tooltip_language() {
+        // Explorer's legacy notification chevron is a Button with control id 1502.
+        // Its accessible name differs from its "Show hidden icons" tooltip.
+        assert!(is_chevron("Button", "1502", "通知 Chevron"));
+        assert!(is_chevron("Button", "1502", "Notification Chevron"));
+        assert!(is_chevron("Button", "", "Notification Chevron"));
+        assert!(!is_chevron("Button", "1503", "PixPin"));
+        assert!(!is_chevron("ToolbarWindow32", "1502", ""));
+    }
 
     struct Fake {
         responses: VecDeque<Lookup<u32>>,

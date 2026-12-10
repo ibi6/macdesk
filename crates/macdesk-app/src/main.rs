@@ -229,6 +229,7 @@ fn run() -> anyhow::Result<()> {
     let mut dock = DockView::new(screen_w, screen_h, &cfg_store.data)?;
     let mut island = DynamicIslandView::new(screen_w)?;
     let mut widgets = WidgetsView::new(screen_w, screen_h, &cfg_store.data)?;
+    widgets.test_windows = is_test_run && args.iter().any(|arg| arg == "--test-widgets");
     let mut popovers = PopoverHost::new(screen_w, screen_h)?;
     let mut overlays = OverlayHost::new(screen_w, screen_h)?;
     let mut stage_wall = StageWallView::new(screen_w, screen_h)?;
@@ -246,6 +247,8 @@ fn run() -> anyhow::Result<()> {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
                 (style & !(WS_EX_TOOLWINDOW.0 as isize)) | WS_EX_APPWINDOW.0 as isize);
         }
+        overlays.win.expose_test_window();
+        popovers.win.expose_test_window();
     }
 
     // Register zero-polling Win32 Raw Input mouse sink & WTS session lock/unlock notifications on MenuBar HWND
@@ -810,7 +813,8 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 WorkerEvent::AiQuotaUpdated(ai) => {
-                    latest_local_ai_providers = ai.providers;
+                    if settings.open && matches!(settings.active_tab, 6 | 11) { settings.dirty = true; }
+                    latest_local_ai_providers = ai.all_providers;
                     let merged = merge_ai_quota_providers(
                         &cfg_store.data.ai_quota,
                         latest_local_ai_providers.clone(),
@@ -820,6 +824,10 @@ fn run() -> anyhow::Result<()> {
                         || merged.is_low != snap.ai_quota.is_low
                         || merged.providers.len() != snap.ai_quota.providers.len();
                     snap.ai_quota = merged;
+                    // A "name only" top-bar label stays constant while quota values change.
+                    // Refresh the data surfaces on each update independently of that label.
+                    island.mark_state_dirty();
+                    if cfg_store.data.widgets.enabled { widgets.mark_kind_dirty("ai_quota"); }
                     if changed {
                         menubar.dirty = true;
                         island.mark_state_dirty();
@@ -840,6 +848,7 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 WorkerEvent::RelaysUpdated(relays) => {
+                    if settings.open && matches!(settings.active_tab, 6 | 11) { settings.dirty = true; }
                     latest_relay_providers = relays;
                     let merged = merge_ai_quota_providers(
                         &cfg_store.data.ai_quota,
@@ -850,6 +859,8 @@ fn run() -> anyhow::Result<()> {
                         || merged.is_low != snap.ai_quota.is_low
                         || merged.providers.len() != snap.ai_quota.providers.len();
                     snap.ai_quota = merged;
+                    island.mark_state_dirty();
+                    if cfg_store.data.widgets.enabled { widgets.mark_kind_dirty("ai_quota"); }
                     if changed {
                         menubar.dirty = true;
                         island.mark_state_dirty();
@@ -1916,6 +1927,7 @@ fn run() -> anyhow::Result<()> {
                         x: None,
                         y: None,
                         accent: String::new(),
+                        ..Default::default()
                     });
                     queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
@@ -1931,6 +1943,17 @@ fn run() -> anyhow::Result<()> {
                         widget_gallery.dirty = true;
                     }
                     settings.dirty = true;
+                }
+                AppAction::WidgetSetTypography { id, family, size, bold } => {
+                    if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
+                        item.font_family = family;
+                        item.font_size = size.clamp(11.0, 22.0);
+                        item.font_bold = bold;
+                        widgets.mark_id_dirty(&id);
+                        settings.dirty = true;
+                        queue_save_cfg(&bg, &cfg_store);
+                        bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    }
                 }
                 AppAction::WidgetUpdateContent {
                     id,
@@ -2759,6 +2782,40 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
+                AppAction::OpenAiDisplaySettings => {
+                    popovers.close();
+                    settings.open_tab(11);
+                }
+                AppAction::AiProviderDisplay { id, command } => {
+                    let ai = &mut cfg_store.data.ai_quota;
+                    match command {
+                        "visible" => {
+                            if ai.hidden_providers.contains(&id) { ai.hidden_providers.retain(|p| p != &id); }
+                            else { ai.hidden_providers.push(id); }
+                        }
+                        "primary" => { ai.hidden_providers.retain(|p| p != &id); ai.primary_provider = id; }
+                        "up" | "down" => {
+                            let mut order: Vec<String> = snap.ai_quota.all_providers.iter().map(|p| p.id.clone()).collect();
+                            if let Some(index) = order.iter().position(|p| p == &id) {
+                                let next = if command == "up" { index.saturating_sub(1) } else { (index + 1).min(order.len().saturating_sub(1)) };
+                                order.swap(index, next);
+                                for old in &ai.provider_order { if !order.contains(old) { order.push(old.clone()); } }
+                                ai.provider_order = order;
+                            }
+                        }
+                        "reset" => { ai.provider_order.clear(); ai.hidden_providers.clear(); ai.primary_provider.clear(); ai.compact_mode = "full".into(); }
+                        _ => {}
+                    }
+                    queue_save_cfg(&bg, &cfg_store);
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    snap.ai_quota = merge_ai_quota_providers(&cfg_store.data.ai_quota,
+                        latest_local_ai_providers.clone(), latest_relay_providers.clone());
+                    menubar.dirty = true;
+                    island.mark_state_dirty();
+                    widgets.mark_all_dirty();
+                    settings.dirty = true;
+                    popovers.dirty = true;
+                }
                 AppAction::OpenRelayEditor(id_opt) => {
                     let existing = id_opt.as_deref().and_then(|id| {
                         cfg_store.data.ai_quota.relays.iter().find(|r| r.id == id).cloned()
@@ -3078,6 +3135,9 @@ fn run() -> anyhow::Result<()> {
                 AppAction::SaveConfig => {
                     logger.debug("config", "保存配置并同步后台工作线程");
                     queue_save_cfg(&bg, &cfg_store);
+                    snap.ai_quota = merge_ai_quota_providers(&cfg_store.data.ai_quota,
+                        latest_local_ai_providers.clone(), latest_relay_providers.clone());
+                    widgets.mark_all_dirty();
                     if cfg_store.data.icon_style == "win11" && !win11_icons_requested {
                         win11_icons_requested = true;
                         bg.send(WorkerCommand::ExtractWin11Icons(win11_icon_kinds()));

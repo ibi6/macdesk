@@ -61,6 +61,9 @@ pub enum AppAction {
     // Customizable Desktop Widgets
     OpenWidgetGallery,
     OpenWidgetEditor(String),
+    WidgetSetTypography { id: String, family: String, size: f32, bold: bool },
+    OpenAiDisplaySettings,
+    AiProviderDisplay { id: String, command: &'static str },
     WidgetAdd { kind: String, size: String, title: String, subtitle: String },
     WidgetUpdateContent { id: String, title: String, subtitle: String },
     WidgetRemove(String),

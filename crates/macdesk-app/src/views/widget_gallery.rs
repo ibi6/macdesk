@@ -454,6 +454,7 @@ impl WidgetGalleryView {
                 x: None,
                 y: None,
                 accent: String::new(),
+                ..Default::default()
             };
             let mut dummy_hits = Vec::new();
             render_widget_card(c, &demo_item, pv_rect, snap, theme, true, None, &mut dummy_hits);

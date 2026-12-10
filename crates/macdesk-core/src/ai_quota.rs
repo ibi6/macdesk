@@ -47,6 +47,8 @@ pub struct AiQuotaSnapshot {
     pub primary_subtitle: String,
     pub summary_line: String,
     pub providers: Vec<AiProviderQuota>,
+    #[serde(default)]
+    pub all_providers: Vec<AiProviderQuota>,
     pub updated_at_ms: i64,
 }
 
@@ -504,18 +506,69 @@ pub fn merge_ai_quota_providers(
     build_ai_quota_snapshot(cfg, local_providers, now_ms)
 }
 
+#[cfg(test)]
+mod display_preferences_tests {
+    use super::*;
+
+    #[test]
+    fn custom_order_primary_and_visibility_survive_snapshot_rebuilds() {
+        let codex = AiProviderQuota { id: "codex".into(), label: "Codex".into(), source_kind: "codex".into(), remaining_pct: Some(64.0), logged_in: true, ..Default::default() };
+        let claude = AiProviderQuota { id: "claude".into(), label: "Claude".into(), source_kind: "claude".into(), windows: vec![AiQuotaWindow::default()], ..Default::default() };
+        let mut cfg = AiQuotaConfig::default();
+        cfg.provider_order = vec!["codex".into(), "claude".into()];
+        let first = build_ai_quota_snapshot(&cfg, vec![claude, codex], 0);
+        assert_eq!(first.providers[0].id, "codex");
+        assert!(first.compact_text.starts_with("Codex"));
+        cfg.hidden_providers = vec!["codex".into()];
+        let hidden = build_ai_quota_snapshot(&cfg, first.all_providers, 0);
+        assert_eq!(hidden.providers.len(), 1);
+        assert_eq!(hidden.all_providers.len(), 2);
+        cfg.hidden_providers.clear();
+        cfg.primary_provider = "codex".into();
+        cfg.compact_mode = "quota".into();
+        let restored = build_ai_quota_snapshot(&cfg, hidden.all_providers, 0);
+        assert_eq!(restored.compact_text, "Codex 余64%");
+        cfg.compact_mode = "name".into();
+        let named = build_ai_quota_snapshot(&cfg, restored.all_providers, 0);
+        assert_eq!(named.compact_text, "Codex");
+        cfg.hidden_providers = vec!["codex".into(), "claude".into()];
+        let empty = build_ai_quota_snapshot(&cfg, named.all_providers, 0);
+        assert!(empty.providers.is_empty());
+        assert_eq!(empty.all_providers.len(), 2);
+        assert_eq!(empty.compact_text, "AI 已隐藏");
+    }
+
+    #[test]
+    fn old_configs_gain_display_and_typography_defaults_without_losing_content() {
+        let cfg: crate::config::MacDeskConfig = serde_json::from_str(r#"{"widgets":{"items":[{"id":"memo","kind":"note","subtitle":"保留我的备忘录"}]}}"#).unwrap();
+        assert!(cfg.ai_quota.provider_order.is_empty());
+        assert_eq!(cfg.ai_quota.compact_mode, "full");
+        assert_eq!(cfg.widgets.items[0].subtitle, "保留我的备忘录");
+        assert_eq!(cfg.widgets.items[0].font_size, 14.0);
+        let roundtrip: crate::config::MacDeskConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg, roundtrip);
+    }
+}
+
 pub fn build_ai_quota_snapshot(
     cfg: &AiQuotaConfig,
     mut providers: Vec<AiProviderQuota>,
     now_ms: i64,
 ) -> AiQuotaSnapshot {
     providers.sort_by_key(provider_sort_rank);
+    if !cfg.provider_order.is_empty() {
+        providers.sort_by_key(|p| cfg.provider_order.iter().position(|id| id == &p.id).unwrap_or(usize::MAX));
+    }
+    let all_providers = providers.clone();
+    providers.retain(|p| !cfg.hidden_providers.contains(&p.id));
 
     let has_data = !providers.is_empty();
     let is_low = providers.iter().any(|p| p.status == "low");
 
     // Pick the richest live provider: real quota windows -> live relay balance -> logged-in tool -> first available
-    let primary = providers
+    let primary = providers.iter().find(|p| p.id == cfg.primary_provider)
+        .or_else(|| (!cfg.provider_order.is_empty()).then(|| providers.first()).flatten())
+        .or_else(|| providers
         .iter()
         .find(|p| !p.windows.is_empty())
         .or_else(|| {
@@ -525,7 +578,7 @@ pub fn build_ai_quota_snapshot(
         })
         .or_else(|| providers.iter().find(|p| p.used_pct.is_some()))
         .or_else(|| providers.iter().find(|p| p.logged_in))
-        .or_else(|| providers.first());
+        .or_else(|| providers.first()));
 
     let (compact_text, primary_pct, primary_badge, primary_subtitle) = if let Some(p) = primary {
         let tag: String = if p.source_kind == "relay" {
@@ -568,7 +621,15 @@ pub fn build_ai_quota_snapshot(
                 .map(|r| r.round().clamp(0.0, 100.0) as u8)
         };
 
-        let compact = if let Some(d) = &dual {
+        let compact = if cfg.compact_mode == "name" {
+            p.label.clone()
+        } else if cfg.compact_mode == "quota" {
+            if let Some(d) = &dual { format!("{tag} {d}") }
+            else if let Some(pct) = main_pct { format!("{tag} {pct_prefix}{pct}%") }
+            else if let Some(rem) = p.remaining_usd {
+                format!("{tag} {}{rem:.1}", if p.plan_type == "CNY" { "¥" } else { "$" })
+            } else { format!("{tag} —") }
+        } else if let Some(d) = &dual {
             format!("{tag} {d}")
         } else if p.source_kind == "relay" {
             if let Some(rem) = p.remaining_usd {
@@ -616,10 +677,10 @@ pub fn build_ai_quota_snapshot(
         (compact, main_pct, badge, subtitle)
     } else {
         (
-            "AI 未发现".into(),
+            if all_providers.is_empty() { "AI 未发现" } else { "AI 已隐藏" }.into(),
             None,
             "LOCAL".into(),
-            "未检测到本机已登录 AI".into(),
+            if all_providers.is_empty() { "未检测到本机已登录 AI" } else { "可在 AI 显示与排序中恢复来源" }.into(),
         )
     };
 
@@ -643,6 +704,7 @@ pub fn build_ai_quota_snapshot(
         primary_subtitle,
         summary_line,
         providers,
+        all_providers,
         updated_at_ms: now_ms,
     }
 }

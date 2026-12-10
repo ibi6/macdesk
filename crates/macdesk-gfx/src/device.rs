@@ -73,6 +73,7 @@ pub enum TextWeight {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TextFormatKey {
+    family: u8,
     /// Quantized to 0.5 DIP steps so 180Hz Dock magnification never leaks unbounded COM TextFormats.
     size_halves: u16,
     weight: TextWeight,
@@ -416,9 +417,18 @@ impl GpuDevice {
         wrap: bool,
         v_center: bool,
     ) -> Result<IDWriteTextFormat> {
+        self.text_format_with_family(size, weight, align, wrap, v_center, "Microsoft YaHei UI")
+    }
+
+    pub fn text_format_with_family(
+        &self, size: f32, weight: TextWeight, align: TextAlign,
+        wrap: bool, v_center: bool, family: &str,
+    ) -> Result<IDWriteTextFormat> {
+        let family_id = match family { "Segoe UI" => 1, "Consolas" => 2, _ => 0 };
         let size_halves = (size * 2.0).round().clamp(12.0, 400.0) as u16;
         let q_size = size_halves as f32 * 0.5;
         let key = TextFormatKey {
+            family: family_id,
             size_halves,
             weight,
             align,
@@ -436,7 +446,7 @@ impl GpuDevice {
             TextWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
         };
 
-        let family: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+        let family: Vec<u16> = match family_id { 1 => "Segoe UI\0", 2 => "Consolas\0", _ => "Microsoft YaHei UI\0" }.encode_utf16().collect();
         let locale: Vec<u16> = "zh-CN\0".encode_utf16().collect();
 
         unsafe {

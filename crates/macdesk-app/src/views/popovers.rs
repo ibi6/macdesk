@@ -1220,7 +1220,7 @@ impl PopoverHost {
                 if count > 1 {
                     cards_h += (count - 1) * 8;
                 }
-                let w = 416;
+                let w = 488;
                 let h = if count == 0 {
                     184
                 } else {
@@ -2613,6 +2613,9 @@ impl PopoverHost {
                 }
                 ActivePopover::AiQuota { .. } => {
                     let inner = panel.inset(14.0, 14.0);
+                    let customize = RectF::new(inner.x + 164.0, inner.y - 1.0, 58.0, 24.0);
+                    draw_pill_button(c, customize, "自定义", false, hover_pos.is_some_and(|(x,y)| customize.contains(x,y)), theme);
+                    hits.push(Hit { rect: customize, action: AppAction::OpenAiDisplaySettings });
                     c.draw_text(
                         "✦ AI 额度监控中心",
                         RectF::new(inner.x, inner.y, 160.0, 22.0),
@@ -2681,7 +2684,9 @@ impl PopoverHost {
 
                     if snap.ai_quota.providers.is_empty() {
                         c.draw_text_ex(
-                            "暂未发现本机已登录的 Claude / Codex / Antigravity / Copilot。\n在对应 CLI 或客户端登录后将自动识别并读取本地额度。",
+                            if snap.ai_quota.all_providers.is_empty() {
+                                "暂未发现本机已登录的 Claude / Codex / Antigravity / Copilot。\n在对应 CLI 或客户端登录后将自动识别并读取本地额度。"
+                            } else { "额度来源均已隐藏。\n点击上方「自定义」可恢复显示。" },
                             RectF::new(inner.x, inner.y + 66.0, inner.w, 72.0),
                             11.8,
                             TextWeight::Normal,

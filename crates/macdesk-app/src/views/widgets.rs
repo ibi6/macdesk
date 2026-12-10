@@ -290,6 +290,7 @@ struct WidgetSlot {
 /// - Supports 3 macOS sizes (`1x1`, `2x1`, `2x2`), custom glass tints, and direct editing
 /// - Only dirty widgets repaint when clock/stats/media/AI/weather updates!
 pub struct WidgetsView {
+    pub test_windows: bool,
     slots: Vec<WidgetSlot>,
     screen_w: i32,
     screen_h: i32,
@@ -299,6 +300,7 @@ pub struct WidgetsView {
 impl WidgetsView {
     pub fn new(screen_w: i32, screen_h: i32, _cfg: &MacDeskConfig) -> anyhow::Result<Self> {
         Ok(Self {
+            test_windows: false,
             slots: Vec::with_capacity(8),
             screen_w,
             screen_h,
@@ -532,12 +534,13 @@ impl WidgetsView {
                     width: win_w,
                     height: win_h,
                     topmost: false,
-                    no_activate: true,
+                    no_activate: !self.test_windows,
                     accept_drops: false,
-                    desktop_layer: true,
+                    desktop_layer: !self.test_windows,
                 },
             ) {
                 // Single-buffered IDCompositionSurface cuts Desktop Widget pixel memory by 50%!
+                if self.test_windows { win.expose_test_window(); }
                 win.set_single_buffered(true);
                 let s_dpi = win.dpi_scale.max(0.5);
                 // Re-place using real window DPI if initial DPI differed
@@ -588,6 +591,21 @@ impl WidgetsView {
         for slot in &mut self.slots {
             for ev in slot.win.drain_events() {
                 match ev {
+                    WindowEvent::DoubleClick { x, y } => {
+                        slot.press_start_screen = None;
+                        slot.last_click_at = None;
+                        slot.win.release_capture();
+                        if !slot.dragging {
+                            if matches!(slot.kind.as_str(), "note" | "todo" | "weather" | "countdown") {
+                                // Checkboxes and row buttons keep their single-click behavior.
+                                if !slot.hits.iter().any(|(rect, _)| rect.contains(x, y)) {
+                                    actions.push(AppAction::OpenWidgetEditor(slot.id.clone()));
+                                }
+                            } else if slot.kind == "ai_quota" {
+                                actions.push(AppAction::ToggleAiQuotaPopover(0.0));
+                            }
+                        }
+                    }
                     WindowEvent::PointerMove { x, y } => {
                         slot.hover_pos = Some((x, y));
                         if !slot.hovered {
@@ -776,7 +794,7 @@ impl WidgetsView {
                         }
                     }
                     WindowEvent::Deactivated => {
-                        macdesk_win32::windows::send_window_to_bottom(slot.win.hwnd_isize());
+                        if !self.test_windows { macdesk_win32::windows::send_window_to_bottom(slot.win.hwnd_isize()); }
                     }
                     _ => {}
                 }
@@ -824,7 +842,7 @@ impl WidgetsView {
 
             let was_visible = slot.win.visible;
             slot.win.show();
-            if !was_visible {
+            if !was_visible && !self.test_windows {
                 macdesk_win32::windows::send_window_to_bottom(slot.win.hwnd_isize());
             }
 
@@ -1738,14 +1756,14 @@ pub fn render_widget_card(
                     // Delete button on hovered row right edge
                     let del_w = if row_hov { 22.0 } else { 4.0 };
                     let text_w = (row.right() - text_x - del_w).max(24.0);
-                    let font_sz = if is_large { 11.8 } else { 11.4 };
+                    let font_sz = item.font_size.clamp(11.0, 22.0);
                     let txt_r = RectF::new(text_x, row.y, text_w, row.h);
-                    let weight = if line.important && !line.done {
+                    let weight = if item.font_bold || (line.important && !line.done) {
                         TextWeight::SemiBold
                     } else {
                         TextWeight::Medium
                     };
-                    c.draw_text_ex(
+                    c.draw_text_with_family(
                         &line.text,
                         txt_r,
                         font_sz,
@@ -1754,12 +1772,13 @@ pub fn render_widget_card(
                         TextAlign::Left,
                         false,
                         true,
+                        &item.font_family,
                     );
 
                     // Pixel-exact DirectWrite strikethrough line across completed items!
                     if line.done {
                         let (end_x, _, _) =
-                            c.measure_caret_end(&line.text, txt_r, font_sz, weight, false, true);
+                            c.measure_caret_end_with_family(&line.text, txt_r, font_sz, weight, false, true, &item.font_family);
                         let sw = (end_x - text_x).clamp(0.0, text_w - 2.0);
                         if sw > 4.0 {
                             c.draw_line(
@@ -1774,7 +1793,7 @@ pub fn render_widget_card(
                     }
 
                     if !is_preview {
-                        let toggle_r = RectF::new(row.x, row.y, row.w - if row_hov { 22.0 } else { 0.0 }, row.h);
+                        let toggle_r = RectF::new(row.x, row.y, 24.0, row.h);
                         hits.push((
                             toggle_r,
                             WidgetHit::Action(AppAction::WidgetToggleTodo {
@@ -1913,7 +1932,8 @@ pub fn render_widget_card(
             } else {
                 Color::rgba(0.08, 0.12, 0.22, 0.055)
             };
-            let rule_step = if is_large { 24.0 } else { 22.0 };
+            let body_size = item.font_size.clamp(11.0, 22.0);
+            let rule_step = (body_size * 1.65).max(22.0);
             let mut ry = body_top + rule_step - 3.0;
             while ry < body_bot - 6.0 {
                 c.draw_line(card.x + 14.0, ry, card.right() - 14.0, ry, rule_col, 0.7);
@@ -1925,15 +1945,16 @@ pub fn render_widget_card(
             } else {
                 &item.subtitle
             };
-            c.draw_text_ex(
+            c.draw_text_with_family(
                 body,
                 RectF::new(card.x + 14.0, body_top, card.w - 28.0, (body_bot - body_top).max(24.0)),
-                if is_large { 13.0 } else { 12.2 },
-                TextWeight::Normal,
+                body_size,
+                if item.font_bold { TextWeight::SemiBold } else { TextWeight::Normal },
                 if item.subtitle.is_empty() { theme.text_muted } else { theme.text },
                 TextAlign::Left,
                 true,
                 false,
+                &item.font_family,
             );
         }
         "battery" => {

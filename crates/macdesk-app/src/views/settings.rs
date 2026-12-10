@@ -44,6 +44,7 @@ pub struct SettingsView {
     wall_max_scroll: f32,
     log_scroll: f32,
     log_max_scroll: f32,
+    ai_scroll: usize,
     hits: Vec<(RectF, SettingHit)>,
     sliders: Vec<SliderHit>,
     dragging_window: bool,
@@ -57,9 +58,10 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
+    const AI_PROVIDER_ROWS: usize = 6;
     const W: i32 = 856;
     const H: i32 = 608;
-    const TAB_COUNT: usize = 11;
+    const TAB_COUNT: usize = 12;
 
     pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
         let mut win = ComposedWindow::new(
@@ -96,6 +98,7 @@ impl SettingsView {
             wall_max_scroll: 0.0,
             log_scroll: 0.0,
             log_max_scroll: 0.0,
+            ai_scroll: 0,
             hits: Vec::new(),
             sliders: Vec::new(),
             dragging_window: false,
@@ -214,6 +217,10 @@ impl SettingsView {
                     self.dragging_slider = None;
                 }
                 WindowEvent::Wheel { delta, .. } => {
+                    if self.active_tab == 11 {
+                        self.ai_scroll = if delta > 0 { self.ai_scroll.saturating_sub(1) } else { self.ai_scroll.saturating_add(1) };
+                        self.dirty = true;
+                    }
                     let step = -(delta as f32 / 120.0) * 56.0;
                     if self.active_tab == 1 && self.wall_max_scroll > 0.0 {
                         self.wall_scroll = (self.wall_scroll + step).clamp(0.0, self.wall_max_scroll);
@@ -540,6 +547,7 @@ impl SettingsView {
                 cfg.ai_quota.show_used_pct = val == "used";
                 actions.push(AppAction::RefreshAll);
             }
+            "aiQuota.compactMode" => cfg.ai_quota.compact_mode = val,
             "island.placement" => cfg.island.placement = val,
             "keys.winKeyAction" => cfg.keys.win_key_action = val,
             "updates.mirror" => cfg.updates.mirror = val,
@@ -616,9 +624,12 @@ impl SettingsView {
             "更新与关于",
             "运行日志",
             "应用兼容性",
+            "AI 显示与排序",
         ];
 
         let active_tab = self.active_tab;
+        let ai_scroll = self.ai_scroll.min(snap.ai_quota.all_providers.len().saturating_sub(Self::AI_PROVIDER_ROWS));
+        self.ai_scroll = ai_scroll;
         let hover_pos = self.hover_pos;
         let wall_scroll = self.wall_scroll;
         let log_scroll = self.log_scroll;
@@ -1796,6 +1807,40 @@ impl SettingsView {
                     c.draw_text("安全退出 MacDesk", quit_btn, 12.0, TextWeight::SemiBold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
                     fb.hits.push((restore_btn, SettingHit::Action(AppAction::RestoreWindowsDefaults)));
                     fb.hits.push((quit_btn, SettingHit::Action(AppAction::Quit)));
+                }
+                11 => {
+                    fb.add_choices("顶栏显示内容", &cfg.ai_quota.compact_mode, "aiQuota.compactMode",
+                        &[("完整状态", "full"), ("名称与额度", "quota"), ("仅名称", "name")]);
+                    let mode = if cfg.ai_quota.show_used_pct { "used" } else { "remaining" };
+                    fb.add_choices("百分比口径", mode, "aiQuota.displayMode", &[("剩余额度", "remaining"), ("已用额度", "used")]);
+                    let reset = RectF::new(content.right() - 94.0, fb.row_y + 2.0, 94.0, 26.0);
+                    draw_pill_button(c, reset, "恢复默认显示", false, hover_pos.is_some_and(|(x,y)| reset.contains(x,y)), theme);
+                    fb.hits.push((reset, SettingHit::Action(AppAction::AiProviderDisplay { id: String::new(), command: "reset" })));
+                    c.draw_text(&format!("顶栏预览：{}", snap.ai_quota.compact_text), RectF::new(content.x + 4.0, fb.row_y, content.w - 108.0, 22.0), 12.0, TextWeight::Medium, theme.text, TextAlign::Left);
+                    c.draw_text("显隐与顺序同步到额度面板和小组件", RectF::new(content.x + 4.0, fb.row_y + 23.0, content.w, 16.0), 11.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                    let mut y = fb.row_y + 46.0;
+                    if snap.ai_quota.all_providers.is_empty() {
+                        c.draw_text("尚未发现额度来源，登录对应应用或添加中转站后即可在此设置。", RectF::new(content.x, y, content.w, 64.0), 12.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                    }
+                    for provider in snap.ai_quota.all_providers.iter().skip(ai_scroll).take(Self::AI_PROVIDER_ROWS) {
+                        let row = RectF::new(content.x, y, content.w, 42.0);
+                        let shown = !cfg.ai_quota.hidden_providers.contains(&provider.id);
+                        draw_settings_card(c, row, 10.0, theme, if shown { 1.0 } else { 0.55 });
+                        c.draw_text_ex(&provider.label, RectF::new(row.x + 12.0, y, row.w - 238.0, row.h), 12.5, TextWeight::Medium, theme.text, TextAlign::Left, false, true);
+                        for (offset, width, label, command, selected) in [
+                            (220.0, 54.0, if shown { "显示" } else { "隐藏" }, "visible", shown),
+                            (158.0, 70.0, if cfg.ai_quota.primary_provider == provider.id { "主来源 ✓" } else { "设为主源" }, "primary", cfg.ai_quota.primary_provider == provider.id),
+                            (80.0, 30.0, "↑", "up", false), (42.0, 30.0, "↓", "down", false),
+                        ] {
+                            let button = RectF::new(row.right() - offset, y + 9.0, width, 24.0);
+                            draw_pill_button(c, button, label, selected, hover_pos.is_some_and(|(x,y)| button.contains(x,y)), theme);
+                            fb.hits.push((button, SettingHit::Action(AppAction::AiProviderDisplay { id: provider.id.clone(), command })));
+                        }
+                        y += 48.0;
+                    }
+                    if snap.ai_quota.all_providers.len() > Self::AI_PROVIDER_ROWS {
+                        c.draw_text("滚轮查看更多来源；隐藏后仍可在此恢复", RectF::new(content.x, y + 2.0, content.w, 20.0), 11.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                    }
                 }
                 10 => {
                     fb.add_toggle(

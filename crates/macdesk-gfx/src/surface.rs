@@ -993,6 +993,16 @@ impl ComposedWindow {
         self.hwnd.0 as isize
     }
 
+    /// Makes an isolated QA surface discoverable by native window inspection tools.
+    pub fn expose_test_window(&self) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, WS_EX_APPWINDOW};
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE,
+                (style & !(WS_EX_TOOLWINDOW.0 as isize)) | WS_EX_APPWINDOW.0 as isize);
+        }
+    }
+
     pub fn set_capture(&self) {
         unsafe {
             let _ = SetCapture(self.hwnd);
