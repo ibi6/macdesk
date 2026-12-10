@@ -22,6 +22,15 @@ pub fn native_compatibility_app(cfg: &CompatibilityConfig, executable: &str) -> 
     if !cfg.enabled || !path.ends_with(".exe") {
         return false;
     }
+    // System shells must stay under MacDesk control. Launching Terminal or a
+    // command shell must not make the dock/top bar yield as if a compatibility
+    // application had become active.
+    if matches!(
+        path.rsplit('\\').next(),
+        Some("windowsterminal.exe" | "wt.exe" | "powershell.exe" | "pwsh.exe" | "cmd.exe")
+    ) {
+        return false;
+    }
     if cfg.normal_apps.iter().any(|rule| matches_rule(&path, rule)) {
         return false;
     }
@@ -121,5 +130,17 @@ mod tests {
         assert!(!native_compatibility_app(&cfg, path));
         let old: crate::config::MacDeskConfig = serde_json::from_str("{}").unwrap();
         assert!(old.compatibility.enabled && old.compatibility.auto_glodon);
+    }
+
+    #[test]
+    fn system_shells_never_enter_native_compatibility_mode() {
+        let cfg = CompatibilityConfig::default();
+        for path in [
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ] {
+            assert!(!native_compatibility_app(&cfg, path));
+        }
     }
 }
