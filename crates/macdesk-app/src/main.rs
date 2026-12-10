@@ -1592,9 +1592,9 @@ fn run() -> anyhow::Result<()> {
         if has_any_window_event() {
             clear_any_window_event();
             menubar.handle_events(&mut actions);
-            dock.handle_events(&mut actions);
+            dock.handle_events(&cfg_store.data.dock, &mut actions);
             for secondary in &mut secondary_docks {
-                secondary.handle_events(&mut actions);
+                secondary.handle_events(&cfg_store.data.dock, &mut actions);
             }
             island.handle_events(&mut actions);
             widgets.handle_events(&mut cfg_store.data, &mut actions);
@@ -3590,20 +3590,20 @@ fn run() -> anyhow::Result<()> {
 
         let mut any_animating = false;
         if !stage_wall.open {
-            dock.active_preview_uid = if popovers.dock_monitor().is_none() {
-                popovers.dock_preview_source_uid().map(str::to_string)
+            dock.set_active_preview(if popovers.dock_monitor().is_none() {
+                popovers.dock_preview_source_uid()
             } else {
                 None
-            };
+            });
             any_animating |=
                 menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open());
             any_animating |= dock.tick(dt, &cfg_store.data, &mut actions);
             for secondary in &mut secondary_docks {
-                secondary.active_preview_uid = if popovers.dock_monitor() == Some(secondary.monitor_rect()) {
-                    popovers.dock_preview_source_uid().map(str::to_string)
+                secondary.set_active_preview(if popovers.dock_monitor() == Some(secondary.monitor_rect()) {
+                    popovers.dock_preview_source_uid()
                 } else {
                     None
-                };
+                });
                 any_animating |= secondary.tick(dt, &cfg_store.data, &mut actions);
             }
             any_animating |= island.tick(dt, &cfg_store.data, &snap);

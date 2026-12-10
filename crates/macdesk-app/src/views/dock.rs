@@ -1,8 +1,9 @@
 use crate::actions::AppAction;
-use macdesk_core::config::MacDeskConfig;
+use macdesk_core::config::{DockConfig, MacDeskConfig};
 use macdesk_core::dock_metrics::{
     compute_dock_win_height, compute_item_magnification, effective_dock_hide_mode,
-    should_reserve_dock_work_area, DockHideMode, ScreenRect, Spring,
+    effective_dock_hover_style, should_reserve_dock_work_area, DockHideMode, DockHoverStyle,
+    ScreenRect, Spring,
 };
 use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind, WindowInfo};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
@@ -60,7 +61,7 @@ pub struct DockView {
     hovered_uid: Option<String>,
     hover_started_at: Option<Instant>,
     preview_triggered_uid: Option<String>,
-    pub active_preview_uid: Option<String>,
+    active_preview_uid: Option<String>,
     edge_dwell_since: Option<Instant>,
     edge_dwell_ms: u64,
     last_local_x: Option<f32>,
@@ -262,6 +263,32 @@ impl DockView {
             }
             self.dirty = true;
         }
+    }
+
+    pub fn set_active_preview(&mut self, uid: Option<&str>) {
+        let previous = self.active_preview_uid.as_deref();
+        if uid != previous {
+            let hovered = self.hovered_uid.as_deref();
+            if hovered.is_some() && (hovered == previous || hovered == uid) {
+                self.dirty = true;
+            }
+            self.active_preview_uid = uid.map(str::to_owned);
+        }
+    }
+
+    fn track_pointer(&mut self, x: f32, cfg: &DockConfig) {
+        if effective_dock_hover_style(cfg) != DockHoverStyle::None {
+            let moved = self.mouse_x.is_none_or(|previous| (previous - x).abs() > 0.15);
+            if !self.pointer_inside && self.prox_spring.value < 0.06 {
+                self.smooth_mouse_x = Some(x);
+            }
+            if !self.pointer_inside || moved {
+                self.mouse_x = Some(x);
+                self.prox_spring.set_target(1.0);
+                self.dirty = true;
+            }
+        }
+        self.pointer_inside = true;
     }
 
     /// Determines whether the Dock should slide hidden given the user's chosen hide mode
@@ -472,20 +499,7 @@ impl DockView {
             || rising_under_cursor;
 
         if should_hover {
-            let fresh_entry = !self.pointer_inside && self.prox_spring.value < 0.06;
-            if fresh_entry {
-                // Eliminate stale cross-Dock ghost wave when entering from a different X!
-                self.smooth_mouse_x = Some(local_x);
-            }
-            let moved = self
-                .mouse_x
-                .is_none_or(|prev| (prev - local_x).abs() > 0.1);
-            if !self.pointer_inside || moved {
-                self.pointer_inside = true;
-                self.mouse_x = Some(local_x);
-                self.prox_spring.set_target(1.0);
-                self.dirty = true;
-            }
+            self.track_pointer(local_x, &cfg.dock);
             if inside_interactive && self.hide_spring.value < 0.35 && self.drag_pin.is_none() {
                 let next_hov = self.hit_test_icon(local_x, local_y);
                 self.sync_hovered_icon(next_hov);
@@ -501,9 +515,17 @@ impl DockView {
         }
     }
 
-    fn activate_entry(&mut self, entry: &DockAppEntry, anchor_x: f32, actions: &mut Vec<AppAction>) {
-        self.bounce_times.insert(entry.uid.clone(), Instant::now());
-        self.dirty = true;
+    fn activate_entry(
+        &mut self,
+        entry: &DockAppEntry,
+        anchor_x: f32,
+        bounce: bool,
+        actions: &mut Vec<AppAction>,
+    ) {
+        if bounce {
+            self.bounce_times.insert(entry.uid.clone(), Instant::now());
+            self.dirty = true;
+        }
         let foreground = entry.windows.iter()
             .find(|window| is_window_foreground(window.hwnd))
             .map(|window| window.hwnd);
@@ -582,7 +604,7 @@ impl DockView {
         }
     }
 
-    pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) {
+    pub fn handle_events(&mut self, cfg: &DockConfig, actions: &mut Vec<AppAction>) {
         let start = actions.len();
         let mut saw_left_up = false;
         for ev in self.win.drain_events() {
@@ -592,14 +614,7 @@ impl DockView {
                     self.dirty = true;
                 }
                 WindowEvent::PointerMove { x, y } => {
-                    let moved = self.mouse_x.is_none_or(|prev| (prev - x).abs() > 0.15);
-                    if !self.pointer_inside && self.prox_spring.value < 0.06 {
-                        self.smooth_mouse_x = Some(x);
-                    }
-                    self.mouse_x = Some(x);
-                    let was_inside = self.pointer_inside;
-                    self.pointer_inside = true;
-                    self.prox_spring.set_target(1.0);
+                    self.track_pointer(x, cfg);
                     // Live drag-to-reorder for pinned apps directly on the Dock (no SetCapture on WS_EX_NOACTIVATE!)
                     if let Some(ref mut dp) = self.drag_pin {
                         if !dp.moved && (x - dp.start_x).abs() >= 18.0 {
@@ -640,9 +655,6 @@ impl DockView {
                     }
                     let next_hov = self.hit_test_icon(x, y);
                     self.sync_hovered_icon(next_hov);
-                    if !was_inside || moved {
-                        self.dirty = true;
-                    }
                 }
                 WindowEvent::PointerLeave => {
                     if self.drag_pin.is_some() {
@@ -675,7 +687,7 @@ impl DockView {
                                 moved: false,
                             });
                         } else {
-                            self.activate_entry(&entry, cx, actions);
+                            self.activate_entry(&entry, cx, cfg.bounce, actions);
                         }
                     }
                 }
@@ -688,7 +700,7 @@ impl DockView {
                         if dp.moved {
                             actions.push(AppAction::SaveConfig);
                         } else {
-                            self.activate_entry(&dp.entry, dp.anchor_x, actions);
+                            self.activate_entry(&dp.entry, dp.anchor_x, cfg.bounce, actions);
                         }
                     }
                 }
@@ -741,7 +753,7 @@ impl DockView {
                 if dp.moved {
                     actions.push(AppAction::SaveConfig);
                 } else {
-                    self.activate_entry(&dp.entry, dp.anchor_x, actions);
+                    self.activate_entry(&dp.entry, dp.anchor_x, cfg.bounce, actions);
                 }
             }
         }
@@ -762,10 +774,7 @@ impl DockView {
                     self.edge_dwell_since = None;
                     self.hide_spring.set_target(0.0);
                     if let Some(lx) = self.last_local_x {
-                        self.mouse_x = Some(lx);
-                        self.smooth_mouse_x = Some(lx);
-                        self.pointer_inside = true;
-                        self.prox_spring.set_target(1.0);
+                        self.track_pointer(lx, &cfg.dock);
                     }
                     animating = true;
                 }
@@ -773,12 +782,20 @@ impl DockView {
         }
 
         let mut redraw_needed = false;
-        if self.prox_spring.step(dt) {
-            animating = true;
-            redraw_needed = true;
+        let hover_motion = effective_dock_hover_style(&cfg.dock) != DockHoverStyle::None;
+        let previous_proximity = self.prox_spring.value;
+        if hover_motion {
+            animating |= self.prox_spring.step(dt);
+        } else {
+            self.prox_spring.snap(0.0);
+            self.mouse_x = None;
+            self.smooth_mouse_x = None;
         }
-        if self.hide_spring.step(dt) {
-            animating = true;
+        redraw_needed |= self.prox_spring.value != previous_proximity;
+
+        let previous_hide = self.hide_spring.value;
+        animating |= self.hide_spring.step(dt);
+        if self.hide_spring.value != previous_hide {
             // Pure hardware DirectComposition vertical slide (0.00ms D2D redraw when only sliding!)
             let hide_shift = self.hide_spring.value * self.last_hide_shift_base;
             if !self.win.set_visual_offset(0.0, hide_shift) {
@@ -787,18 +804,20 @@ impl DockView {
         }
 
         // Smooth cursor tracking for ultra-fluid wave follow at 180Hz (only while magnified/active)
-        if self.pointer_inside || self.prox_spring.value > 0.005 {
+        if hover_motion && (self.pointer_inside || self.prox_spring.value > 0.005) {
             if let Some(mx) = self.mouse_x {
                 let speed = (cfg.dock.magnify_speed * 1.4).clamp(16.0, 40.0);
                 let alpha = 1.0 - (-speed * dt).exp();
                 match self.smooth_mouse_x {
                     Some(prev) => {
                         let next = prev + (mx - prev) * alpha;
-                        if (next - mx).abs() > 0.12 {
+                        let settled = (next - mx).abs() <= 0.12;
+                        if !settled {
                             animating = true;
-                            redraw_needed = true;
                         }
-                        self.smooth_mouse_x = Some(next);
+                        let position = if settled { mx } else { next };
+                        redraw_needed |= position != prev;
+                        self.smooth_mouse_x = Some(position);
                     }
                     None => {
                         self.smooth_mouse_x = Some(mx);
@@ -809,10 +828,10 @@ impl DockView {
         }
 
         // Prune finished bounces
-        self.bounce_times.retain(|_, t| t.elapsed().as_secs_f32() < 0.65);
         if !self.bounce_times.is_empty() {
-            animating = true;
-            redraw_needed = true;
+            self.bounce_times.retain(|_, t| cfg.dock.bounce && t.elapsed().as_secs_f32() < 0.65);
+            animating |= !self.bounce_times.is_empty();
+            redraw_needed |= cfg.dock.bounce;
         }
 
         if let Some((entry, started, delay_ms)) = self.pending_preview(cfg.dock.show_preview) {
@@ -1690,6 +1709,47 @@ fn compute_dock_fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_motion_keeps_hover_and_clicks_without_repainting_on_each_move() -> anyhow::Result<()> {
+        let mut cfg = MacDeskConfig::default();
+        cfg.dock.hover_style = "none".into();
+        cfg.dock.bounce = false;
+        let mut dock = DockView::new(1280, 720, &cfg)?;
+        let entry = DockAppEntry {
+            uid: "test-app".into(),
+            name: "Test".into(),
+            exe_path: "test.exe".into(),
+            icon_key: String::new(),
+            pinned: true,
+            running: false,
+            active: false,
+            windows: Vec::new(),
+            kind: DockEntryKind::App,
+        };
+        dock.layout.push(LayoutEntry { rect: RectF::new(20.0, 20.0, 50.0, 50.0), entry: entry.clone() });
+        let mut actions = Vec::new();
+        for step in 0..120 {
+            let x = 25.0 + (step % 40) as f32;
+            dock.dirty = false;
+            dock.track_pointer(x, &cfg.dock);
+            dock.sync_hovered_icon(dock.hit_test_icon(x, 40.0));
+            assert!(!dock.tick(1.0 / 144.0, &cfg, &mut actions));
+            assert_eq!(dock.dirty, step == 0);
+        }
+        dock.activate_entry(&entry, 45.0, cfg.dock.bounce, &mut actions);
+        assert!(matches!(&actions[..], [AppAction::LaunchPath(path)] if path == "test.exe"));
+        assert!(!dock.tick(1.0 / 144.0, &cfg, &mut actions));
+        assert!(!dock.dirty);
+        dock.set_active_preview(Some("test-app"));
+        assert!(dock.dirty);
+        dock.dirty = false;
+        dock.set_active_preview(Some("test-app"));
+        assert!(!dock.dirty);
+        dock.set_active_preview(None);
+        assert!(dock.dirty);
+        Ok(())
+    }
 
     #[test]
     fn dock_prefers_live_foreground_then_last_active_window_over_enum_order() {
