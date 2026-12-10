@@ -60,7 +60,7 @@ fn main() {
         return;
     }
 
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.7.4".into());
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.7.5".into());
     let nums: Vec<u16> = ver
         .split('.')
         .map(|s| s.parse::<u16>().unwrap_or(0))
