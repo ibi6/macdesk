@@ -1,4 +1,5 @@
 use crate::actions::AppAction;
+use super::media_controls::{draw_media_tile, draw_transport};
 use chrono::{Datelike, Local, NaiveDate};
 use macdesk_core::config::{MacDeskConfig, WidgetItemConfig};
 use macdesk_core::island_model::format_net_speed_short;
@@ -1341,30 +1342,24 @@ pub fn render_widget_card(
             }
         }
         "media" => {
-            let playback_label = if snap.media.playing {
-                "♫ 正在播放"
-            } else if snap.media.active {
-                "♫ 已暂停"
-            } else {
-                "♫ 媒体播放"
-            };
-            c.draw_text(
-                playback_label,
-                RectF::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 18.0),
-                11.5,
-                TextWeight::SemiBold,
-                theme.accent,
-                TextAlign::Left,
-            );
             let title = if snap.media.title.is_empty() { "暂无媒体播放" } else { &snap.media.title };
-            let artist = if snap.media.artist.is_empty() { "打开音乐应用自动联动" } else { &snap.media.artist };
-            let title_y = if is_large { card.y + (card.h * 0.20).clamp(44.0, 64.0) } else { card.y + 38.0 };
-            let artist_y = title_y + if is_large { 36.0 } else { 28.0 };
+            let artist = if snap.media.artist.is_empty() && !snap.media.active {
+                "打开音乐应用后自动同步"
+            } else {
+                &snap.media.artist
+            };
+            let inset = if is_large { 18.0 } else { 14.0 };
+            let art_size = if is_large { 48.0 } else { 36.0 };
+            let art = RectF::new(card.x + inset, card.y + inset, art_size, art_size);
+            draw_media_tile(c, art, theme.accent.with_alpha(0.12), theme.accent);
+            let metadata_x = art.right() + 10.0;
+            let show_status = card.w >= 240.0 && snap.media.active;
+            let metadata_w = card.right() - inset - metadata_x - if show_status { 50.0 } else { 0.0 };
             c.draw_text_ex(
                 title,
-                RectF::new(card.x + 14.0, title_y, card.w - 28.0, 30.0),
-                if is_large { 19.0 } else { 14.5 },
-                TextWeight::Bold,
+                RectF::new(metadata_x, art.y, metadata_w, if is_large { 26.0 } else { 20.0 }),
+                if is_large { 20.0 } else { 15.0 },
+                TextWeight::SemiBold,
                 theme.text,
                 TextAlign::Left,
                 false,
@@ -1372,59 +1367,48 @@ pub fn render_widget_card(
             );
             c.draw_text_ex(
                 artist,
-                RectF::new(card.x + 14.0, artist_y, card.w - 28.0, 20.0),
-                if is_large { 13.0 } else { 11.5 },
+                RectF::new(metadata_x, art.y + if is_large { 28.0 } else { 21.0 }, metadata_w, 16.0),
+                if is_large { 12.5 } else { 11.0 },
                 TextWeight::Normal,
                 theme.text_muted,
                 TextAlign::Left,
                 false,
                 true,
             );
+            if show_status {
+                c.draw_text(
+                    if snap.media.playing { "播放中" } else { "已暂停" },
+                    RectF::new(card.right() - inset - 44.0, art.y + 2.0, 44.0, 17.0),
+                    10.5, TextWeight::Medium, theme.text_muted, TextAlign::Right,
+                );
+            }
             if let Some(lyric) = snap.media_lyric.as_deref() {
-                let lyric_y = artist_y + if is_large { 30.0 } else { 24.0 };
+                let lyric_band = RectF::new(
+                    card.x + inset,
+                    if is_large { card.y + 105.0 } else { art.bottom() + 11.0 },
+                    card.w - inset * 2.0,
+                    if is_large { 94.0 } else { 39.0 },
+                );
+                c.fill_rounded_rect(lyric_band, 10.0, theme.text.with_alpha(0.055));
                 c.draw_text_ex(
                     lyric,
-                    RectF::new(card.x + 14.0, lyric_y, card.w - 28.0,
-                        if is_large { 26.0 } else { 20.0 }),
-                    if is_large { 15.0 } else { 12.0 },
+                    lyric_band.inset(if is_large { 14.0 } else { 8.0 }, 2.0),
+                    if is_large { 18.0 } else { 13.0 },
                     TextWeight::Medium,
                     theme.text,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );
             }
 
             if !is_preview {
-                let by = card.bottom() - if is_large { 52.0 } else { 40.0 };
-                let bh = if is_large { 34.0 } else { 28.0 };
-                let cx = card.cx();
-                let b_prev = RectF::new(cx - 60.0, by, 34.0, bh);
-                let b_play = RectF::new(cx - 20.0, by, 40.0, bh);
-                let b_next = RectF::new(cx + 26.0, by, 34.0, bh);
-                for (r, lbl, act, is_play) in [
-                    (b_prev, "⏮", "prev", false),
-                    (b_play, if snap.media.playing { "⏸" } else { "▶" }, "toggle", true),
-                    (b_next, "⏭", "next", false),
-                ] {
-                    let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
-                    let fill = if hov {
-                        theme.accent
-                    } else if is_play && snap.media.playing {
-                        theme.accent.with_alpha(0.22)
-                    } else {
-                        theme.input_bg
-                    };
-                    let fg = if hov {
-                        Color::rgba(1.0, 1.0, 1.0, 0.98)
-                    } else if is_play && snap.media.playing {
-                        theme.accent
-                    } else {
-                        theme.text
-                    };
-                    c.fill_rounded_rect(r, 10.0, fill);
-                    c.draw_text(lbl, r, 13.0, TextWeight::Bold, fg, TextAlign::Center);
-                    hits.push((r, WidgetHit::Action(AppAction::MediaControl(act))));
+                let controls_y = card.bottom() - if is_large { 39.0 } else { 26.0 };
+                for (rect, action) in draw_transport(
+                    c, card.cx(), controls_y, if is_large { 38.0 } else { 29.0 },
+                    hover_pos, snap.media.playing, theme.text, theme.accent.with_alpha(0.14),
+                ) {
+                    hits.push((rect, WidgetHit::Action(AppAction::MediaControl(action))));
                 }
             }
         }

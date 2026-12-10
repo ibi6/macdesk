@@ -1,4 +1,5 @@
 use crate::actions::AppAction;
+use super::media_controls::{draw_media_tile, draw_transport};
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::Spring;
 use macdesk_core::island_model::{get_visible_tabs, is_island_visible, resolve_compact_slot};
@@ -236,16 +237,20 @@ impl DynamicIslandView {
             self.lyric_refresh_at = None;
             return;
         }
-        let show_transport = island_shows_lyrics && self.expanded;
+        let show_transport = island_shows_lyrics && self.expanded && snap.media.dur_sec > 1.0;
         let now = Instant::now();
         if self.lyric_refresh_at.is_some_and(|due| {
             now < due && (!show_transport || due - now <= Duration::from_millis(250))
         }) {
             return;
         }
-        let Some(lyrics) = &self.lyrics else { return };
+        if self.lyrics.is_none() && !show_transport {
+            self.lyric_refresh_at = None;
+            return;
+        }
         let pos = self.media_position(&snap.media);
-        let line = lyrics.line_at(pos).filter(|line| !line.is_empty());
+        let line = self.lyrics.as_ref().and_then(|lyrics| lyrics.line_at(pos))
+            .filter(|line| !line.is_empty());
         if self.current_lyric.as_deref() != line {
             self.current_lyric = line.map(str::to_owned);
             self.dirty |= island_shows_lyrics;
@@ -256,9 +261,8 @@ impl DynamicIslandView {
         self.lyric_refresh_at = if !snap.media.playing {
             None
         } else {
-            let next_line = lyrics.next_line_time(pos).map(|next| {
-                now + Duration::from_secs_f64((next - pos).max(0.001))
-            });
+            let next_line = self.lyrics.as_ref().and_then(|lyrics| lyrics.next_line_time(pos))
+                .map(|next| now + Duration::from_secs_f64((next - pos).max(0.001)));
             if show_transport {
                 let refresh = now + Duration::from_millis(250);
                 Some(next_line.map_or(refresh, |due| due.min(refresh)))
@@ -676,38 +680,47 @@ impl DynamicIslandView {
                     } else {
                         &st.media.artist
                     };
-                    // Album art squircle
-                    let art = RectF::new(body.x, body.y + 6.0, 58.0, 58.0);
-                    c.fill_gradient_rounded_rect(
-                        art,
-                        14.0,
-                        theme.accent.with_alpha(0.9),
-                        theme.purple.with_alpha(0.9),
-                    );
-                    c.draw_text("♫", art, 24.0, TextWeight::Bold, white, TextAlign::Center);
-                    c.draw_text(
+                    let has_track = st.media.active && !st.media.title.is_empty();
+                    let art = RectF::new(body.x, body.y, 44.0, 44.0);
+                    draw_media_tile(c, art, Color::rgba(0.70, 0.76, 0.90, 0.17), white);
+                    let metadata_x = art.right() + 12.0;
+                    let metadata_right = body.right() - if has_track { 80.0 } else { 0.0 };
+                    let metadata_w = metadata_right - metadata_x;
+                    c.draw_text_ex(
                         title,
-                        RectF::new(body.x + 70.0, body.y + 10.0, body.w - 74.0, 22.0),
-                        14.5,
+                        RectF::new(metadata_x, body.y + 1.0, metadata_w, 23.0),
+                        16.0,
                         TextWeight::SemiBold,
                         white,
                         TextAlign::Left,
+                        false,
+                        true,
                     );
-                    c.draw_text(
+                    c.draw_text_ex(
                         artist,
-                        RectF::new(body.x + 70.0, body.y + 34.0, body.w - 74.0, 18.0),
-                        12.0,
+                        RectF::new(metadata_x, body.y + 25.0, metadata_w, 17.0),
+                        11.5,
                         TextWeight::Normal,
                         muted,
                         TextAlign::Left,
+                        false,
+                        true,
                     );
 
-                    if st.media.active && !st.media.title.is_empty() {
-                        let import = RectF::new(body.right() - 68.0, body.y + 53.0, 68.0, 22.0);
+                    if has_track {
+                        let import = RectF::new(body.right() - 72.0, body.y + 8.0, 72.0, 28.0);
                         let hovered = hover_pos.is_some_and(|(x, y)| import.contains(x, y));
-                        draw_pill_button(c, import, if has_lyrics { "更换歌词" } else { "导入歌词" },
-                            false, hovered, &Theme::DARK);
+                        if hovered {
+                            c.fill_rounded_rect(import, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+                        }
+                        c.draw_text(
+                            if has_lyrics { "更换歌词" } else { "导入歌词" },
+                            import, 11.0, TextWeight::Medium,
+                            if hovered { white } else { muted }, TextAlign::Center,
+                        );
                         hits.push(Hit { rect: import, action: AppAction::PickMediaLyrics });
+                        let lyric_band = RectF::new(body.x, body.y + 54.0, body.w, 37.0);
+                        c.fill_rounded_rect(lyric_band, 10.0, Color::rgba(0.72, 0.77, 0.90, 0.10));
                         c.draw_text_ex(
                             lyric_line.unwrap_or(if has_lyrics {
                                 "等待歌词开始"
@@ -720,9 +733,10 @@ impl DynamicIslandView {
                                     LyricsLookup::Idle => "曲目信息不足时可导入 LRC",
                                 }
                             }),
-                            RectF::new(body.x + 70.0, import.y, body.w - 144.0, import.h),
-                            11.0, TextWeight::Medium, if has_lyrics { white } else { muted },
-                            TextAlign::Left, false, true,
+                            lyric_band.inset(12.0, 0.0),
+                            if has_lyrics { 15.0 } else { 12.0 },
+                            TextWeight::Medium, if has_lyrics { white } else { muted },
+                            TextAlign::Center, false, true,
                         );
                     }
 
@@ -732,38 +746,32 @@ impl DynamicIslandView {
                     } else {
                         0.0
                     };
-                    let pbar = RectF::new(body.x, body.y + 78.0, body.w, 4.0);
+                    let pbar = RectF::new(body.x, body.y + 103.0, body.w, 2.5);
                     c.fill_rounded_rect(pbar, 2.0, Color::rgba(1.0, 1.0, 1.0, 0.18));
                     c.fill_rounded_rect(
                         RectF::new(pbar.x, pbar.y, pbar.w * ratio, pbar.h),
                         2.0,
-                        theme.accent,
+                        white.with_alpha(0.70),
                     );
 
-                    // Transport buttons
-                    let btn_y = body.y + 98.0;
-                    let cx = body.cx();
-                    let btns = [
-                        (RectF::new(cx - 96.0, btn_y, 54.0, 32.0), "⏮", "prev"),
-                        (
-                            RectF::new(cx - 30.0, btn_y, 60.0, 32.0),
-                            if st.media.playing { "⏸" } else { "▶" },
-                            "toggle",
-                        ),
-                        (RectF::new(cx + 42.0, btn_y, 54.0, 32.0), "⏭", "next"),
-                    ];
-                    for (r, lbl, act) in btns {
-                        let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
-                        c.fill_rounded_rect(
-                            r,
-                            16.0,
-                            Color::rgba(1.0, 1.0, 1.0, if hov { 0.24 } else { 0.14 }),
-                        );
-                        c.draw_text(lbl, r, 15.0, TextWeight::Bold, white, TextAlign::Center);
-                        hits.push(Hit {
-                            rect: r,
-                            action: AppAction::MediaControl(act),
-                        });
+                    let controls_y = body.y + 131.0;
+                    if st.media.dur_sec > 1.0 {
+                        let format_time = |seconds: f64| {
+                            let seconds = seconds.max(0.0) as u64;
+                            format!("{}:{:02}", seconds / 60, seconds % 60)
+                        };
+                        for (time, x, align) in [
+                            (media_pos.min(st.media.dur_sec), body.x, TextAlign::Left),
+                            (st.media.dur_sec, body.right() - 58.0, TextAlign::Right),
+                        ] {
+                            c.draw_text(&format_time(time), RectF::new(x, controls_y - 9.0, 58.0, 18.0),
+                                10.5, TextWeight::Normal, muted, align);
+                        }
+                    }
+                    for (rect, action) in draw_transport(c, body.cx(), controls_y, 32.0,
+                        hover_pos, st.media.playing, white, Color::rgba(1.0, 1.0, 1.0, 0.13))
+                    {
+                        hits.push(Hit { rect, action: AppAction::MediaControl(action) });
                     }
                 }
                 "focus" => {
