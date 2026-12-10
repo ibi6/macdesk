@@ -6,7 +6,7 @@ use windows::Media::Control::{
     CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
-    PlaybackInfoChangedEventArgs,
+    PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::SetEvent;
@@ -21,10 +21,31 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 pub struct MediaWatcher {
     mgr: GlobalSystemMediaTransportControlsSessionManager,
     mgr_token: Option<i64>,
-    bound_app_id: String,
+    sessions_token: Option<i64>,
     wake_raw: isize,
     alive: Arc<AtomicBool>,
-    session_guard: Option<(GlobalSystemMediaTransportControlsSession, Option<i64>, Option<i64>)>,
+    sessions: Vec<WatchedSession>,
+}
+
+struct WatchedSession {
+    session: GlobalSystemMediaTransportControlsSession,
+    playback: Option<i64>,
+    properties: Option<i64>,
+    timeline: Option<i64>,
+}
+
+impl Drop for WatchedSession {
+    fn drop(&mut self) {
+        if let Some(token) = self.playback {
+            let _ = self.session.RemovePlaybackInfoChanged(token);
+        }
+        if let Some(token) = self.properties {
+            let _ = self.session.RemoveMediaPropertiesChanged(token);
+        }
+        if let Some(token) = self.timeline {
+            let _ = self.session.RemoveTimelinePropertiesChanged(token);
+        }
+    }
 }
 
 unsafe impl Send for MediaWatcher {}
@@ -51,39 +72,32 @@ impl MediaWatcher {
                 Ok(())
             }))
             .ok();
+        let alive_cb = alive.clone();
+        let sessions_token = mgr.SessionsChanged(&TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSessionManager, SessionsChangedEventArgs,
+        >::new(move |_, _| {
+            if alive_cb.load(Ordering::Acquire) {
+                unsafe { let _ = SetEvent(HANDLE(wake_raw as *mut _)); }
+            }
+            Ok(())
+        })).ok();
         Some(Self {
             mgr,
             mgr_token,
-            bound_app_id: String::new(),
+            sessions_token,
             wake_raw,
             alive,
-            session_guard: None,
+            sessions: Vec::new(),
         })
     }
 
-    fn detach_session(&mut self) {
-        if let Some((sess, t_play, t_prop)) = self.session_guard.take() {
-            if let Some(t) = t_play {
-                let _ = sess.RemovePlaybackInfoChanged(t);
-            }
-            if let Some(t) = t_prop {
-                let _ = sess.RemoveMediaPropertiesChanged(t);
-            }
-        }
-        self.bound_app_id.clear();
-    }
-
     pub fn read_state(&mut self) -> MediaState {
-        let Ok(session) = self.mgr.GetCurrentSession() else {
-            self.detach_session();
-            return MediaState::default();
-        };
-        let app_name = session
-            .SourceAppUserModelId()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if app_name != self.bound_app_id || self.session_guard.is_none() {
-            self.detach_session();
+        let sessions = available_sessions(&self.mgr);
+        self.sessions.retain(|watched| sessions.contains(&watched.session));
+        for session in &sessions {
+            if self.sessions.iter().any(|seen| &seen.session == session) {
+                continue;
+            }
             let w1 = self.wake_raw;
             let a1 = self.alive.clone();
             let t_play = session
@@ -114,32 +128,60 @@ impl MediaWatcher {
                     Ok(())
                 }))
                 .ok();
-            self.bound_app_id = app_name.clone();
-            self.session_guard = Some((session.clone(), t_play, t_prop));
+            let wake = self.wake_raw;
+            let alive = self.alive.clone();
+            let timeline = session.TimelinePropertiesChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession, TimelinePropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                if alive.load(Ordering::Acquire) {
+                    unsafe { let _ = SetEvent(HANDLE(wake as *mut _)); }
+                }
+                Ok(())
+            })).ok();
+            self.sessions.push(WatchedSession {
+                session: session.clone(), playback: t_play, properties: t_prop, timeline,
+            });
         }
-        read_session_state(&session, app_name)
+        sessions.first().map(read_session_state).unwrap_or_default()
     }
 }
 
 impl Drop for MediaWatcher {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        self.detach_session();
+        self.sessions.clear();
         if let Some(t) = self.mgr_token.take() {
             let _ = self.mgr.RemoveCurrentSessionChanged(t);
+        }
+        if let Some(t) = self.sessions_token.take() {
+            let _ = self.mgr.RemoveSessionsChanged(t);
         }
     }
 }
 
-fn read_session_state(
-    session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
-    app_name: String,
-) -> MediaState {
-    let playing = session
+fn is_playing(session: &GlobalSystemMediaTransportControlsSession) -> bool {
+    session
         .GetPlaybackInfo()
         .and_then(|p| p.PlaybackStatus())
         .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+fn available_sessions(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> Vec<GlobalSystemMediaTransportControlsSession> {
+    let mut sessions: Vec<_> = mgr.GetSessions().map(|all| all.into_iter().collect()).unwrap_or_default();
+    let current = mgr.GetCurrentSession().ok();
+    if let Some(session) = &current {
+        if !sessions.contains(session) {
+            sessions.push(session.clone());
+        }
+    }
+    sessions.sort_by_cached_key(|session| (!is_playing(session), current.as_ref() != Some(session)));
+    sessions
+}
+
+fn read_session_state(session: &GlobalSystemMediaTransportControlsSession) -> MediaState {
+    let playing = is_playing(session);
+    let app_name = session.SourceAppUserModelId().map(|id| id.to_string()).unwrap_or_default();
 
     let (title, artist) = session
         .TryGetMediaPropertiesAsync()
@@ -181,20 +223,13 @@ pub fn query_media_state() -> MediaState {
     let Ok(mgr) = op.join() else {
         return MediaState::default();
     };
-    let Ok(session) = mgr.GetCurrentSession() else {
-        return MediaState::default();
-    };
-    let app_name = session
-        .SourceAppUserModelId()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    read_session_state(&session, app_name)
+    available_sessions(&mgr).first().map(read_session_state).unwrap_or_default()
 }
 
 pub fn media_control(action: &str) {
     if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
         if let Ok(mgr) = op.join() {
-            if let Ok(session) = mgr.GetCurrentSession() {
+            if let Some(session) = available_sessions(&mgr).first() {
                 let ok = match action {
                     "toggle" | "playpause" => session.TryTogglePlayPauseAsync().ok().and_then(|o| o.join().ok()).unwrap_or(false),
                     "next" => session.TrySkipNextAsync().ok().and_then(|o| o.join().ok()).unwrap_or(false),

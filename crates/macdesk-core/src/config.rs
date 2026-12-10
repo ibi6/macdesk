@@ -143,6 +143,8 @@ pub struct DockBoxConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct DockConfig {
     pub enabled: bool,
+    /// Render a second Dock on every active non-primary monitor.
+    pub secondary_enabled: bool,
     pub icon_size: f32,
     pub magnify: bool,
     pub magnify_size: f32,
@@ -175,6 +177,7 @@ impl Default for DockConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            secondary_enabled: false,
             icon_size: 50.0,
             magnify: true,
             magnify_size: 84.0,
@@ -331,6 +334,8 @@ pub struct LaunchpadConfig {
     pub hotkey: String,
     pub hide_app_names: bool,
     pub categories: Vec<LaunchpadCategory>,
+    pub custom_apps: Vec<String>,
+    pub hidden_apps: Vec<String>,
 }
 
 impl Default for LaunchpadConfig {
@@ -339,6 +344,8 @@ impl Default for LaunchpadConfig {
             hotkey: "Alt+F1".into(),
             hide_app_names: false,
             categories: Vec::new(),
+            custom_apps: Vec::new(),
+            hidden_apps: Vec::new(),
         }
     }
 }
@@ -775,6 +782,7 @@ pub fn default_widget_items() -> Vec<WidgetItemConfig> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WidgetsConfig {
+    pub position_scale: Option<f32>,
     pub enabled: bool,
     pub locked: bool,
     pub items: Vec<WidgetItemConfig>,
@@ -793,6 +801,7 @@ pub struct WidgetsConfig {
 impl Default for WidgetsConfig {
     fn default() -> Self {
         Self {
+            position_scale: None,
             enabled: true,
             locked: false,
             items: default_widget_items(),

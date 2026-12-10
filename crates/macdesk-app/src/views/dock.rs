@@ -2,7 +2,7 @@ use crate::actions::AppAction;
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::{
     compute_dock_win_height, compute_item_magnification, effective_dock_hide_mode,
-    should_reserve_dock_work_area, DockHideMode, Spring,
+    should_reserve_dock_work_area, DockHideMode, ScreenRect, Spring,
 };
 use macdesk_core::state::{AppSnapshot, DockAppEntry, DockEntryKind, WindowInfo};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
@@ -43,8 +43,12 @@ fn preferred_dock_window(
 /// drag-drop pinning, smart dodge/auto-hide, and dynamic click-through!
 pub struct DockView {
     pub win: ComposedWindow,
+    screen_left: i32,
+    screen_top: i32,
     screen_w: i32,
     screen_h: i32,
+    secondary: bool,
+    secondary_wants_hidden: bool,
     taskbar_lift_px: i32,
     win_h: i32,
     win_log_x: f32,
@@ -77,13 +81,28 @@ pub struct DockView {
 
 impl DockView {
     pub fn new(screen_w: i32, screen_h: i32, cfg: &MacDeskConfig) -> anyhow::Result<Self> {
+        Self::new_for_monitor(
+            ScreenRect {
+                left: 0,
+                top: 0,
+                right: screen_w,
+                bottom: screen_h,
+            },
+            cfg,
+            false,
+        )
+    }
+
+    pub fn new_for_monitor(monitor: ScreenRect, cfg: &MacDeskConfig, secondary: bool) -> anyhow::Result<Self> {
+        let screen_w = monitor.width().max(320);
+        let screen_h = monitor.height().max(240);
         let win_h = compute_dock_win_height(&cfg.dock);
         let mut win = ComposedWindow::new(
             "MacDesk Dock",
             WindowSpec {
-                x: 0,
-                y: 0,
-                width: 640,
+                x: monitor.left + screen_w / 2,
+                y: monitor.top + screen_h / 2,
+                width: 16,
                 height: win_h,
                 topmost: true,
                 no_activate: true,
@@ -95,15 +114,19 @@ impl DockView {
         let init_log_w = ((screen_w as f32 / dpi).round() as i32).clamp(320, 4096);
         let phys_w = ((init_log_w as f32) * dpi).round() as i32;
         let phys_h = ((win_h as f32) * dpi).round() as i32;
-        let phys_x = ((screen_w - phys_w) / 2).max(0);
-        let phys_y = (screen_h - phys_h).max(0);
+        let phys_x = monitor.left + ((screen_w - phys_w) / 2).max(0);
+        let phys_y = monitor.top + (screen_h - phys_h).max(0);
         win.set_bounds(phys_x, phys_y, init_log_w, win_h);
         let init_log_x = phys_x as f32 / dpi;
         win.set_click_through(true);
         Ok(Self {
             win,
+            screen_left: monitor.left,
+            screen_top: monitor.top,
             screen_w,
             screen_h,
+            secondary,
+            secondary_wants_hidden: false,
             taskbar_lift_px: 0,
             win_h,
             win_log_x: init_log_x,
@@ -137,10 +160,48 @@ impl DockView {
     }
 
     pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.update_monitor_rect(ScreenRect {
+            left: 0,
+            top: 0,
+            right: screen_w,
+            bottom: screen_h,
+        });
+    }
+
+    pub fn update_monitor_rect(&mut self, monitor: ScreenRect) {
         self.win.refresh_dpi_scale();
-        self.screen_w = screen_w;
-        self.screen_h = screen_h;
+        self.screen_left = monitor.left;
+        self.screen_top = monitor.top;
+        self.screen_w = monitor.width().max(320);
+        self.screen_h = monitor.height().max(240);
         self.dirty = true;
+    }
+
+    pub fn monitor_rect(&self) -> ScreenRect {
+        ScreenRect {
+            left: self.screen_left,
+            top: self.screen_top,
+            right: self.screen_left + self.screen_w,
+            bottom: self.screen_top + self.screen_h,
+        }
+    }
+
+    fn dock_actions_on_monitor(&self, actions: &mut [AppAction]) {
+        if !self.secondary {
+            return;
+        }
+        for action in actions {
+            if matches!(action, AppAction::ShowDockContextMenu { .. }
+                | AppAction::ShowDockPreview { .. } | AppAction::ToggleFolderBox { .. }
+                | AppAction::ToggleDownloadsPopover(_)) {
+                let inner = std::mem::replace(action, AppAction::ClosePopovers);
+                *action = AppAction::DockOnMonitor {
+                    monitor: self.monitor_rect(),
+                    bottom_inset: self.taskbar_lift_px,
+                    action: Box::new(inner),
+                };
+            }
+        }
     }
 
     /// Elevates the Dock cleanly above a visible Windows native taskbar (`taskbar.mode == "normal"`
@@ -209,7 +270,27 @@ impl DockView {
     ///   (so maximized apps like Douyin / browsers / IDEs never get their bottom controls blocked!).
     /// - `Dodge` ("智能避让"): hides whenever ANY window (floating or maximized) overlaps the Dock band.
     /// - `Always` ("自动隐藏"): always hides until summoned from the bottom edge.
-    fn wants_dock_hidden(cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+    fn wants_dock_hidden(&self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+        if self.secondary {
+            let mon = self.monitor_rect();
+            let bottom = mon.bottom - self.taskbar_lift_px;
+            let mode = effective_dock_hide_mode(&cfg.dock);
+            return match mode {
+                DockHideMode::Always => true,
+                DockHideMode::Never | DockHideMode::Dodge => snap.windows.iter().any(|w| {
+                    if w.minimized || (mode == DockHideMode::Never && !w.maximized) {
+                        return false;
+                    }
+                    w.rect.is_some_and(|r|
+                        r.left < mon.right && r.right > mon.left && r.top < bottom
+                            && r.bottom > bottom - ((cfg.dock.icon_size + 24.0) * self.win.dpi_scale) as i32)
+                }),
+            };
+        }
+        Self::primary_wants_hidden(cfg, snap)
+    }
+
+    fn primary_wants_hidden(cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
         match effective_dock_hide_mode(&cfg.dock) {
             DockHideMode::Never => {
                 snap.primary_has_maximized
@@ -233,7 +314,9 @@ impl DockView {
             self.dirty = true;
             return;
         }
-        let should_hide = Self::wants_dock_hidden(cfg, snap) && !self.pointer_inside;
+        let wants_hidden = self.wants_dock_hidden(cfg, snap);
+        self.secondary_wants_hidden = wants_hidden;
+        let should_hide = wants_hidden && !self.pointer_inside;
         let target_hide = if should_hide { 1.0 } else { 0.0 };
         if (self.hide_spring.target - target_hide).abs() > 0.01 {
             self.hide_spring.set_target(target_hide);
@@ -267,9 +350,14 @@ impl DockView {
         }
 
         let scale = self.win.dpi_scale.max(0.5);
+        let log_screen_left = self.screen_left as f32 / scale;
+        let log_screen_top = self.screen_top as f32 / scale;
         let log_screen_w = self.screen_w as f32 / scale;
         let log_screen_h = self.screen_h as f32 / scale;
-        let on_primary = gx >= -1.0 && gx <= log_screen_w + 1.0 && gy >= -1.0 && gy <= log_screen_h + 1.0;
+        let on_primary = gx >= log_screen_left - 1.0
+            && gx <= log_screen_left + log_screen_w + 1.0
+            && gy >= log_screen_top - 1.0
+            && gy <= log_screen_top + log_screen_h + 1.0;
         let win_log_x = self.win.x as f32 / scale;
         let win_log_y = self.win.y as f32 / scale;
         let local_x = gx - win_log_x;
@@ -301,7 +389,11 @@ impl DockView {
         // When a maximized / big-screen window overlaps the bottom (e.g. Douyin / Browser / IDE),
         // ONLY summon the Dock if the user intentionally rests against the bottom-center 1.5px edge
         // (within the Dock's horizontal span, no mouse button pressed) for 260ms!
-        let wants_hidden = Self::wants_dock_hidden(cfg, snap);
+        let wants_hidden = if self.secondary {
+            self.secondary_wants_hidden
+        } else {
+            self.wants_dock_hidden(cfg, snap)
+        };
         let strict_dodge = snap.dock_overlapped || snap.primary_has_maximized;
 
         let mut edge_triggered = false;
@@ -323,8 +415,8 @@ impl DockView {
                 && local_x <= (span_r + pad_x);
             let effective_bottom_y = (log_screen_h - (self.taskbar_lift_px as f32 / scale)).max(0.0);
             let at_bottom_edge = on_primary
-                && gy >= (effective_bottom_y - edge_margin)
-                && gy <= (effective_bottom_y + 4.0).min(log_screen_h + 1.0)
+                && gy >= (log_screen_top + effective_bottom_y - edge_margin)
+                && gy <= (log_screen_top + effective_bottom_y + 4.0).min(log_screen_top + log_screen_h + 1.0)
                 && in_horiz_span
                 && !is_any_mouse_button_down();
             if at_bottom_edge {
@@ -356,7 +448,7 @@ impl DockView {
 
         // Click-through 100% whenever Dock is dodged/hidden (Raw Input still wakes reveal on bottom edge)
         // and outside the tight glass shelf + active icon tops when visible!
-        let inside_interactive = if self.hide_spring.value > 0.65 {
+        let inside_interactive = if !on_primary || self.hide_spring.value > 0.65 {
             false
         } else {
             let top_pad = if self.prox_spring.value > 0.05 { 36.0 } else { 10.0 };
@@ -490,9 +582,14 @@ impl DockView {
     }
 
     pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) {
+        let start = actions.len();
         let mut saw_left_up = false;
         for ev in self.win.drain_events() {
             match ev {
+                WindowEvent::DisplayChanged => {
+                    self.win.refresh_dpi_scale();
+                    self.dirty = true;
+                }
                 WindowEvent::PointerMove { x, y } => {
                     let moved = self.mouse_x.is_none_or(|prev| (prev - x).abs() > 0.15);
                     if !self.pointer_inside && self.prox_spring.value < 0.06 {
@@ -647,10 +744,12 @@ impl DockView {
                 }
             }
         }
+        self.dock_actions_on_monitor(&mut actions[start..]);
     }
 
     /// Advances 180Hz springs & bounce animations. Returns `true` if another frame is needed immediately.
     pub fn tick(&mut self, dt: f32, cfg: &MacDeskConfig, actions: &mut Vec<AppAction>) -> bool {
+        let start = actions.len();
         let mut animating = false;
 
         // Complete intentional bottom-edge dwell even when cursor stays completely motionless
@@ -715,38 +814,24 @@ impl DockView {
             redraw_needed = true;
         }
 
-        // Hover live DWM thumbnail preview trigger (180ms initial, 95ms instant switch between running apps!)
-        if cfg.dock.show_preview && self.hide_spring.value < 0.25 {
-            if let (Some(uid), Some(started)) = (&self.hovered_uid, self.hover_started_at) {
-                let delay_ms = if self.active_preview_uid.is_some() { 95 } else { 180 };
-                if started.elapsed().as_millis() >= delay_ms
-                    && self.preview_triggered_uid.as_deref() != Some(uid.as_str())
-                    && self.active_preview_uid.as_deref() != Some(uid.as_str())
-                {
-                    if let Some(it) = self.layout.iter().find(|l| &l.entry.uid == uid) {
-                        if !it.entry.windows.is_empty() {
-                            let hwnds = it
-                                .entry
-                                .windows
-                                .iter()
-                                .map(|w| (w.hwnd, w.title.clone(), w.is_active))
-                                .collect();
-                            self.preview_triggered_uid = Some(uid.clone());
-                            actions.push(AppAction::ShowDockPreview {
-                                source_uid: uid.clone(),
-                                anchor_x: it.rect.cx() + self.win_log_x,
-                                app_name: it.entry.name.clone(),
-                                hwnds,
-                            });
-                        }
-                    }
-                }
+        if let Some((entry, started, delay_ms)) = self.pending_preview(cfg.dock.show_preview) {
+            if started.elapsed().as_millis() >= u128::from(delay_ms) {
+                let hwnds = entry.entry.windows.iter().map(|w| (w.hwnd, w.title.clone(), w.is_active)).collect();
+                let source_uid = entry.entry.uid.clone();
+                actions.push(AppAction::ShowDockPreview {
+                    source_uid: source_uid.clone(),
+                    anchor_x: entry.rect.cx() + self.win_log_x,
+                    app_name: entry.entry.name.clone(),
+                    hwnds,
+                });
+                self.preview_triggered_uid = Some(source_uid);
             }
         }
 
         if redraw_needed || (animating && !self.win.has_live_surface()) {
             self.dirty = true;
         }
+        self.dock_actions_on_monitor(&mut actions[start..]);
         animating
     }
 
@@ -768,6 +853,20 @@ impl DockView {
         self.hide_spring.target > 0.5 || self.hide_spring.value > 0.45
     }
 
+    fn pending_preview(&self, enabled: bool) -> Option<(&LayoutEntry, Instant, u32)> {
+        if !enabled || self.hide_spring.value >= 0.25 {
+            return None;
+        }
+        let uid = self.hovered_uid.as_deref()?;
+        let started = self.hover_started_at?;
+        if self.preview_triggered_uid.as_deref() == Some(uid) || self.active_preview_uid.as_deref() == Some(uid) {
+            return None;
+        }
+        let entry = self.layout.iter().find(|item| item.entry.uid == uid && !item.entry.windows.is_empty())?;
+        let delay = if self.active_preview_uid.is_some() { 95 } else { 180 };
+        Some((entry, started, delay))
+    }
+
     pub fn next_deadline_ms(&self, show_preview: bool) -> Option<u32> {
         let mut best: Option<u32> = None;
         if let Some(started) = self.edge_dwell_since {
@@ -778,18 +877,11 @@ impl DockView {
                 best = Some(best.map_or(ms, |b| b.min(ms)));
             }
         }
-        if show_preview && self.hide_spring.value < 0.25 {
-            if let (Some(uid), Some(started)) = (&self.hovered_uid, self.hover_started_at) {
-                if self.preview_triggered_uid.as_deref() != Some(uid.as_str())
-                    && self.active_preview_uid.as_deref() != Some(uid.as_str())
-                {
-                    let delay_ms = if self.active_preview_uid.is_some() { 95 } else { 180 };
-                    let rem = std::time::Duration::from_millis(delay_ms)
-                        .saturating_sub(started.elapsed());
-                    let ms = rem.as_millis().clamp(10, delay_ms as u128) as u32;
-                    best = Some(best.map_or(ms, |b| b.min(ms)));
-                }
-            }
+        if let Some((_, started, delay_ms)) = self.pending_preview(show_preview) {
+            let rem = std::time::Duration::from_millis(u64::from(delay_ms))
+                .saturating_sub(started.elapsed());
+            let ms = rem.as_millis().clamp(10, u128::from(delay_ms)) as u32;
+            best = Some(best.map_or(ms, |b| b.min(ms)));
         }
         best
     }
@@ -1183,7 +1275,7 @@ impl DockView {
         // (quantized in 64px steps so it NEVER resizes during 180Hz hover animations, cutting pixel fill by ~50%!)
         // Only draw full-width docked strip when Dock actually owns reserved bottom work area;
         // otherwise keep the floating pill so it NEVER paints a dark translucent ribbon over app controls!
-        let full_backdrop = snap.primary_has_maximized
+        let full_backdrop = !self.secondary && snap.primary_has_maximized
             && cfg.dock.adaptive_backdrop
             && should_reserve_dock_work_area(&cfg.dock, false, &cfg.taskbar.mode);
         let target_h = compute_dock_win_height(eff_dock);
@@ -1192,13 +1284,13 @@ impl DockView {
         } else {
             let max_sz = eff_dock.magnify_size.clamp(44.0, 118.0).max(base);
             let max_extra = (max_sz - base) * 3.5 + 180.0;
-            (((rest_total_w + max_extra) / 64.0).ceil() * 64.0).clamp(448.0, log_screen_w)
+            (((rest_total_w + max_extra) / 64.0).ceil() * 64.0).clamp(448.0f32.min(log_screen_w), log_screen_w)
         };
         let target_log_w_i = (target_log_w.round() as i32).max(16);
         let phys_w = ((target_log_w_i as f32) * dpi).round() as i32;
         let phys_h = ((target_h as f32) * dpi).round() as i32;
-        let phys_x = ((self.screen_w - phys_w) / 2).max(0);
-        let phys_y = (self.screen_h - self.taskbar_lift_px - phys_h).max(0);
+        let phys_x = self.screen_left + ((self.screen_w - phys_w) / 2).max(0);
+        let phys_y = self.screen_top + (self.screen_h - self.taskbar_lift_px - phys_h).max(0);
         let target_log_x = phys_x as f32 / dpi;
         if target_h != self.win_h
             || target_log_w_i != self.win.width
@@ -1666,16 +1758,16 @@ mod tests {
         let mut floating_snap = AppSnapshot::default();
         floating_snap.dock_overlapped = true;
         floating_snap.primary_has_maximized = false;
-        assert!(!DockView::wants_dock_hidden(&cfg, &floating_snap));
+        assert!(!DockView::primary_wants_hidden(&cfg, &floating_snap));
 
         // Maximized window when bottom work area is NOT reserved -> auto-dodges so controls aren't blocked!
         let mut max_snap = AppSnapshot::default();
         max_snap.dock_overlapped = true;
         max_snap.primary_has_maximized = true;
-        assert!(DockView::wants_dock_hidden(&cfg, &max_snap));
+        assert!(DockView::primary_wants_hidden(&cfg, &max_snap));
 
         // Maximized window when bottom work area IS reserved -> stays VISIBLE below work area!
         cfg.dock.reserve = true;
-        assert!(!DockView::wants_dock_hidden(&cfg, &max_snap));
+        assert!(!DockView::primary_wants_hidden(&cfg, &max_snap));
     }
 }

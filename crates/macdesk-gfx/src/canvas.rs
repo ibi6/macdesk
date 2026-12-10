@@ -206,6 +206,16 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
+    pub fn draw_scaled(&mut self, scale: f32, draw: impl FnOnce(&mut Self)) {
+        let mut original = Matrix3x2::identity();
+        unsafe {
+            self.ctx.GetTransform(&mut original);
+            self.ctx.SetTransform(&(Matrix3x2::scale(scale, scale) * original));
+        }
+        draw(self);
+        unsafe { self.ctx.SetTransform(&original) };
+    }
+
     pub fn pop_clip(&self) {
         unsafe {
             self.ctx.PopAxisAlignedClip();

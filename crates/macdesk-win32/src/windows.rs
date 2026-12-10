@@ -11,15 +11,19 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, GetDC,
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow, ReleaseDC, SelectObject,
-    SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
+    ReleaseDC, SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
     RDW_INVALIDATE, SRCCOPY,
 };
@@ -50,9 +54,10 @@ use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_AUTOHIDE,
     APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
-    DeregisterShellHookWindow, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
+    DeregisterShellHookWindow, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumWindows, FindWindowExW,
     FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup,
     GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
@@ -130,7 +135,114 @@ pub fn get_primary_monitor_rects() -> (ScreenRect, ScreenRect) {
     (fallback, fallback)
 }
 
+pub fn secondary_monitor_rects() -> Vec<(ScreenRect, i32)> {
+    unsafe extern "system" fn collect(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let monitors = unsafe { &mut *(data.0 as *mut Vec<(ScreenRect, i32)>) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() && mi.dwFlags & 1 == 0 {
+            monitors.push((ScreenRect {
+                left: mi.rcMonitor.left,
+                top: mi.rcMonitor.top,
+                right: mi.rcMonitor.right,
+                bottom: mi.rcMonitor.bottom,
+            }, (mi.rcMonitor.bottom - mi.rcWork.bottom).max(0)));
+        }
+        BOOL(1)
+    }
+
+    let mut monitors = Vec::<(ScreenRect, i32)>::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut monitors as *mut _ as isize));
+    }
+    monitors.sort_by_key(|(rect, _)| (rect.left, rect.top));
+    monitors
+}
+
+pub fn window_monitor_work_area(hwnd_id: isize) -> ScreenRect {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd_from_isize(hwnd_id), MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let rect = info.rcWork;
+            return ScreenRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        }
+    }
+    get_primary_monitor_rects().1
+}
+
 static PID_EXE_CACHE: OnceLock<Mutex<HashMap<u32, (u64, String)>>> = OnceLock::new();
+
+fn packaged_frame_app_id(frame: HWND) -> Option<String> {
+    // The shell property survives minimization, when the CoreWindow can detach from its frame.
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let id = (|| {
+            let store: IPropertyStore = SHGetPropertyStoreForWindow(frame).ok()?;
+            let mut value = store.GetValue(&crate::launch::APP_USER_MODEL_ID).ok()?;
+            let text = PropVariantToStringAlloc(&value);
+            let _ = PropVariantClear(&mut value);
+            let text = text.ok()?;
+            let id = text.to_string().ok();
+            CoTaskMemFree(Some(text.0.cast()));
+            id.filter(|id| crate::launch::is_packaged_app_id(id))
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        if id.is_some() {
+            return id;
+        }
+    }
+
+    unsafe extern "system" fn find_core(hwnd: HWND, data: LPARAM) -> BOOL {
+        if get_window_class(hwnd) != "Windows.UI.Core.CoreWindow" {
+            return BOOL(1);
+        }
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                let status = GetApplicationUserModelId(process, &mut len, Some(PWSTR(buf.as_mut_ptr())));
+                let _ = CloseHandle(process);
+                if status == ERROR_SUCCESS {
+                    let result = &mut *(data.0 as *mut Option<String>);
+                    *result = Some(from_wide_slice(&buf));
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut id: Option<String> = None;
+    unsafe { let _ = EnumChildWindows(Some(frame), Some(find_core), LPARAM(&mut id as *mut _ as isize)); }
+    id
+}
+
+fn packaged_frame_has_content(frame: HWND) -> bool {
+    unsafe extern "system" fn find_core(hwnd: HWND, data: LPARAM) -> BOOL {
+        if get_window_class(hwnd) == "Windows.UI.Core.CoreWindow" {
+            unsafe { *(data.0 as *mut bool) = true };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut found = false;
+    unsafe { let _ = EnumChildWindows(Some(frame), Some(find_core), LPARAM(&mut found as *mut _ as isize)); }
+    found
+}
 
 fn query_exe_path(pid: u32) -> String {
     let cache = PID_EXE_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)));
@@ -1015,14 +1127,20 @@ pub fn scan_desktop_windows(
                 }
             }
 
-            let exe_path = query_exe_path(pid);
+            let frame = cls == "ApplicationFrameWindow";
+            let exe_path = if frame {
+                packaged_frame_app_id(hwnd).map(|id| format!("shell:AppsFolder\\{id}"))
+                    .unwrap_or_else(|| query_exe_path(pid))
+            } else {
+                query_exe_path(pid)
+            };
             let is_borderless_or_topmost = (style & WS_CAPTION.0) == 0
                 || (ex & WS_EX_TOPMOST.0) != 0
                 || (ex & WS_EX_TRANSPARENT.0) != 0;
             if is_known_hud_overlay_window(&exe_path, &cls, &title, is_borderless_or_topmost) {
                 return BOOL(1);
             }
-            let app_name = friendly_app_name(&exe_path, &title);
+            let app_name = if frame { title.clone() } else { friendly_app_name(&exe_path, &title) };
 
             ctx.windows.push(WindowInfo {
                 hwnd: hid,
@@ -1473,6 +1591,26 @@ pub fn focus_window(hwnd_id: isize) -> bool {
 
         // 1. Handle Delphi VCL `TApplication` owner & owned-window chains cleanly (e.g. AIDA64!)
         let base_cls = get_window_class(base_hwnd);
+        if base_cls == "ApplicationFrameWindow" && IsIconic(base_hwnd).as_bool() {
+            let app_id = packaged_frame_app_id(base_hwnd);
+            restore_iconic_or_hidden_hwnd(base_hwnd);
+            if let Some(id) = app_id {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(450));
+                    let frame = hwnd_from_isize(hwnd_id);
+                    if IsWindow(Some(frame)).as_bool()
+                        && !IsIconic(frame).as_bool()
+                        && !packaged_frame_has_content(frame)
+                    {
+                        let _ = crate::launch::launch(&format!("shell:AppsFolder\\{id}"), "");
+                    }
+                });
+            }
+            // The frame owns the foreground transition. Raising the host with SWP_SHOWWINDOW
+            // before its client wakes can expose an empty UWP frame.
+            let _ = SetForegroundWindow(base_hwnd);
+            return true;
+        }
         let owner_opt = GetWindow(base_hwnd, GW_OWNER)
             .ok()
             .filter(|h| !h.0.is_null() && *h != base_hwnd && IsWindow(Some(*h)).as_bool());

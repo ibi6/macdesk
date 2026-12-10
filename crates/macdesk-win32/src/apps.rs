@@ -3,6 +3,12 @@ use macdesk_core::state::AppCatalogItem;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+};
 
 fn is_ignored_start_folder(dir_name_low: &str) -> bool {
     matches!(
@@ -156,11 +162,68 @@ pub fn scan_app_catalog() -> Vec<AppCatalogItem> {
     for root in roots {
         walk_shortcuts(&root, 0, &mut seen_names, &mut seen_targets, &mut ranked);
     }
+    ranked.extend(packaged_catalog().into_iter().filter_map(|app| {
+        let name = app.name.to_lowercase();
+        if is_junk_shortcut_name(&name) || !seen_targets.insert(app.path.to_ascii_lowercase()) {
+            return None;
+        }
+        Some((if is_featured_app_name(&name) { 0 } else { 2 }, app))
+    }));
     ranked.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
     });
     ranked.into_iter().map(|(_, item)| item).collect()
+}
+
+fn packaged_catalog() -> Vec<AppCatalogItem> {
+    unsafe fn owned_text(value: PWSTR) -> Option<String> {
+        if value.is_null() {
+            return None;
+        }
+        unsafe {
+            let text = value.to_string().ok();
+            CoTaskMemFree(Some(value.0.cast()));
+            text
+        }
+    }
+
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let apps = (|| {
+            let folder = crate::util::to_wide("shell:AppsFolder");
+            let root: IShellItem = SHCreateItemFromParsingName(PCWSTR(folder.as_ptr()), None).ok()?;
+            let list: IEnumShellItems = root.BindToHandler(None, &BHID_EnumItems).ok()?;
+            let mut apps = Vec::new();
+            loop {
+                let mut batch = [None];
+                let mut fetched = 0;
+                if list.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                    break;
+                }
+                let Some(item) = batch[0].take() else { break };
+                let identity = item.cast::<IShellItem2>().ok()
+                    .and_then(|item| item.GetString(&crate::launch::APP_USER_MODEL_ID).ok())
+                    .and_then(|id| owned_text(id))
+                    .filter(|id| crate::launch::is_packaged_app_id(id))
+                    .or_else(|| item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()
+                        .and_then(|id| owned_text(id)));
+                let Some(identity) = identity.filter(|id| crate::launch::is_packaged_app_id(id)) else {
+                    continue;
+                };
+                let Some(name) = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok().and_then(|name| owned_text(name)) else {
+                    continue;
+                };
+                let path = format!("shell:AppsFolder\\{identity}");
+                apps.push(AppCatalogItem { name, icon_key: path.clone(), path });
+            }
+            Some(apps)
+        })().unwrap_or_default();
+        if initialized {
+            CoUninitialize();
+        }
+        apps
+    }
 }
 
 fn walk_shortcuts(

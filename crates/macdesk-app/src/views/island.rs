@@ -41,6 +41,9 @@ pub struct DynamicIslandView {
     pub timer_total_sec: u32,
     pub shelf_files: Vec<String>,
     last_timer_tick: Instant,
+    media_sample_at: Instant,
+    lyrics: Option<macdesk_core::lyrics::Lyrics>,
+    lyric_refresh_at: Option<Instant>,
     pill_rect: RectF,
     hits: Vec<Hit>,
     tab_hits: Vec<(RectF, String)>,
@@ -93,6 +96,9 @@ impl DynamicIslandView {
             timer_total_sec: 25 * 60,
             shelf_files: Vec::new(),
             last_timer_tick: Instant::now(),
+            media_sample_at: Instant::now(),
+            lyrics: None,
+            lyric_refresh_at: None,
             pill_rect: RectF::new(156.0, 2.0, 148.0, 28.0),
             hits: Vec::new(),
             tab_hits: Vec::new(),
@@ -141,7 +147,24 @@ impl DynamicIslandView {
             let ms = rem.as_millis().clamp(20, 1000) as u32;
             best = Some(best.map_or(ms, |b| b.min(ms)));
         }
+        if let Some(due) = self.lyric_refresh_at {
+            let ms = due.saturating_duration_since(Instant::now()).as_millis().max(1) as u32;
+            best = Some(best.map_or(ms, |previous| previous.min(ms)));
+        }
         best
+    }
+
+    pub fn media_updated(&mut self, track_changed: bool) {
+        self.media_sample_at = Instant::now();
+        if track_changed {
+            self.lyrics = None;
+        }
+        self.mark_state_dirty();
+    }
+
+    pub fn set_lyrics(&mut self, lyrics: macdesk_core::lyrics::Lyrics) {
+        self.lyrics = Some(lyrics);
+        self.dirty = true;
     }
 
     pub fn trigger_osd(&mut self, label: &str, pct: u8, muted: bool) {
@@ -298,6 +321,17 @@ impl DynamicIslandView {
 
     pub fn tick(&mut self, dt: f32, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
         let mut animating = false;
+        if self.expanded && self.active_tab == "media" && self.lyrics.is_some()
+            && snap.media.playing && is_island_visible(&cfg.island) && !snap.shell_suspended()
+        {
+            let now = Instant::now();
+            if self.lyric_refresh_at.is_none_or(|due| now >= due) {
+                self.lyric_refresh_at = Some(now + std::time::Duration::from_millis(250));
+                self.dirty = true;
+            }
+        } else {
+            self.lyric_refresh_at = None;
+        }
         if let Some(ref osd) = self.osd_banner {
             if Instant::now() >= osd.expires_at {
                 self.osd_banner = None;
@@ -407,6 +441,13 @@ impl DynamicIslandView {
         let is_expanded = self.expanded && ph > 90.0;
         let osd_opt = self.osd_banner.clone();
         let active_tab = self.active_tab.clone();
+        let media_pos = st.media.pos_sec + if st.media.playing {
+            self.media_sample_at.elapsed().as_secs_f64()
+        } else {
+            0.0
+        };
+        let lyric_line = self.lyrics.as_ref().and_then(|lyrics| lyrics.line_at(media_pos));
+        let has_lyrics = self.lyrics.is_some();
         let hover_pos = self.hover_pos;
         let mut hits = Vec::new();
         let mut tab_hits = Vec::new();
@@ -561,9 +602,23 @@ impl DynamicIslandView {
                         TextAlign::Left,
                     );
 
+                    if st.media.active && !st.media.title.is_empty() {
+                        let import = RectF::new(body.right() - 68.0, body.y + 53.0, 68.0, 22.0);
+                        let hovered = hover_pos.is_some_and(|(x, y)| import.contains(x, y));
+                        draw_pill_button(c, import, if has_lyrics { "更换歌词" } else { "导入歌词" },
+                            false, hovered, &Theme::DARK);
+                        hits.push(Hit { rect: import, action: AppAction::PickMediaLyrics });
+                        c.draw_text_ex(
+                            lyric_line.unwrap_or(if has_lyrics { "等待歌词开始" } else { "支持 LRC 歌词" }),
+                            RectF::new(body.x + 70.0, import.y, body.w - 144.0, import.h),
+                            11.0, TextWeight::Medium, if has_lyrics { white } else { muted },
+                            TextAlign::Left, false, true,
+                        );
+                    }
+
                     // Timeline bar
                     let ratio = if st.media.dur_sec > 1.0 {
-                        (st.media.pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32
+                        (media_pos / st.media.dur_sec).clamp(0.0, 1.0) as f32
                     } else {
                         0.0
                     };

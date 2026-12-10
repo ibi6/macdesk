@@ -3,7 +3,7 @@
 use crate::util::{from_wide_slice, to_wide};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::Path;
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, PROPERTYKEY};
 use windows::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
@@ -31,6 +31,18 @@ pub struct LaunchOutcome {
     pub target: String,
     pub pid: u32,
     pub packaged: bool,
+}
+
+pub(crate) const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+pub(crate) fn is_packaged_app_id(id: &str) -> bool {
+    id.split_once('!').is_some_and(|(family, app)| {
+        family.rsplit_once('_').is_some_and(|(name, publisher)| !name.is_empty() && !publisher.is_empty())
+            && !app.is_empty() && !id.contains(['\\', '/'])
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

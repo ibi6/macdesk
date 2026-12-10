@@ -621,6 +621,7 @@ impl OverlayHost {
         let q = self.search_query.trim().to_ascii_lowercase();
         snap.catalog
             .iter()
+            .filter(|app| !cfg.launchpad.hidden_apps.iter().any(|path| path.eq_ignore_ascii_case(&app.path)))
             .filter(|a| {
                 if let Some(cat) = active_cat {
                     if !cat.app_paths.iter().any(|p| p.eq_ignore_ascii_case(&a.path)) {
@@ -968,6 +969,7 @@ impl OverlayHost {
                                         OverlayHitKind::MenuPinToDock { .. }
                                             | OverlayHitKind::MenuToggleAppCategory { .. }
                                             | OverlayHitKind::MenuStartCreateCategory
+                                            | OverlayHitKind::ActionKeepOpen(AppAction::RemoveLaunchpadApp(_))
                                     ))
                         })
                         .map(|h| h.kind.clone());
@@ -978,6 +980,9 @@ impl OverlayHost {
                                 self.close();
                             }
                             OverlayHitKind::ActionKeepOpen(act) => {
+                                if matches!(act, AppAction::RemoveLaunchpadApp(_)) {
+                                    self.app_ctx_menu = None;
+                                }
                                 actions.push(act);
                                 self.dirty = true;
                             }
@@ -1495,7 +1500,7 @@ impl OverlayHost {
                     });
                 }
 
-                // Compact '+' button beside search pill (Pin local app)
+                // Add a local app to Launchpad.
                 let plus_r = RectF::new(sb.right() + 10.0, sb.y + 1.0, 30.0, 30.0);
                 let hov_plus = hover_pos.is_some_and(|(hx, hy)| plus_r.contains(hx, hy));
                 c.fill_circle(
@@ -1512,8 +1517,17 @@ impl OverlayHost {
                 c.draw_text("+", plus_r, 16.5, TextWeight::Normal, fg, TextAlign::Center);
                 hits.push(Hit {
                     rect: plus_r,
-                    kind: OverlayHitKind::ActionKeepOpen(AppAction::PickCustomAppForDock),
+                    kind: OverlayHitKind::ActionKeepOpen(AppAction::PickCustomAppForLaunchpad),
                 });
+                if !cfg.launchpad.hidden_apps.is_empty() {
+                    let restore = RectF::new(plus_r.right() + 8.0, plus_r.y, 76.0, plus_r.h);
+                    let hovered = hover_pos.is_some_and(|(x, y)| restore.contains(x, y));
+                    draw_pill_button(c, restore, "恢复隐藏项", false, hovered, theme);
+                    hits.push(Hit {
+                        rect: restore,
+                        kind: OverlayHitKind::ActionKeepOpen(AppAction::RestoreLaunchpadApps),
+                    });
+                }
 
                 // Subtle top-right close button '×'
                 let cls_r = RectF::new(panel.right() - 38.0, panel.y + 18.0, 24.0, 24.0);
@@ -1963,7 +1977,7 @@ impl OverlayHost {
                     let row_h = 28.0f32;
                     let extra_rows = if categories.is_empty() { 1 } else { categories.len().min(7) };
                     let mw = 192.0f32;
-                    let mh = 12.0 + row_h + 7.0 + extra_rows as f32 * row_h + 6.0;
+                    let mh = 12.0 + row_h * 2.0 + 7.0 + extra_rows as f32 * row_h + 6.0;
                     let mx = menu.x.clamp(panel.x + 12.0, (panel.right() - mw - 12.0).max(panel.x + 12.0));
                     let my = menu.y.clamp(panel.y + 12.0, (panel.bottom() - mh - 12.0).max(panel.y + 12.0));
                     let mr = RectF::new(mx, my, mw, mh);
@@ -1992,6 +2006,18 @@ impl OverlayHost {
                             path: menu.app_path.clone(),
                             name: menu.app_name.clone(),
                         },
+                    });
+                    ry += row_h;
+                    let remove = RectF::new(mr.x + 6.0, ry, mr.w - 12.0, row_h);
+                    let hovered = hover_pos.is_some_and(|(x, y)| remove.contains(x, y));
+                    if hovered {
+                        c.fill_rounded_rect(remove, 8.0, theme.danger.with_alpha(0.18));
+                    }
+                    c.draw_text("从启动台移除", remove.inset(10.0, 0.0), 11.8,
+                        TextWeight::Medium, theme.danger, TextAlign::Left);
+                    hits.push(Hit {
+                        rect: remove,
+                        kind: OverlayHitKind::ActionKeepOpen(AppAction::RemoveLaunchpadApp(menu.app_path.clone())),
                     });
                     ry += row_h + 3.0;
 

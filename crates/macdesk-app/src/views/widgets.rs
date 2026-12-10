@@ -468,11 +468,16 @@ impl WidgetsView {
         self.slots.retain(|s| valid_ids.contains(s.id.as_str()));
 
         // Use real primary-monitor DPI scale (never fall back to 1.0 on 4K/150% screens!)
-        let dpi = self
-            .slots
-            .first()
-            .map(|s| s.win.dpi_scale.max(0.5))
-            .unwrap_or_else(|| dpi_hint.max(0.5));
+        let dpi = dpi_hint.max(0.5);
+        if let Some(previous) = cfg.widgets.position_scale.filter(|value| *value > 0.0) {
+            if (previous - dpi).abs() > 0.001 {
+                for item in &mut cfg.widgets.items {
+                    item.x = item.x.map(|x| (x as f32 * dpi / previous).round() as i32);
+                    item.y = item.y.map(|y| (y as f32 * dpi / previous).round() as i32);
+                }
+            }
+        }
+        cfg.widgets.position_scale = Some(dpi);
         let log_screen_w = self.screen_w as f32 / dpi;
         let log_screen_h = self.screen_h as f32 / dpi;
 
@@ -542,29 +547,9 @@ impl WidgetsView {
                 // Single-buffered IDCompositionSurface cuts Desktop Widget pixel memory by 50%!
                 if self.test_windows { win.expose_test_window(); }
                 win.set_single_buffered(true);
-                let s_dpi = win.dpi_scale.max(0.5);
-                // Re-place using real window DPI if initial DPI differed
-                let (cx, cy) = if (s_dpi - dpi).abs() > 0.05 && positions_assigned {
-                    let (lx, ly) = find_free_widget_slot(
-                        &item.size,
-                        self.screen_w as f32 / s_dpi,
-                        self.screen_h as f32 / s_dpi,
-                        &[],
-                    );
-                    let p = self.clamp_phys_pos(
-                        s_dpi,
-                        win_w,
-                        win_h,
-                        ((lx - CARD_PAD) * s_dpi).round() as i32,
-                        ((ly - CARD_PAD) * s_dpi).round() as i32,
-                    );
-                    item.x = Some(p.0);
-                    item.y = Some(p.1);
-                    p
-                } else {
-                    self.clamp_phys_pos(s_dpi, win_w, win_h, target_x, target_y)
-                };
+                let (cx, cy) = self.clamp_phys_pos(dpi, win_w, win_h, target_x, target_y);
                 win.set_bounds(cx, cy, win_w, win_h);
+                win.refresh_dpi_scale();
                 self.slots.push(WidgetSlot {
                     id: item.id.clone(),
                     kind: item.kind.clone(),

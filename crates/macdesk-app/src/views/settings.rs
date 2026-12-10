@@ -14,7 +14,7 @@ enum SettingHit {
     Tab(usize),
     Close,
     Minimize,
-    Recenter,
+    ToggleMaximize,
     Toggle(&'static str),
     Choice(&'static str, String),
     RecordHotkey(&'static str),
@@ -38,8 +38,8 @@ pub struct SettingsView {
     pub minimized: bool,
     pub active_tab: usize,
     needs_front: bool,
-    screen_w: i32,
-    screen_h: i32,
+    maximized: bool,
+    content_scale: f32,
     wall_scroll: f32,
     wall_max_scroll: f32,
     log_scroll: f32,
@@ -63,8 +63,8 @@ impl SettingsView {
     const H: i32 = 608;
     const TAB_COUNT: usize = 12;
 
-    pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
-        let mut win = ComposedWindow::new(
+    pub fn new() -> anyhow::Result<Self> {
+        let win = ComposedWindow::new(
             "MacDesk 偏好设置",
             WindowSpec {
                 x: 0,
@@ -77,23 +77,14 @@ impl SettingsView {
                 desktop_layer: false,
             },
         )?;
-        let dpi = win.dpi_scale.max(0.5);
-        let pw = (Self::W as f32 * dpi).round() as i32;
-        let ph = (Self::H as f32 * dpi).round() as i32;
-        win.set_bounds(
-            ((screen_w - pw) / 2).max(0),
-            ((screen_h - ph) / 2).max(0),
-            Self::W,
-            Self::H,
-        );
-        Ok(Self {
+        let mut view = Self {
             win,
             open: false,
             minimized: false,
             active_tab: 0,
             needs_front: false,
-            screen_w,
-            screen_h,
+            maximized: false,
+            content_scale: 1.0,
             wall_scroll: 0.0,
             wall_max_scroll: 0.0,
             log_scroll: 0.0,
@@ -109,7 +100,9 @@ impl SettingsView {
             hover_pos: None,
             last_hover_sig: None,
             dirty: false,
-        })
+        };
+        view.fit_monitor(true);
+        Ok(view)
     }
 
     /// Opens or restores Settings and ALWAYS raises it cleanly to the foreground Z-order!
@@ -118,6 +111,7 @@ impl SettingsView {
         self.open = true;
         self.minimized = false;
         self.needs_front = true;
+        self.fit_monitor(false);
         self.last_hover_sig = None;
         self.dirty = true;
     }
@@ -160,19 +154,29 @@ impl SettingsView {
         self.dirty = false;
     }
 
-    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+    pub fn update_screen_metrics(&mut self) {
+        self.fit_monitor(false);
+    }
+
+    fn fit_monitor(&mut self, recenter: bool) {
         self.win.refresh_dpi_scale();
-        self.screen_w = screen_w;
-        self.screen_h = screen_h;
+        let work = macdesk_win32::windows::window_monitor_work_area(self.win.hwnd_isize());
         let dpi = self.win.dpi_scale.max(0.5);
-        let pw = (Self::W as f32 * dpi).round() as i32;
-        let ph = (Self::H as f32 * dpi).round() as i32;
-        self.win.set_bounds(
-            ((screen_w - pw) / 2).max(0),
-            ((screen_h - ph) / 2).max(0),
-            Self::W,
-            Self::H,
-        );
+        let fit = (work.width() as f32 / (Self::W as f32 * dpi))
+            .min(work.height() as f32 / (Self::H as f32 * dpi));
+        let fit = if self.maximized { fit } else { fit.min(1.0) };
+        let width = ((Self::W as f32 * fit).floor() as i32).max(16);
+        let height = ((Self::H as f32 * fit).floor() as i32).max(16);
+        self.content_scale = (width as f32 / Self::W as f32).min(height as f32 / Self::H as f32);
+        let pw = (width as f32 * dpi).round() as i32;
+        let ph = (height as f32 * dpi).round() as i32;
+        let (x, y) = if recenter || self.maximized {
+            (work.left + (work.width() - pw) / 2, work.top + (work.height() - ph) / 2)
+        } else {
+            (self.win.x.clamp(work.left, (work.right - pw).max(work.left)),
+                self.win.y.clamp(work.top, (work.bottom - ph).max(work.top)))
+        };
+        self.win.set_bounds(x, y, width, height);
         if self.open && !self.minimized {
             self.dirty = true;
         }
@@ -187,6 +191,7 @@ impl SettingsView {
                 WindowEvent::Deactivated => {
                     self.stop_recording();
                 }
+                WindowEvent::DisplayChanged => self.fit_monitor(false),
                 WindowEvent::KeyDown { vk } => {
                     if let Some(slot_key) = self.recording_hotkey {
                         if vk == 0x1B {
@@ -231,13 +236,18 @@ impl SettingsView {
                     }
                 }
                 WindowEvent::PointerMove { x, y } => {
+                    let (x, y) = (x / self.content_scale, y / self.content_scale);
                     self.hover_pos = Some((x, y));
                     if self.dragging_window {
                         let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
-                        let nx = gx - (self.drag_offset.0 * self.win.dpi_scale).round() as i32;
-                        let ny = gy - (self.drag_offset.1 * self.win.dpi_scale).round() as i32;
+                        let scale = self.win.dpi_scale * self.content_scale;
+                        let nx = gx - (self.drag_offset.0 * scale).round() as i32;
+                        let ny = gy - (self.drag_offset.1 * scale).round() as i32;
                         if nx != self.win.x || ny != self.win.y {
-                            self.win.set_bounds(nx, ny, Self::W, Self::H);
+                            self.win.set_bounds(nx, ny, self.win.width, self.win.height);
+                            if self.win.refresh_dpi_scale() {
+                                self.fit_monitor(false);
+                            }
                             // Opaque Settings backdrop doesn't depend on wallpaper position -> zero drag repaint!
                             if !cfg.solid_settings
                                 && self.last_drag_paint.elapsed() >= std::time::Duration::from_millis(16)
@@ -295,6 +305,7 @@ impl SettingsView {
                     y,
                     button: MouseButton::Left,
                 } => {
+                    let (x, y) = (x / self.content_scale, y / self.content_scale);
                     // Only invoke SetWindowPos if Settings is not already foreground!
                     if !macdesk_win32::windows::is_window_foreground(self.win.hwnd_isize()) {
                         self.win.bring_to_front();
@@ -329,17 +340,9 @@ impl SettingsView {
                             }
                             SettingHit::Close => self.close(),
                             SettingHit::Minimize => self.minimize(),
-                            SettingHit::Recenter => {
-                                let dpi = self.win.dpi_scale.max(0.5);
-                                let pw = (Self::W as f32 * dpi).round() as i32;
-                                let ph = (Self::H as f32 * dpi).round() as i32;
-                                self.win.set_bounds(
-                                    ((self.screen_w - pw) / 2).max(0),
-                                    ((self.screen_h - ph) / 2).max(0),
-                                    Self::W,
-                                    Self::H,
-                                );
-                                self.dirty = true;
+                            SettingHit::ToggleMaximize => {
+                                self.maximized = !self.maximized;
+                                self.fit_monitor(true);
                             }
                             SettingHit::Toggle(k) => {
                                 self.stop_recording();
@@ -387,7 +390,7 @@ impl SettingsView {
                     }
                     self.stop_recording();
                     // Titlebar drag
-                    if y <= 54.0 {
+                    if y <= 54.0 && !self.maximized {
                         self.dragging_window = true;
                         self.drag_offset = (x, y);
                         self.win.set_capture();
@@ -437,6 +440,7 @@ impl SettingsView {
             }
             "desktopIcons" => actions.push(AppAction::ToggleDesktopIcons),
             "dock.enabled" => cfg.dock.enabled = !cfg.dock.enabled,
+            "dock.secondaryEnabled" => cfg.dock.secondary_enabled = !cfg.dock.secondary_enabled,
             "dock.reserve" => cfg.dock.reserve = !cfg.dock.reserve,
             "dock.magnify" => cfg.dock.magnify = !cfg.dock.magnify,
             "dock.bounce" => cfg.dock.bounce = !cfg.dock.bounce,
@@ -639,7 +643,9 @@ impl SettingsView {
         let mut hits = Vec::new();
         let mut sliders = Vec::new();
 
-        let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
+        let content_scale = self.content_scale;
+        let maximized = self.maximized;
+        let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| c.draw_scaled(content_scale, |c| {
             let root = RectF::new(8.0, 8.0, Self::W as f32 - 16.0, Self::H as f32 - 16.0);
             c.draw_settings_backdrop(root, 22.0, theme, cfg.solid_settings);
 
@@ -672,7 +678,7 @@ impl SettingsView {
             }
             hits.push((close_dot.inset(-3.0, -3.0), SettingHit::Close));
             hits.push((min_dot.inset(-3.0, -3.0), SettingHit::Minimize));
-            hits.push((mid_dot.inset(-3.0, -3.0), SettingHit::Recenter));
+            hits.push((mid_dot.inset(-3.0, -3.0), SettingHit::ToggleMaximize));
 
             c.draw_text(
                 "MacDesk Native",
@@ -753,14 +759,15 @@ impl SettingsView {
             let content = RectF::new(sb.right() + 22.0, root.y + 18.0, root.w - sb.w - 44.0, root.h - 36.0);
             c.draw_text(
                 tabs[active_tab],
-                RectF::new(content.x, content.y + 2.0, content.w - 86.0, 30.0),
+                RectF::new(content.x, content.y + 2.0, content.w - 112.0, 30.0),
                 20.0,
                 TextWeight::Bold,
                 theme.text,
                 TextAlign::Left,
             );
 
-            let win_min_btn = RectF::new(content.right() - 66.0, content.y + 2.0, 28.0, 28.0);
+            let win_min_btn = RectF::new(content.right() - 102.0, content.y + 2.0, 28.0, 28.0);
+            let win_max_btn = RectF::new(content.right() - 66.0, content.y + 2.0, 28.0, 28.0);
             let win_cls_btn = RectF::new(content.right() - 30.0, content.y + 2.0, 28.0, 28.0);
             let hov_min = hover_pos.is_some_and(|(x, y)| win_min_btn.contains(x, y));
             let hov_cls = hover_pos.is_some_and(|(x, y)| win_cls_btn.contains(x, y));
@@ -772,6 +779,12 @@ impl SettingsView {
             );
             c.draw_text("−", win_min_btn, 15.0, TextWeight::SemiBold, theme.text, TextAlign::Center);
             hits.push((win_min_btn, SettingHit::Minimize));
+            let hov_max = hover_pos.is_some_and(|(x, y)| win_max_btn.contains(x, y));
+            c.fill_rounded_rect(win_max_btn, 8.0,
+                if hov_max { theme.surface_card_hover } else { theme.surface_card });
+            c.draw_text(if maximized { "❐" } else { "□" }, win_max_btn,
+                15.0, TextWeight::SemiBold, theme.text, TextAlign::Center);
+            hits.push((win_max_btn, SettingHit::ToggleMaximize));
 
             c.fill_rounded_rect(
                 win_cls_btn,
@@ -1100,10 +1113,11 @@ impl SettingsView {
                     // 1. Compact Core Switches Row (Enable Dock / Reserve Work Area / Hover Preview)
                     let top_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
                     draw_settings_card(c, top_card, 13.0, theme, 1.0);
-                    let core_toggles: [(&str, bool, &'static str); 3] = [
+                    let core_toggles: [(&str, bool, &'static str); 4] = [
                         ("启用程序坞", cfg.dock.enabled, "dock.enabled"),
                         ("预留底部工作区", cfg.dock.reserve, "dock.reserve"),
                         ("悬停实时预览", cfg.dock.show_preview, "dock.showPreview"),
+                        ("启用副屏 Dock", cfg.dock.secondary_enabled, "dock.secondaryEnabled"),
                     ];
                     let seg_w = (top_card.w - 24.0) / 3.0;
                     for (i, (lbl, on, key)) in core_toggles.iter().enumerate() {
@@ -2067,7 +2081,7 @@ impl SettingsView {
                     }
                 }
             }
-        });
+        }));
 
         self.hits = hits;
         self.sliders = sliders;

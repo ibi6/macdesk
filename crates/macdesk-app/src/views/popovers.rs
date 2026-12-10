@@ -86,6 +86,7 @@ enum CtxRow {
 /// Only ONE popover is visible at a time -> hides & releases SwapChain immediately when dismissed ->
 /// ZERO idle VRAM/RAM overhead across all 9 popovers!
 pub struct PopoverHost {
+    dock_monitor: Option<(ScreenRect, i32)>,
     // Declare `dwm_thumbs` BEFORE `win` so Rust drops thumbnails BEFORE destroying the destination HWND!
     dwm_thumbs: DwmThumbManager,
     pub win: ComposedWindow,
@@ -132,6 +133,7 @@ impl PopoverHost {
             },
         )?;
         Ok(Self {
+            dock_monitor: None,
             win,
             active: ActivePopover::None,
             opened_at: None,
@@ -173,6 +175,14 @@ impl PopoverHost {
     }
 
     pub fn toggle(&mut self, next: ActivePopover) {
+        self.toggle_on_dock_monitor(next, None);
+    }
+
+    pub fn dock_monitor(&self) -> Option<ScreenRect> {
+        self.dock_monitor.map(|(rect, _)| rect)
+    }
+
+    pub fn toggle_on_dock_monitor(&mut self, next: ActivePopover, monitor: Option<(ScreenRect, i32)>) {
         let same_kind = match (&self.active, &next) {
             (
                 ActivePopover::FolderBox { path: p1, .. },
@@ -180,7 +190,7 @@ impl PopoverHost {
             ) => p1.eq_ignore_ascii_case(p2),
             _ => std::mem::discriminant(&self.active) == std::mem::discriminant(&next),
         };
-        if same_kind
+        if same_kind && self.dock_monitor == monitor
             && !matches!(
                 next,
                 ActivePopover::DockPreview { .. }
@@ -210,6 +220,13 @@ impl PopoverHost {
         self.last_hover_sig = None;
         self.dock_preview_hide_at = None;
         self.opened_at = Some(Instant::now());
+        if self.dock_monitor != monitor {
+            let (x, y) = monitor.map_or((0, 0), |(rect, _)|
+                (rect.left + rect.width() / 2, rect.top + rect.height() / 2));
+            self.win.set_bounds(x, y, self.win.width, self.win.height);
+            self.win.refresh_dpi_scale();
+        }
+        self.dock_monitor = monitor;
         self.active = next;
         self.dirty = true;
     }
@@ -1200,10 +1217,13 @@ impl PopoverHost {
         };
 
         let scale = self.win.dpi_scale.max(0.5);
-        let log_screen_w = self.screen_w as f32 / scale;
+        let (screen_w, screen_h, shift_x, shift_y, lift) = self.dock_monitor
+            .map(|(rect, lift)| (rect.width(), rect.height(), rect.left, rect.top, lift))
+            .unwrap_or((self.screen_w, self.screen_h, 0, 0, self.taskbar_lift_px));
+        let log_screen_w = screen_w as f32 / scale;
         let top_y = (36.0 * scale).round() as i32;
         let anchor_px = |anchor_log_x: f32, log_w: i32| -> i32 {
-            compute_popover_anchor_px(self.screen_w, scale, anchor_log_x, log_w)
+            compute_popover_anchor_px(screen_w, scale, anchor_log_x - shift_x as f32 / scale, log_w)
         };
         let center_px = |log_w: i32| -> i32 {
             let pw = (log_w as f32 * scale).round() as i32;
@@ -1212,7 +1232,7 @@ impl PopoverHost {
         let bottom_py = |log_h: i32, gap_log: f32| -> i32 {
             let ph = (log_h as f32 * scale).round() as i32;
             let gap_phys = (gap_log * scale).round() as i32;
-            (self.screen_h - self.taskbar_lift_px - ph - gap_phys).max(top_y)
+            (screen_h - lift - ph - gap_phys).max(top_y)
         };
 
         let (w, h, px, py) = match &self.active {
@@ -1279,7 +1299,7 @@ impl PopoverHost {
             ActivePopover::Downloads { anchor_x } => {
                 let w = 316;
                 let h = 344;
-                let ax = if *anchor_x <= 1.0 {
+                let ax = if self.dock_monitor.is_none() && *anchor_x <= 1.0 {
                     log_screen_w * 0.72
                 } else {
                     *anchor_x
@@ -1290,7 +1310,7 @@ impl PopoverHost {
                 let w = 340;
                 let rows = items.len().clamp(2, 8) as i32;
                 let h = (rows * 36 + 74).clamp(186, 376);
-                let ax = if *anchor_x <= 1.0 {
+                let ax = if self.dock_monitor.is_none() && *anchor_x <= 1.0 {
                     log_screen_w * 0.74
                 } else {
                     *anchor_x
@@ -1368,7 +1388,7 @@ impl PopoverHost {
             }
         };
 
-        self.win.set_bounds(px, py, w, h);
+        self.win.set_bounds(px + shift_x, py + shift_y, w, h);
         self.win.show();
         if self.needs_focus {
             self.needs_focus = false;

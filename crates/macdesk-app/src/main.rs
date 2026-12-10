@@ -27,7 +27,7 @@ use macdesk_core::config::{
 use macdesk_core::dock_metrics::{should_reserve_dock_work_area, ScreenRect};
 use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
-use macdesk_core::state::AppSnapshot;
+use macdesk_core::state::{AppCatalogItem, AppSnapshot};
 use macdesk_gfx::{
     clear_any_window_event, has_any_window_event, is_raw_mouse_sink_active,
     register_raw_mouse_sink, register_wts_session_notifications, take_dcomp_needs_commit,
@@ -52,7 +52,8 @@ use macdesk_win32::util::{
 };
 use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
 use macdesk_win32::windows::{
-    close_window, copy_text_to_clipboard, focus_window, get_cursor_pos, get_primary_monitor_rects,
+    close_window, copy_text_to_clipboard, focus_window, get_cursor_pos, secondary_monitor_rects,
+    get_primary_monitor_rects,
     get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
     power_action, primary_bottom_taskbar_height_px,
     refit_maximized_windows_to_work_area, relaunch_as_admin, restore_default_work_area,
@@ -81,6 +82,30 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("MacDesk Native fatal error: {err:#}");
     }
+}
+
+fn append_launchpad_apps(catalog: &mut Vec<AppCatalogItem>, paths: &[String]) {
+    for path in paths {
+        if !catalog.iter().any(|app| app.path.eq_ignore_ascii_case(path)) {
+            catalog.push(AppCatalogItem {
+                name: Path::new(path).file_stem().and_then(|stem| stem.to_str())
+                    .unwrap_or(path).to_string(),
+                path: path.clone(),
+                icon_key: path.clone(),
+            });
+        }
+    }
+}
+
+fn mark_docks_dirty(primary: &mut DockView, secondary: &mut [DockView]) {
+    primary.dirty = true;
+    for dock in secondary {
+        dock.dirty = true;
+    }
+}
+
+fn media_track(media: &macdesk_core::state::MediaState) -> (String, String, String) {
+    (media.app_name.clone(), media.title.clone(), media.artist.clone())
 }
 
 fn run() -> anyhow::Result<()> {
@@ -227,6 +252,7 @@ fn run() -> anyhow::Result<()> {
     let pin_keys: Vec<String> = cfg_store.data.pins.iter().map(|p| p.path.clone()).collect();
     gpu.set_pinned_icon_keys(&pin_keys);
     let mut dock = DockView::new(screen_w, screen_h, &cfg_store.data)?;
+    let mut secondary_docks = Vec::<DockView>::new();
     let mut island = DynamicIslandView::new(screen_w)?;
     let mut widgets = WidgetsView::new(screen_w, screen_h, &cfg_store.data)?;
     widgets.test_windows = is_test_run && args.iter().any(|arg| arg == "--test-widgets");
@@ -234,7 +260,7 @@ fn run() -> anyhow::Result<()> {
     let mut overlays = OverlayHost::new(screen_w, screen_h)?;
     let mut stage_wall = StageWallView::new(screen_w, screen_h)?;
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
-    let mut settings = SettingsView::new(screen_w, screen_h)?;
+    let mut settings = SettingsView::new()?;
     if is_test_run && args.iter().any(|arg| arg == "--test-shell") {
         menubar.win.expose_test_window();
         dock.win.expose_test_window();
@@ -309,7 +335,7 @@ fn run() -> anyhow::Result<()> {
     }
     // Reserve top MenuBar + bottom Dock work areas cleanly so maximized windows NEVER lose their
     // titlebars, search bars, or top-right minimize/maximize/close buttons!
-    let own_hwnd_set: HashSet<isize> = [
+    let mut own_hwnd_set: HashSet<isize> = [
         menubar.win.hwnd_isize(),
         dock.win.hwnd_isize(),
         island.win.hwnd_isize(),
@@ -423,6 +449,9 @@ fn run() -> anyhow::Result<()> {
     ] {
         bg.register_own_hwnd(h);
     }
+    let mut refresh_secondary_docks = true;
+    let mut secondary_enabled = false;
+    let mut secondary_config = cfg_store.data.dock.clone();
 
     let (hk_tx, hk_rx) = unbounded::<HotkeyEvent>();
     if !is_test_run {
@@ -629,6 +658,9 @@ fn run() -> anyhow::Result<()> {
                     }
 
                     dock.sync_hide_target(&cfg_store.data, &snap);
+                    for secondary in &mut secondary_docks {
+                        secondary.sync_hide_target(&cfg_store.data, &snap);
+                    }
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
                     if next_fs && matches!(popovers.active, ActivePopover::DockPreview { .. }) {
                         popovers.close();
@@ -638,7 +670,7 @@ fn run() -> anyhow::Result<()> {
                         menubar.dirty = true;
                     }
                     if dock_changed {
-                        dock.dirty = true;
+                        mark_docks_dirty(&mut dock, &mut secondary_docks);
                     }
                     if island_changed {
                         island.mark_state_dirty();
@@ -691,7 +723,7 @@ fn run() -> anyhow::Result<()> {
                         menubar.dirty = true;
                     }
                     if dock_changed {
-                        dock.dirty = true;
+                        mark_docks_dirty(&mut dock, &mut secondary_docks);
                     }
                     if widgets_changed {
                         widgets.mark_kind_dirty("stats");
@@ -786,13 +818,14 @@ fn run() -> anyhow::Result<()> {
                 }
                 WorkerEvent::MediaUpdated(m) => {
                     let m = *m;
-                    let changed = m.active != snap.media.active
+                    let track_changed = m.title != snap.media.title || m.artist != snap.media.artist
+                        || m.app_name != snap.media.app_name;
+                    let changed = track_changed || m.active != snap.media.active
                         || m.playing != snap.media.playing
-                        || m.title != snap.media.title
-                        || m.artist != snap.media.artist;
+                        || m.dur_sec != snap.media.dur_sec;
                     snap.media = m;
+                    island.media_updated(track_changed);
                     if changed {
-                        island.mark_state_dirty();
                         let has_media_widget = if cfg_store.data.widgets.items.is_empty() {
                             cfg_store.data.widgets.media
                         } else {
@@ -800,6 +833,22 @@ fn run() -> anyhow::Result<()> {
                         };
                         if cfg_store.data.widgets.enabled && has_media_widget {
                             widgets.mark_kind_dirty("media");
+                        }
+                    }
+                }
+                WorkerEvent::MediaLyricsLoaded { track, result } => {
+                    if track == media_track(&snap.media) {
+                        match result {
+                            Ok(lyrics) => {
+                                island.set_lyrics(lyrics);
+                                island.expanded = true;
+                                island.active_tab = "media".into();
+                            }
+                            Err(error) => overlays.open(ActiveOverlay::Notice {
+                                title: "无法导入歌词".into(),
+                                subtitle: error,
+                                expires_at: Instant::now() + Duration::from_secs(4),
+                            }),
                         }
                     }
                 }
@@ -976,7 +1025,7 @@ fn run() -> anyhow::Result<()> {
                     gpu.set_pinned_icon_keys(&pin_keys);
                     queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
                     }
@@ -1022,6 +1071,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 WorkerEvent::CatalogUpdated(items) => {
                     snap.catalog = items;
+                    append_launchpad_apps(&mut snap.catalog, &cfg_store.data.launchpad.custom_apps);
                     if overlays.active == ActiveOverlay::Launchpad {
                         overlays.dirty = true;
                     }
@@ -1055,7 +1105,7 @@ fn run() -> anyhow::Result<()> {
                     }
                     if dark_changed {
                         menubar.dirty = true;
-                        dock.dirty = true;
+                        mark_docks_dirty(&mut dock, &mut secondary_docks);
                         island.mark_state_dirty();
                         if cfg_store.data.widgets.enabled {
                             widgets.mark_all_dirty();
@@ -1094,7 +1144,7 @@ fn run() -> anyhow::Result<()> {
                 WorkerEvent::BackdropReady(bmp) => {
                     if gpu.set_frosted_wallpaper(bmp.width, bmp.height, &bmp.pixels) {
                         menubar.dirty = true;
-                        dock.dirty = true;
+                        mark_docks_dirty(&mut dock, &mut secondary_docks);
                         if cfg_store.data.widgets.enabled {
                             widgets.mark_all_dirty();
                         }
@@ -1138,7 +1188,7 @@ fn run() -> anyhow::Result<()> {
                                         == Some(w.hwnd)
                             });
                         if used_by_dock {
-                            dock.dirty = true;
+                            mark_docks_dirty(&mut dock, &mut secondary_docks);
                         }
                     }
                     if !popovers.active.is_none() && (is_tray || !is_wall) {
@@ -1192,6 +1242,17 @@ fn run() -> anyhow::Result<()> {
                 WorkerEvent::PickedFolderBox(folder) => {
                     logger.info("dock", format!("用户添加程序坞右侧收纳盒: {folder}"));
                     actions.push(AppAction::AddDockBox(folder));
+                }
+                WorkerEvent::PickedLaunchpadApp(path) => {
+                    let config = &mut cfg_store.data.launchpad;
+                    config.hidden_apps.retain(|p| !p.eq_ignore_ascii_case(&path));
+                    if !config.custom_apps.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                        config.custom_apps.push(path.clone());
+                    }
+                    append_launchpad_apps(&mut snap.catalog, std::slice::from_ref(&path));
+                    bg.send(WorkerCommand::ExtractIconsBatch(vec![path]));
+                    overlays.dirty = true;
+                    queue_save_cfg(&bg, &cfg_store);
                 }
                 WorkerEvent::UpdateChecked(st) => {
                     snap.update = *st;
@@ -1411,13 +1472,20 @@ fn run() -> anyhow::Result<()> {
                 popovers.is_top_popover_open(),
             );
             dock.update_global_cursor(gx, gy, &cfg_store.data, &snap);
+            for secondary in &mut secondary_docks {
+                let dpi = secondary.win.dpi_scale.max(0.5);
+                secondary.update_global_cursor(gx_phys as f32 / dpi, gy_phys as f32 / dpi, &cfg_store.data, &snap);
+            }
             island.update_global_cursor(gx, gy);
+            let preview_dock = popovers.dock_monitor().and_then(|rect|
+                secondary_docks.iter().find(|dock| dock.monitor_rect() == rect)).unwrap_or(&dock);
+            let preview_scale = popovers.win.dpi_scale.max(0.5);
             popovers.update_dock_preview_hover(
-                gx,
-                gy,
-                dock.hovered_uid(),
-                dock.hovered_has_windows(),
-                dock.is_hidden_or_hiding(),
+                gx_phys as f32 / preview_scale,
+                gy_phys as f32 / preview_scale,
+                preview_dock.hovered_uid(),
+                preview_dock.hovered_has_windows(),
+                preview_dock.is_hidden_or_hiding(),
             );
 
             // Global Click-Outside Auto-Dismiss for ALL popovers, expanded Dynamic Island, & Widget Gallery!
@@ -1522,6 +1590,9 @@ fn run() -> anyhow::Result<()> {
             clear_any_window_event();
             menubar.handle_events(&mut actions);
             dock.handle_events(&mut actions);
+            for secondary in &mut secondary_docks {
+                secondary.handle_events(&mut actions);
+            }
             island.handle_events(&mut actions);
             widgets.handle_events(&mut cfg_store.data, &mut actions);
             popovers.handle_events(&snap, &mut actions, &logger);
@@ -1533,7 +1604,12 @@ fn run() -> anyhow::Result<()> {
 
         // Execute all queued typed actions
         for act in actions.drain(..) {
+            let (act, dock_monitor) = match act {
+                AppAction::DockOnMonitor { monitor, bottom_inset, action } => (*action, Some((monitor, bottom_inset))),
+                action => (action, None),
+            };
             match act {
+                AppAction::DockOnMonitor { .. } => unreachable!("nested dock action"),
                 AppAction::OpenSettings(tab) => {
                     logger.debug("ui", format!("打开/置顶偏好设置 (tab={tab})"));
                     settings.open_tab(tab);
@@ -1590,19 +1666,19 @@ fn run() -> anyhow::Result<()> {
                     popovers.toggle(ActivePopover::AiQuota { anchor_x });
                 }
                 AppAction::ToggleDownloadsPopover(ax) => {
-                    popovers.toggle(ActivePopover::Downloads { anchor_x: ax });
+                    popovers.toggle_on_dock_monitor(ActivePopover::Downloads { anchor_x: ax }, dock_monitor);
                     if matches!(popovers.active, ActivePopover::Downloads { .. }) {
                         bg.send(WorkerCommand::LoadDownloads);
                     }
                 }
                 AppAction::ToggleFolderBox { title, path, anchor_x } => {
                     let req_path = path.clone();
-                    popovers.toggle(ActivePopover::FolderBox {
+                    popovers.toggle_on_dock_monitor(ActivePopover::FolderBox {
                         title,
                         path,
                         anchor_x,
                         items: Vec::new(),
-                    });
+                    }, dock_monitor);
                     if matches!(popovers.active, ActivePopover::FolderBox { .. }) {
                         bg.send(WorkerCommand::ListFolderBox { path: req_path });
                     }
@@ -1633,15 +1709,15 @@ fn run() -> anyhow::Result<()> {
                     app_name,
                     hwnds,
                 } => {
-                    popovers.toggle(ActivePopover::DockPreview {
+                    popovers.toggle_on_dock_monitor(ActivePopover::DockPreview {
                         source_uid,
                         anchor_x,
                         app_name,
                         hwnds,
-                    });
+                    }, dock_monitor);
                 }
                 AppAction::ShowDockContextMenu { anchor_x, entry } => {
-                    popovers.toggle(ActivePopover::DockContextMenu { anchor_x, entry });
+                    popovers.toggle_on_dock_monitor(ActivePopover::DockContextMenu { anchor_x, entry }, dock_monitor);
                 }
                 AppAction::ShowWidgetContextMenu {
                     widget_id,
@@ -1743,7 +1819,7 @@ fn run() -> anyhow::Result<()> {
                     queue_save_cfg(&bg, &cfg_store);
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     menubar.dirty = true;
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
                         widgets.mark_all_dirty();
@@ -1764,7 +1840,7 @@ fn run() -> anyhow::Result<()> {
                         }
                         queue_save_cfg(&bg, &cfg_store);
                         bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
-                        dock.dirty = true;
+                        mark_docks_dirty(&mut dock, &mut secondary_docks);
                         if !popovers.active.is_none() {
                             popovers.dirty = true;
                         }
@@ -1797,7 +1873,32 @@ fn run() -> anyhow::Result<()> {
                     open_explorer(dir.to_str());
                 }
                 AppAction::PickCustomAppForDock => {
-                    bg.send(WorkerCommand::PickCustomAppForDock);
+                    bg.send(WorkerCommand::PickCustomApp { launchpad: false });
+                }
+                AppAction::PickCustomAppForLaunchpad => {
+                    bg.send(WorkerCommand::PickCustomApp { launchpad: true });
+                }
+                AppAction::RemoveLaunchpadApp(path) => {
+                    let config = &mut cfg_store.data.launchpad;
+                    let was_manual = config.custom_apps.iter().any(|p| p.eq_ignore_ascii_case(&path));
+                    config.custom_apps.retain(|p| !p.eq_ignore_ascii_case(&path));
+                    if was_manual {
+                        snap.catalog.retain(|app| !app.path.eq_ignore_ascii_case(&path));
+                        bg.send(WorkerCommand::LoadCatalog);
+                    }
+                    if !config.hidden_apps.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                        config.hidden_apps.push(path.clone());
+                    }
+                    for category in &mut config.categories {
+                        category.app_paths.retain(|p| !p.eq_ignore_ascii_case(&path));
+                    }
+                    overlays.dirty = true;
+                    queue_save_cfg(&bg, &cfg_store);
+                }
+                AppAction::RestoreLaunchpadApps => {
+                    cfg_store.data.launchpad.hidden_apps.clear();
+                    overlays.dirty = true;
+                    queue_save_cfg(&bg, &cfg_store);
                 }
                 AppAction::PickFolderBoxForDock => {
                     bg.send(WorkerCommand::PickFolderBoxForDock);
@@ -1825,7 +1926,7 @@ fn run() -> anyhow::Result<()> {
                             },
                         );
                         queue_save_cfg(&bg, &cfg_store);
-                        dock.dirty = true;
+                        mark_docks_dirty(&mut dock, &mut secondary_docks);
                         settings.dirty = true;
                     }
                 }
@@ -1836,7 +1937,7 @@ fn run() -> anyhow::Result<()> {
                         .custom_boxes
                         .retain(|b| b.id != box_id);
                     queue_save_cfg(&bg, &cfg_store);
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     settings.dirty = true;
                 }
                 AppAction::ToggleDockSystemIcon(which) => {
@@ -1849,7 +1950,7 @@ fn run() -> anyhow::Result<()> {
                         _ => {}
                     }
                     queue_save_cfg(&bg, &cfg_store);
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     settings.dirty = true;
                 }
                 AppAction::RequestCatalogIcons(paths) => {
@@ -2288,7 +2389,7 @@ fn run() -> anyhow::Result<()> {
                         let pin_keys: Vec<String> = cfg_store.data.pins.iter().map(|p| p.path.clone()).collect();
                         gpu.set_pinned_icon_keys(&pin_keys);
                         queue_save_cfg(&bg, &cfg_store);
-                        dock.dirty = true;
+                        mark_docks_dirty(&mut dock, &mut secondary_docks);
                         settings.dirty = true;
                     }
                 }
@@ -2300,7 +2401,7 @@ fn run() -> anyhow::Result<()> {
                         dir: cfg_store.data_dir().to_path_buf(),
                         cfg: Box::new(cfg_store.data.clone()),
                     });
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
                     }
@@ -2326,7 +2427,7 @@ fn run() -> anyhow::Result<()> {
                             cfg: Box::new(cfg_store.data.clone()),
                         });
                         bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
-                        dock.dirty = true;
+                        mark_docks_dirty(&mut dock, &mut secondary_docks);
                         if settings.open && !settings.minimized {
                             settings.dirty = true;
                         }
@@ -2343,7 +2444,7 @@ fn run() -> anyhow::Result<()> {
                         cfg: Box::new(cfg_store.data.clone()),
                     });
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
                     }
@@ -2355,7 +2456,7 @@ fn run() -> anyhow::Result<()> {
                         if from != to {
                             let item = pins.remove(from);
                             pins.insert(to, item);
-                            dock.dirty = true;
+                            mark_docks_dirty(&mut dock, &mut secondary_docks);
                             settings.dirty = true;
                         }
                     }
@@ -2395,10 +2496,15 @@ fn run() -> anyhow::Result<()> {
                         );
                     }
                     queue_save_cfg(&bg, &cfg_store);
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     settings.dirty = true;
                 }
                 AppAction::MediaControl(c) => bg.send(WorkerCommand::MediaCmd(c)),
+                AppAction::PickMediaLyrics => {
+                    if snap.media.active && !snap.media.title.is_empty() {
+                        bg.send(WorkerCommand::PickMediaLyrics(media_track(&snap.media)));
+                    }
+                }
                 AppAction::SetMasterVolume(v) => {
                     snap.audio.volume = v;
                     if v > 0 {
@@ -2498,7 +2604,7 @@ fn run() -> anyhow::Result<()> {
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
                     dock.sync_hide_target(&cfg_store.data, &snap);
                     menubar.dirty = true;
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
                         widgets.mark_all_dirty();
@@ -2529,7 +2635,7 @@ fn run() -> anyhow::Result<()> {
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
                     dock.sync_hide_target(&cfg_store.data, &snap);
                     menubar.dirty = true;
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
                         widgets.mark_all_dirty();
@@ -2561,7 +2667,7 @@ fn run() -> anyhow::Result<()> {
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
                     dock.sync_hide_target(&cfg_store.data, &snap);
                     menubar.dirty = true;
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
                         widgets.mark_all_dirty();
@@ -2586,7 +2692,7 @@ fn run() -> anyhow::Result<()> {
                     cfg_store.data.glass_blur = blur_pct.min(100);
                     bg.send(WorkerCommand::RebuildBackdrop(cfg_store.data.glass_blur));
                     menubar.dirty = true;
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
                         widgets.mark_all_dirty();
@@ -2610,7 +2716,7 @@ fn run() -> anyhow::Result<()> {
                 AppAction::SetGlassOpacity(op_pct) => {
                     cfg_store.data.glass_opacity = op_pct.clamp(20, 100);
                     menubar.dirty = true;
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled {
                         widgets.mark_all_dirty();
@@ -3021,6 +3127,7 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::DisplayMetricsChanged => {
+                    refresh_secondary_docks = true;
                     // Live 4K / High-DPI / Resolution hot-reflow (e.g. switching 150% <-> 200%
                     // DPI, hot-plugging a 4K display, or returning from a 1080p fullscreen game!).
                     // Deduplicate duplicate OS WM_DISPLAYCHANGE broadcasts when metrics didn't change!
@@ -3050,7 +3157,7 @@ fn run() -> anyhow::Result<()> {
                     overlays.update_screen_metrics(screen_w, screen_h);
                     stage_wall.update_screen_metrics(screen_w, screen_h);
                     widget_gallery.update_screen_metrics(screen_w, screen_h);
-                    settings.update_screen_metrics(screen_w, screen_h);
+                    settings.update_screen_metrics();
                     if !is_test_run {
                         sync_appbars(&cfg_store.data, new_dpi, &own_hwnd_set, false, snap.native_compatibility);
                         sync_taskbar_lift(
@@ -3068,6 +3175,7 @@ fn run() -> anyhow::Result<()> {
                     );
                 }
                 AppAction::ExplorerRestarted => {
+                    refresh_secondary_docks = true;
                     logger.info("lifecycle", "检测到 Explorer 重启 (TaskbarCreated)，自动重建托盘与工作区");
                     if !is_test_run {
                         drop(own_tray.take());
@@ -3234,7 +3342,7 @@ fn run() -> anyhow::Result<()> {
                     menubar.sync_hide_target(&cfg_store.data, &snap, popovers.is_top_popover_open());
                     dock.sync_hide_target(&cfg_store.data, &snap);
                     menubar.dirty = true;
-                    dock.dirty = true;
+                    mark_docks_dirty(&mut dock, &mut secondary_docks);
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled || widgets.any_visible() {
                         widgets.mark_all_dirty();
@@ -3307,6 +3415,50 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
+        let enable_secondary = !is_test_run && cfg_store.data.dock.enabled && cfg_store.data.dock.secondary_enabled;
+        if refresh_secondary_docks || enable_secondary != secondary_enabled {
+            refresh_secondary_docks = false;
+            secondary_enabled = enable_secondary;
+            if popovers.dock_monitor().is_some() {
+                popovers.close();
+            }
+            let mut old = std::mem::take(&mut secondary_docks);
+            if enable_secondary {
+                for (monitor, lift) in secondary_monitor_rects() {
+                    let result = if let Some(index) = old.iter().position(|dock| dock.monitor_rect() == monitor) {
+                        Ok(old.swap_remove(index))
+                    } else {
+                        DockView::new_for_monitor(monitor, &cfg_store.data, true)
+                    };
+                    match result {
+                        Ok(mut secondary) => {
+                            secondary.update_monitor_rect(monitor);
+                            secondary.set_taskbar_lift_px(lift);
+                            secondary.sync_hide_target(&cfg_store.data, &snap);
+                            let hwnd = secondary.win.hwnd_isize();
+                            own_hwnd_set.insert(hwnd);
+                            bg.register_own_hwnd(hwnd);
+                            secondary_docks.push(secondary);
+                        }
+                        Err(err) => logger.warn("dock", format!("无法创建副屏程序坞: {err:#}")),
+                    }
+                }
+            }
+            for secondary in old {
+                own_hwnd_set.remove(&secondary.win.hwnd_isize());
+                bg.unregister_own_hwnd(secondary.win.hwnd_isize());
+            }
+            first_cursor_sync = true;
+        }
+
+        if secondary_config != cfg_store.data.dock {
+            secondary_config = cfg_store.data.dock.clone();
+            for secondary in &mut secondary_docks {
+                secondary.sync_hide_target(&cfg_store.data, &snap);
+                secondary.dirty = true;
+            }
+        }
+
         let wants_native =
             native_compatibility_app(&cfg_store.data.compatibility, &snap.active_exe_path)
                 || (snap.native_compatibility
@@ -3364,8 +3516,11 @@ fn run() -> anyhow::Result<()> {
             );
             menubar.sync_hide_target(&cfg_store.data, &snap, false);
             dock.sync_hide_target(&cfg_store.data, &snap);
+            for secondary in &mut secondary_docks {
+                secondary.sync_hide_target(&cfg_store.data, &snap);
+            }
             menubar.dirty = true;
-            dock.dirty = true;
+            mark_docks_dirty(&mut dock, &mut secondary_docks);
             island.mark_state_dirty();
             widgets.mark_all_dirty();
             first_cursor_sync = true;
@@ -3432,10 +3587,22 @@ fn run() -> anyhow::Result<()> {
 
         let mut any_animating = false;
         if !stage_wall.open {
-            dock.active_preview_uid = popovers.dock_preview_source_uid().map(str::to_string);
+            dock.active_preview_uid = if popovers.dock_monitor().is_none() {
+                popovers.dock_preview_source_uid().map(str::to_string)
+            } else {
+                None
+            };
             any_animating |=
                 menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open());
             any_animating |= dock.tick(dt, &cfg_store.data, &mut actions);
+            for secondary in &mut secondary_docks {
+                secondary.active_preview_uid = if popovers.dock_monitor() == Some(secondary.monitor_rect()) {
+                    popovers.dock_preview_source_uid().map(str::to_string)
+                } else {
+                    None
+                };
+                any_animating |= secondary.tick(dt, &cfg_store.data, &mut actions);
+            }
             any_animating |= island.tick(dt, &cfg_store.data, &snap);
         } else {
             stage_wall.tick();
@@ -3467,6 +3634,9 @@ fn run() -> anyhow::Result<()> {
             if stage_wall.open {
                 menubar.win.hide_and_release();
                 dock.win.hide_and_release();
+                for secondary in &mut secondary_docks {
+                    secondary.win.hide_and_release();
+                }
                 island.win.hide_and_release();
                 if !is_test_run {
                     let _ = unregister_raw_mouse_sink();
@@ -3477,7 +3647,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 first_cursor_sync = true;
                 menubar.dirty = true;
-                dock.dirty = true;
+                mark_docks_dirty(&mut dock, &mut secondary_docks);
                 island.mark_state_dirty();
             }
         }
@@ -3490,7 +3660,17 @@ fn run() -> anyhow::Result<()> {
         }
         if dock.settings_running != settings.open {
             dock.settings_running = settings.open;
-            dock.dirty = true;
+            mark_docks_dirty(&mut dock, &mut secondary_docks);
+        }
+        for secondary in &mut secondary_docks {
+            if secondary.settings_running != settings.open {
+                secondary.settings_running = settings.open;
+                secondary.dirty = true;
+            }
+            if secondary.dirty && !stage_wall.open {
+                secondary.render(&gpu, &cfg_store.data, &snap, &theme);
+                rendered_any = true;
+            }
         }
         if dock.dirty && !stage_wall.open {
             dock.render(&gpu, &cfg_store.data, &snap, &theme);
@@ -3545,6 +3725,7 @@ fn run() -> anyhow::Result<()> {
         // Recover gracefully from GPU driver updates / TDR resets / RDP display transitions!
         let device_lost = menubar.win.take_device_lost()
             || dock.win.take_device_lost()
+            || secondary_docks.iter_mut().any(|dock| dock.win.take_device_lost())
             || island.win.take_device_lost()
             || widgets.take_device_lost()
             || popovers.win.take_device_lost()
@@ -3556,6 +3737,10 @@ fn run() -> anyhow::Result<()> {
             logger.warn("gpu", "检测到 DXGI/D2D 设备重置 (TDR/驱动更新)，正在无损重建渲染管线");
             menubar.win.drop_gpu_resources();
             dock.win.drop_gpu_resources();
+            for secondary in &mut secondary_docks {
+                secondary.win.drop_gpu_resources();
+                secondary.dirty = true;
+            }
             island.win.drop_gpu_resources();
             widgets.drop_gpu_resources();
             popovers.win.drop_gpu_resources();
@@ -3579,7 +3764,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 bg.send(WorkerCommand::RefreshNow);
                 menubar.dirty = true;
-                dock.dirty = true;
+                mark_docks_dirty(&mut dock, &mut secondary_docks);
                 island.mark_state_dirty();
                 if cfg_store.data.widgets.enabled {
                     widgets.mark_all_dirty();
@@ -3781,7 +3966,7 @@ fn run() -> anyhow::Result<()> {
                 // On 180Hz/240Hz monitors with software WARP, pace continuous spring animations
                 // smoothly to ~90Hz (~11ms) so 16 WARP CPU threads never thrash while Hardware GPU
                 // runs at full native 180Hz+ VSync!
-                if renderer_mode == RendererMode::Warp && any_animating {
+                if gpu.renderer_mode == RendererMode::Warp && any_animating {
                     let elapsed = last_warp_anim_at.elapsed();
                     if elapsed < Duration::from_millis(10) {
                         let rem = (Duration::from_millis(10) - elapsed).as_millis().clamp(1, 10) as u32;
@@ -3820,6 +4005,11 @@ fn run() -> anyhow::Result<()> {
                         }
                         if let Some(d) = dock.next_deadline_ms(cfg_store.data.dock.show_preview) {
                             ms = ms.min(d);
+                        }
+                        for secondary in &secondary_docks {
+                            if let Some(d) = secondary.next_deadline_ms(cfg_store.data.dock.show_preview) {
+                                ms = ms.min(d);
+                            }
                         }
                     }
                     if let Some(due) = devices_refresh_due {

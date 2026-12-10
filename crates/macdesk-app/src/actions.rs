@@ -5,6 +5,11 @@ use macdesk_win32::windows::SnapLayout;
 /// emits a clean typed `AppAction` handled centrally by the app controller.
 #[derive(Debug, Clone)]
 pub enum AppAction {
+    DockOnMonitor {
+        monitor: macdesk_core::dock_metrics::ScreenRect,
+        bottom_inset: i32,
+        action: Box<AppAction>,
+    },
     // Window & shell toggles
     OpenSettings(usize),
     ToggleControlCenter(f32),
@@ -49,6 +54,9 @@ pub enum AppAction {
     RestoreOriginalWallpaper,
     OpenWallpapersFolder,
     PickCustomAppForDock,
+    PickCustomAppForLaunchpad,
+    RemoveLaunchpadApp(String),
+    RestoreLaunchpadApps,
     PickFolderBoxForDock,
     AddDockBox(String),
     RemoveDockBox(String),
@@ -105,6 +113,7 @@ pub enum AppAction {
 
     // Media & Audio & Brightness
     MediaControl(&'static str),
+    PickMediaLyrics,
     SetMasterVolume(u8),
     StepMasterVolume(i32),
     ToggleMasterMute,

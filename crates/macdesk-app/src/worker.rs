@@ -158,7 +158,8 @@ pub enum WorkerCommand {
     ClearDdcCache,
     ApplyWallpaper(String),
     PickLocalWallpaper,
-    PickCustomAppForDock,
+    PickCustomApp { launchpad: bool },
+    PickMediaLyrics((String, String, String)),
     PickFolderBoxForDock,
     SetVolume(u8),
     StepVolume(i32),
@@ -217,6 +218,11 @@ pub enum WorkerEvent {
     BrightnessOsd { brightness: u8 },
     WallpaperApplied(String),
     PickedAppToPin(String),
+    PickedLaunchpadApp(String),
+    MediaLyricsLoaded {
+        track: (String, String, String),
+        result: Result<macdesk_core::lyrics::Lyrics, String>,
+    },
     PickedFolderBox(String),
     UpdateChecked(Box<UpdateStatus>),
     UpdateDownloaded(Result<String, String>),
@@ -801,17 +807,21 @@ impl BackgroundRuntime {
                                         }
                                     });
                                 }
-                                WorkerCommand::PickCustomAppForDock => {
+                                WorkerCommand::PickCustomApp { launchpad } => {
                                     let ev_tx2 = ev_tx.clone();
                                     let notify2 = notify_bg.clone();
                                     std::thread::spawn(move || {
                                         if let Some(picked) = pick_file_dialog(
-                                            "选择要添加到程序坞的应用",
+                                            if launchpad { "选择要添加到启动台的应用" } else { "选择要添加到程序坞的应用" },
                                             "应用程序 (*.exe;*.lnk)",
                                             "*.exe;*.lnk",
                                         ) {
-                                            let _ =
-                                                ev_tx2.send(WorkerEvent::PickedAppToPin(picked));
+                                            let event = if launchpad {
+                                                WorkerEvent::PickedLaunchpadApp(picked)
+                                            } else {
+                                                WorkerEvent::PickedAppToPin(picked)
+                                            };
+                                            let _ = ev_tx2.send(event);
                                             notify2();
                                         }
                                     });
@@ -868,6 +878,28 @@ impl BackgroundRuntime {
                                     let _ =
                                         ev_tx.send(WorkerEvent::BrightnessOsd { brightness: b });
                                     notify();
+                                }
+                                WorkerCommand::PickMediaLyrics(track) => {
+                                    let tx = ev_tx.clone();
+                                    let notify = notify_bg.clone();
+                                    std::thread::spawn(move || {
+                                        use std::io::Read;
+                                        if let Some(path) = pick_file_dialog("导入当前曲目的 LRC 歌词", "LRC 歌词 (*.lrc)", "*.lrc") {
+                                            let result = (|| {
+                                                let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+                                                let mut text = String::new();
+                                                file.take(1024 * 1024 + 1).read_to_string(&mut text)
+                                                    .map_err(|_| "请选择 UTF-8 编码的 LRC 歌词".to_string())?;
+                                                if text.len() > 1024 * 1024 {
+                                                    return Err("歌词文件超过 1 MB".into());
+                                                }
+                                                macdesk_core::lyrics::Lyrics::parse(&text)
+                                                    .ok_or_else(|| "没有找到带时间戳的歌词".into())
+                                            })();
+                                            let _ = tx.send(WorkerEvent::MediaLyricsLoaded { track, result });
+                                            notify();
+                                        }
+                                    });
                                 }
                                 WorkerCommand::MediaCmd(act) => {
                                     media::media_control(act);
@@ -1307,6 +1339,9 @@ impl BackgroundRuntime {
                                     || m.playing != last_media.playing
                                     || m.title != last_media.title
                                     || m.artist != last_media.artist
+                                    || m.app_name != last_media.app_name
+                                    || (m.pos_sec - last_media.pos_sec).abs() >= 0.1
+                                    || m.dur_sec != last_media.dur_sec
                                 {
                                     last_media = m.clone();
                                     let _ = ev_tx_h.send(WorkerEvent::MediaUpdated(Box::new(m)));
@@ -1789,6 +1824,10 @@ impl BackgroundRuntime {
 
     pub fn register_own_hwnd(&self, hwnd: isize) {
         self.own_hwnds.lock().insert(hwnd);
+    }
+
+    pub fn unregister_own_hwnd(&self, hwnd: isize) {
+        self.own_hwnds.lock().remove(&hwnd);
     }
 
     pub fn set_dpi_scale(&self, dpi: f32) {
