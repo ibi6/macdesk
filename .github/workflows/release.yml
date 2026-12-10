@@ -61,10 +61,10 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build optimized Release binaries
-        run: cargo build --workspace --release
+        run: cargo build --workspace --release --locked
 
       - name: Package Portable ZIP & SHA-256 checksums
         shell: pwsh
@@ -73,6 +73,10 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $pkgDir = "dist/MacDesk-$ver-x64-Portable"
           $zipPath = "dist/MacDesk-$ver-x64-Portable.zip"
+          $sourceNotes = "docs/releases/$tag.md"
+          if (-not (Test-Path -LiteralPath $sourceNotes)) {
+            throw "Missing versioned release notes: $sourceNotes"
+          }
           New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
           Copy-Item "target/release/macdesk.exe" "$pkgDir/macdesk.exe"
           Copy-Item "target/release/macdesk-guard.exe" "$pkgDir/macdesk-guard.exe"
@@ -80,17 +84,12 @@ jobs:
           Compress-Archive -Path "$pkgDir/*" -DestinationPath $zipPath -Force
 
           $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $zipKB = [math]::Round((Get-Item $zipPath).Length / 1KB, 1)
           "$zipHash  MacDesk-$ver-x64-Portable.zip`n" | Set-Content -NoNewline -Encoding utf8 "dist/SHA256SUMS.txt"
 
           $bt = [string][char]96
           $fence = $bt * 3
           $notes = @(
-            "## MacDesk $tag (Pure Rust 180Hz 原生重构版)"
-            ""
-            "### 下载说明（Windows 10 / 11 x64，绿色免安装）"
-            "- **便携版**：${bt}MacDesk-$ver-x64-Portable.zip${bt}（约 ${zipKB} KB），解压后直接双击运行 ${bt}macdesk.exe${bt}（零 Electron / 零 WebView2 / 零 .NET 依赖）。"
-            "- 如需应急恢复原生任务栏，运行同目录 ${bt}恢复Windows任务栏.bat${bt} 即可。"
+            (Get-Content -LiteralPath $sourceNotes -Raw).TrimEnd()
             ""
             "### SHA-256 校验值"
             "${fence}text"
@@ -118,5 +117,5 @@ jobs:
           if ($exists) {
             gh release upload $tag @assets --clobber
           } else {
-            gh release create $tag @assets --title "MacDesk $tag" --notes-file dist/RELEASE_NOTES.md --latest
+            gh release create $tag @assets --title "MacDesk Native $tag" --notes-file dist/RELEASE_NOTES.md --latest
           }
