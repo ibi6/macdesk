@@ -14,6 +14,7 @@ pub enum TileGlyph {
 pub enum PowerGlyph {
     Lock,
     Sleep,
+    Hibernate,
     Restart,
     Shutdown,
 }
@@ -370,6 +371,14 @@ pub fn draw_power_glyph(c: &GlassCanvas<'_>, cx: f32, cy: f32, glyph: PowerGlyph
             // Crescent moon
             c.fill_circle(cx - 0.6, cy, 6.6, fg);
             c.fill_circle(cx + 3.0, cy - 2.0, 5.6, bg);
+        }
+        PowerGlyph::Hibernate => {
+            // Smaller crescent plus a "Z" so it never reads as plain sleep.
+            c.fill_circle(cx - 2.4, cy + 1.4, 5.6, fg);
+            c.fill_circle(cx + 0.4, cy - 0.4, 4.8, bg);
+            c.draw_line(cx + 1.6, cy - 6.4, cx + 6.6, cy - 6.4, fg, 1.5);
+            c.draw_line(cx + 6.6, cy - 6.4, cx + 1.6, cy - 2.0, fg, 1.5);
+            c.draw_line(cx + 1.6, cy - 2.0, cx + 6.6, cy - 2.0, fg, 1.5);
         }
         PowerGlyph::Restart => {
             // Circular refresh arrow

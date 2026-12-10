@@ -36,6 +36,9 @@ use windows::Win32::System::Power::{
     SetSuspendState, SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
     ES_SYSTEM_REQUIRED,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+};
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_REBOOT, EWX_SHUTDOWN, SHTDN_REASON_MAJOR_OTHER,
 };
@@ -2659,6 +2662,16 @@ pub fn open_native_system_tray(logger: std::sync::Arc<macdesk_core::logger::Logg
     crate::native_tray::reveal_native_tray_overflow(logger)
 }
 
+/// Whether the Windows overflow flyout is currently shown, so the UI can offer 关闭 instead of 打开.
+pub fn native_system_tray_visible() -> bool {
+    crate::native_tray::native_tray_overflow_visible()
+}
+
+/// Hides the revealed overflow flyout; returns `false` when nothing was on screen.
+pub fn close_native_system_tray() -> bool {
+    crate::native_tray::close_native_tray_overflow()
+}
+
 /// Identifies known gaming/hardware-monitoring HUD overlay windows (such as GamePP / 游戏加加,
 /// RTSS / MSI Afterburner, NVIDIA Share Overlay, Overwolf, PresentMon) so they never pollute the Dock.
 pub fn is_known_hud_overlay_window(
@@ -2874,6 +2887,41 @@ pub fn show_desktop() {
     }
 }
 
+/// Windows hides hibernate on many desktops (`powercfg /h off`), and `SetSuspendState(hibernate)`
+/// silently degrades to sleep. Read the same switch the system power menu uses so the Control
+/// Center can offer 休眠 only where it does something.
+pub fn hibernate_available() -> bool {
+    unsafe {
+        let subkey = to_wide("SYSTEM\\CurrentControlSet\\Control\\Power");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let name = to_wide("HibernateEnabled");
+        let mut value: u32 = 0;
+        let mut size = 4u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            Some(&mut value as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && value != 0
+    }
+}
+
 pub fn power_action(action: &str) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -2886,6 +2934,18 @@ pub fn power_action(action: &str) {
                 // Direct Win32 PowrProf call (avoids rundll32 calling-convention ABI bug that
                 // accidentally passed hibernate=true on x64 systems!).
                 let _ = SetSuspendState(false, false, false);
+            }
+            "hibernate" => {
+                // `shutdown /h` enables SeShutdownPrivilege itself, so a non-elevated MacDesk can
+                // still hibernate; the direct call stays as a fallback when shutdown.exe is pinned.
+                if std::process::Command::new("shutdown.exe")
+                    .args(["/h"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .is_err()
+                {
+                    let _ = SetSuspendState(true, false, false);
+                }
             }
             "restart" => {
                 if std::process::Command::new("shutdown.exe")

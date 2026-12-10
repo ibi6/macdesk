@@ -3147,18 +3147,22 @@ impl PopoverHost {
                         );
                     }
 
-                    // 2. 4 Clean Primary Power Tiles: Lock / Sleep / Restart / Shutdown
+                    // 2. Power Tiles: Lock / Sleep / Hibernate / Restart / Shutdown
+                    // (Hibernate only when Windows actually offers it, like the native power menu.)
                     let py_row = inner.y + 48.0;
                     let gap = 9.0;
-                    let tw = (inner.w - gap * 3.0) / 4.0;
                     let th = 82.0;
 
-                    let power_tiles: &[(&str, &str, &str, Color, PowerGlyph, bool)] = &[
+                    let mut power_tiles: Vec<(&str, &str, &str, Color, PowerGlyph, bool)> = vec![
                         ("锁屏", "L", "lock", Color::rgb_u8(10, 132, 255, 1.0), PowerGlyph::Lock, false),
                         ("睡眠", "S", "sleep", Color::rgb_u8(94, 92, 230, 1.0), PowerGlyph::Sleep, false),
-                        ("重启", "再次确认", "restart", Color::rgb_u8(255, 159, 10, 1.0), PowerGlyph::Restart, true),
-                        ("关机", "再次确认", "shutdown", Color::rgb_u8(255, 69, 58, 1.0), PowerGlyph::Shutdown, true),
                     ];
+                    if snap.hibernate_available {
+                        power_tiles.push(("休眠", "H", "hibernate", Color::rgb_u8(72, 164, 236, 1.0), PowerGlyph::Hibernate, false));
+                    }
+                    power_tiles.push(("重启", "再次确认", "restart", Color::rgb_u8(255, 159, 10, 1.0), PowerGlyph::Restart, true));
+                    power_tiles.push(("关机", "再次确认", "shutdown", Color::rgb_u8(255, 69, 58, 1.0), PowerGlyph::Shutdown, true));
+                    let tw = (inner.w - gap * (power_tiles.len() as f32 - 1.0)) / power_tiles.len() as f32;
 
                     for (i, &(label, sub, key, col, glyph, needs_confirm)) in power_tiles.iter().enumerate() {
                         let r = RectF::new(inner.x + i as f32 * (tw + gap), py_row, tw, th);
@@ -3230,7 +3234,11 @@ impl PopoverHost {
                             let static_key: &'static str = if key == "restart" { "restart" } else { "shutdown" };
                             power_confirm_hits.push((r, static_key));
                         } else {
-                            let static_key: &'static str = if key == "lock" { "lock" } else { "sleep" };
+                            let static_key: &'static str = match key {
+                                "lock" => "lock",
+                                "hibernate" => "hibernate",
+                                _ => "sleep",
+                            };
                             hits.push(Hit {
                                 rect: r,
                                 action: AppAction::PowerAction(static_key),

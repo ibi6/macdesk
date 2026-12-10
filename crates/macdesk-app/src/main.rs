@@ -555,11 +555,27 @@ fn run() -> anyhow::Result<()> {
     // 8. Main 180Hz DWM-Synced / 0Hz Idle-Sleeping Event & Render Loop
     let mut snap = AppSnapshot::default();
     snap.log_file_path = logger.log_file().to_string_lossy().to_string();
+    snap.hibernate_available = macdesk_win32::windows::hibernate_available();
     snap.update.current_version = env!("CARGO_PKG_VERSION").to_string();
     snap.update.release_url = GITHUB_RELEASES_URL.to_string();
     snap.update.status_text = format!("当前版本 v{}（点击检查 GitHub 最新版本）", env!("CARGO_PKG_VERSION"));
     let mut auto_update_checked = false;
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
+    // QA hooks for isolated `--smoke-test` instances only: render a panel without driving the mouse.
+    if is_test_run {
+        match std::env::var("MACDESK_QA_PANEL").unwrap_or_default().as_str() {
+            "controlcenter" => actions.push(AppAction::ToggleControlCenter(0.0)),
+            "powermenu" => {
+                // Hibernation is off on most desktops; force the tile so the 5-tile layout is checked.
+                snap.hibernate_available = true;
+                actions.push(AppAction::TogglePowerMenu { centered: true });
+            }
+            "compat" => {
+                settings.open_tab(10);
+            }
+            _ => {}
+        }
+    }
     let mut last_frame = Instant::now();
     let init_dt = chrono::Local::now();
     let mut clock_anchor_instant = Instant::now();
@@ -576,6 +592,11 @@ fn run() -> anyhow::Result<()> {
     let mut hot_corner_dwell: Option<(&'static str, Instant, bool)> = None;
     let mut keep_awake = false;
     let mut temp_taskbar_visible = false;
+    // Issue #17: revealing the native tray also lifts the hidden taskbar. Track whether that lift
+    // came from the tray action (so we can give it back) and whether the flyout ever appeared.
+    let mut temp_taskbar_for_tray = false;
+    let mut native_tray_seen = false;
+    let mut last_tray_probe = Instant::now() - Duration::from_secs(1);
     let mut pre_compat_taskbar_visible = false;
     let mut session_locked = false;
     let mut prev_mouse_down = false;
@@ -1594,6 +1615,38 @@ fn run() -> anyhow::Result<()> {
             last_wake_peripheral_refresh = Some(Instant::now());
             devices_refresh_due = Some(Instant::now() + Duration::from_millis(900));
         }
+        // Issue #17: the revealed native tray flyout also closes on its own (Esc, clicking the
+        // desktop, Explorer restarting). Notice that, refresh the settings button, and give the
+        // hidden taskbar back so the user is never stuck with a lifted taskbar.
+        if last_tray_probe.elapsed() >= Duration::from_millis(220) {
+            last_tray_probe = Instant::now();
+            let tray_visible = macdesk_win32::windows::native_system_tray_visible();
+            if tray_visible {
+                native_tray_seen = true;
+            } else if native_tray_seen {
+                native_tray_seen = false;
+                if temp_taskbar_for_tray {
+                    temp_taskbar_visible = false;
+                    temp_taskbar_for_tray = false;
+                    if !is_test_run && !snap.native_compatibility {
+                        set_taskbar_mode(primary_taskbar_mode(
+                            &cfg_store.data,
+                            false,
+                            has_secondary_display,
+                        ));
+                        sync_taskbar_lift(&mut dock, &mut popovers);
+                    }
+                    overlays.dirty = true;
+                }
+            }
+            if snap.native_tray_visible != tray_visible {
+                snap.native_tray_visible = tray_visible;
+                if settings.open && !settings.minimized {
+                    settings.dirty = true;
+                }
+                popovers.dirty = true;
+            }
+        }
         let in_quiet_mid = last_cursor_in_mid
             && popovers.active.is_none()
             && overlays.active == ActiveOverlay::None
@@ -1991,14 +2044,46 @@ fn run() -> anyhow::Result<()> {
                         settings.dirty = true;
                     }
                 }
-                AppAction::OpenNativeTray => {
-                    if !is_test_run && cfg_store.data.taskbar.mode == "hidden" && !temp_taskbar_visible {
-                        temp_taskbar_visible = true;
-                        set_taskbar_guard_hidden(false);
-                        set_taskbar_mode("normal");
-                        sync_taskbar_lift(&mut dock, &mut popovers);
+                AppAction::OpenNativeTray | AppAction::CloseNativeTray => {
+                    // Issue #17: the native overflow flyout (and the taskbar we lift for it) has no
+                    // close affordance of its own, so the same entry point has to toggle both back.
+                    let wants_close = matches!(act, AppAction::CloseNativeTray)
+                        || macdesk_win32::windows::native_system_tray_visible();
+                    if wants_close {
+                        let closed = macdesk_win32::windows::close_native_system_tray();
+                        snap.native_tray_visible = false;
+                        native_tray_seen = false;
+                        if closed {
+                            logger.info("tray", "已关闭 Windows 原生托盘");
+                        }
+                        if temp_taskbar_for_tray {
+                            temp_taskbar_visible = false;
+                            temp_taskbar_for_tray = false;
+                            if !is_test_run && !snap.native_compatibility {
+                                set_taskbar_mode(primary_taskbar_mode(
+                                    &cfg_store.data,
+                                    false,
+                                    has_secondary_display,
+                                ));
+                                sync_taskbar_lift(&mut dock, &mut popovers);
+                            }
+                        }
+                    } else {
+                        if !is_test_run
+                            && cfg_store.data.taskbar.mode == "hidden"
+                            && !temp_taskbar_visible
+                        {
+                            temp_taskbar_visible = true;
+                            temp_taskbar_for_tray = true;
+                            native_tray_seen = false;
+                            set_taskbar_guard_hidden(false);
+                            set_taskbar_mode("normal");
+                            sync_taskbar_lift(&mut dock, &mut popovers);
+                        }
+                        bg.send(WorkerCommand::OpenNativeTray);
                     }
-                    bg.send(WorkerCommand::OpenNativeTray);
+                    settings.dirty = true;
+                    popovers.dirty = true;
                 }
                 AppAction::ApplyStylePreset(preset) => {
                     let prev_blur = cfg_store.data.glass_blur;

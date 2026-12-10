@@ -179,3 +179,29 @@
   - 把 `dist/MacDesk-1.7.4-x64-Portable` 复制到临时目录并**在运行中**执行覆盖：退出码 0、exe 哈希变化、guard 同步替换、zip 已删除、`.macdesk-backup` 保留旧文件，旧进程随后 `SMOKE_OK` 干净退出。
   - 用 `MACDESK_FAKE_UPDATE=1`（QA 钩子）在隔离实例渲染弹窗并截图核对：470×219 居中卡片，标题、当前版本说明、三行更新说明、两个按钮均完整可读；另加一层 scrim 避免背景正文透出干扰。
 - 已知限制：下载没有百分比进度（只显示「下载中...」并禁用按钮）；未校验 SHA256（依赖 HTTPS + GitHub 源）；开发构建只提示下载、不自动覆盖；真正便携版的「弹窗→点击→覆盖→重启」全链路仍需下一个版本发布时实机点一次。
+
+## issue #16 休眠按钮 / #17 原生托盘没有关闭入口 / #18 无线设备电量
+
+### #16 电源菜单加「休眠」（IannTao）
+
+- 电源瓷砖原来是固定 4 个（锁屏/睡眠/重启/关机），改为按需拼接：Windows 真有休眠能力时插入「休眠」变成 5 个，否则维持 4 个。
+- 能力判定 `windows::hibernate_available()` 读 `HKLM\SYSTEM\CurrentControlSet\Control\Power\HibernateEnabled`，与系统电源菜单一致；`powercfg /h off` 的机器不会出现这个按钮，避免点了只是睡眠。
+- 动作 `PowerAction("hibernate")` 走 `shutdown.exe /h`（自身会启用 SeShutdownPrivilege，非管理员也能休眠），失败再退回 `SetSuspendState(true,false,false)`。
+- 新增 `PowerGlyph::Hibernate`（小月牙 + Z），与睡眠的纯月牙区分；5 瓷砖在 320pt 内容宽内每格 56.8pt，标题/次级文字都不截断。
+- 实测：本机 `HibernateEnabled=0`，用 QA 钩子 `MACDESK_QA_PANEL=powermenu`（仅 `--smoke-test` 实例）强制渲染 5 瓷砖并截图核对，锁屏/睡眠/休眠/重启/关机 一行排开、无重叠。真机休眠动作没有执行（会把机器挂起，不做破坏性验证）。
+
+### #17 打开原生托盘后找不到地方关闭（IannTao）
+
+- 根因：`AppAction::OpenNativeTray` 只做「reveal」，弹出的溢出面板由 Explorer 拥有、没有关闭按钮，而我们为它临时抬起的任务栏也没有回收路径（只有 Alt+T 或程序坞右键里的另一项）。
+- 新增 `native_tray::close_native_tray_overflow()`（`ShowWindowAsync(SW_HIDE)`）与 `windows::{native_system_tray_visible, close_native_system_tray}`。
+- 同一入口改成开关：设置 → 应用兼容性里的按钮按实时状态显示「打开 / 关闭 Windows 原生托盘」，程序坞右键、快捷入口发出的 `OpenNativeTray` 在面板已展开时也执行关闭。
+- 自动回收：主循环每 220ms 探测一次面板可见性；面板一旦自己关掉（Esc / 点桌面 / Explorer 重启），把为它抬起的隐藏任务栏原样收回，用户不会卡在「任务栏一直亮着」的状态。
+- 实测：`cargo run -p macdesk-win32 --example native_tray_toggle` → `open: requested=true before=false after=true` / `close: closed=true gone=true` / `PASS`；隔离实例截图核对按钮文案与右侧提示（「会临时显示被替换的任务栏；关闭托盘后自动恢复」）。
+
+### #18 无线设备电量（IannTao，附 Rapoo VT3 / CHERRY MX 3.0S VID-PID）
+
+- 加了一个**厂商无关**后端：读 HID 标准 `Battery Strength`（Generic Device Controls 0x0006 / 0x0020）的 feature 集合，没有 feature 再读一次 input 报告；百分比按 report descriptor 的 `LogicalMax` 归一化。这样新设备大多不用再写协议。
+- VID/PID 名称提示按 issue 给的映射落地（`model_hint`）：`24AE:1412 → Rapoo VT3`、`046A:00EA/00E3 → CHERRY MX 3.0S`，只在产品字符串为空/是「Wireless Receiver」时生效，不覆盖真实名称；另加厂商中文名兜底（雷柏 / CHERRY / Holtek / Apple / SINO WEALTH）。
+- 扫描策略调整：已知厂商仍走各自协议；未知厂商只保留「报告描述符里真有标准电量用途」的接口，避免把满机器的 HID 键盘都当外设。本机 20 个 HID 集合全量扫描（debug 构建）耗时 65ms，正式构建更快，且 30s 才跑一次。
+- 新增诊断：`cargo run -p macdesk-win32 --example hid_battery_probe` 打印每个 HID 集合的 VID/PID、usage、报告长度、电量用途与读取结果。
+- 未验证：本机没有 Rapoo VT3 / CHERRY MX 3.0S 硬件，标准电量后端在真实设备上的读数需要报告人跑一次上面的诊断确认。

@@ -43,6 +43,8 @@ pub enum AppAction {
     TogglePinTrayItem(String),
     ClearPinnedTrayItems,
     OpenNativeTray,
+    /// Dismiss the revealed overflow flyout and give the hidden taskbar back (issue #17).
+    CloseNativeTray,
 
     // First-launch onboarding & quick presets
     ApplyStylePreset(String),

@@ -352,6 +352,11 @@ pub struct AppSnapshot {
     pub desktop_icons_visible: bool,
     pub keep_awake: bool,
     pub night_shift: bool,
+    /// Windows actually offers hibernate (registry `HibernateEnabled` + hibernate file), so the
+    /// Control Center can show a stable 休眠 tile instead of a button that silently sleeps.
+    pub hibernate_available: bool,
+    /// The Windows overflow flyout is on screen right now (issue #17 close affordance).
+    pub native_tray_visible: bool,
     pub cam_in_use: bool,
     pub mic_in_use: bool,
 }

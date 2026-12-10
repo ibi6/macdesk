@@ -14,8 +14,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
     HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetButtonCaps,
-    HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS,
-    HIDP_CAPS, HIDP_VALUE_CAPS, PHIDP_PREPARSED_DATA,
+    HidP_GetCaps, HidP_GetScaledUsageValue, HidP_GetUsageValue, HidP_GetValueCaps, HidP_Feature,
+    HidP_Input, HidP_Output, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_VALUE_CAPS,
+    PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -37,6 +38,12 @@ const VID_SONY: u16 = 0x054C;
 const VID_COMPX: u16 = 0x3554;
 const VID_AULA_CB_WIRELESS: u16 = 0x089D;
 const VID_AULA_CB_WIRED: u16 = 0x088D;
+
+/// Generic Device Controls page / Battery Strength usage. Windows itself reads wireless HID
+/// peripherals through this standard usage, so one vendor-agnostic backend covers the long tail of
+/// 2.4G mice and keyboards (Rapoo VT3, CHERRY MX 3.0S, Keychron, …) that never publish a protocol.
+const USAGE_PAGE_GENERIC_DEVICE_CONTROLS: u16 = 0x0006;
+const USAGE_BATTERY_STRENGTH: u16 = 0x0020;
 
 /// Wireless 2.4G mice aggressively enter idle RF sleep after 10-60s of stillness.
 /// Keep a plugged-in dongle displayed as online during a 5-minute standby grace window
@@ -137,6 +144,84 @@ struct HidInterfaceInfo {
     report_ids_in: Vec<u8>,
     report_ids_out: Vec<u8>,
     product: String,
+    battery_caps: Vec<BatteryUsageCaps>,
+}
+
+/// A standard "Battery Strength" value collection advertised by a HID interface. Feature reports are
+/// preferred (the device answers on demand); input reports are only read when nothing else exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatteryUsageCaps {
+    report_id: u8,
+    feature: bool,
+    logical_max: i32,
+}
+
+fn is_battery_strength(usage_page: u16, usage: u16) -> bool {
+    usage_page == USAGE_PAGE_GENERIC_DEVICE_CONTROLS && usage == USAGE_BATTERY_STRENGTH
+}
+
+fn value_cap_usage(cap: &HIDP_VALUE_CAPS) -> Option<u16> {
+    if cap.IsRange {
+        None
+    } else {
+        // SAFETY: `IsRange == false` means the union holds the single-usage variant.
+        Some(unsafe { cap.Anonymous.NotRange.Usage })
+    }
+}
+
+fn collect_battery_caps(caps: &[HIDP_VALUE_CAPS], feature: bool) -> Vec<BatteryUsageCaps> {
+    let mut out = Vec::new();
+    for cap in caps {
+        if !value_cap_usage(cap).is_some_and(|usage| is_battery_strength(cap.UsagePage, usage)) {
+            continue;
+        }
+        let entry = BatteryUsageCaps {
+            report_id: cap.ReportID,
+            feature,
+            logical_max: cap.LogicalMax,
+        };
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Normalises a raw Battery Strength reading. Some devices use the documented 0..100 range, others
+/// report 0..255 or 0..10; `logical_max` from the report descriptor gives the divisor.
+pub(crate) fn battery_percent_from_raw(raw: i64, logical_max: i32) -> Option<u8> {
+    if raw <= 0 {
+        return None;
+    }
+    let max = if logical_max > 1 { logical_max as i64 } else { 100 };
+    let pct = if max == 100 {
+        raw
+    } else {
+        (raw * 100 + max / 2) / max
+    };
+    Some(pct.clamp(1, 100) as u8)
+}
+
+/// Friendly fallbacks for vendors whose product string is only "2.4G Wireless Receiver".
+fn vendor_label(vid: u16) -> Option<&'static str> {
+    match vid {
+        0x24AE => Some("雷柏"),
+        0x046A => Some("CHERRY"),
+        0x04D9 => Some("Holtek"),
+        0x05AC => Some("Apple"),
+        0x0C45 => Some("SINO WEALTH"),
+        _ => None,
+    }
+}
+
+/// Issue #18 reported these exact devices; the model hint only fills in when the HID product
+/// string is missing or a bare receiver name, never overriding a real name.
+fn model_hint(vid: u16, pid: u16) -> Option<&'static str> {
+    match (vid, pid) {
+        (0x24AE, 0x1412) => Some("Rapoo VT3"),
+        (0x046A, 0x00EA) | (0x046A, 0x00E3) => Some("CHERRY MX 3.0S"),
+        _ => None,
+    }
 }
 
 fn open_hid_meta(path: &str) -> Option<HidHandle> {
@@ -254,6 +339,28 @@ fn collect_report_ids(ppd: PHIDP_PREPARSED_DATA, caps: &HIDP_CAPS) -> (Vec<u8>, 
     (in_ids, out_ids)
 }
 
+/// Feature collections first (polled on demand), input collections as a fallback.
+fn collect_all_battery_caps(ppd: PHIDP_PREPARSED_DATA, caps: &HIDP_CAPS) -> Vec<BatteryUsageCaps> {
+    let mut out = Vec::new();
+    unsafe {
+        if caps.NumberFeatureValueCaps > 0 {
+            let mut n = caps.NumberFeatureValueCaps;
+            let mut v = vec![HIDP_VALUE_CAPS::default(); n as usize];
+            if HidP_GetValueCaps(HidP_Feature, v.as_mut_ptr(), &mut n, ppd).is_ok() {
+                out.extend(collect_battery_caps(&v[..n as usize], true));
+            }
+        }
+        if caps.NumberInputValueCaps > 0 {
+            let mut n = caps.NumberInputValueCaps;
+            let mut v = vec![HIDP_VALUE_CAPS::default(); n as usize];
+            if HidP_GetValueCaps(HidP_Input, v.as_mut_ptr(), &mut n, ppd).is_ok() {
+                out.extend(collect_battery_caps(&v[..n as usize], false));
+            }
+        }
+    }
+    out
+}
+
 fn is_supported_vid(vid: u16) -> bool {
     matches!(
         vid,
@@ -267,6 +374,12 @@ fn is_supported_vid(vid: u16) -> bool {
 }
 
 fn enumerate_supported_hid_interfaces() -> Vec<HidInterfaceInfo> {
+    enumerate_hid_interfaces(true)
+}
+
+/// `only_relevant == false` keeps every present HID collection, which is what the diagnostics
+/// example needs so an unsupported device can still be inspected (issue #18).
+fn enumerate_hid_interfaces(only_relevant: bool) -> Vec<HidInterfaceInfo> {
     let mut out = Vec::new();
     unsafe {
         let hid_guid: GUID = HidD_GetHidGuid();
@@ -325,18 +438,9 @@ fn enumerate_supported_hid_interfaces() -> Vec<HidInterfaceInfo> {
                 continue;
             }
 
-            // Fast VID pre-filter on path string before CreateFileW so unrelated HID devices cost 0 syscalls!
-            let low = path.to_ascii_lowercase();
-            let may_match = low.contains("vid_046d")
-                || low.contains("vid_1532")
-                || low.contains("vid_054c")
-                || low.contains("vid_3554")
-                || low.contains("vid_089d")
-                || low.contains("vid_088d");
-            if !may_match {
-                continue;
-            }
-
+            // Known vendors are probed with their own protocol; everything else is only opened to
+            // check whether the report descriptor advertises the standard Battery Strength usage.
+            // A zero-access metadata handle costs microseconds, and this scan runs every 30s.
             let Some(h) = open_hid_meta(&path) else {
                 continue;
             };
@@ -344,9 +448,10 @@ fn enumerate_supported_hid_interfaces() -> Vec<HidInterfaceInfo> {
                 Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
                 ..Default::default()
             };
-            if !HidD_GetAttributes(h.0, &mut attr) || !is_supported_vid(attr.VendorID) {
+            if !HidD_GetAttributes(h.0, &mut attr) {
                 continue;
             }
+            let known_vendor = is_supported_vid(attr.VendorID);
             let mut ppd = PHIDP_PREPARSED_DATA::default();
             if !HidD_GetPreparsedData(h.0, &mut ppd) {
                 continue;
@@ -358,8 +463,15 @@ fn enumerate_supported_hid_interfaces() -> Vec<HidInterfaceInfo> {
             } else {
                 (Vec::new(), Vec::new())
             };
+            // Unknown vendor: only keep the interface when it advertises the standard battery usage,
+            // otherwise every HID keyboard in the machine would show up as a peripheral.
+            let battery_caps = if caps_ok && !known_vendor {
+                collect_all_battery_caps(ppd, &caps)
+            } else {
+                Vec::new()
+            };
             let _ = HidD_FreePreparsedData(ppd);
-            if !caps_ok {
+            if !caps_ok || (only_relevant && !known_vendor && battery_caps.is_empty()) {
                 continue;
             }
 
@@ -386,6 +498,7 @@ fn enumerate_supported_hid_interfaces() -> Vec<HidInterfaceInfo> {
                 report_ids_in,
                 report_ids_out,
                 product,
+                battery_caps,
             });
         }
 
@@ -1084,6 +1197,182 @@ fn query_sony_gamepad(iface: &HidInterfaceInfo) -> Option<PeripheralBattery> {
     })
 }
 
+fn generic_device_name(iface: &HidInterfaceInfo) -> String {
+    let product = clean_hid_product_name(&iface.product, "");
+    let low = product.to_ascii_lowercase();
+    let placeholder = product.is_empty()
+        || low == "hid-compliant device"
+        || low == "composite device"
+        || low.contains("receiver");
+    if !placeholder {
+        return product;
+    }
+    if let Some(model) = model_hint(iface.vid, iface.pid) {
+        return model.to_string();
+    }
+    match vendor_label(iface.vid) {
+        Some(vendor) => format!("{vendor} 无线设备"),
+        None => "无线外设".to_string(),
+    }
+}
+
+fn generic_kind(iface: &HidInterfaceInfo, name: &str) -> PeripheralKind {
+    // Top-level usage of the interface that actually carries the battery report is usually the
+    // vendor page, so fall back to the usage of the keyboard/mouse collections plus the name.
+    if iface.usage_page == 0x0001 && iface.usage == 0x0006 {
+        return PeripheralKind::Keyboard;
+    }
+    if iface.usage_page == 0x0001 && matches!(iface.usage, 0x0002 | 0x0001) {
+        return PeripheralKind::Mouse;
+    }
+    infer_hid_kind(name, PeripheralKind::Device)
+}
+
+/// Vendor-agnostic backend: reads the standard Battery Strength value (Generic Device Controls
+/// 0x06 / 0x20) that Windows itself uses for wireless HID peripherals. Needs no per-model protocol,
+/// which is what lets Rapoo / CHERRY / Keychron class devices report without new code each time.
+fn query_generic_battery(iface: &HidInterfaceInfo) -> Option<PeripheralBattery> {
+    if iface.battery_caps.is_empty() {
+        return None;
+    }
+    let Some(h) = open_hid_rw_overlapped(&iface.path) else {
+        return None;
+    };
+    let mut ppd = PHIDP_PREPARSED_DATA::default();
+    if !unsafe { HidD_GetPreparsedData(h.0, &mut ppd) } {
+        return None;
+    }
+
+    let read_value = |kind, report: &[u8], logical_max: i32| -> Option<u8> {
+        let mut raw = 0u32;
+        if unsafe {
+            HidP_GetUsageValue(
+                kind,
+                USAGE_PAGE_GENERIC_DEVICE_CONTROLS,
+                None,
+                USAGE_BATTERY_STRENGTH,
+                &mut raw,
+                ppd,
+                report,
+            )
+        }
+        .is_ok()
+        {
+            return battery_percent_from_raw(raw as i64, logical_max);
+        }
+        let mut scaled = 0i32;
+        if unsafe {
+            HidP_GetScaledUsageValue(
+                kind,
+                USAGE_PAGE_GENERIC_DEVICE_CONTROLS,
+                None,
+                USAGE_BATTERY_STRENGTH,
+                &mut scaled,
+                ppd,
+                report,
+            )
+        }
+        .is_ok()
+        {
+            return battery_percent_from_raw(scaled as i64, logical_max);
+        }
+        None
+    };
+
+    let mut percent: Option<u8> = None;
+    for cap in iface.battery_caps.iter().filter(|c| c.feature) {
+        if iface.feat_len == 0 || iface.feat_len < cap.report_id as usize + 1 {
+            continue;
+        }
+        let mut buf = vec![0u8; iface.feat_len];
+        buf[0] = cap.report_id;
+        let ok = unsafe { HidD_GetFeature(h.0, buf.as_mut_ptr() as *mut _, buf.len() as u32) };
+        if !ok {
+            continue;
+        }
+        if let Some(pct) = read_value(HidP_Feature, &buf, cap.logical_max) {
+            percent = Some(pct);
+            break;
+        }
+    }
+    if percent.is_none() {
+        // Some dongles only publish the value in the periodic input report.
+        for cap in iface.battery_caps.iter().filter(|c| !c.feature) {
+            if iface.in_len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; iface.in_len];
+            let n = hid_read_overlapped(h.0, &mut buf, 140);
+            if n == 0 {
+                continue;
+            }
+            if let Some(pct) = read_value(HidP_Input, &buf[..n], cap.logical_max) {
+                percent = Some(pct);
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = HidD_FreePreparsedData(ppd);
+    }
+    let percent = percent?;
+    let name = generic_device_name(iface);
+    Some(PeripheralBattery {
+        id: format!("hid:gen:{:04x}:{:04x}", iface.vid, iface.pid),
+        kind: generic_kind(iface, &name),
+        name,
+        percent,
+        charging: false,
+        connected: true,
+        source: "2.4G".into(),
+    })
+}
+
+
+/// Human-readable dump of every present HID collection plus any Battery Strength reading, so a
+/// reporter can attach one command's output instead of guessing why a device is missing.
+pub fn hid_battery_diagnostics() -> Vec<String> {
+    let interfaces = enumerate_hid_interfaces(false);
+    let mut lines = vec![format!("HID collections: {}", interfaces.len())];
+    for iface in &interfaces {
+        let caps: String = iface
+            .battery_caps
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}rid{} max{}",
+                    if c.feature { "feat:" } else { "in:" },
+                    c.report_id,
+                    c.logical_max
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!(
+            "{:04x}:{:04x} up={:02x}/{:02x} in={} out={} feat={} battery=[{}] product=\"{}\"",
+            iface.vid,
+            iface.pid,
+            iface.usage_page,
+            iface.usage,
+            iface.in_len,
+            iface.out_len,
+            iface.feat_len,
+            caps,
+            iface.product
+        ));
+        if !iface.battery_caps.is_empty() {
+            match query_generic_battery(iface) {
+                Some(dev) => lines.push(format!(
+                    "    -> {} {}% ({})",
+                    dev.name, dev.percent, dev.source
+                )),
+                None => lines.push("    -> battery usage advertised, no readable value".into()),
+            }
+        }
+    }
+    lines
+}
+
 fn clean_hid_product_name(raw: &str, fallback: &str) -> String {
     let s = raw.trim();
     let low = s.to_ascii_lowercase();
@@ -1129,6 +1418,7 @@ pub fn query_hid_peripheral_batteries() -> Vec<PeripheralBattery> {
     let mut present_cache_prefixes: HashSet<String> = HashSet::new();
     let mut probed_razer_pids: HashSet<u16> = HashSet::new();
     let mut probed_sony_pids: HashSet<u16> = HashSet::new();
+    let mut probed_generic: HashSet<(u16, u16)> = HashSet::new();
 
     for iface in &interfaces {
         match iface.vid {
@@ -1180,7 +1470,21 @@ pub fn query_hid_peripheral_batteries() -> Vec<PeripheralBattery> {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                // Standard Battery Strength only: this is the vendor-agnostic path (issue #18).
+                if iface.battery_caps.is_empty() {
+                    continue;
+                }
+                present_cache_prefixes
+                    .insert(format!("hid:gen:{:04x}:{:04x}", iface.vid, iface.pid));
+                if probed_generic.insert((iface.vid, iface.pid)) {
+                    if let Some(dev) = query_generic_battery(iface) {
+                        if seen_ids.insert(dev.id.clone()) {
+                            live_results.push(dev);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1338,6 +1642,57 @@ mod tests {
         let deep = resolve_cached_hid_device("hid:aulacb:089d:062f", &cached, Duration::from_secs(400));
         assert!(!deep.connected);
         assert_eq!(deep.source, "休眠");
+    }
+
+    #[test]
+    fn generic_battery_usage_and_percent_normalisation() {
+        // Only the documented Generic Device Controls / Battery Strength pair counts.
+        assert!(is_battery_strength(0x0006, 0x0020));
+        assert!(!is_battery_strength(0x0006, 0x0021));
+        assert!(!is_battery_strength(0xFF00, 0x0020));
+
+        // 0 means "no reading yet" on every dongle seen so far.
+        assert_eq!(battery_percent_from_raw(0, 100), None);
+        assert_eq!(battery_percent_from_raw(84, 100), Some(84));
+        assert_eq!(battery_percent_from_raw(255, 255), Some(100));
+        assert_eq!(battery_percent_from_raw(204, 255), Some(80));
+        // Logical max 10 (coarse level) still lands in 1..=100.
+        assert_eq!(battery_percent_from_raw(7, 10), Some(70));
+        assert_eq!(battery_percent_from_raw(120, 100), Some(100));
+        assert_eq!(battery_percent_from_raw(-3, 100), None);
+    }
+
+    #[test]
+    fn issue_18_devices_resolve_to_readable_names() {
+        let iface = |vid, pid, product: &str| HidInterfaceInfo {
+            path: String::new(),
+            vid,
+            pid,
+            usage_page: 0x0001,
+            usage: 0x0006,
+            in_len: 8,
+            out_len: 0,
+            feat_len: 0,
+            report_ids_in: Vec::new(),
+            report_ids_out: Vec::new(),
+            product: product.to_string(),
+            battery_caps: Vec::new(),
+        };
+
+        // Bare receiver strings fall back to the reported model names.
+        assert_eq!(generic_device_name(&iface(0x24AE, 0x1412, "2.4G Wireless Receiver")), "Rapoo VT3");
+        assert_eq!(generic_device_name(&iface(0x046A, 0x00EA, "")), "CHERRY MX 3.0S");
+        assert_eq!(generic_device_name(&iface(0x046A, 0x00E3, "USB Receiver")), "CHERRY MX 3.0S");
+        // Unknown vendor: vendor label, then a plain fallback.
+        assert_eq!(generic_device_name(&iface(0x24AE, 0x9999, "")), "雷柏 无线设备");
+        assert_eq!(generic_device_name(&iface(0x1234, 0x9999, "")), "无线外设");
+        // A real product string always wins.
+        assert_eq!(
+            generic_device_name(&iface(0x24AE, 0x1412, "Rapoo VT3 Mouse")),
+            "Rapoo VT3 Mouse"
+        );
+        // Keyboard collections classify as keyboards, not the default mouse.
+        assert_eq!(generic_kind(&iface(0x046A, 0x00EA, ""), "CHERRY MX 3.0S"), PeripheralKind::Keyboard);
     }
 
     #[test]

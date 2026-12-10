@@ -2106,10 +2106,37 @@ impl SettingsView {
                     );
                     let hint = RectF::new(content.x + 8.0, fb.row_y + 2.0, content.w - 16.0, 42.0);
                     c.draw_text_ex("其他应用可在程序坞中右键 → 为此应用启用原生兼容模式。兼容应用使用原生窗口打开，不嵌入驾驶舱或显示实时缩略图。", hint, 11.4, TextWeight::Normal, theme.text_muted, TextAlign::Left, true, false);
-                    let tray_button = RectF::new(content.x, hint.bottom() + 8.0, 166.0, 28.0);
-                    draw_pill_button(c, tray_button, "打开 Windows 原生托盘", false,
+                    let tray_visible = snap.native_tray_visible;
+                    let tray_label = if tray_visible {
+                        "关闭 Windows 原生托盘"
+                    } else {
+                        "打开 Windows 原生托盘"
+                    };
+                    let tray_button = RectF::new(content.x, hint.bottom() + 8.0, 178.0, 28.0);
+                    draw_pill_button(c, tray_button, tray_label, tray_visible,
                         hover_pos.is_some_and(|(x,y)| tray_button.contains(x,y)), theme);
-                    fb.hits.push((tray_button, SettingHit::Action(AppAction::OpenNativeTray)));
+                    fb.hits.push((
+                        tray_button,
+                        SettingHit::Action(if tray_visible {
+                            AppAction::CloseNativeTray
+                        } else {
+                            AppAction::OpenNativeTray
+                        }),
+                    ));
+                    c.draw_text_ex(
+                        if tray_visible {
+                            "托盘已展开：按 Esc 或点此关闭，隐藏的任务栏会一并收回"
+                        } else {
+                            "会临时显示被替换的任务栏；关闭托盘后自动恢复"
+                        },
+                        RectF::new(tray_button.right() + 10.0, hint.bottom() + 12.0, content.w - 196.0, 20.0),
+                        11.0,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
                     let mut row_y = tray_button.bottom() + 12.0;
                     for path in cfg.compatibility.native_apps.iter().take(5) {
                         let row = RectF::new(content.x, row_y, content.w, 44.0);

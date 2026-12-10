@@ -523,6 +523,23 @@ pub(crate) fn reveal_native_tray_overflow(logger: Arc<Logger>) -> bool {
     on_uia_thread(move || reveal_on_uia_thread(logger))
 }
 
+/// True while the Windows overflow flyout (classic or XAML) is on screen.
+pub(crate) fn native_tray_overflow_visible() -> bool {
+    visible_overflow().is_some()
+}
+
+/// Hides a revealed overflow flyout. Explorer owns that window, so post the visibility change
+/// asynchronously instead of waiting on its UI thread (it can be busy loading icon themes).
+pub(crate) fn close_native_tray_overflow() -> bool {
+    let Some(hwnd) = visible_overflow() else {
+        return false;
+    };
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+    }
+    true
+}
+
 fn reveal_on_uia_thread(logger: Arc<Logger>) -> bool {
     unsafe {
         logger.debug("tray", "UIA 初始化");
