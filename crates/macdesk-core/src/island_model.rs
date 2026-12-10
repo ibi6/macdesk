@@ -31,6 +31,18 @@ pub fn format_net_speed_short(bps: u64) -> String {
     }
 }
 
+/// Space shared by the top menu bar and the centered Dynamic Island, in DIPs.
+pub const ISLAND_MAX_WIDTH: f32 = 444.0;
+pub const ISLAND_EDGE_GAP: f32 = 12.0;
+
+pub fn centered_island_lane(screen_width: f32) -> f32 {
+    // Leave room for the left menu and right controls on higher scaling factors.
+    if screen_width < 560.0 {
+        return 0.0;
+    }
+    (screen_width - 460.0).clamp(144.0, ISLAND_MAX_WIDTH + ISLAND_EDGE_GAP * 2.0)
+}
+
 pub fn is_island_visible(cfg: &IslandConfig) -> bool {
     if !cfg.enabled {
         return false;

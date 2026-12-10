@@ -1,8 +1,11 @@
 use crate::actions::AppAction;
 use super::media_controls::{draw_media_tile, draw_transport};
-use macdesk_core::config::MacDeskConfig;
+use macdesk_core::config::{should_reserve_menubar_work_area, MacDeskConfig};
 use macdesk_core::dock_metrics::Spring;
-use macdesk_core::island_model::{get_visible_tabs, is_island_visible, resolve_compact_slot};
+use macdesk_core::island_model::{
+    centered_island_lane, get_visible_tabs, is_island_visible, resolve_compact_slot,
+    ISLAND_EDGE_GAP, ISLAND_MAX_WIDTH,
+};
 use macdesk_core::state::{AppSnapshot, IslandRuntimeState, MediaState};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
@@ -494,19 +497,31 @@ impl DynamicIslandView {
         snap: &AppSnapshot,
         theme: &Theme,
     ) {
-        if !is_island_visible(&cfg.island) || snap.shell_suspended() {
+        let centered_with_menubar = cfg.menubar.enabled && cfg.island.placement != "below";
+        let menu_reserved = centered_with_menubar && should_reserve_menubar_work_area(&cfg.menubar);
+        if !is_island_visible(&cfg.island)
+            || snap.shell_suspended()
+            || (menu_reserved && snap.foreground_overlaps_menubar)
+        {
             self.win.hide_and_release();
             self.dirty = false;
             return;
         }
         let dpi = self.win.dpi_scale.max(0.5);
-        let target_y_log = match cfg.island.placement.as_str() {
-            "below" => 34.0,
-            "notch" => 0.0,
-            _ => 2.0,
+        let lane = centered_island_lane(self.screen_w as f32 / dpi);
+        let panel_open = self.expanded || self.h_spring.value > 44.0;
+        let fit_top = menu_reserved && snap.primary_has_maximized && !panel_open && lane > 0.0;
+        let move_below = centered_with_menubar
+            && (lane == 0.0 || (panel_open && lane < ISLAND_MAX_WIDTH + ISLAND_EDGE_GAP * 2.0));
+        let target_y_log = if cfg.island.placement == "below" || move_below {
+            34.0
+        } else if fit_top || cfg.island.placement == "notch" {
+            0.0
+        } else {
+            2.0
         };
         let target_y = (target_y_log * dpi).round() as i32;
-        // Keep expanded swapchain height until collapse spring completely settles (eliminates mid-spring ResizeBuffers stutter!)
+        // Keep the surface until the collapse animation settles to avoid resizing it twice.
         let currently_tall = self.win.height >= Self::WIN_H_EXPANDED;
         let need_tall = self.expanded
             || self.h_spring.value > 38.0
@@ -534,8 +549,13 @@ impl DynamicIslandView {
             }
         }
 
-        let pw = self.w_spring.value.clamp(120.0, 444.0);
-        let ph = self.h_spring.value.clamp(28.0, 212.0);
+        let width_limit = if centered_with_menubar && !move_below && !panel_open {
+            lane - ISLAND_EDGE_GAP * 2.0
+        } else {
+            ISLAND_MAX_WIDTH
+        };
+        let pw = self.w_spring.value.clamp(120.0, width_limit);
+        let ph = self.h_spring.value.clamp(28.0, if fit_top { 28.0 } else { 212.0 });
         let px = (Self::WIN_W as f32 - pw) * 0.5;
         let py = 2.0;
         let pill = RectF::new(px, py, pw, ph);
@@ -554,12 +574,13 @@ impl DynamicIslandView {
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             let radius = if is_expanded { 24.0 } else { ph * 0.5 };
-            // Obsidian Apple Dynamic Island pill body with crisp hairline rim
-            c.fill_rounded_rect(
-                RectF::new(pill.x - 2.0, pill.y + 3.0, pill.w + 4.0, pill.h + 2.0),
-                radius + 2.0,
-                Color::rgba(0.0, 0.0, 0.0, 0.36),
-            );
+            if !fit_top {
+                c.fill_rounded_rect(
+                    RectF::new(pill.x - 2.0, pill.y + 3.0, pill.w + 4.0, pill.h + 2.0),
+                    radius + 2.0,
+                    Color::rgba(0.0, 0.0, 0.0, 0.36),
+                );
+            }
             c.fill_rounded_rect(pill, radius, theme.island_bg);
             c.stroke_rounded_rect(pill.inset(0.5, 0.5), radius, theme.island_border, 1.0);
 
@@ -568,7 +589,8 @@ impl DynamicIslandView {
 
             if !is_expanded {
                 if let Some(osd) = osd_opt {
-                    let label_w = if osd.is_warning { 132.0 } else { 64.0 };
+                    let label_w = if osd.is_warning { 132.0_f32 } else { 64.0_f32 }
+                        .min((pill.w - 108.0).max(34.0));
                     c.draw_text_ex(
                         &osd.label,
                         RectF::new(pill.x + 14.0, pill.y, label_w, pill.h),

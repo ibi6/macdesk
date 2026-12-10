@@ -2,7 +2,7 @@ use crate::actions::AppAction;
 use chrono::Local;
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::Spring;
-use macdesk_core::island_model::format_net_speed_short;
+use macdesk_core::island_model::{centered_island_lane, format_net_speed_short, is_island_visible};
 use macdesk_core::state::{AppSnapshot, PeripheralKind, TrayAppItem};
 use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
@@ -391,14 +391,20 @@ impl MenuBarView {
         }
 
         let slide_y = -36.0 * self.hide_spring.value;
-        let split = cfg.island.enabled
-            && cfg.island.placement == "split"
-            && !(snap.primary_has_maximized && cfg.menubar.adaptive_backdrop);
+        let w = self.win.width as f32;
+        let lane = if is_island_visible(&cfg.island) && cfg.island.placement != "below" {
+            centered_island_lane(w)
+        } else {
+            0.0
+        };
+        let split = lane > 0.0;
+        let adaptive = snap.primary_has_maximized && cfg.menubar.adaptive_backdrop;
         self.is_split = split;
 
-        let w = self.win.width as f32;
+        let wing_padding = 8.0;
+        let left_limit = if split { (w - lane) * 0.5 - 2.0 * wing_padding } else { w * 0.37 };
         let bar_h = 28.0;
-        let top_y = if split { 2.0 } else { 0.0 };
+        let top_y = if split || adaptive { 2.0 } else { 0.0 };
         let _ = self.win.set_visual_offset(0.0, slide_y);
         let mut hits = Vec::with_capacity(24);
         let mut right_hits = Vec::with_capacity(12);
@@ -433,11 +439,23 @@ impl MenuBarView {
             .to_string()
         };
 
-        let left_items_w = {
-            let app_w = (cjk_text_width(&snap.active_app_name, 7.6, 11.8) + 22.0).clamp(58.0, 172.0);
-            let stage_w = if cfg.stage_wall.show_in_menu_bar { 54.0 } else { 0.0 };
-            10.0 + 30.0 + app_w + stage_w + 54.0 + 50.0 + 10.0
+        let left_btns = [
+            ("启动台", true, AppAction::ToggleLaunchpad),
+            ("台前", cfg.stage_wall.show_in_menu_bar, AppAction::ToggleStageWall),
+            ("设置", true, AppAction::OpenSettings(0)),
+        ];
+        let left_link_count = left_btns.iter().filter(|(_, show, _)| *show).count();
+        let left_links_fit = (((left_limit - 96.0) / 48.0).floor().max(0.0) as usize).min(left_link_count);
+        let app_w = (cjk_text_width(&snap.active_app_name, 7.4, 11.2) + 16.0)
+            .clamp(44.0, (left_limit - 48.0 - 48.0 * left_links_fit as f32).clamp(44.0, 155.0));
+        let left_w = 48.0 + app_w + 48.0 * left_links_fit as f32;
+        let left_wing = RectF::new(wing_padding, top_y, left_w, bar_h);
+        let right_limit = if split {
+            (w - lane) * 0.5 - 2.0 * wing_padding
+        } else {
+            w - left_wing.right() - 3.0 * wing_padding
         };
+        let compact = right_limit < 560.0;
 
         // Collect live pinned tray items in user's pinned order (for Issue #12 right-side MenuBar pinning!)
         let mut pinned_tray_live: Vec<TrayAppItem> = Vec::new();
@@ -454,21 +472,23 @@ impl MenuBarView {
                 }
             }
         }
-        let hidden_tray_cnt = snap
-            .tray_items
-            .iter()
-            .filter(|t| !cfg.tray.is_pinned(&t.pin_key()))
-            .count();
+        enum RightGlyph {
+            Tray,
+            Notifications(usize),
+            ControlCenter,
+        }
 
         enum RightBlock {
             Text {
                 w: f32,
                 label: String,
-                accent: Option<Color>,
+                color: Color,
+                emphasize: bool,
                 action: AppAction,
             },
-            ControlCenter {
+            Glyph {
                 w: f32,
+                glyph: RightGlyph,
                 action: AppAction,
             },
             PinnedTray {
@@ -483,56 +503,67 @@ impl MenuBarView {
             fn width(&self) -> f32 {
                 match self {
                     Self::Text { w, .. }
-                    | Self::ControlCenter { w, .. }
+                    | Self::Glyph { w, .. }
                     | Self::PinnedTray { w, .. }
                     | Self::Divider { w } => *w,
                 }
             }
         }
+        const RIGHT_GAP: f32 = 3.0;
+        const RIGHT_PADDING: f32 = 8.0;
+        let row_width = |items: &[RightBlock]| -> f32 {
+            items.iter().map(|b| b.width() + RIGHT_GAP).sum::<f32>()
+        };
 
-        let mut right_blocks: Vec<RightBlock> = Vec::with_capacity(20);
+        let mut right_blocks: Vec<RightBlock> = Vec::with_capacity(12);
         if cfg.ai_quota.enabled && cfg.ai_quota.show_in_menu_bar {
-            let label = if snap.ai_quota.compact_text.is_empty() {
-                "AI 监控".to_string()
+            let mut label = if snap.ai_quota.compact_text.is_empty() {
+                "AI 额度".to_string()
             } else {
                 snap.ai_quota.compact_text.clone()
             };
-            let w_ai = (cjk_text_width(&label, 7.4, 11.6) + 20.0).clamp(76.0, 158.0);
-            let c = snap.ai_quota.primary_is_low.then_some(theme.danger);
+            if right_limit < 300.0 {
+                label = "AI".into();
+            }
+            let low = snap.ai_quota.primary_is_low;
             right_blocks.push(RightBlock::Text {
-                w: w_ai,
+                w: (cjk_text_width(&label, 6.7, 10.8) + 10.0).clamp(34.0, 145.0),
                 label,
-                accent: c,
+                color: if low { theme.danger } else { theme.text },
+                emphasize: low,
                 action: AppAction::ToggleAiQuotaPopover(0.0),
             });
         }
         if cfg.stage_wall.show_proxy_in_menu_bar && snap.proxy.active {
-            let p_lbl = match snap.proxy.delay_ms {
-                Some(ms) => format!("{ms}ms"),
-                None => snap.proxy.mode_label.clone(),
-            };
+            let label = snap.proxy.delay_ms.map_or_else(|| snap.proxy.mode_label.clone(), |ms| format!("{ms} ms"));
             right_blocks.push(RightBlock::Text {
-                w: 56.0,
-                label: p_lbl,
-                accent: Some(theme.success),
+                w: (cjk_text_width(&label, 6.1, 10.8) + 10.0).clamp(34.0, 64.0),
+                label,
+                color: theme.text_muted,
+                emphasize: false,
                 action: AppAction::ToggleStageWall,
             });
         }
-        if cfg.menubar.show_net_speed {
-            let txt = format!("↓{}", format_net_speed_short(snap.stats.net_rx_bps));
-            right_blocks.push(RightBlock::Text {
-                w: 62.0,
-                label: txt,
-                accent: None,
-                action: AppAction::OpenSettings(8),
+        if cfg.menubar.show_net_speed || cfg.menubar.show_stats {
+            let speed = cfg.menubar.show_net_speed
+                .then(|| format!("↓ {}", format_net_speed_short(snap.stats.net_rx_bps)));
+            let usage = cfg.menubar.show_stats.then(|| {
+                if compact {
+                    format!("CPU {}% · RAM {}%", snap.stats.cpu_pct, snap.stats.ram_pct)
+                } else {
+                    format!("CPU {}% · 内存 {}%", snap.stats.cpu_pct, snap.stats.ram_pct)
+                }
             });
-        }
-        if cfg.menubar.show_stats {
-            let txt = format!("C{}% M{}%", snap.stats.cpu_pct, snap.stats.ram_pct);
+            let label = match (speed, usage) {
+                (Some(speed), Some(usage)) => format!("{speed}  ·  {usage}"),
+                (Some(label), None) | (None, Some(label)) => label,
+                (None, None) => unreachable!(),
+            };
             right_blocks.push(RightBlock::Text {
-                w: 84.0,
-                label: txt,
-                accent: None,
+                w: (cjk_text_width(&label, 6.2, 10.8) + 12.0).clamp(48.0, 235.0),
+                label,
+                color: theme.text_muted,
+                emphasize: false,
                 action: AppAction::OpenSettings(8),
             });
         }
@@ -545,9 +576,9 @@ impl MenuBarView {
             let any_periph = cfg.menubar.show_peripheral_battery && !snap.peripherals.is_empty();
             if snap.stats.has_battery {
                 let icon = if snap.stats.battery_charging { "⚡" } else { "" };
-                let (txt, w_bat, accent) = if let Some(p) = conn_periph {
-                    let s = format!("{icon}{}% 外{}%", snap.stats.battery_pct, p.percent);
-                    let w_s = (cjk_text_width(&s, 7.2, 11.2) + 16.0).clamp(78.0, 114.0);
+                let (txt, w_bat, accent) = if let Some(p) = conn_periph.filter(|_| !compact) {
+                    let s = format!("{icon}{}% · 外{}%", snap.stats.battery_pct, p.percent);
+                    let w_s = (cjk_text_width(&s, 6.6, 11.2) + 12.0).clamp(70.0, 126.0);
                     let col = if (snap.stats.battery_pct <= 20 && !snap.stats.battery_charging)
                         || p.percent <= 15
                     {
@@ -570,7 +601,8 @@ impl MenuBarView {
                 right_blocks.push(RightBlock::Text {
                     w: w_bat,
                     label: txt,
-                    accent,
+                    color: accent.unwrap_or(theme.text),
+                    emphasize: accent.is_some(),
                     action: AppAction::ToggleBatteryPopover(0.0),
                 });
             } else if let Some(p) = conn_periph {
@@ -590,97 +622,91 @@ impl MenuBarView {
                 } else if p.percent <= 25 {
                     Some(theme.warn)
                 } else {
-                    Some(theme.success)
+                    None
                 };
                 right_blocks.push(RightBlock::Text {
                     w: w_s,
                     label: s,
-                    accent: col,
+                    color: col.unwrap_or(theme.text),
+                    emphasize: col.is_some(),
                     action: AppAction::ToggleBatteryPopover(0.0),
                 });
             } else if any_periph {
                 right_blocks.push(RightBlock::Text {
                     w: 44.0,
                     label: "外设".into(),
-                    accent: None,
+                    color: theme.text_muted,
+                    emphasize: false,
                     action: AppAction::ToggleBatteryPopover(0.0),
                 });
             }
         }
 
-        // Compute remaining right-wing width budget before adding pinned tray icons so the
-        // right wing NEVER collides with the center Dynamic Island even on compact screens!
-        let notif_label = if snap.notifications.is_empty() {
-            "通知".into()
+        let clock_label = if right_limit >= 430.0 {
+            clock_str
+        } else if cfg.menubar.show_seconds && right_limit >= 220.0 {
+            now.format("%H:%M:%S").to_string()
         } else {
-            format!("通知 {}", snap.notifications.len().min(99))
+            now.format("%H:%M").to_string()
         };
-        let clock_w = (cjk_text_width(&clock_str, 7.6, 11.4) + 20.0).clamp(84.0, 184.0);
-        let tail_fixed_w = 58.0 + 4.0 + 34.0 + 4.0 + clock_w + 4.0;
-        let head_used_w: f32 = right_blocks.iter().map(|b| b.width() + 4.0).sum();
-        let max_right_w = if split {
-            (w * 0.45 - 8.0).max(260.0)
-        } else {
-            (w - left_items_w - 40.0).max(260.0)
-        };
-        let tray_btn_w = if pinned_tray_live.is_empty() {
-            44.0
-        } else if hidden_tray_cnt > 0 {
-            34.0
-        } else {
-            26.0
-        };
-        let avail_for_pins =
-            (max_right_w - 16.0 - head_used_w - tail_fixed_w - (tray_btn_w + 4.0) - 10.0).max(0.0);
-        let max_pins_fit = (avail_for_pins / 28.0).floor() as usize;
-        let shown_pins = pinned_tray_live.len().min(max_pins_fit);
-
-        let tray_label = if shown_pins == 0 {
-            "托盘".to_string()
-        } else if hidden_tray_cnt > 0 {
-            format!("‹{}", hidden_tray_cnt.min(99))
-        } else {
-            "‹".to_string()
-        };
-        right_blocks.push(RightBlock::Text {
-            w: if shown_pins == 0 { 44.0 } else { tray_btn_w },
-            label: tray_label,
-            accent: None,
+        let unread = if right_limit >= 200.0 { snap.notifications.len().min(99) } else { 0 };
+        let tray = RightBlock::Glyph {
+            w: 26.0,
+            glyph: RightGlyph::Tray,
             action: AppAction::ToggleTrayPopover(0.0),
-        });
-        for item in pinned_tray_live.into_iter().take(shown_pins) {
-            right_blocks.push(RightBlock::PinnedTray { w: 24.0, item });
+        };
+        let tail = [
+            RightBlock::Glyph {
+                w: if unread == 0 { 26.0 } else { 40.0 },
+                glyph: RightGlyph::Notifications(unread),
+                action: AppAction::ToggleNotifications(0.0),
+            },
+            RightBlock::Glyph {
+                w: 30.0,
+                glyph: RightGlyph::ControlCenter,
+                action: AppAction::ToggleControlCenter(0.0),
+            },
+            RightBlock::Text {
+                w: (cjk_text_width(&clock_label, 6.7, 11.2) + 10.0).clamp(48.0, 172.0),
+                label: clock_label,
+                color: theme.text,
+                emphasize: false,
+                action: AppAction::ToggleCalendar(0.0),
+            },
+        ];
+        let controls_width = tray.width() + RIGHT_GAP + row_width(&tail);
+        let items_limit = (right_limit - 2.0 * RIGHT_PADDING + RIGHT_GAP).max(controls_width);
+        // The tray popover retains every pinned app. Give the core controls fixed space first.
+        for optional in [
+            AppAction::OpenSettings(8),
+            AppAction::ToggleStageWall,
+            AppAction::ToggleBatteryPopover(0.0),
+            AppAction::ToggleAiQuotaPopover(0.0),
+        ] {
+            if row_width(&right_blocks) + controls_width + 9.0 <= items_limit {
+                break;
+            }
+            if let Some(i) = right_blocks.iter().position(|block| {
+                matches!(block, RightBlock::Text { action, .. }
+                    if std::mem::discriminant(action) == std::mem::discriminant(&optional))
+            }) {
+                right_blocks.remove(i);
+            }
         }
-        if shown_pins > 0 {
-            right_blocks.push(RightBlock::Divider { w: 4.0 });
+        if !right_blocks.is_empty() && row_width(&right_blocks) + controls_width + 9.0 <= items_limit {
+            right_blocks.push(RightBlock::Divider { w: 6.0 });
         }
+        right_blocks.push(tray);
+        const PIN_WIDTH: f32 = 22.0;
+        let leftover = items_limit - row_width(&right_blocks) - row_width(&tail);
+        let max_pins = (leftover / (PIN_WIDTH + RIGHT_GAP)).floor().max(0.0) as usize;
+        right_blocks.extend(pinned_tray_live.into_iter().take(max_pins.min(4)).map(|item| {
+            RightBlock::PinnedTray { w: PIN_WIDTH, item }
+        }));
+        right_blocks.extend(tail);
 
-        right_blocks.push(RightBlock::Text {
-            w: 58.0,
-            label: notif_label,
-            accent: None,
-            action: AppAction::ToggleNotifications(0.0),
-        });
-        right_blocks.push(RightBlock::ControlCenter {
-            w: 34.0,
-            action: AppAction::ToggleControlCenter(0.0),
-        });
-        right_blocks.push(RightBlock::Text {
-            w: clock_w,
-            label: clock_str,
-            accent: None,
-            action: AppAction::ToggleCalendar(0.0),
-        });
-
-        let right_total_w: f32 = right_blocks.iter().map(|b| b.width() + 4.0).sum::<f32>() + 16.0;
-        let left_wing = RectF::new(8.0, top_y, left_items_w.min(w * 0.42), bar_h);
-        let right_w_clamped = right_total_w.min(max_right_w);
-        let right_wing = RectF::new(
-            (w - right_w_clamped - 8.0).max(left_wing.right() + 12.0),
-            top_y,
-            right_w_clamped,
-            bar_h,
-        );
+        let right_width = row_width(&right_blocks) + 2.0 * RIGHT_PADDING - RIGHT_GAP;
+        let right_wing = RectF::new(w - right_width - wing_padding, top_y, right_width, bar_h);
         self.left_wing_rect = left_wing;
         self.right_wing_rect = right_wing;
 
@@ -688,12 +714,18 @@ impl MenuBarView {
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             if split {
-                c.draw_liquid_glass(left_wing, 15.0, theme, false);
-                c.draw_liquid_glass(right_wing, 15.0, theme, false);
+                for wing in [left_wing, right_wing] {
+                    if adaptive {
+                        let opacity = (theme.glass_bg_strong.a + 0.08).min(1.0);
+                        c.fill_rounded_rect(wing, 10.0, theme.glass_bg_strong.with_alpha(opacity));
+                        c.stroke_rounded_rect(wing.inset(0.5, 0.5), 9.5, theme.glass_divider, 0.8);
+                    } else {
+                        c.draw_liquid_glass(wing, 13.0, theme, false);
+                    }
+                }
             } else {
-                let full = RectF::new(0.0, slide_y, w, 32.0);
-                c.draw_glass_strip(full, theme);
-                c.draw_line(0.0, slide_y + 31.5, w, slide_y + 31.5, theme.glass_divider, 0.8);
+                c.draw_glass_strip(RectF::new(0.0, 0.0, w, 32.0), theme);
+                c.draw_line(0.0, 31.5, w, 31.5, theme.glass_divider, 0.8);
             }
 
             // ---- Left Wing Items ----
@@ -718,7 +750,6 @@ impl MenuBarView {
             lx += 30.0;
 
             // Active app name opens that application's real actions.
-            let app_w = (cjk_text_width(&snap.active_app_name, 7.6, 11.4) + 18.0).clamp(52.0, 160.0);
             let app_r = RectF::new(lx, iy, app_w, ih);
             if hover_idx == Some(hits.len()) {
                 c.fill_rounded_rect(app_r, 8.0, theme.glass_hover);
@@ -737,30 +768,18 @@ impl MenuBarView {
             });
             lx += app_w + 2.0;
 
-            // Quick Menu Buttons: 启动台, 台前, 设置
-            let left_btns: &[(&str, bool, AppAction)] = &[
-                ("启动台", true, AppAction::ToggleLaunchpad),
-                ("台前", cfg.stage_wall.show_in_menu_bar, AppAction::ToggleStageWall),
-                ("设置", true, AppAction::OpenSettings(0)),
-            ];
-            for (lbl, show, act) in left_btns {
-                if !*show {
-                    continue;
-                }
-                let r = RectF::new(lx, iy, 48.0, ih);
+            for (label, _, action) in left_btns.into_iter().filter(|(_, show, _)| *show).take(left_links_fit) {
+                let r = RectF::new(lx, iy, 46.0, ih);
                 if hover_idx == Some(hits.len()) {
                     c.fill_rounded_rect(r, 8.0, theme.glass_hover);
                 }
-                c.draw_text(lbl, r, 12.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
-                hits.push(HitZone {
-                    rect: r,
-                    action: act.clone(),
-                });
-                lx += 50.0;
+                c.draw_text(label, r, 12.0, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                hits.push(HitZone { rect: r, action });
+                lx += 48.0;
             }
 
             // ---- Right Wing Items ----
-            let mut rx = right_wing.x + 8.0;
+            let mut rx = right_wing.x + RIGHT_PADDING;
             for block in right_blocks {
                 let bw = block.width();
                 let r = RectF::new(rx, iy, bw, ih);
@@ -776,14 +795,44 @@ impl MenuBarView {
                             0.9,
                         );
                     }
-                    RightBlock::ControlCenter { mut action, .. } => {
-                        if let AppAction::ToggleControlCenter(ref mut ax) = action {
-                            *ax = anchor;
+                    RightBlock::Glyph { glyph, mut action, .. } => {
+                        match &mut action {
+                            AppAction::ToggleControlCenter(ax)
+                            | AppAction::ToggleNotifications(ax)
+                            | AppAction::ToggleTrayPopover(ax) => *ax = anchor,
+                            _ => unreachable!(),
                         }
                         if hover_idx == Some(hits.len()) {
-                            c.fill_rounded_rect(r, 8.0, theme.glass_hover);
+                            c.fill_rounded_rect(r, 7.0, theme.glass_hover);
                         }
-                        c.draw_control_center_glyph(r.cx(), r.cy(), theme.text);
+                        let color = theme.text;
+                        let x = r.cx();
+                        let y = r.cy();
+                        match glyph {
+                            RightGlyph::Tray => {
+                                c.draw_line(x - 4.2, y + 0.8, x, y - 3.4, color, 1.4);
+                                c.draw_line(x, y - 3.4, x + 4.2, y + 0.8, color, 1.4);
+                                c.draw_line(x - 5.0, y + 4.3, x + 5.0, y + 4.3, color, 1.2);
+                            }
+                            RightGlyph::Notifications(count) => {
+                                let bell_x = if count == 0 { x } else { r.x + 10.0 };
+                                let outline = [
+                                    (-5.6, 3.0), (-4.2, 0.8), (-4.2, -1.8), (-3.4, -4.0),
+                                    (-1.7, -5.4), (1.7, -5.4), (3.4, -4.0), (4.2, -1.8),
+                                    (4.2, 0.8), (5.6, 3.0), (-5.6, 3.0),
+                                ];
+                                for segment in outline.windows(2) {
+                                    let [(x0, y0), (x1, y1)] = [segment[0], segment[1]];
+                                    c.draw_line(bell_x + x0, y + y0, bell_x + x1, y + y1, color, 1.15);
+                                }
+                                c.fill_circle(bell_x, y + 5.0, 1.0, color);
+                                if count != 0 {
+                                    c.draw_text(&count.to_string(), RectF::new(r.x + 18.0, iy, 19.0, ih),
+                                        10.2, TextWeight::Medium, theme.text_muted, TextAlign::Center);
+                                }
+                            }
+                            RightGlyph::ControlCenter => c.draw_control_center_glyph(x, y, color),
+                        }
                         hits.push(HitZone { rect: r, action });
                     }
                     RightBlock::PinnedTray { item, .. } => {
@@ -839,7 +888,8 @@ impl MenuBarView {
                     }
                     RightBlock::Text {
                         label,
-                        accent,
+                        color,
+                        emphasize,
                         mut action,
                         ..
                     } => {
@@ -855,26 +905,18 @@ impl MenuBarView {
                         if hover_idx == Some(hits.len()) {
                             c.fill_rounded_rect(r, 8.0, theme.glass_hover);
                         }
-                        let col = accent.unwrap_or(theme.text);
-                        if let Some(ac) = accent {
-                            c.fill_rounded_rect(r.inset(1.0, 2.0), 8.0, ac.with_alpha(0.16));
-                        }
                         c.draw_text(
                             &label,
                             r,
-                            11.8,
-                            if accent.is_some() {
-                                TextWeight::SemiBold
-                            } else {
-                                TextWeight::Medium
-                            },
-                            col,
+                            11.5,
+                            if emphasize { TextWeight::SemiBold } else { TextWeight::Medium },
+                            color,
                             TextAlign::Center,
                         );
                         hits.push(HitZone { rect: r, action });
                     }
                 }
-                rx += bw + 4.0;
+                rx += bw + RIGHT_GAP;
             }
         });
 
@@ -888,6 +930,66 @@ impl MenuBarView {
 mod tests {
     use super::*;
     use macdesk_core::config::{should_reserve_menubar_work_area, MenuBarConfig};
+
+    #[test]
+    fn crowded_status_items_stay_outside_the_island_and_keep_controls_clickable() -> anyhow::Result<()> {
+        use macdesk_core::state::NotificationItem;
+        use macdesk_gfx::device::RendererMode;
+
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp)?;
+        let mut bar = MenuBarView::new(1920, 1080)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.island.placement = "split".into();
+        cfg.menubar.show_seconds = true;
+        cfg.menubar.show_net_speed = true;
+        cfg.menubar.show_stats = true;
+        cfg.stage_wall.show_proxy_in_menu_bar = true;
+        let mut snap = AppSnapshot {
+            active_app_name: "一个比较长的前台应用名称".into(),
+            primary_has_maximized: true,
+            ..Default::default()
+        };
+        snap.ai_quota.compact_text = "Codex 余100%/100%".into();
+        snap.stats.has_battery = true;
+        snap.stats.battery_pct = 100;
+        snap.stats.net_rx_bps = 52_428_800;
+        snap.stats.cpu_pct = 100;
+        snap.stats.ram_pct = 100;
+        snap.proxy.active = true;
+        snap.proxy.delay_ms = Some(999);
+        snap.notifications.resize(99, NotificationItem::default());
+        for i in 0..8 {
+            let item = TrayAppItem { id: i.to_string(), ..Default::default() };
+            cfg.tray.pinned_apps.push(item.pin_key());
+            snap.tray_items.push(item);
+        }
+        for width in [1920, 1536, 960, 640, 320] {
+            bar.win.set_bounds(0, 0, width, 32);
+            bar.render(&gpu, &cfg, &snap, &Theme::LIGHT);
+            let w = width as f32;
+            assert!(bar.right_wing_rect.right() <= w);
+            assert!(bar.left_wing_rect.right() < bar.right_wing_rect.x);
+            if width >= 560 {
+                let lane = centered_island_lane(w);
+                assert!(bar.left_wing_rect.right() <= (w - lane) / 2.0);
+                assert!(bar.right_wing_rect.x >= (w + lane) / 2.0);
+                assert!(!bar.is_over_wing(w / 2.0, 16.0));
+            }
+            for action in [
+                AppAction::ToggleTrayPopover(0.0),
+                AppAction::ToggleNotifications(0.0),
+                AppAction::ToggleControlCenter(0.0),
+                AppAction::ToggleCalendar(0.0),
+            ] {
+                let hit = bar.hits.iter().find(|h| {
+                    std::mem::discriminant(&h.action) == std::mem::discriminant(&action)
+                }).unwrap();
+                assert!(bar.right_wing_rect.contains(hit.rect.cx(), hit.rect.cy()));
+                assert!(bar.is_over_wing(hit.rect.cx(), hit.rect.cy()));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn menubar_hide_modes_and_work_area_reservation() {

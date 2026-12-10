@@ -295,6 +295,7 @@ fn run() -> anyhow::Result<()> {
     let mut settings = SettingsView::new()?;
     if is_test_run && args.iter().any(|arg| arg == "--test-shell") {
         menubar.win.expose_test_window();
+        island.win.expose_test_window();
         dock.win.expose_test_window();
         popovers.win.expose_test_window();
         overlays.win.expose_test_window();
@@ -668,7 +669,9 @@ fn run() -> anyhow::Result<()> {
                             })
                         }
                     };
-                    let island_changed = fs_changed;
+                    let island_changed = fs_changed
+                        || s.primary_has_maximized != snap.primary_has_maximized
+                        || s.foreground_overlaps_menubar != snap.foreground_overlaps_menubar;
 
                     // Shell controls belong to the previous app, even when accessibility
                     // tools temporarily activate a no-activate surface to click it.
