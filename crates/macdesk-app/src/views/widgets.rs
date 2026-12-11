@@ -1039,7 +1039,7 @@ pub fn render_widget_card(
                 12.0,
                 TextWeight::SemiBold,
                 acc,
-                TextAlign::Left,
+                TextAlign::Center,
                 false,
                 true,
             );
@@ -1053,7 +1053,7 @@ pub fn render_widget_card(
                     time_sz,
                     TextWeight::Bold,
                     theme.text,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );
@@ -1064,7 +1064,7 @@ pub fn render_widget_card(
                     13.8,
                     TextWeight::SemiBold,
                     theme.text_muted,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );
@@ -1075,7 +1075,7 @@ pub fn render_widget_card(
                         12.4,
                         TextWeight::Medium,
                         acc,
-                        TextAlign::Left,
+                        TextAlign::Center,
                         false,
                         true,
                     );
@@ -1095,7 +1095,7 @@ pub fn render_widget_card(
                         11.0,
                         TextWeight::Normal,
                         theme.text_tertiary,
-                        TextAlign::Left,
+                        TextAlign::Center,
                     );
                 }
             } else if is_wide {
@@ -1105,7 +1105,7 @@ pub fn render_widget_card(
                     44.0,
                     TextWeight::Bold,
                     theme.text,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );
@@ -1120,7 +1120,7 @@ pub fn render_widget_card(
                     11.8,
                     TextWeight::Medium,
                     theme.text_muted,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );
@@ -1131,7 +1131,7 @@ pub fn render_widget_card(
                     38.0,
                     TextWeight::Bold,
                     theme.text,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );
@@ -1141,7 +1141,7 @@ pub fn render_widget_card(
                     11.0,
                     TextWeight::Medium,
                     theme.text_muted,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );
@@ -1623,7 +1623,7 @@ pub fn render_widget_card(
                 11.4,
                 TextWeight::SemiBold,
                 acc,
-                TextAlign::Left,
+                TextAlign::Center,
                 false,
                 true,
             );
@@ -1639,7 +1639,7 @@ pub fn render_widget_card(
                 if is_large { 50.0 } else if is_wide { 40.0 } else { 32.0 },
                 TextWeight::Bold,
                 theme.text,
-                TextAlign::Left,
+                TextAlign::Center,
                 false,
                 true,
             );
@@ -1652,7 +1652,7 @@ pub fn render_widget_card(
                     11.5,
                     TextWeight::SemiBold,
                     acc,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );
@@ -1663,7 +1663,7 @@ pub fn render_widget_card(
                 11.5,
                 TextWeight::Medium,
                 theme.text_muted,
-                TextAlign::Left,
+                TextAlign::Center,
                 false,
                 true,
             );
@@ -2278,7 +2278,7 @@ pub fn render_widget_card(
                 13.0,
                 TextWeight::SemiBold,
                 white,
-                TextAlign::Left,
+                TextAlign::Center,
                 false,
                 true,
             );
@@ -2293,7 +2293,7 @@ pub fn render_widget_card(
                     if is_large && card.h >= 260.0 { 42.0 } else if is_wide { 34.0 } else { 28.0 },
                     TextWeight::Bold,
                     white,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );
@@ -2311,7 +2311,7 @@ pub fn render_widget_card(
                     11.0,
                     TextWeight::Normal,
                     white.with_alpha(0.90),
-                    TextAlign::Left,
+                    TextAlign::Center,
                     false,
                     true,
                 );

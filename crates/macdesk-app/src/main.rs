@@ -122,6 +122,17 @@ fn install_portable_update(
     macdesk_win32::updater::stage_portable_update(zip, dir)
 }
 
+/// Why the in-place swap would be refused, or `None` when the running folder is a portable install.
+/// Callers use this *before* attempting a swap so a dev/target folder gets a helpful "package is
+/// here, copy it out" message instead of a scary rollback notice.
+fn update_install_blocker() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    macdesk_win32::updater::can_replace_install_dir(dir)
+        .err()
+        .map(|err| format!("{err:#}"))
+}
+
 /// Starts the freshly installed binary as a normal (non-elevated request) relaunch.
 fn spawn_relaunched_app(new_exe: &Path, logger: &Logger) -> bool {
     let dir = new_exe.parent().unwrap_or_else(|| Path::new("."));
@@ -619,6 +630,12 @@ fn run() -> anyhow::Result<()> {
     // One upgrade reminder per discovered version, and whether a download should be applied on arrival.
     let mut update_prompted_version: Option<String> = None;
     let mut pending_update_install = false;
+    // 稍后: re-offer the card once this instant passes (download keeps running meanwhile), and
+    // whether a finished download should just be handed to the user because we cannot self-swap.
+    let mut update_defer_until: Option<Instant> = None;
+    let mut pending_update_open_folder = false;
+    // 稍后 starts a background download that must not pop Explorer when it lands.
+    let mut update_download_silent = false;
     // QA hook: render the upgrade popup without a real newer release (MACDESK_FAKE_UPDATE=1).
     if std::env::var("MACDESK_FAKE_UPDATE").is_ok_and(|v| v == "1") {
         logger.info("updater", "QA: 注入假更新并弹出升级提示");
@@ -1457,6 +1474,7 @@ fn run() -> anyhow::Result<()> {
                         && update_prompted_version.as_deref() != Some(st.latest_version.as_str());
                     if offer {
                         update_prompted_version = Some(st.latest_version.clone());
+                        update_defer_until = None;
                         logger.info("updater", format!("发现新版本 v{}，弹出升级提示", st.latest_version));
                         overlays.open(ActiveOverlay::Update {
                             version: st.latest_version.clone(),
@@ -1475,7 +1493,17 @@ fn run() -> anyhow::Result<()> {
                             snap.update.downloaded_path = path.clone();
                             snap.update.status_text = format!("下载完成：{path}");
                             snap.update.error.clear();
-                            if pending_update_install {
+                            if pending_update_open_folder {
+                                pending_update_open_folder = false;
+                                // Cannot self-swap (dev/target folder): hand over the package instead of
+                                // pretending we upgraded.
+                                show_in_folder(&path);
+                                overlays.open(ActiveOverlay::Notice {
+                                    title: "升级包已下载".into(),
+                                    subtitle: "当前运行在开发目录，无法自动覆盖；已打开所在文件夹，解压到独立目录即可使用新版".into(),
+                                    expires_at: Instant::now() + Duration::from_secs(14),
+                                });
+                            } else if pending_update_install {
                                 pending_update_install = false;
                                 let outcome = install_portable_update(std::path::Path::new(&path), &logger);
                                 match outcome {
@@ -1501,11 +1529,20 @@ fn run() -> anyhow::Result<()> {
                                         });
                                     }
                                 }
+                            } else if update_download_silent {
+                                update_download_silent = false;
+                                // Background download for 稍后: quiet, the card is re-offered later.
+                                logger.info(
+                                    "updater",
+                                    format!("升级包已在后台下载完成: {path}"),
+                                );
                             } else {
                                 show_in_folder(&path);
                             }
                         }
                         Err(err) => {
+                            pending_update_install = false;
+                            pending_update_open_folder = false;
                             snap.update.error = err;
                             snap.update.status_text = "下载更新包失败".into();
                         }
@@ -3431,7 +3468,43 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::InstallUpdate => {
-                    if !snap.update.downloaded_path.is_empty() {
+                    let blocker = update_install_blocker();
+                    if let Some(reason) = blocker {
+                        // Running from a cargo/portable-less folder: never attempt the swap, just make
+                        // sure the package lands somewhere the user can grab it.
+                        if !snap.update.downloaded_path.is_empty() {
+                            logger.info("updater", format!("开发目录不自动覆盖：{reason}"));
+                            show_in_folder(&snap.update.downloaded_path);
+                            overlays.open(ActiveOverlay::Notice {
+                                title: "升级包已下载".into(),
+                                subtitle: format!("{reason}；已打开所在文件夹，解压到独立目录即可使用新版"),
+                                expires_at: Instant::now() + Duration::from_secs(14),
+                            });
+                        } else {
+                            pending_update_open_folder = true;
+                            if !snap.update.downloading && !snap.update.asset_url.is_empty() {
+                                snap.update.downloading = true;
+                                snap.update.error.clear();
+                                snap.update.status_text =
+                                    format!("正在下载 {} ...", snap.update.asset_name);
+                                bg.send(WorkerCommand::DownloadUpdate {
+                                    url: snap.update.asset_url.clone(),
+                                    name: snap.update.asset_name.clone(),
+                                    mirror: cfg_store.data.updates.mirror.clone(),
+                                });
+                            }
+                            overlays.open(ActiveOverlay::Notice {
+                                title: "当前是开发目录，无法自动覆盖".into(),
+                                subtitle: "升级包下载完成后会自动打开所在文件夹，解压到独立目录即可使用新版"
+                                    .into(),
+                                expires_at: Instant::now() + Duration::from_secs(10),
+                            });
+                        }
+                        overlays.dirty = true;
+                        if settings.open && !settings.minimized {
+                            settings.dirty = true;
+                        }
+                    } else if !snap.update.downloaded_path.is_empty() {
                         let zip = std::path::PathBuf::from(&snap.update.downloaded_path);
                         match install_portable_update(&zip, &logger) {
                             Ok(new_exe) => {
@@ -3466,8 +3539,33 @@ fn run() -> anyhow::Result<()> {
                         }
                     }
                 }
+                AppAction::DeferUpdate => {
+                    // 稍后: keep the package coming in the background and offer the card again later,
+                    // so the reminder does not disappear until the next restart.
+                    update_defer_until = Some(Instant::now() + Duration::from_secs(30 * 60));
+                    if snap.update.downloaded_path.is_empty()
+                        && !snap.update.downloading
+                        && !snap.update.asset_url.is_empty()
+                    {
+                        update_download_silent = true;
+                        snap.update.downloading = true;
+                        snap.update.error.clear();
+                        snap.update.status_text =
+                            format!("正在后台下载 {} ...", snap.update.asset_name);
+                        bg.send(WorkerCommand::DownloadUpdate {
+                            url: snap.update.asset_url.clone(),
+                            name: snap.update.asset_name.clone(),
+                            mirror: cfg_store.data.updates.mirror.clone(),
+                        });
+                    }
+                    logger.info("updater", "用户选择稍后：后台下载，30 分钟后再次提醒");
+                    if settings.open && !settings.minimized {
+                        settings.dirty = true;
+                    }
+                }
                 AppAction::DownloadUpdate => {
                     if !snap.update.downloading && !snap.update.asset_url.is_empty() {
+                        update_download_silent = false;
                         snap.update.downloading = true;
                         snap.update.error.clear();
                         snap.update.status_text = format!("正在下载 {} ...", snap.update.asset_name);
@@ -4417,6 +4515,28 @@ fn run() -> anyhow::Result<()> {
         {
             auto_update_checked = true;
             actions.push(AppAction::CheckUpdate);
+        }
+        // 稍后 only postpones: once the delay is up, put the card back on screen (the package is
+        // usually already downloaded by then, so 立即升级 is a single click).
+        if let Some(due) = update_defer_until
+            && now >= due
+            && snap.update.has_update
+            && !relaunching
+            && running
+            && !matches!(
+                overlays.active,
+                ActiveOverlay::Update { .. } | ActiveOverlay::Notice { .. }
+            )
+        {
+            update_defer_until = None;
+            logger.info(
+                "updater",
+                format!("稍后到期，再次提醒 v{}", snap.update.latest_version),
+            );
+            overlays.open(ActiveOverlay::Update {
+                version: snap.update.latest_version.clone(),
+                notes: snap.update.release_notes.clone(),
+            });
         }
         // Keep MenuBar pinned tray icons live without polling when unused (0 overhead if none pinned!)
         if !cfg_store.data.tray.pinned_apps.is_empty()

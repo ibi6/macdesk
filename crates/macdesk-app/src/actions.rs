@@ -172,6 +172,8 @@ pub enum AppAction {
     DownloadUpdate,
     /// User confirmed the popup: download the package (if needed) and then swap + restart.
     InstallUpdate,
+    /// User picked 稍后: keep downloading in the background and offer the upgrade again later.
+    DeferUpdate,
     OpenLogFolder,
     ClearLogs,
     CopyDiagnosticReport,

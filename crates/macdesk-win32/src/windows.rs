@@ -98,6 +98,9 @@ pub enum SnapLayout {
 #[derive(Debug, Clone)]
 pub struct WindowScanResult {
     pub windows: Vec<WindowInfo>,
+    /// A visible window was skipped because DWM still had it cloaked (Win11 show/minimise
+    /// animation). Its cloaked flag clears without a shell event, so callers should rescan soon.
+    pub saw_cloaked: bool,
     pub active_hwnd: isize,
     pub active_exe_path: String,
     pub active_class: String,
@@ -1134,6 +1137,7 @@ pub fn scan_desktop_windows(
         foreground_overlaps_menubar: bool,
         dock_overlapped: bool,
         fullscreen_active: bool,
+        saw_cloaked: bool,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1223,6 +1227,7 @@ pub fn scan_desktop_windows(
                 }
             }
             if is_cloaked(hwnd) {
+                ctx.saw_cloaked = true;
                 return BOOL(1);
             }
 
@@ -1356,6 +1361,7 @@ pub fn scan_desktop_windows(
         foreground_overlaps_menubar: false,
         dock_overlapped: false,
         fullscreen_active: false,
+        saw_cloaked: false,
     };
 
     unsafe {
@@ -1399,6 +1405,7 @@ pub fn scan_desktop_windows(
 
     WindowScanResult {
         windows: ctx.windows,
+        saw_cloaked: ctx.saw_cloaked,
         active_hwnd: fg_id,
         active_class,
         active_exe_path,

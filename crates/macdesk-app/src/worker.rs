@@ -1212,6 +1212,10 @@ impl BackgroundRuntime {
                     // extraction storm on every window title/focus event!
                     let mut icon_fail_retries: HashMap<String, (u8, Instant)> = HashMap::new();
                     let mut last_win_sig: u64 = 0;
+                    // DWM keeps freshly shown windows cloaked for a few hundred ms. That flag clears
+                    // without any shell event, so a scan that hit a cloaked window schedules itself
+                    // again (bounded) instead of quietly dropping the app from the Dock.
+                    let mut cloak_rescans: u8 = 0;
                     let mut last_fg_geom = foreground_window_geom_sig();
                     let mut last_fg_probe_at = Instant::now() - Duration::from_secs(1);
                     let mut win_dirty = true;
@@ -1576,6 +1580,7 @@ impl BackgroundRuntime {
                                 }
                             }
 
+                            let saw_cloaked = scan.saw_cloaked;
                             let sig = compute_window_scan_sig(&scan);
                             if sig != last_win_sig {
                                 last_win_sig = sig;
@@ -1583,6 +1588,13 @@ impl BackgroundRuntime {
                                 notify_h();
                             } else if new_icon_sent {
                                 notify_h();
+                            }
+                            if saw_cloaked && cloak_rescans < 6 {
+                                cloak_rescans = cloak_rescans.saturating_add(1);
+                                win_dirty = true;
+                                win_dirty_since = Instant::now();
+                            } else if !saw_cloaked {
+                                cloak_rescans = 0;
                             }
                         }
 

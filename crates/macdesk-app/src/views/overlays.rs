@@ -2288,7 +2288,16 @@ impl OverlayHost {
                     hover_pos.is_some_and(|(hx, hy)| install_r.contains(hx, hy)),
                     theme,
                 );
-                hits.push(Hit { rect: later_r, kind: OverlayHitKind::Close });
+                // 稍后 keeps the download running and re-offers the card later; only an in-flight
+                // download falls back to a plain close (the label already reads 后台下载).
+                hits.push(Hit {
+                    rect: later_r,
+                    kind: if busy {
+                        OverlayHitKind::Close
+                    } else {
+                        OverlayHitKind::ActionAndClose(AppAction::DeferUpdate)
+                    },
+                });
                 if !busy {
                     hits.push(Hit {
                         rect: install_r,
