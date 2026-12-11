@@ -1,7 +1,7 @@
 use crossbeam_channel::{unbounded, Sender};
 use macdesk_core::config::{parse_hotkey_combo, KeysConfig, ParsedHotkey};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -14,8 +14,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
+    CallNextHookEx, DispatchMessageW, GetMessageW, IsWindow, PostMessageW, PostThreadMessageW,
+    SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HWND_TOPMOST,
+    KBDLLHOOKSTRUCT, MSG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WH_KEYBOARD_LL,
     WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
@@ -41,6 +42,9 @@ pub enum HotkeyEvent {
     VolumeMute,
     WinTap,
     WinA,
+    /// Win+D ("show desktop") — observed, never swallowed. The shell raises its wallpaper host
+    /// over HWND_BOTTOM widgets asynchronously, so the app uses this to re-anchor widgets promptly.
+    ShowDesktop,
 }
 
 enum MaskCmd {
@@ -54,6 +58,10 @@ struct HookState {
     win_down_at: Option<Instant>,
     swallowed_key: u16,
     swallowed_hotkey_vk: u16,
+    /// Latched while `D` is physically held, so the Win+D edge fires once instead of on every
+    /// keyboard auto-repeat (~30 ms). Repeats used to re-pin the widgets and extend the Z-order
+    /// burst indefinitely, which kept the UI awake at 60 Hz and re-pinned topmost endlessly.
+    d_down: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -113,6 +121,63 @@ static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static WAKE_MSG: AtomicU32 = AtomicU32::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
+/// Issue #19: widget HWNDs to pin into the topmost band synchronously when Win+D is pressed.
+/// The keyboard hook runs at the instant of the keypress — before the shell raises its wallpaper
+/// host — so this avoids the cover→blink the main-loop path could not react to in time.
+///
+/// The hook thread only ever `try_lock`s this: a low-level keyboard hook that blocks stalls input
+/// system-wide and gets silently removed by Windows past `LowLevelHooksTimeout`. Losing a pin to a
+/// lock collision is harmless — the main loop's burst pins again within one frame.
+static SHOW_DESKTOP_PIN: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+/// Deadline of the tight re-anchor window, as milliseconds since `BURST_EPOCH`.
+///
+/// Set by the keyboard hook at the exact Win+D instant, read by the main loop so the probe starts
+/// immediately even if the hotkey channel event is coalesced/delayed. Deliberately a plain atomic:
+/// the hook must never touch a lock (see above).
+static SHOW_DESKTOP_BURST_DEADLINE: AtomicI64 = AtomicI64::new(0);
+static BURST_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn burst_now_ms() -> i64 {
+    BURST_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
+}
+
+pub fn set_show_desktop_pin_hwnds(hwnds: Vec<isize>) {
+    *SHOW_DESKTOP_PIN
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock() = hwnds;
+}
+
+/// Main-loop side: true while the shell's show-desktop Z-order transition is still settling.
+pub fn show_desktop_burst_active() -> bool {
+    SHOW_DESKTOP_BURST_DEADLINE.load(Ordering::Relaxed) > burst_now_ms()
+}
+
+fn pin_widgets_before_show_desktop() {
+    // Arm the tight probe window from inside the hook thread — no channel round-trip.
+    SHOW_DESKTOP_BURST_DEADLINE.store(burst_now_ms() + 1200, Ordering::Relaxed);
+    let Some(lock) = SHOW_DESKTOP_PIN.get() else {
+        return;
+    };
+    // Best effort: never block the hook on the main thread's 2 s list refresh.
+    let Some(guard) = lock.try_lock() else {
+        return;
+    };
+    // `SWP_ASYNCWINDOWPOS` is essential: these HWNDs are owned by the UI thread, and a synchronous
+    // SetWindowPos would marshal into it and block the hook for as long as that thread is busy.
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    unsafe {
+        for &h in guard.iter() {
+            let hwnd = HWND(h as *mut _);
+            // The list is refreshed every 2 s, so a widget may have been destroyed since then —
+            // an unchecked handle could already belong to another app after HWND recycling.
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+        }
+    }
+}
+
 pub fn set_hotkey_wake_target(hwnd: isize, msg: u32) {
     WAKE_HWND.store(hwnd, Ordering::Relaxed);
     WAKE_MSG.store(msg, Ordering::Relaxed);
@@ -131,6 +196,25 @@ pub fn set_fullscreen_bypass(bypass: bool) {
 
 pub fn set_native_compatibility_bypass(bypass: bool) {
     NATIVE_COMPATIBILITY_BYPASS.store(bypass, Ordering::Relaxed);
+}
+
+/// Lazily-initialised hook state.
+///
+/// The injected-event path used `STATE.get()` and silently did nothing until some *real* key had
+/// been pressed at least once, which made Win+Shift+S-style automation (and the accessibility tools
+/// that synthesize Win+D) miss the widget pin. Each injected branch initialised its own copy of the
+/// struct; this is the single definition.
+fn hook_state() -> &'static Mutex<HookState> {
+    STATE.get_or_init(|| {
+        Mutex::new(HookState {
+            win_down: false,
+            other_key: false,
+            win_down_at: None,
+            swallowed_key: 0,
+            swallowed_hotkey_vk: 0,
+            d_down: false,
+        })
+    })
 }
 
 /// Clears latched modifier/swallow state (called on desktop session unlock / power resume).
@@ -226,21 +310,50 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     unsafe {
         if code >= 0 {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            // Never re-intercept synthetic SendInput / keybd_event injections!
-            if (kb.flags.0 & LLKHF_INJECTED) != 0 {
-                return CallNextHookEx(None, code, wparam, lparam);
-            }
+            let injected = (kb.flags.0 & LLKHF_INJECTED) != 0;
 
             let vk = kb.vkCode as u16;
             let msg = wparam.0 as u32;
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+            // Never re-intercept synthetic SendInput / keybd_event injections as MacDesk HOTKEYS.
+            // But still let them drive the Win+D widget pin (Z-order only, no key swallowing) so
+            // accessibility tools / automation that show the desktop don't cause a widget blink.
+            if injected {
+                {
+                    let mut st = hook_state().lock();
+                    // Track the Win modifier from injected events too (they're still real
+                    // show-desktop gestures from accessibility/automation tools).
+                    if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
+                        st.win_down = is_down;
+                    }
+                    // Edge-triggered (auto-repeat skipped) and modifier-clean, i.e. the same
+                    // gesture the shell itself treats as "show desktop".
+                    let show_desktop_edge = is_down
+                        && vk == b'D' as u16
+                        && st.win_down
+                        && !st.d_down
+                        && !key_down(VK_MENU.0 as i32)
+                        && !key_down(VK_CONTROL.0 as i32)
+                        && !key_down(VK_SHIFT.0 as i32);
+                    if vk == b'D' as u16 {
+                        st.d_down = is_down;
+                    }
+                    drop(st);
+                    if show_desktop_edge {
+                        pin_widgets_before_show_desktop();
+                    }
+                }
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
             if NATIVE_COMPATIBILITY_BYPASS.load(Ordering::Relaxed) {
-                if let Some(state) = STATE.get() {
-                    let mut state = state.lock();
+                {
+                    let mut state = hook_state().lock();
                     state.win_down = false;
                     state.other_key = false;
                     state.win_down_at = None;
+                    state.d_down = false;
                     if is_up && (state.swallowed_key == vk || state.swallowed_hotkey_vk == vk) {
                         state.swallowed_key = 0;
                         state.swallowed_hotkey_vk = 0;
@@ -276,15 +389,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             }
 
             // 2. Win Key Pure-Tap vs Win+Combo State Machine (zero broken Win+D / Win+E / Win+Shift+S!)
-            let st_lock = STATE.get_or_init(|| {
-                Mutex::new(HookState {
-                    win_down: false,
-                    other_key: false,
-                    win_down_at: None,
-                    swallowed_key: 0,
-                    swallowed_hotkey_vk: 0,
-                })
-            });
+            let st_lock = hook_state();
 
             if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
                 let mut st = st_lock.lock();
@@ -308,6 +413,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     st.win_down = false;
                     st.other_key = false;
                     st.win_down_at = None;
+                    st.d_down = false;
                     drop(st);
                     if pure_tap {
                         enqueue_mask(MaskCmd::MaskAndWinUp(vk));
@@ -332,6 +438,11 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     st.other_key = false;
                     st.win_down_at = None;
                     st.swallowed_key = 0;
+                    st.d_down = false;
+                }
+                // Re-arm the Win+D edge as soon as D is released (holding it must not re-fire).
+                if is_up && vk == b'D' as u16 {
+                    st.d_down = false;
                 }
                 if is_up && st.swallowed_key != 0 && vk == st.swallowed_key {
                     st.swallowed_key = 0;
@@ -347,6 +458,18 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 }
                 if st.win_down && is_down {
                     st.other_key = true;
+                    // Win+D: pin desktop widgets topmost at the instant of the keypress, before
+                    // the shell raises its wallpaper host over them (issue #19 blink fix).
+                    // Edge-triggered: holding the combo repeats `D` keydown every ~30 ms, and each
+                    // repeat used to re-pin every widget *and* push the burst deadline out again, so
+                    // the widgets stayed pinned for as long as the key was held plus 1.2 s.
+                    let d_edge = vk == b'D' as u16 && !st.d_down;
+                    if vk == b'D' as u16 {
+                        st.d_down = true;
+                    }
+                    if d_edge && !shift && !ctrl && !alt {
+                        pin_widgets_before_show_desktop();
+                    }
                     if st.swallowed_key != 0 && vk == st.swallowed_key {
                         return LRESULT(1);
                     }
@@ -362,6 +485,14 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         enqueue_mask(MaskCmd::MaskOnly);
                         emit(HotkeyEvent::WinA);
                         return LRESULT(1);
+                    }
+                    // Issue #19: Win+D raises the shell wallpaper host above the widgets. Observe it
+                    // (never swallow — the OS must still show the desktop) so the app can re-anchor
+                    // widgets immediately instead of waiting for the slow periodic probe.
+                    // Only the first keydown of the gesture: emits on auto-repeat would keep
+                    // re-arming the main loop's 1.2 s topmost burst.
+                    if d_edge && !shift && !ctrl && !alt {
+                        emit(HotkeyEvent::ShowDesktop);
                     }
                     // Let all other Win+Key combos (Win+D, Win+E, Win+R, Win+Shift+S...) pass natively!
                     return CallNextHookEx(None, code, wparam, lparam);

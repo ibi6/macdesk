@@ -321,6 +321,57 @@ impl WidgetsView {
         self.slots.iter().any(|s| s.win.visible)
     }
 
+    /// Puts every widget in the Z-layer that matches the current shell state, and reports whether
+    /// the desktop is currently being shown.
+    ///
+    /// Widgets are `WS_EX_NOACTIVATE`, so Windows never notifies them when Win+D covers them. The
+    /// shell also keeps its wallpaper host raised for as long as the desktop stays shown — not just
+    /// during the animation — so "widget is buried, lift it" is not a state machine that converges:
+    /// a widget lifted out of the normal band reads as *not* buried, and the previous code therefore
+    /// never dropped it back, leaving every widget `TOPMOST` over app windows after the first Win+D.
+    /// Reconciling against an explicit "is the desktop shown" signal is what converges.
+    ///
+    /// `set_widget_topmost` is idempotent, so calling this every probe costs one style check per
+    /// widget and no Z-order churn.
+    ///
+    /// A widget covered by a wallpaper host while the predicate says "desktop not shown" is a
+    /// contradiction, and the wrong half is the one that leaves an invisible widget behind. Trust
+    /// visibility: pin it topmost so it is always seen, and the next tick demotes it back into the
+    /// desktop layer (which is anchored above *every* host, so it cannot be re-covered). That
+    /// converges in one extra tick instead of oscillating.
+    pub fn reconcile_desktop_layer(&mut self) -> bool {
+        if self.test_windows {
+            return false;
+        }
+        let showing = macdesk_win32::windows::desktop_is_showing();
+        let mut any_buried = false;
+        for slot in &mut self.slots {
+            if !slot.win.visible {
+                continue;
+            }
+            let hwnd = slot.win.hwnd_isize();
+            macdesk_win32::windows::set_widget_topmost(hwnd, showing);
+            if !showing && macdesk_win32::windows::widget_below_desktop_host(hwnd) {
+                macdesk_win32::windows::set_widget_topmost(hwnd, true);
+                any_buried = true;
+            }
+        }
+        showing || any_buried
+    }
+
+    /// Live, visible widget HWNDs for the keyboard-hook Win+D pre-emptive pin.
+    ///
+    /// The hook cannot ask the shell whether the desktop is about to be shown (it runs *before* the
+    /// toggle), so it pre-emptively pins these for a moment; the main loop then reconciles them
+    /// against the real shell state a frame later. Measured: that state settles within ~26 ms.
+    pub fn live_hwnds(&self) -> Vec<isize> {
+        self.slots
+            .iter()
+            .filter(|s| s.win.visible)
+            .map(|s| s.win.hwnd_isize())
+            .collect()
+    }
+
     pub fn drop_gpu_resources(&mut self) {
         for s in &mut self.slots {
             s.win.drop_gpu_resources();
@@ -794,7 +845,12 @@ impl WidgetsView {
                         }
                     }
                     WindowEvent::Deactivated => {
-                        if !self.test_windows { macdesk_win32::windows::send_window_to_bottom(slot.win.hwnd_isize()); }
+                        if !self.test_windows {
+                            // Back into the DESKTOP layer (above wallpaper, below every app
+                            // window) — not HWND_BOTTOM, which would drop it under Progman and
+                            // let the wallpaper paint over it.
+                            macdesk_win32::windows::set_widget_topmost(slot.win.hwnd_isize(), false);
+                        }
                     }
                     _ => {}
                 }
@@ -843,7 +899,15 @@ impl WidgetsView {
             let was_visible = slot.win.visible;
             slot.win.show();
             if !was_visible && !self.test_windows {
-                macdesk_win32::windows::send_window_to_bottom(slot.win.hwnd_isize());
+                // `show()` places desktop_layer windows at HWND_BOTTOM (under Progman) because the
+                // gfx crate cannot see the shell's host windows; re-anchor into the correct band.
+                // If the desktop happens to be shown right now (Win+D), the desktop layer would be
+                // behind the raised wallpaper host, so use the live shell state instead of a
+                // hard-coded "demote".
+                macdesk_win32::windows::set_widget_topmost(
+                    slot.win.hwnd_isize(),
+                    macdesk_win32::windows::desktop_is_showing(),
+                );
             }
 
             let (cw, ch) = widget_card_dims(&item.size);
