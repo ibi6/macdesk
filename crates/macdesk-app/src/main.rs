@@ -37,7 +37,7 @@ use macdesk_gfx::{
 use macdesk_win32::drag_drop::start_file_drag_out;
 use macdesk_win32::keyhook::{
     configure_hotkeys, reset_hook_state, set_fullscreen_bypass, set_native_compatibility_bypass, set_hotkey_wake_target,
-    spawn_keyboard_hook_thread, stop_keyboard_hook_thread, HotkeyEvent,
+    show_desktop_burst_active, spawn_keyboard_hook_thread, stop_keyboard_hook_thread, HotkeyEvent,
 };
 use macdesk_win32::net_stats::{query_self_telemetry, reclaim_idle_working_set, ProcessTelemetry};
 use macdesk_win32::osd_suppress::{
@@ -52,7 +52,7 @@ use macdesk_win32::util::{
 };
 use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
 use macdesk_win32::windows::{
-    close_window, copy_text_to_clipboard, focus_window, get_cursor_pos, secondary_monitor_rects,
+    close_window, copy_text_to_clipboard, get_cursor_pos, secondary_monitor_rects,
     get_primary_monitor_rects,
     get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
     power_action, primary_bottom_taskbar_height_px,
@@ -544,6 +544,9 @@ fn run() -> anyhow::Result<()> {
     if !is_test_run {
         spawn_keyboard_hook_thread(hk_tx);
     }
+    // Issue #19: window activation now runs off the UI thread, so the UIPI-blocked notice has to
+    // come back to the main loop instead of being opened from the worker.
+    let (focus_blocked_tx, focus_blocked_rx) = unbounded::<()>();
 
     if open_settings_on_start {
         settings.open_tab(0);
@@ -597,6 +600,16 @@ fn run() -> anyhow::Result<()> {
     let mut temp_taskbar_for_tray = false;
     let mut native_tray_seen = false;
     let mut last_tray_probe = Instant::now() - Duration::from_secs(1);
+    // Issue #19: Win+D raises the shell's wallpaper host above the HWND_BOTTOM widgets and never
+    // notifies them (WS_EX_NOACTIVATE), so poll the Z-order and lift any buried widget back up.
+    // After a Win+D we enter a short burst window with a much tighter probe interval — the shell
+    // lifts the host over several frames, so one shot could run before the burial and miss it.
+    let mut last_widget_anchor_probe = Instant::now() - Duration::from_secs(1);
+    let mut widget_anchor_burst_until: Option<Instant> = None;
+    // Hook writes a burst timestamp directly at the Win+D keypress (channel events can be
+    // coalesced/delayed); track the rising/falling edge so we unpin exactly once when it ends.
+    let mut was_in_anchor_burst = false;
+    let mut last_widget_pin_sync = Instant::now() - Duration::from_secs(2);
     let mut pre_compat_taskbar_visible = false;
     let mut session_locked = false;
     let mut prev_mouse_down = false;
@@ -1588,8 +1601,31 @@ fn run() -> anyhow::Result<()> {
                     let log_screen_w = screen_w as f32 / menubar.win.dpi_scale.max(0.5);
                     actions.push(AppAction::ToggleControlCenter(log_screen_w - 220.0));
                 }
+                HotkeyEvent::ShowDesktop => {
+                    // The hook already pinned the widgets at the keypress and armed the burst
+                    // atomically; this path only matters if that pin was lost to a lock collision.
+                    // It never re-pins on a late event, which would leave widgets over app windows.
+                    if !show_desktop_burst_active() {
+                        widget_anchor_burst_until = Some(Instant::now() + Duration::from_millis(1200));
+                    }
+                }
             }
         }
+
+        // Win+D transition finished: recompute each widget's layer from the actual shell state.
+        // If the desktop is still shown the widgets must stay topmost (the shell keeps its wallpaper
+        // host raised); otherwise they return to the desktop layer so real app windows cover them
+        // again. Fired on the falling edge of the hook-recorded burst — the hotkey channel event may
+        // never arrive, so the timer alone cannot be trusted.
+        //
+        // Computed once for the whole iteration: nothing between here and the probe below can change
+        // either timer, and the hook atomic is read on the same tick.
+        let in_anchor_burst = show_desktop_burst_active()
+            || widget_anchor_burst_until.is_some_and(|t| Instant::now() < t);
+        if was_in_anchor_burst && !in_anchor_burst {
+            widgets.reconcile_desktop_layer();
+        }
+        was_in_anchor_burst = in_anchor_burst;
 
         // Event-driven cursor hit-regions + click-outside dismiss + hot corners!
         // Powered by Win32 Raw Input (`WM_INPUT`), so when mouse is stationary ZERO cursor syscalls run!
@@ -1614,6 +1650,33 @@ fn run() -> anyhow::Result<()> {
         {
             last_wake_peripheral_refresh = Some(Instant::now());
             devices_refresh_due = Some(Instant::now() + Duration::from_millis(900));
+        }
+        // Issue #19: Win+D ("show desktop") lifts the shell wallpaper host above the HWND_BOTTOM
+        // widgets and never notifies them (WS_EX_NOACTIVATE). During the short burst after Win+D
+        // check every frame — the shell raises the host within ~60ms, so a slow probe is a visible
+        // blink. Otherwise fall back to a cheap 400ms safety net.
+        let anchor_interval = if in_anchor_burst {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(400)
+        };
+        if last_widget_pin_sync.elapsed() >= Duration::from_secs(2) {
+            last_widget_pin_sync = Instant::now();
+            macdesk_win32::keyhook::set_show_desktop_pin_hwnds(widgets.live_hwnds());
+        }
+        if last_widget_anchor_probe.elapsed() >= anchor_interval {
+            last_widget_anchor_probe = Instant::now();
+            // Same reconciler in both modes: during the burst it just runs at 60 Hz so the widget
+            // lands in the right layer within a frame of the shell's state changing (that state
+            // settles ~26 ms after the keypress), instead of up to a probe interval later.
+            widgets.reconcile_desktop_layer();
+        }
+        while focus_blocked_rx.try_recv().is_ok() {
+            overlays.open(ActiveOverlay::Notice {
+                title: "该窗口以管理员权限运行，系统限制恢复".into(),
+                subtitle: "请打开「偏好设置 -> 外观与通用」点击「以管理员身份重启」".into(),
+                expires_at: Instant::now() + Duration::from_millis(3600),
+            });
         }
         // Issue #17: the revealed native tray flyout also closes on its own (Esc, clicking the
         // desktop, Explorer restarting). Notice that, refresh the settings button, and give the
@@ -2635,6 +2698,10 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::ShowInFolder(p) => show_in_folder(&p),
                 AppAction::FocusWindow(h) => {
+                    // Issue #19: focusing a window costs 20-70ms (AttachThreadInput + foreground
+                    // handoff). Running it inline dropped 4-12 frames at 180Hz — the "点击程序坞
+                    // 图标会卡一会". Hand the whole carry+focus sequence to a worker and report the
+                    // UIPI-blocked case back through `focus_blocked_tx`.
                     let mut carried = false;
                     if let Some(monitor) = launch_monitor {
                         carried = !macdesk_win32::windows::window_is_on_monitor(h, monitor);
@@ -2642,28 +2709,29 @@ fn run() -> anyhow::Result<()> {
                             macdesk_win32::windows::move_window_to_monitor(h, monitor);
                         }
                     }
-                    if !focus_window(h) {
-                        logger.warn(
-                            "window",
-                            "目标最小化窗口以管理员权限运行，Windows UIPI 拦截了非管理员恢复请求",
-                        );
-                        overlays.open(ActiveOverlay::Notice {
-                            title: "该窗口以管理员权限运行，系统限制恢复".into(),
-                            subtitle: "请打开「偏好设置 -> 外观与通用」点击「以管理员身份重启」".into(),
-                            expires_at: Instant::now() + Duration::from_millis(3600),
-                        });
-                    } else if carried {
-                        // Focus can make some apps re-apply their own remembered placement.
-                        macdesk_win32::windows::schedule_monitor_correction(h, launch_monitor.unwrap());
-                        logger.debug("window", "将已运行窗口搬到程序坞所在屏");
-                    }
+                    let correction = if carried { launch_monitor } else { None };
+                    let tx = focus_blocked_tx.clone();
+                    let log = logger.clone();
+                    macdesk_win32::windows::focus_window_async(h, move |ok| {
+                        if !ok {
+                            let _ = tx.send(());
+                            log.warn(
+                                "window",
+                                "目标最小化窗口以管理员权限运行，Windows UIPI 拦截了非管理员恢复请求",
+                            );
+                        } else if let Some(monitor) = correction {
+                            // Focus can make some apps re-apply their own remembered placement.
+                            macdesk_win32::windows::schedule_monitor_correction(h, monitor);
+                            log.debug("window", "将已运行窗口搬到程序坞所在屏");
+                        }
+                    });
                 }
                 AppAction::MinimizeWindow(h) => {
                     if let Some(monitor) = launch_monitor.filter(|rect| {
                         !macdesk_win32::windows::window_is_on_monitor(h, *rect)
                     }) {
                         if macdesk_win32::windows::move_window_to_monitor(h, monitor) {
-                            focus_window(h);
+                            macdesk_win32::windows::focus_window_async(h, |_| {});
                         }
                     } else {
                         minimize_window(h);
@@ -2698,7 +2766,7 @@ fn run() -> anyhow::Result<()> {
                         if let Some(monitor) = launch_monitor {
                             macdesk_win32::windows::move_window_to_monitor(target, monitor);
                         }
-                        focus_window(target);
+                        macdesk_win32::windows::focus_window_async(target, |_| {});
                     }
                 }
                 AppAction::PinFileToDock(p) => {
@@ -4453,6 +4521,15 @@ fn run() -> anyhow::Result<()> {
             if !actions.is_empty() && !any_animating {
                 // Immediately dispatch newly queued actions (e.g. hover preview timer firing) without sleeping!
                 woke_from_sleep = false;
+            } else if in_anchor_burst && !any_animating {
+                // Issue #19: after Win+D the shell raises its wallpaper host over several frames.
+                // The loop is otherwise 0Hz event-driven (it would sleep until the next clock tick),
+                // so the re-anchor probe would never run during the transition and the widgets would
+                // visibly blink out then pop back. Stay awake at ~60Hz until the Z-order settles.
+                // Only when nothing is animating: this branch pre-empts the animation pacer below,
+                // and a fixed 16ms sleep would hold running animations at 60Hz instead of VSync.
+                MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                woke_from_sleep = false;
             } else if any_animating || pace_non_anim_burst {
                 // On 180Hz/240Hz monitors with software WARP, pace continuous spring animations
                 // smoothly to ~90Hz (~11ms) so 16 WARP CPU threads never thrash while Hardware GPU
@@ -4548,6 +4625,16 @@ fn run() -> anyhow::Result<()> {
                     }
                     if let Some(due) = backdrop_due_at {
                         ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().clamp(1, 160) as u32);
+                    }
+                    // Issue #19: wake in time for the desktop-layer reconcile even when otherwise
+                    // idle, so a non-hook "show desktop" is picked up within ~400ms instead of a
+                    // whole clock tick. Only when there is a widget on screen to reconcile — with
+                    // every widget hidden this would otherwise wake the loop at 2.5Hz forever and
+                    // erode the 0Hz idle design for no benefit.
+                    if widgets.any_visible() {
+                        let rem = Duration::from_millis(400)
+                            .saturating_sub(last_widget_anchor_probe.elapsed());
+                        ms = ms.min(rem.as_millis().clamp(16, 400) as u32);
                     }
                     if let Some(due) = work_area_recheck_at {
                         ms = ms.min(due.saturating_duration_since(Instant::now()).as_millis().max(1) as u32);
