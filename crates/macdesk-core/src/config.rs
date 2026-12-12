@@ -9,6 +9,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Write a profile file through a sibling on the same volume. Never remove
+/// the last good copy when the destination is locked or a write fails.
+pub fn write_state_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MacDeskConfig {
@@ -1396,30 +1414,15 @@ impl ConfigStore {
 
     fn save_config_to_file(dir: &Path, file: &Path, data: &MacDeskConfig) -> Result<()> {
         let _guard = CONFIG_WRITE_LOCK.lock();
-        fs::create_dir_all(dir)?;
-        let json = serde_json::to_string_pretty(data)?;
-        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = file.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        let json = serde_json::to_vec_pretty(data)?;
+        // Saving after fallback recovery must not rotate corrupt data into the backup.
+        if let Ok(previous) = fs::read(file)
+            && serde_json::from_slice::<MacDeskConfig>(&previous).is_ok()
         {
-            let mut f = File::create(&tmp)?;
-            f.write_all(json.as_bytes())?;
-            let _ = f.sync_all();
+            write_state_file(&dir.join("config.json.bak"), &previous)
+                .context("保存配置备份失败")?;
         }
-        if file.exists() {
-            let _ = fs::copy(file, file.with_extension("json.bak"));
-        }
-        if let Err(first_err) = fs::rename(&tmp, file) {
-            // Windows fs::rename does not overwrite existing files on some setups:
-            // under CONFIG_WRITE_LOCK, remove target only after .bak exists, then rename atomically.
-            let _ = fs::remove_file(file);
-            if let Err(second_err) = fs::rename(&tmp, file) {
-                let _ = fs::remove_file(&tmp);
-                return Err(anyhow::anyhow!(
-                    "atomic config rename failed: {first_err}; retry: {second_err}"
-                ));
-            }
-        }
-        Ok(())
+        write_state_file(file, &json).context("保存配置失败")
     }
 
     pub fn save_original_once(&mut self, orig: OriginalSystemSnapshot) -> Result<()> {
@@ -1430,19 +1433,11 @@ impl ConfigStore {
     }
 
     fn write_original_once(orig_file: &Path, orig: &OriginalSystemSnapshot) -> Result<()> {
-        if orig_file.exists() {
+        let _guard = CONFIG_WRITE_LOCK.lock();
+        if orig_file.try_exists()? {
             return Ok(());
         }
-        if let Some(parent) = orig_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(orig)?;
-        let tmp = orig_file.with_extension("json.tmp");
-        fs::write(&tmp, &json)?;
-        if fs::rename(&tmp, orig_file).is_err() {
-            fs::write(orig_file, &json)?;
-            let _ = fs::remove_file(&tmp);
-        }
+        write_state_file(orig_file, &serde_json::to_vec_pretty(orig)?)?;
         Ok(())
     }
 
@@ -1499,6 +1494,11 @@ mod tests {
         let recovered = ConfigStore::load_from(&dir).unwrap();
         assert_eq!(recovered.data.dock.icon_size, 62.0);
         assert_eq!(recovered.data.theme, "dark");
+
+        recovered.save().unwrap();
+        let backup = fs::read(dir.join("config.json.bak")).unwrap();
+        let cfg: MacDeskConfig = serde_json::from_slice(&backup).unwrap();
+        assert_eq!(cfg.dock.icon_size, 62.0);
 
         // Write-once original snapshot
         let mut s2 = recovered;

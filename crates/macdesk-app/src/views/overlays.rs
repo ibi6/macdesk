@@ -2244,7 +2244,7 @@ impl OverlayHost {
                     true,
                 );
                 c.draw_text_ex(
-                    &format!("当前版本 v{} · 升级会关闭 MacDesk、覆盖程序文件并自动重新打开", snap.update.current_version),
+                    &format!("当前版本 v{} · 稍后会在后台下载，30 分钟后再次提醒", snap.update.current_version),
                     RectF::new(panel.x + 22.0, panel.y + 46.0, panel.w - 44.0, 18.0),
                     11.0,
                     TextWeight::Normal,
@@ -2271,11 +2271,11 @@ impl OverlayHost {
                 let foot_y = panel.bottom() - 46.0;
                 let later_r = RectF::new(panel.right() - 190.0, foot_y, 76.0, 30.0);
                 let install_r = RectF::new(panel.right() - 106.0, foot_y, 94.0, 30.0);
-                let busy = snap.update.downloading;
+                let busy = snap.update.downloading || snap.update.checking || snap.update.installing;
                 draw_pill_button(
                     c,
                     later_r,
-                    if busy { "后台下载" } else { "稍后" },
+                    if snap.update.downloading { "后台下载" } else { "稍后" },
                     false,
                     hover_pos.is_some_and(|(hx, hy)| later_r.contains(hx, hy)),
                     theme,
@@ -2283,20 +2283,15 @@ impl OverlayHost {
                 draw_pill_button(
                     c,
                     install_r,
-                    if busy { "下载中..." } else { "立即升级" },
+                    if snap.update.installing { "安装中..." } else if snap.update.checking { "检查中..." } else if busy { "下载中..." } else { "立即升级" },
                     true,
                     hover_pos.is_some_and(|(hx, hy)| install_r.contains(hx, hy)),
                     theme,
                 );
-                // 稍后 keeps the download running and re-offers the card later; only an in-flight
-                // download falls back to a plain close (the label already reads 后台下载).
+                // Deferring an in-flight install cancels auto-install and keeps the reminder.
                 hits.push(Hit {
                     rect: later_r,
-                    kind: if busy {
-                        OverlayHitKind::Close
-                    } else {
-                        OverlayHitKind::ActionAndClose(AppAction::DeferUpdate)
-                    },
+                    kind: OverlayHitKind::ActionAndClose(AppAction::DeferUpdate),
                 });
                 if !busy {
                     hits.push(Hit {

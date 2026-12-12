@@ -1212,9 +1212,8 @@ unsafe fn activate_restored_window(hwnd: HWND, pid: u32) {
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
-        // Use the shared AttachThreadInput + Z-order foreground handoff so waking
-        // hidden tray apps from the background worker thread NEVER gets stuck behind another app!
-        crate::windows::focus_window(hwnd_to_isize(hwnd));
+        // The launch worker owns no windows and can wait for other background activations.
+        crate::windows::focus_window_serial(hwnd_to_isize(hwnd));
     }
 }
 
@@ -1312,6 +1311,9 @@ fn try_restore_matching_exe_window(target_exe_low: &str, target_norm: &str) -> b
 /// Smartly wakes an already-running tray / background-resident app (WeChat / Weixin / QQ /
 /// DingTalk / Feishu / Steam / Clash / NetEase CloudMusic / etc.) when clicked from the Dock
 /// or Launchpad, instead of spawning a duplicate process or second login window!
+///
+/// Call only on a worker that owns no windows. Restoring a tray window may
+/// wait for a foreground handoff that needs the UI thread to pump messages.
 ///
 /// Strategy:
 /// 1. Resolve `.lnk` shortcut to the real target `.exe` (with WeChat/Weixin & QQ/QQNT alias normalization).

@@ -1226,11 +1226,6 @@ pub fn scan_desktop_windows(
                     }
                 }
             }
-            if is_cloaked(hwnd) {
-                ctx.saw_cloaked = true;
-                return BOOL(1);
-            }
-
             if matches!(
                 cls.as_str(),
                 "Progman"
@@ -1283,12 +1278,35 @@ pub fn scan_desktop_windows(
                 None
             };
 
+            // Ignore tiny or offscreen helpers before checking for a pending restore.
+            if !minimized && rect.is_some_and(|r| {
+                r.width() < 48 || r.height() < 48 || r.right <= -10000 || r.bottom <= -10000
+            }) {
+                return BOOL(1);
+            }
+
+            let frame = cls == "ApplicationFrameWindow";
+            let exe_path = if frame {
+                packaged_frame_app_id(hwnd).map(|id| format!("shell:AppsFolder\\{id}"))
+                    .unwrap_or_else(|| query_exe_path(pid))
+            } else {
+                query_exe_path(pid)
+            };
+            let is_borderless_or_topmost = (style & WS_CAPTION.0) == 0
+                || (ex & WS_EX_TOPMOST.0) != 0
+                || (ex & WS_EX_TRANSPARENT.0) != 0;
+            if is_known_hud_overlay_window(&exe_path, &cls, &title, is_borderless_or_topmost) {
+                return BOOL(1);
+            }
+            // Only listable windows should trigger a rescan. Cloaked windows
+            // contribute no visible coverage to the Dock or menu bar.
+            if is_cloaked(hwnd) {
+                ctx.saw_cloaked = true;
+                return BOOL(1);
+            }
+
             if !minimized {
                 if let Some(r) = rect {
-                    // Filter out zero-size / tiny / offscreen hidden helper windows
-                    if r.width() < 48 || r.height() < 48 || r.right <= -10000 || r.bottom <= -10000 {
-                        return BOOL(1);
-                    }
                     let visible_rect = visible_window_rect(hwnd).unwrap_or(r);
                     let is_true_fullscreen = fullscreen_geometry(visible_rect, ctx.mon_rect, maximized, style);
                     if maximized && ctx.top_bar_h > 0 && (hid == ctx.fg_id || hid == ctx.fg_root_owner)
@@ -1317,19 +1335,6 @@ pub fn scan_desktop_windows(
                 }
             }
 
-            let frame = cls == "ApplicationFrameWindow";
-            let exe_path = if frame {
-                packaged_frame_app_id(hwnd).map(|id| format!("shell:AppsFolder\\{id}"))
-                    .unwrap_or_else(|| query_exe_path(pid))
-            } else {
-                query_exe_path(pid)
-            };
-            let is_borderless_or_topmost = (style & WS_CAPTION.0) == 0
-                || (ex & WS_EX_TOPMOST.0) != 0
-                || (ex & WS_EX_TRANSPARENT.0) != 0;
-            if is_known_hud_overlay_window(&exe_path, &cls, &title, is_borderless_or_topmost) {
-                return BOOL(1);
-            }
             let app_name = if frame { title.clone() } else { friendly_app_name(&exe_path, &title) };
 
             ctx.windows.push(WindowInfo {
@@ -1779,13 +1784,32 @@ unsafe fn restore_iconic_or_hidden_hwnd(w: HWND) {
     }
 }
 
-/// Reliably restores and brings ANY desktop window to the very front & keyboard focus,
-/// including Delphi `TApplication`-owned windows (AIDA64, Total Commander, etc.) and
-/// triggers from `WS_EX_NOACTIVATE` Dock/MenuBar surfaces on Windows 10/11!
-///
-/// Returns `false` ONLY when a minimized window belongs to an Administrator (elevated) process
-/// and Windows UIPI blocks our non-elevated process from restoring it.
+// Parallel AttachThreadInput calls can interfere with each other's foreground
+// handoff. Only workers without windows may wait here, since the lock holder
+// may need the UI thread to process messages to finish its handoff.
+static FOCUS_SERIAL: Mutex<()> = Mutex::new(());
+
+/// Activate immediately when possible. A busy worker may need this window thread
+/// to pump messages, so queue competing requests instead of blocking or overlapping.
+/// `false` reports an immediate elevation failure. `true` includes queued requests.
+/// Use `focus_window_async` when the caller needs the eventual result.
 pub fn focus_window(hwnd_id: isize) -> bool {
+    let Some(_guard) = FOCUS_SERIAL.try_lock() else {
+        focus_window_async(hwnd_id, |_| {});
+        return true;
+    };
+    focus_window_inner(hwnd_id)
+}
+
+/// Serializes background activations. Only call on a worker that owns no windows.
+/// Returns the same result as [`focus_window`].
+pub(crate) fn focus_window_serial(hwnd_id: isize) -> bool {
+    let _guard = FOCUS_SERIAL.lock();
+    focus_window_inner(hwnd_id)
+}
+
+/// The activation itself, shared by `focus_window` and `focus_window_serial`.
+fn focus_window_inner(hwnd_id: isize) -> bool {
     unsafe {
         let base_hwnd = hwnd_from_isize(hwnd_id);
         if !IsWindow(Some(base_hwnd)).as_bool() {
@@ -1942,36 +1966,30 @@ pub fn focus_window(hwnd_id: isize) -> bool {
     }
 }
 
-/// Serialises off-thread activations.
-///
-/// `focus_window` attaches to the target's input queue and calls `SetForegroundWindow`; two of them
-/// running concurrently attach to the same queues and undo each other, which shows up as "clicked
-/// two Dock icons, the first app ended up in front". A plain mutex is enough of a fix — one
-/// activation is 20-70 ms, so a queued click is at most that late — and it keeps the recall path
-/// free of a second background worker.
-static FOCUS_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
-
-/// Runs `focus_window` off the caller's thread and reports the UIPI result back.
-///
-/// `focus_window` measures 20-70 ms on a real app window because it does a synchronous
-/// `AttachThreadInput` + foreground handoff. On the 180 Hz main loop that is 4-12 dropped
-/// frames, which is exactly the "点击程序坞图标会卡一会" in issue #19. The hotkey path never
-/// showed it because it does not run this on the UI thread.
-///
-/// `on_done` runs on the worker thread with `true` when the window was focused, `false` only
-/// when UIPI blocked a non-elevated restore of an elevated window.
+/// Queue Dock activations in click order without waiting for a foreground handoff
+/// on the UI thread. Callbacks run on this same worker after releasing the lock.
 pub fn focus_window_async<F>(hwnd_id: isize, on_done: F)
 where
     F: FnOnce(bool) + Send + 'static,
 {
-    std::thread::spawn(move || {
-        let ok = {
-            let gate = FOCUS_SERIAL.get_or_init(|| Mutex::new(()));
-            let _guard = gate.lock();
-            focus_window(hwnd_id)
-        };
-        on_done(ok);
+    type Request = (isize, Box<dyn FnOnce(bool) + Send>);
+    static QUEUE: OnceLock<std::sync::mpsc::Sender<Request>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Request>();
+        std::thread::Builder::new()
+            .name("macdesk-focus".into())
+            .spawn(move || {
+                for (hwnd, done) in rx {
+                    let result = focus_window_serial(hwnd);
+                    done(result);
+                }
+            })
+            .expect("start Dock focus worker");
+        tx
     });
+    queue
+        .send((hwnd_id, Box::new(on_done)))
+        .expect("Dock focus worker exited");
 }
 
 pub fn minimize_window(hwnd_id: isize) {
@@ -3239,6 +3257,7 @@ pub fn set_keep_awake(enabled: bool) {
 }
 
 pub fn show_desktop() {
+    crate::keyhook::pin_widgets_before_show_desktop();
     unsafe {
         keybd_event(VK_LWIN.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
         keybd_event(VK_D.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
@@ -3848,58 +3867,6 @@ pub fn undock_real_window(hwnd_id: isize, original_rect: Option<ScreenRect>) {
     }
 }
 
-/// Sends an inline quick-reply from a Stage Wall card directly into a target app window:
-/// copies UTF-16 text to clipboard, focuses the target window, dispatches Ctrl+V + Enter via SendInput.
-pub fn send_reply_to_window(hwnd_id: isize, text: &str, restore_hwnd: Option<isize>) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || hwnd_id == 0 {
-        return;
-    }
-    copy_text_to_clipboard(trimmed);
-    focus_window(hwnd_id);
-    std::thread::sleep(std::time::Duration::from_millis(85));
-
-    unsafe {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-            KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_RETURN,
-        };
-        let make = |vk: u16, up: bool| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: 0,
-                    dwFlags: if up {
-                        KEYEVENTF_KEYUP
-                    } else {
-                        KEYBD_EVENT_FLAGS(0)
-                    },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        // Ctrl+V paste
-        let paste = [
-            make(VK_CONTROL.0, false),
-            make(b'V' as u16, false),
-            make(b'V' as u16, true),
-            make(VK_CONTROL.0, true),
-        ];
-        let _ = SendInput(&paste, std::mem::size_of::<INPUT>() as i32);
-        std::thread::sleep(std::time::Duration::from_millis(65));
-        // Enter submit
-        let enter = [make(VK_RETURN.0, false), make(VK_RETURN.0, true)];
-        let _ = SendInput(&enter, std::mem::size_of::<INPUT>() as i32);
-    }
-
-    if let Some(back) = restore_hwnd {
-        std::thread::sleep(std::time::Duration::from_millis(90));
-        focus_window(back);
-    }
-}
-
 /// Pure geometry helper: returns how many physical pixels a visible, non-autohide bottom
 /// Windows taskbar occupies so the MacDesk Dock can float cleanly above it instead of being covered.
 pub fn compute_bottom_taskbar_lift_px(
@@ -3992,12 +3959,29 @@ mod tests {
         assert!(hidden_main_window_is_safe("mmui::MainWindow", ""));
     }
 
+    // Isolate the two foreground fixtures before either test creates a window.
+    static RESTORE_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn restoring_minimized_windows_preserves_native_maximized_state() {
+        check_native_restore(false);
+    }
+
+    #[test]
+    fn foreground_handoff_preserves_maximize_state_across_window_threads() {
+        check_native_restore(true);
+    }
+
+    fn check_native_restore(background: bool) {
+        use std::sync::mpsc::{sync_channel, TryRecvError};
+        use std::time::{Duration, Instant};
         use windows::Win32::UI::WindowsAndMessaging::{
-            PM_REMOVE, PeekMessageW, WS_OVERLAPPEDWINDOW,
+            PeekMessageW, PM_REMOVE, WS_OVERLAPPEDWINDOW,
         };
 
+        let _test = RESTORE_TEST
+            .try_lock_for(Duration::from_secs(10))
+            .expect("previous restore fixture did not finish");
         unsafe {
             let class = to_wide("STATIC");
             let title = to_wide("MacDesk restore regression fixture");
@@ -4034,105 +4018,88 @@ mod tests {
                         SW_SHOWNOACTIVATE
                     },
                 );
+                assert_eq!(IsZoomed(hwnd).as_bool(), maximized);
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 assert!(IsIconic(hwnd).as_bool());
-                assert!(focus_window(hwnd_to_isize(hwnd)));
-                let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
-                    let _ = DispatchMessageW(&msg);
+
+                let started = Instant::now();
+                let (sender, receiver) = sync_channel(1);
+                if background {
+                    focus_window_async(hwnd_to_isize(hwnd), move |ok| {
+                        let _ = sender.send(ok);
+                    });
+                } else {
+                    sender.send(focus_window(hwnd_to_isize(hwnd))).unwrap();
                 }
-                assert!(!IsIconic(hwnd).as_bool(), "window must restore");
-                assert_eq!(
-                    IsZoomed(hwnd).as_bool(),
-                    maximized,
-                    "restore must retain pre-minimize state"
-                );
+
+                // The handoff can need our message pump before the worker returns.
+                // Bound each batch so a busy queue cannot starve the timeout.
+                let mut finished = false;
+                loop {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(2),
+                        "restore timed out (background={background}, maximized={maximized}, finished={finished})"
+                    );
+                    let mut msg = MSG::default();
+                    for _ in 0..32 {
+                        if !PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                            break;
+                        }
+                        let _ = DispatchMessageW(&msg);
+                    }
+                    if !finished {
+                        match receiver.try_recv() {
+                            Ok(ok) => {
+                                assert!(ok, "unexpected elevation failure");
+                                finished = true;
+                            }
+                            Err(TryRecvError::Empty) => {}
+                            Err(TryRecvError::Disconnected) => panic!("activation worker exited"),
+                        }
+                    }
+                    if finished && !IsIconic(hwnd).as_bool() && IsZoomed(hwnd).as_bool() == maximized {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         }
     }
 
     #[test]
-    fn foreground_handoff_preserves_maximize_state_across_window_threads() {
-        use std::time::{Duration, Instant};
-        use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+    fn dock_activations_use_one_worker_and_complete_in_order() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..32 {
+            let sender = tx.clone();
+            focus_window_async(0, move |ok| {
+                let _ = sender.send((i, ok, std::thread::current().id()));
+            });
+        }
+        drop(tx);
+        let mut worker = None;
+        for i in 0..32 {
+            let (index, ok, id) = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(ok);
+            assert_eq!(index, i);
+            assert_eq!(id, *worker.get_or_insert(id));
+            assert_ne!(id, std::thread::current().id());
+        }
+    }
 
+    #[test]
+    fn synchronous_focus_does_not_wait_for_an_in_flight_activation() {
+        use std::time::Duration;
+
+        // A null HWND exercises the lock path without changing the foreground.
+        let timeout = Duration::from_secs(2);
+        let _guard = FOCUS_SERIAL.try_lock_for(timeout).expect("busy focus lock");
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let thread = std::thread::spawn(move || unsafe {
-            let class = to_wide("STATIC");
-            let title = to_wide("MacDesk async restore regression fixture");
-            let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                PCWSTR(class.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
-                100,
-                100,
-                480,
-                320,
-                None,
-                None,
-                None,
-                None,
-            )
-            .expect("create async regression window");
-            sender.send(hwnd_to_isize(hwnd)).unwrap();
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = DispatchMessageW(&msg);
-                if !IsWindow(Some(hwnd)).as_bool() {
-                    break;
-                }
-            }
+        std::thread::spawn(move || {
+            let _ = sender.send(focus_window(0));
         });
-        struct WindowThreadGuard(isize, Option<std::thread::JoinHandle<()>>);
-        impl Drop for WindowThreadGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(hwnd_from_isize(self.0)),
-                        WM_CLOSE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-                if let Some(thread) = self.1.take() {
-                    thread.join().unwrap();
-                }
-            }
-        }
-        let window_id = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
-        let _guard = WindowThreadGuard(window_id, Some(thread));
-        let wait_for = |condition: &dyn Fn() -> bool| {
-            let started = Instant::now();
-            while !condition() {
-                assert!(
-                    started.elapsed() < Duration::from_secs(2),
-                    "native async window transition timed out"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        unsafe {
-            let hwnd = hwnd_from_isize(window_id);
-            for maximized in [false, true] {
-                let _ = ShowWindowAsync(
-                    hwnd,
-                    if maximized {
-                        SW_SHOWMAXIMIZED
-                    } else {
-                        SW_SHOWNOACTIVATE
-                    },
-                );
-                wait_for(&|| {
-                    IsWindowVisible(hwnd).as_bool() && IsZoomed(hwnd).as_bool() == maximized
-                });
-                let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
-                wait_for(&|| IsIconic(hwnd).as_bool());
-                assert!(focus_window(window_id));
-                wait_for(&|| !IsIconic(hwnd).as_bool());
-                assert_eq!(IsZoomed(hwnd).as_bool(), maximized);
-            }
-        }
+        assert!(receiver.recv_timeout(timeout).expect("focus waited on a worker"));
     }
 
     #[test]

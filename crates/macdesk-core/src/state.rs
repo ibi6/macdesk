@@ -288,6 +288,7 @@ pub struct ProxyStatus {
 pub struct UpdateStatus {
     pub checking: bool,
     pub downloading: bool,
+    pub installing: bool,
     pub has_update: bool,
     pub current_version: String,
     pub latest_version: String,
@@ -296,10 +297,22 @@ pub struct UpdateStatus {
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
+    /// SHA-256 from the GitHub asset or its official release manifest.
+    /// Without one, only the manual release page is available.
+    pub asset_sha256: Option<[u8; 32]>,
     pub downloaded_path: String,
     pub checked_at: String,
     pub status_text: String,
     pub error: String,
+}
+
+impl UpdateStatus {
+    pub fn can_download(&self) -> bool {
+        self.has_update
+            && !self.asset_url.trim().is_empty()
+            && !self.asset_name.trim().is_empty()
+            && self.asset_sha256.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default)]

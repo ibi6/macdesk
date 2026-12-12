@@ -1,3 +1,4 @@
+use crate::updater_flow::{AssetIdentity, InstallFailure, InstallRequest, UpdateEvent};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use macdesk_core::dock_metrics::ScreenRect;
 use macdesk_core::ai_quota::{collect_local_ai_quota, AiProviderQuota, AiQuotaCollector, AiQuotaSnapshot};
@@ -8,7 +9,7 @@ use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
 use macdesk_core::state::{
     AppCatalogItem, AudioState, MediaState, NotificationItem, PeripheralBattery, ProxyStatus,
-    SystemStats, TrayAppItem, UpdateStatus, WallpaperItem, WeatherSnapshot,
+    SystemStats, TrayAppItem, WallpaperItem, WeatherSnapshot,
 };
 use macdesk_win32::ai_relay::{discover_local_relays, query_relay_quota};
 use macdesk_win32::apps::{
@@ -34,7 +35,7 @@ use macdesk_win32::proxy::probe_proxy_status;
 use macdesk_win32::traybridge::{
     list_tray_items, read_win11_notify_icon_snapshot,
 };
-use macdesk_win32::updater::{check_github_update, download_release_asset};
+use macdesk_win32::updater::{check_github_update, download_release_asset, stage_portable_update};
 use macdesk_win32::util::is_os_dark_mode;
 use macdesk_win32::wallpapers::{
     apply_wallpaper, build_frosted_wallpaper_bgra_with_blur, current_wallpaper, discover_wallpapers,
@@ -49,7 +50,7 @@ use macdesk_win32::windows::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,6 +84,22 @@ impl Drop for ComGuard {
     }
 }
 
+/// Resolve paths once from the active profile, including isolated test runs.
+struct WorkerPaths {
+    updates: PathBuf,
+    dismissed: PathBuf,
+}
+
+impl WorkerPaths {
+    fn new(store: &ConfigStore) -> Self {
+        let dir = store.data_dir();
+        Self {
+            updates: dir.join("updates"),
+            dismissed: dir.join("dismissed-notifs.json"),
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct DismissedNotifs {
     cleared_before_id: i64,
@@ -90,31 +107,15 @@ struct DismissedNotifs {
 }
 
 impl DismissedNotifs {
-    fn store_path() -> PathBuf {
-        macdesk_core::config::ConfigStore::default_data_dir().join("dismissed-notifs.json")
-    }
-
-    fn load() -> Self {
-        std::fs::read_to_string(Self::store_path())
+    fn load(path: &Path) -> Self {
+        std::fs::read(path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
 
-    fn save(&self) {
-        let p = Self::store_path();
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(json) = serde_json::to_string(self) {
-            let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, &json).is_ok() {
-                if std::fs::rename(&tmp, &p).is_err() {
-                    let _ = std::fs::remove_file(&p);
-                    let _ = std::fs::rename(&tmp, &p);
-                }
-            }
-        }
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        macdesk_core::config::write_state_file(path, &serde_json::to_vec(self)?)
     }
 
     fn cap_ids(&mut self) {
@@ -177,8 +178,9 @@ pub enum WorkerCommand {
     DismissNotif(i64),
     ClearAllNotifs(i64),
     ClickTrayItem { item: TrayAppItem, right_click: bool, click_pos: (i32, i32) },
-    CheckUpdate { current_version: String, mirror: String },
-    DownloadUpdate { url: String, name: String, mirror: String },
+    CheckUpdate { current_version: String },
+    DownloadUpdate { asset: AssetIdentity, mirror: String },
+    InstallUpdate(InstallRequest),
     SaveConfigDisk { dir: PathBuf, cfg: Box<MacDeskConfig> },
     UpdateConfig(Box<MacDeskConfig>),
     RebuildBackdrop(u8),
@@ -186,6 +188,51 @@ pub enum WorkerCommand {
     RefreshRelays,
     RefreshPeripherals,
     Shutdown,
+}
+
+/// Collapse slider bursts and repeated saves. Shutdown still drains the
+/// persistence commands queued before it, without starting any more UI work.
+fn command_batch(commands: impl IntoIterator<Item = WorkerCommand>) -> Vec<WorkerCommand> {
+    use WorkerCommand::*;
+    let mut batch = Vec::with_capacity(8);
+    let mut volume = None;
+    let mut brightness = None;
+    let mut app_volumes = HashMap::new();
+    let mut saves = HashMap::new();
+    let mut blur = None;
+    let mut refresh = false;
+    let mut shutdown = false;
+    for command in commands {
+        match command {
+            Shutdown => {
+                shutdown = true;
+                break;
+            }
+            SetVolume(v) => volume = Some(v),
+            SetBrightness(b) => brightness = Some(b),
+            SetAppVolume(k, v) => { app_volumes.insert(k, v); }
+            SaveConfigDisk { dir, cfg } => { saves.insert(dir, cfg); }
+            RebuildBackdrop(b) => blur = Some(b),
+            RefreshOsEnv => refresh = true,
+            other => batch.push(other),
+        }
+    }
+    if shutdown {
+        batch.retain(|cmd| matches!(cmd, DismissNotif(_) | ClearAllNotifs(_)));
+    }
+    batch.extend(saves.into_iter().map(|(dir, cfg)| SaveConfigDisk { dir, cfg }));
+    if shutdown {
+        batch.push(Shutdown);
+        return batch;
+    }
+    batch.extend(blur.map(RebuildBackdrop));
+    if refresh {
+        batch.push(RefreshOsEnv);
+    }
+    batch.extend(volume.map(SetVolume));
+    batch.extend(brightness.map(SetBrightness));
+    batch.extend(app_volumes.into_iter().map(|(k, v)| SetAppVolume(k, v)));
+    batch
 }
 
 #[derive(Debug, Clone)]
@@ -226,8 +273,17 @@ pub enum WorkerEvent {
     },
     MediaLyricsMatched(Option<macdesk_core::lyrics::Lyrics>),
     PickedFolderBox(String),
-    UpdateChecked(Box<UpdateStatus>),
-    UpdateDownloaded(Result<String, String>),
+    Update(UpdateEvent),
+}
+
+fn install_update(request: InstallRequest) -> Result<PathBuf, InstallFailure> {
+    let package = &request.package;
+    macdesk_win32::updater::install_dir()
+        .and_then(|dir| stage_portable_update(package, &dir, request.expected))
+        .map_err(|err| InstallFailure {
+            error: format!("{err:#}"),
+            keep_package: package.is_file(),
+        })
 }
 
 pub struct BackgroundRuntime {
@@ -249,7 +305,7 @@ impl BackgroundRuntime {
         wake_hwnd: isize,
         wake_msg: u32,
         dpi_scale: f32,
-        initial_cfg: MacDeskConfig,
+        store: &ConfigStore,
         logger: Arc<Logger>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
@@ -265,9 +321,10 @@ impl BackgroundRuntime {
         let shared_recycle = Arc::new(AtomicU64::new(0));
         let bri_written_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let own_hwnds = Arc::new(Mutex::new(HashSet::new()));
-        let dismissed_notifs = Arc::new(Mutex::new(DismissedNotifs::load()));
+        let paths = WorkerPaths::new(store);
+        let dismissed_notifs = Arc::new(Mutex::new(DismissedNotifs::load(&paths.dismissed)));
         let seen_icons: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::with_capacity(64)));
-        let cfg_shared = Arc::new(Mutex::new(Arc::new(initial_cfg.clone())));
+        let cfg_shared = Arc::new(Mutex::new(Arc::new(store.data.clone())));
         let shared_dpi = Arc::new(Mutex::new(dpi_scale.max(0.5)));
         let backdrop_sig: Arc<Mutex<Option<(String, u64, u64, i32, i32, u8)>>> = Arc::new(Mutex::new(None));
 
@@ -352,6 +409,7 @@ impl BackgroundRuntime {
                     unsafe {
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
+                    let mut installer: Option<std::thread::JoinHandle<()>> = None;
                     let mut catalog_loaded = false;
                     let mut cached_catalog: Vec<AppCatalogItem> = Vec::new();
                     let mut wallpapers_loaded = false;
@@ -359,60 +417,16 @@ impl BackgroundRuntime {
 
                     // Pure blocking recv() — literally 0.000% idle CPU and 0 wakeups/sec!
                     while let Ok(first_cmd) = cmd_rx.recv() {
-                        // Coalesce burst slider drags & rapid theme toggles so backlogs never form
-                        let mut batch = Vec::with_capacity(8);
-                        let mut latest_vol: Option<u8> = None;
-                        let mut latest_bri: Option<u8> = None;
-                        let mut latest_app_vols: HashMap<String, u8> = HashMap::new();
-                        let mut latest_save_disk: Option<(PathBuf, Box<MacDeskConfig>)> = None;
-                        let mut latest_rebuild_blur: Option<u8> = None;
-                        let mut has_refresh_os_env = false;
-                        let mut should_exit = false;
-                        let mut classify = |c: WorkerCommand| match c {
-                            WorkerCommand::Shutdown => should_exit = true,
-                            WorkerCommand::SetVolume(v) => latest_vol = Some(v),
-                            WorkerCommand::SetBrightness(b) => latest_bri = Some(b),
-                            WorkerCommand::SetAppVolume(k, v) => {
-                                latest_app_vols.insert(k, v);
-                            }
-                            WorkerCommand::SaveConfigDisk { dir, cfg } => {
-                                latest_save_disk = Some((dir, cfg));
-                            }
-                            WorkerCommand::RebuildBackdrop(b) => {
-                                latest_rebuild_blur = Some(b);
-                            }
-                            WorkerCommand::RefreshOsEnv => has_refresh_os_env = true,
-                            other => batch.push(other),
-                        };
-                        classify(first_cmd);
-                        while let Ok(more) = cmd_rx.try_recv() {
-                            classify(more);
-                        }
-                        if should_exit {
-                            break;
-                        }
-                        if let Some((dir, cfg)) = latest_save_disk {
-                            batch.push(WorkerCommand::SaveConfigDisk { dir, cfg });
-                        }
-                        if let Some(blur_pct) = latest_rebuild_blur {
-                            batch.push(WorkerCommand::RebuildBackdrop(blur_pct));
-                        }
-                        if has_refresh_os_env {
-                            batch.push(WorkerCommand::RefreshOsEnv);
-                        }
-                        if let Some(v) = latest_vol {
-                            batch.push(WorkerCommand::SetVolume(v));
-                        }
-                        if let Some(b) = latest_bri {
-                            batch.push(WorkerCommand::SetBrightness(b));
-                        }
-                        for (k, v) in latest_app_vols {
-                            batch.push(WorkerCommand::SetAppVolume(k, v));
-                        }
-
-                        for cmd in batch {
+                        let commands = std::iter::once(first_cmd).chain(cmd_rx.try_iter());
+                        for cmd in command_batch(commands) {
                             match cmd {
-                                WorkerCommand::Shutdown => return,
+                                WorkerCommand::Shutdown => {
+                                    // A file swap must finish or roll back before this process exits.
+                                    if let Some(task) = installer.take() {
+                                        let _ = task.join();
+                                    }
+                                    return;
+                                }
                                 WorkerCommand::LoadTray => {
                                     let items = list_tray_items();
                                     let mut active_keys: HashSet<String> =
@@ -954,7 +968,9 @@ impl BackgroundRuntime {
                                     let mut d = dismissed_c.lock();
                                     d.dismissed_ids.insert(id);
                                     d.cap_ids();
-                                    d.save();
+                                    if let Err(err) = d.save(&paths.dismissed) {
+                                log_c.warn("notifications", format!("保存通知状态失败: {err}"));
+                            }
                                 }
                                 WorkerCommand::ClearAllNotifs(max_id) => {
                                     let mut d = dismissed_c.lock();
@@ -963,7 +979,9 @@ impl BackgroundRuntime {
                                     }
                                     let cutoff = d.cleared_before_id;
                                     d.dismissed_ids.retain(|&id| id > cutoff);
-                                    d.save();
+                                    if let Err(err) = d.save(&paths.dismissed) {
+                                log_c.warn("notifications", format!("保存通知状态失败: {err}"));
+                            }
                                 }
                                 WorkerCommand::OpenNativeTray => {
                                     if open_native_system_tray(log_c.clone()) {
@@ -981,21 +999,44 @@ impl BackgroundRuntime {
                                         notify();
                                     }
                                 }
-                                WorkerCommand::CheckUpdate {
-                                    current_version,
-                                    mirror,
-                                } => {
+                                WorkerCommand::InstallUpdate(request) => {
+                                    if let Some(previous) = installer.take() {
+                                        let _ = previous.join();
+                                    }
+                                    let id = request.id;
+                                    let events = ev_tx.clone();
+                                    let wake = notify_bg.clone();
+                                    let log = log_c.clone();
+                                    let task = std::thread::Builder::new()
+                                        .name("macdesk-install".into())
+                                        .spawn(move || {
+                                            let result = install_update(request);
+                                            match &result {
+                                                Ok(exe) => log.info("updater", format!("更新文件已就位 {}", exe.display())),
+                                                Err(e) => log.warn("updater", &e.error),
+                                            }
+                                            let _ = events.send(WorkerEvent::Update(UpdateEvent::Installed { id, result }));
+                                            wake();
+                                        });
+                                    match task {
+                                        Ok(handle) => installer = Some(handle),
+                                        Err(err) => {
+                                            let result = Err(InstallFailure {
+                                                error: format!("无法启动安装线程（{err}）"),
+                                                keep_package: true,
+                                            });
+                                            let _ = ev_tx.send(WorkerEvent::Update(UpdateEvent::Installed { id, result }));
+                                            notify();
+                                        }
+                                    }
+                                }
+                                WorkerCommand::CheckUpdate { current_version } => {
                                     let ev_tx2 = ev_tx.clone();
                                     let log2 = log_c.clone();
                                     let notify2 = notify_bg.clone();
                                     std::thread::spawn(move || {
-                                        log2.info(
-                                            "updater",
-                                            format!(
-                                                "开始检查 GitHub 更新 (当前 v{current_version}, 镜像=\"{mirror}\")"
-                                            ),
-                                        );
-                                        let st = check_github_update(&current_version, &mirror);
+                                        log2.info("updater", format!("开始检查 GitHub 更新（当前 v{current_version}）"));
+                                        let st = check_github_update(&current_version);
                                         if st.error.is_empty() {
                                             log2.info("updater", &st.status_text);
                                         } else {
@@ -1005,17 +1046,18 @@ impl BackgroundRuntime {
                                             );
                                         }
                                         let _ = ev_tx2
-                                            .send(WorkerEvent::UpdateChecked(Box::new(st)));
+                                            .send(WorkerEvent::Update(UpdateEvent::Checked(Box::new(st))));
                                         notify2();
                                     });
                                 }
-                                WorkerCommand::DownloadUpdate { url, name, mirror } => {
+                                WorkerCommand::DownloadUpdate { asset, mirror } => {
+                            let dir = paths.updates.clone();
                                     let ev_tx2 = ev_tx.clone();
                                     let log2 = log_c.clone();
                                     let notify2 = notify_bg.clone();
                                     std::thread::spawn(move || {
-                                        log2.info("updater", format!("开始下载更新包: {name}"));
-                                        let res = download_release_asset(&url, &name, &mirror)
+                                        log2.info("updater", format!("开始下载更新包: {}", asset.name));
+                                        let res = download_release_asset(&dir, &asset.url, &asset.name, &mirror, asset.sha256)
                                             .map(|p| p.to_string_lossy().to_string())
                                             .map_err(|e| e.to_string());
                                         match &res {
@@ -1028,12 +1070,14 @@ impl BackgroundRuntime {
                                                 format!("更新包下载失败: {e}"),
                                             ),
                                         }
-                                        let _ = ev_tx2.send(WorkerEvent::UpdateDownloaded(res));
+                                        let _ = ev_tx2.send(WorkerEvent::Update(UpdateEvent::Downloaded { asset, result: res }));
                                         notify2();
                                     });
                                 }
                                 WorkerCommand::SaveConfigDisk { dir, cfg } => {
-                                    let _ = ConfigStore::save_config_to_dir(&dir, &cfg);
+                                    if let Err(err) = ConfigStore::save_config_to_dir(&dir, &cfg) {
+                                        log_c.warn("config", format!("保存配置失败: {err:#}"));
+                                    }
                                 }
                                 WorkerCommand::UpdateConfig(c) => {
                                     *cfg_c.lock() = Arc::new(*c);
@@ -1212,10 +1256,10 @@ impl BackgroundRuntime {
                     // extraction storm on every window title/focus event!
                     let mut icon_fail_retries: HashMap<String, (u8, Instant)> = HashMap::new();
                     let mut last_win_sig: u64 = 0;
-                    // DWM keeps freshly shown windows cloaked for a few hundred ms. That flag clears
-                    // without any shell event, so a scan that hit a cloaked window schedules itself
-                    // again (bounded) instead of quietly dropping the app from the Dock.
-                    let mut cloak_rescans: u8 = 0;
+                    // DWM keeps freshly shown windows cloaked for a few hundred ms and clears
+                    // the flag without a shell event; a scan that hit one asks for another
+                    // (bounded) instead of quietly dropping the app from the Dock.
+                    let mut cloak_rescan = CloakRescan::default();
                     let mut last_fg_geom = foreground_window_geom_sig();
                     let mut last_fg_probe_at = Instant::now() - Duration::from_secs(1);
                     let mut win_dirty = true;
@@ -1589,12 +1633,9 @@ impl BackgroundRuntime {
                             } else if new_icon_sent {
                                 notify_h();
                             }
-                            if saw_cloaked && cloak_rescans < 6 {
-                                cloak_rescans = cloak_rescans.saturating_add(1);
+                            if cloak_rescan.note(saw_cloaked, Instant::now()) {
                                 win_dirty = true;
                                 win_dirty_since = Instant::now();
-                            } else if !saw_cloaked {
-                                cloak_rescans = 0;
                             }
                         }
 
@@ -1908,50 +1949,36 @@ fn foreground_probe_interval_ms(cfg: &MacDeskConfig, locked: bool, suspended: bo
         .then_some(1000)
 }
 
-#[cfg(test)]
-mod foreground_probe_tests {
-    use super::*;
-    #[test]
-    fn secondary_only_shell_tracks_windows_and_samples_enabled_meters() {
-        let mut cfg = MacDeskConfig::default();
-        cfg.menubar.enabled = false;
-        cfg.dock.enabled = false;
-        cfg.island.enabled = false;
-        cfg.widgets.enabled = false;
-        cfg.keys.global_enabled = false;
-        cfg.compatibility.enabled = false;
-        assert!(!needs_live_stats(&cfg, false));
-        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), None);
+/// DWM may uncloak a restored window without another shell event. Limit
+/// retries for permanently cloaked windows, then rearm on the next scan.
+#[derive(Default)]
+struct CloakRescan {
+    used: u8,
+    resting_until: Option<Instant>,
+}
 
-        cfg.menubar.secondary.enabled = true;
-        cfg.menubar.secondary.show_stats = true;
-        assert!(needs_live_stats(&cfg, false));
-        assert!(!needs_live_stats(&cfg, true));
-        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), Some(1000));
+impl CloakRescan {
+    const BURST: u8 = 6;
+    const COOLDOWN: Duration = Duration::from_secs(2);
 
-        cfg.menubar.secondary.enabled = false;
-        cfg.dock.secondary_enabled = true;
-        cfg.dock.meters.cpu = true;
-        cfg.dock.meters.displays = macdesk_core::config::DockMeterDisplays::Secondary;
-        assert!(needs_live_stats(&cfg, false));
-        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), Some(1000));
-    }
-
-    #[test]
-    fn fullscreen_exit_is_observed_with_all_statistics_and_widgets_disabled() {
-        let mut cfg = MacDeskConfig::default();
-        cfg.menubar.show_stats = false;
-        cfg.menubar.show_net_speed = false;
-        cfg.widgets.enabled = false;
-        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), Some(1000));
-        cfg.menubar.enabled = false;
-        cfg.dock.enabled = false;
-        cfg.island.enabled = false;
-        cfg.keys.global_enabled = false;
-        cfg.compatibility.enabled = false;
-        assert_eq!(foreground_probe_interval_ms(&cfg, false, true), Some(500));
-        assert_eq!(foreground_probe_interval_ms(&cfg, true, true), None);
-        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), None);
+    /// Records the outcome of one scan and tells whether another one is due.
+    fn note(&mut self, saw_cloaked: bool, now: Instant) -> bool {
+        if !saw_cloaked {
+            self.used = 0;
+            self.resting_until = None;
+            return false;
+        }
+        if self.resting_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.resting_until = None;
+        if self.used >= Self::BURST {
+            self.used = 0;
+            self.resting_until = Some(now + Self::COOLDOWN);
+            return false;
+        }
+        self.used += 1;
+        true
     }
 }
 
@@ -2014,4 +2041,159 @@ fn wallpaper_backdrop_sig(path: &str, w: i32, h: i32, blur_pct: u8) -> (String, 
         })
         .unwrap_or((0, 0));
     (path.to_ascii_lowercase(), mtime_ns, len, w, h, blur_pct)
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn shutdown_keeps_notification_order_and_latest_config_per_profile() {
+        use WorkerCommand::*;
+        let save = |profile: &str, theme: &str| SaveConfigDisk {
+            dir: profile.into(),
+            cfg: Box::new(MacDeskConfig { theme: theme.into(), ..Default::default() }),
+        };
+        let batch = command_batch([
+            save("a", "dark"), DismissNotif(42), SetBrightness(80), LoadCatalog,
+            ClearAllNotifs(50), save("b", "dark"), save("a", "light"),
+            Shutdown, save("a", "auto"),
+        ]);
+        assert!(matches!(batch.as_slice(), [DismissNotif(42), ClearAllNotifs(50),
+            SaveConfigDisk { .. }, SaveConfigDisk { .. }, Shutdown]));
+        for (profile, theme) in [("a", "light"), ("b", "dark")] {
+            assert!(batch.iter().any(|cmd| matches!(cmd, SaveConfigDisk { dir, cfg }
+                if dir == Path::new(profile) && cfg.theme == theme)));
+        }
+    }
+
+    #[test]
+    fn normal_batch_coalesces_controls_without_dropping_actions() {
+        use WorkerCommand::*;
+        let batch = command_batch([SetVolume(1), RefreshOsEnv, SetVolume(3),
+            RefreshOsEnv, SetBrightness(2), LoadLogs]);
+        assert!(matches!(batch.as_slice(), [LoadLogs, RefreshOsEnv, SetVolume(3), SetBrightness(2)]));
+    }
+
+    #[test]
+    fn downloads_and_dismissals_follow_the_active_profile() {
+        let root = std::env::temp_dir().join(format!("macdesk-profile-{}", std::process::id()));
+        let first = WorkerPaths::new(&ConfigStore::load_from(root.join("first")).unwrap());
+        let second = WorkerPaths::new(&ConfigStore::load_from(root.join("second")).unwrap());
+        assert_eq!(first.updates, root.join("first").join("updates"));
+        assert_eq!(first.dismissed, root.join("first").join("dismissed-notifs.json"));
+        assert_ne!(first.updates, second.updates);
+
+        let mut dismissed = DismissedNotifs::default();
+        dismissed.dismissed_ids.insert(42);
+        dismissed.save(&first.dismissed).unwrap();
+        assert!(!DismissedNotifs::load(&first.dismissed).is_visible(42));
+        assert!(DismissedNotifs::load(&second.dismissed).is_visible(42));
+
+        // A failed replacement must preserve the last good copy.
+        let lock = fs::OpenOptions::new().read(true).share_mode(0)
+            .open(&first.dismissed).unwrap();
+        dismissed.dismissed_ids.clear();
+        assert!(dismissed.save(&first.dismissed).is_err());
+        drop(lock);
+        assert!(fs::read_dir(first.dismissed.parent().unwrap()).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")
+        }));
+        assert!(!DismissedNotifs::load(&first.dismissed).is_visible(42));
+        dismissed.save(&first.dismissed).unwrap();
+        assert!(DismissedNotifs::load(&first.dismissed).is_visible(42));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cloak_rescan_tests {
+    use super::*;
+
+    #[test]
+    fn a_clean_scan_asks_for_nothing_and_resets_the_budget() {
+        let mut r = CloakRescan::default();
+        let t = Instant::now();
+        for _ in 0..3 {
+            assert!(r.note(true, t));
+        }
+        assert!(!r.note(false, t));
+        // The budget is whole again: the full burst is available.
+        for i in 0..CloakRescan::BURST {
+            assert!(r.note(true, t), "step {i} should be granted");
+        }
+    }
+
+    #[test]
+    fn a_window_that_stays_cloaked_cannot_switch_the_rescan_off_for_good() {
+        let mut r = CloakRescan::default();
+        let t = Instant::now();
+        for i in 0..CloakRescan::BURST {
+            assert!(r.note(true, t), "step {i} of the burst should be granted");
+        }
+        assert!(!r.note(true, t), "burst is spent");
+        assert!(!r.note(true, t + CloakRescan::COOLDOWN / 2), "still resting");
+        // Past the cooldown the burst starts again, so a later window is picked up.
+        assert!(r.note(true, t + CloakRescan::COOLDOWN), "budget must come back");
+    }
+
+    #[test]
+    fn a_clean_scan_during_the_rest_rearms_immediately() {
+        let mut r = CloakRescan::default();
+        let t = Instant::now();
+        for _ in 0..=CloakRescan::BURST {
+            r.note(true, t);
+        }
+        assert!(!r.note(false, t + Duration::from_millis(10)));
+        assert!(r.note(true, t + Duration::from_millis(20)));
+    }
+}
+
+#[cfg(test)]
+mod foreground_probe_tests {
+    use super::*;
+    #[test]
+    fn secondary_only_shell_tracks_windows_and_samples_enabled_meters() {
+        let mut cfg = MacDeskConfig::default();
+        cfg.menubar.enabled = false;
+        cfg.dock.enabled = false;
+        cfg.island.enabled = false;
+        cfg.widgets.enabled = false;
+        cfg.keys.global_enabled = false;
+        cfg.compatibility.enabled = false;
+        assert!(!needs_live_stats(&cfg, false));
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), None);
+
+        cfg.menubar.secondary.enabled = true;
+        cfg.menubar.secondary.show_stats = true;
+        assert!(needs_live_stats(&cfg, false));
+        assert!(!needs_live_stats(&cfg, true));
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), Some(1000));
+
+        cfg.menubar.secondary.enabled = false;
+        cfg.dock.secondary_enabled = true;
+        cfg.dock.meters.cpu = true;
+        cfg.dock.meters.displays = macdesk_core::config::DockMeterDisplays::Secondary;
+        assert!(needs_live_stats(&cfg, false));
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), Some(1000));
+    }
+
+    #[test]
+    fn fullscreen_exit_is_observed_with_all_statistics_and_widgets_disabled() {
+        let mut cfg = MacDeskConfig::default();
+        cfg.menubar.show_stats = false;
+        cfg.menubar.show_net_speed = false;
+        cfg.widgets.enabled = false;
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), Some(1000));
+        cfg.menubar.enabled = false;
+        cfg.dock.enabled = false;
+        cfg.island.enabled = false;
+        cfg.keys.global_enabled = false;
+        cfg.compatibility.enabled = false;
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, true), Some(500));
+        assert_eq!(foreground_probe_interval_ms(&cfg, true, true), None);
+        assert_eq!(foreground_probe_interval_ms(&cfg, false, false), None);
+    }
 }

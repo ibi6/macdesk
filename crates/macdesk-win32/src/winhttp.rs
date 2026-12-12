@@ -45,8 +45,7 @@ pub fn http_get_with_headers(url: &str, extra_headers: &str, timeout_ms: i32) ->
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Streams a download directly to disk in 64KB chunks (0 MB RAM buffering!), verifies
-/// `Content-Length` if provided by the server, and refuses to write truncated/corrupt files on error.
+/// Stream to a sibling file so a failed transfer never removes an existing download.
 pub fn http_download_to_file(
     url: &str,
     dest: &Path,
@@ -54,40 +53,29 @@ pub fn http_download_to_file(
     timeout_ms: i32,
 ) -> Result<u64> {
     if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let tmp = dest.with_extension(format!("part.{}", std::process::id()));
-    let mut file = File::create(&tmp)?;
-    let mut total: u64 = 0;
-
-    let res = http_stream_get(url, extra_headers, timeout_ms, 256 * 1024 * 1024, |chunk| {
-        file.write_all(chunk)?;
-        total += chunk.len() as u64;
-        Ok(())
-    });
-
-    match res {
-        Ok(status) if (200..300).contains(&status) && total > 0 => {
-            file.flush()?;
-            let _ = file.sync_all();
-            drop(file);
-            if dest.exists() {
-                let _ = std::fs::remove_file(dest);
-            }
-            std::fs::rename(&tmp, dest)?;
-            Ok(total)
+    let result = (|| {
+        let mut file = File::create(&tmp)?;
+        let mut total = 0u64;
+        let status = http_stream_get(url, extra_headers, timeout_ms, 256 * 1024 * 1024, |chunk| {
+            file.write_all(chunk)?;
+            total += chunk.len() as u64;
+            Ok(())
+        })?;
+        if !(200..300).contains(&status) || total == 0 {
+            return Err(anyhow!("下载失败 HTTP {status}（{total} 字节）"));
         }
-        Ok(status) => {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            Err(anyhow!("下载失败 HTTP {status}"))
-        }
-        Err(e) => {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, dest)?;
+        Ok(total)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
+    result
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -261,12 +249,11 @@ where
         if !send_ok || status_code == 0 {
             return Err(anyhow!("连接失败或超时，可尝试切换国内镜像加速后重试"));
         }
-        if (200..300).contains(&status_code) {
-            if let Some(exp) = expected_len {
-                if (total_read as u64) < exp {
-                    return Err(anyhow!("下载不完整: 预期 {exp} 字节，实收 {total_read} 字节"));
-                }
-            }
+        if (200..300).contains(&status_code)
+            && let Some(exp) = expected_len
+            && total_read as u64 != exp
+        {
+            return Err(anyhow!("下载不完整: 预期 {exp} 字节，实收 {total_read} 字节"));
         }
         Ok(status_code)
     }

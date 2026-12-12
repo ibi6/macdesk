@@ -1,6 +1,9 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod test_run;
+mod updater_flow;
+mod updater_ui;
 mod views;
 mod worker;
 
@@ -16,6 +19,8 @@ use crate::views::widget_gallery::WidgetGalleryView;
 use crate::views::widgets::{
     next_widget_accent, next_widget_size, todo_clear_done, todo_delete_at, WidgetsView,
 };
+use crate::updater_flow::{UpdateEvent, UpdateFlow};
+use crate::updater_ui::{run_update_effects, update_install_blocker};
 use crate::worker::{BackgroundRuntime, WorkerCommand, WorkerEvent};
 use crossbeam_channel::unbounded;
 use macdesk_core::ai_quota::{merge_ai_quota_providers, AiProviderQuota};
@@ -27,7 +32,7 @@ use macdesk_core::config::{
 use macdesk_core::dock_metrics::{should_reserve_dock_work_area, ScreenRect};
 use macdesk_core::island_model::format_net_speed_short;
 use macdesk_core::logger::Logger;
-use macdesk_core::state::{AppCatalogItem, AppSnapshot};
+use macdesk_core::state::{AppCatalogItem, AppSnapshot, UpdateStatus};
 use macdesk_gfx::{
     clear_any_window_event, has_any_window_event, is_raw_mouse_sink_active,
     register_raw_mouse_sink, register_wts_session_notifications, take_dcomp_needs_commit,
@@ -50,7 +55,7 @@ use macdesk_win32::util::{
     friendly_app_name, open_explorer, open_recycle_bin, shell_open,
     show_in_folder, to_wide,
 };
-use macdesk_win32::updater::{GITHUB_RELEASES_URL, GITHUB_URL};
+use macdesk_win32::updater::GITHUB_URL;
 use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, get_cursor_pos, secondary_monitor_rects,
     get_primary_monitor_rects,
@@ -66,7 +71,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -81,6 +87,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 fn main() {
     if let Err(err) = run() {
         eprintln!("MacDesk Native fatal error: {err:#}");
+        std::process::exit(1);
     }
 }
 
@@ -106,50 +113,6 @@ fn mark_docks_dirty(primary: &mut DockView, secondary: &mut [DockView]) {
 
 fn media_track(media: &macdesk_core::state::MediaState) -> (String, String, String) {
     (media.app_name.clone(), media.title.clone(), media.artist.clone())
-}
-
-/// Unpacks a downloaded release zip over the running install. Development trees are refused inside
-/// `stage_portable_update`, so a `cargo build` folder is never polluted by a release package.
-fn install_portable_update(
-    zip: &Path,
-    logger: &Logger,
-) -> anyhow::Result<std::path::PathBuf> {
-    let exe = std::env::current_exe()?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("无法定位当前程序目录"))?;
-    logger.info("updater", format!("开始替换程序文件: {dir:?}"));
-    macdesk_win32::updater::stage_portable_update(zip, dir)
-}
-
-/// Why the in-place swap would be refused, or `None` when the running folder is a portable install.
-/// Callers use this *before* attempting a swap so a dev/target folder gets a helpful "package is
-/// here, copy it out" message instead of a scary rollback notice.
-fn update_install_blocker() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    macdesk_win32::updater::can_replace_install_dir(dir)
-        .err()
-        .map(|err| format!("{err:#}"))
-}
-
-/// Starts the freshly installed binary as a normal (non-elevated request) relaunch.
-fn spawn_relaunched_app(new_exe: &Path, logger: &Logger) -> bool {
-    let dir = new_exe.parent().unwrap_or_else(|| Path::new("."));
-    match std::process::Command::new(new_exe)
-        .arg("--relaunch")
-        .current_dir(dir)
-        .spawn()
-    {
-        Ok(child) => {
-            logger.info("updater", format!("已启动新版本 (pid={})", child.id()));
-            true
-        }
-        Err(err) => {
-            logger.warn("updater", format!("启动新版本失败: {err}"));
-            false
-        }
-    }
 }
 
 /// Re-tags window-activating actions with the display they were issued from, so Dock preview decks
@@ -196,6 +159,28 @@ fn gpu_trim_deadline(
     Some(last_trim.map_or(idle_until, |time| idle_until.max(time + GPU_TRIM_MIN_INTERVAL)))
 }
 
+// All versions use the existence of this named object as the single-instance lock.
+// Close duplicate handles immediately so the last exiting instance can release it.
+fn acquire_instance(name: &str, timeout: Duration) -> anyhow::Result<Option<OwnedHandle>> {
+    let name = to_wide(name);
+    let deadline = Instant::now() + timeout;
+    loop {
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr()))? };
+        let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // SAFETY: CreateMutexW returned a fresh handle owned by this caller.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        if !exists {
+            return Ok(Some(handle));
+        }
+        drop(handle);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
 fn run() -> anyhow::Result<()> {
     // 1. Per-Monitor DPI v2 & STA COM init for Direct2D/DirectWrite/OLE
     let com_initialized = unsafe {
@@ -215,11 +200,11 @@ fn run() -> anyhow::Result<()> {
     let _main_com_guard = MainComGuard(com_initialized);
 
     let args: Vec<String> = std::env::args().collect();
-    let smoke_test_secs: Option<u64> = args
-        .windows(2)
-        .find(|w| w[0] == "--smoke-test")
-        .and_then(|w| w[1].parse().ok());
-    let bench_dock = args.iter().any(|a| a == "--bench-dock");
+    let test_run = test_run::TestRun::parse(&args[1..])?;
+    let smoke_test_secs = test_run.smoke_secs;
+    let bench_dock = test_run.bench_dock;
+    let desktop_test = test_run.desktop;
+    let is_test_run = test_run.isolated();
     let cli_renderer_mode = args
         .iter()
         .find_map(|a| a.strip_prefix("--renderer=").and_then(RendererMode::from_str_opt))
@@ -230,21 +215,6 @@ fn run() -> anyhow::Result<()> {
         });
     let open_settings_on_start = args.iter().any(|a| a == "--settings");
     let wait_relaunch = args.iter().any(|a| a == "--relaunch");
-    let test_data_dir = args.windows(2).find(|pair| pair[0] == "--test-data-dir")
-        .map(|pair| std::path::PathBuf::from(&pair[1]));
-    // Exercise the actual desktop integration for a bounded smoke run, with separate config
-    // and the normal single-instance lock and crash recovery.
-    let desktop_test = args.iter().any(|a| a == "--test-desktop");
-    if desktop_test {
-        let isolated_dir = test_data_dir.as_ref().and_then(|dir| dir.canonicalize().ok());
-        let live_dir = ConfigStore::default_data_dir().canonicalize().ok();
-        anyhow::ensure!(
-            smoke_test_secs.is_some_and(|secs| (5..=300).contains(&secs))
-                && isolated_dir.is_some() && isolated_dir != live_dir && !bench_dock,
-            "--test-desktop requires --smoke-test (5-300 seconds) and an existing isolated --test-data-dir"
-        );
-    }
-    let is_test_run = (smoke_test_secs.is_some() || bench_dock) && !desktop_test;
 
     // 2. Single-instance OS mutex (isolated for automated benchmark / smoke runs so live shell stays untouched!)
     let mutex_str = if is_test_run {
@@ -252,33 +222,13 @@ fn run() -> anyhow::Result<()> {
     } else {
         "Local\\MacDeskRS_SingleInstance_v2".to_string()
     };
-    let mutex_name = to_wide(&mutex_str);
-    let _instance_mutex = unsafe {
-        let mut acquired = None;
-        let max_attempts = if wait_relaunch { 30 } else { 1 };
-        for _ in 0..max_attempts {
-            let h = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()))?;
-            if GetLastError() != ERROR_ALREADY_EXISTS {
-                acquired = Some(h);
-                break;
-            }
-            let _ = CloseHandle(h);
-            if wait_relaunch {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        match acquired {
-            Some(h) => h,
-            None => return Ok(()),
-        }
+    let timeout = if wait_relaunch { Duration::from_secs(120) } else { Duration::ZERO };
+    let Some(_instance_mutex) = acquire_instance(&mutex_str, timeout)? else {
+        anyhow::ensure!(!wait_relaunch, "等待旧版本退出超时");
+        return Ok(());
     };
 
-    // 3. Load config + write-once original Windows state snapshot
-    let data_dir = if is_test_run || desktop_test {
-        test_data_dir.unwrap_or_else(ConfigStore::default_data_dir)
-    } else {
-        ConfigStore::default_data_dir()
-    };
+    let data_dir = test_run.data_dir(ConfigStore::default_data_dir())?;
     let mut cfg_store = ConfigStore::load_from(data_dir)?;
     let logger = Arc::new(Logger::new(
         cfg_store.data_dir().join("logs"),
@@ -507,7 +457,7 @@ fn run() -> anyhow::Result<()> {
         menubar.win.hwnd_isize(),
         WM_APP_WAKE,
         menubar.win.dpi_scale,
-        cfg_store.data.clone(),
+        &cfg_store,
         logger.clone(),
     );
     let win11_icon_kinds = || -> Vec<String> {
@@ -570,9 +520,6 @@ fn run() -> anyhow::Result<()> {
     let mut snap = AppSnapshot::default();
     snap.log_file_path = logger.log_file().to_string_lossy().to_string();
     snap.hibernate_available = macdesk_win32::windows::hibernate_available();
-    snap.update.current_version = env!("CARGO_PKG_VERSION").to_string();
-    snap.update.release_url = GITHUB_RELEASES_URL.to_string();
-    snap.update.status_text = format!("当前版本 v{}（点击检查 GitHub 最新版本）", env!("CARGO_PKG_VERSION"));
     let mut auto_update_checked = false;
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
     // QA hooks for isolated `--smoke-test` instances only: render a panel without driving the mouse.
@@ -625,30 +572,31 @@ fn run() -> anyhow::Result<()> {
     let mut session_locked = false;
     let mut prev_mouse_down = false;
     let mut smoothed_fps = 180.0f32;
-    let mut running = true;
-    let mut relaunching = false;
-    // One upgrade reminder per discovered version, and whether a download should be applied on arrival.
-    let mut update_prompted_version: Option<String> = None;
-    let mut pending_update_install = false;
-    // 稍后: re-offer the card once this instant passes (download keeps running meanwhile), and
-    // whether a finished download should just be handed to the user because we cannot self-swap.
-    let mut update_defer_until: Option<Instant> = None;
-    let mut pending_update_open_folder = false;
-    // 稍后 starts a background download that must not pop Explorer when it lands.
-    let mut update_download_silent = false;
+    // The check → offer → download → install flow. It owns the update status; the
+    // snapshot only ever holds a copy of it (see `updater_flow.rs`).
+    let mut update_flow = UpdateFlow::new();
+    snap.update = update_flow.status().clone();
     // QA hook: render the upgrade popup without a real newer release (MACDESK_FAKE_UPDATE=1).
-    if std::env::var("MACDESK_FAKE_UPDATE").is_ok_and(|v| v == "1") {
+    if is_test_run && std::env::var("MACDESK_FAKE_UPDATE").is_ok_and(|v| v == "1") {
         logger.info("updater", "QA: 注入假更新并弹出升级提示");
-        snap.update.has_update = true;
-        snap.update.current_version = env!("CARGO_PKG_VERSION").to_string();
-        snap.update.latest_version = "9.9.9".into();
-        snap.update.asset_name = "MacDesk-9.9.9-x64-Portable.zip".into();
-        snap.update.asset_url = "https://example.invalid/MacDesk-9.9.9-x64-Portable.zip".into();
-        snap.update.release_notes = "· 副屏 Dock 唤醒已开应用时，窗口跟随到程序坞所在屏\n· 桌面时钟宽幅/大号尺寸的秒数自动刷新\n· 托盘隐藏溢出区的展开与收起更稳定".into();
-        overlays.open(ActiveOverlay::Update {
-            version: snap.update.latest_version.clone(),
-            notes: snap.update.release_notes.clone(),
-        });
+        let fake = UpdateStatus {
+            has_update: true,
+            latest_version: "9.9.9".into(),
+            asset_name: "MacDesk-9.9.9-x64-Portable.zip".into(),
+            asset_url: "https://example.invalid/MacDesk-9.9.9-x64-Portable.zip".into(),
+            asset_sha256: Some([0; 32]),
+            release_notes: "· 副屏 Dock 唤醒已开应用时，窗口跟随到程序坞所在屏\n· 桌面时钟宽幅/大号尺寸的秒数自动刷新\n· 托盘隐藏溢出区的展开与收起更稳定".into(),
+            ..update_flow.status().clone()
+        };
+        run_update_effects(
+            update_flow.checked(fake, true),
+            &mut update_flow,
+            &bg,
+            &logger,
+            &mut overlays,
+            &cfg_store.data.updates.mirror,
+        );
+        snap.update = update_flow.status().clone();
     }
     let mut end_session_restored = false;
     let mut was_heavy_open = false;
@@ -728,21 +676,17 @@ fn run() -> anyhow::Result<()> {
         });
     };
 
-    while running {
+    'main: loop {
         // Pump all pending Win32 messages without blocking
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
-                    running = false;
-                    break;
+                    break 'main;
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-        }
-        if !running {
-            break;
         }
 
         // Drain granular OS-event-driven background updates (zero monolithic AppSnapshot cloning!)
@@ -1466,90 +1410,20 @@ fn run() -> anyhow::Result<()> {
                     overlays.dirty = true;
                     queue_save_cfg(&bg, &cfg_store);
                 }
-                WorkerEvent::UpdateChecked(st) => {
-                    let offer = st.has_update
-                        && !st.asset_url.is_empty()
-                        && !is_test_run
-                        && cfg_store.data.updates.auto_check
-                        && update_prompted_version.as_deref() != Some(st.latest_version.as_str());
-                    if offer {
-                        update_prompted_version = Some(st.latest_version.clone());
-                        update_defer_until = None;
-                        logger.info("updater", format!("发现新版本 v{}，弹出升级提示", st.latest_version));
-                        overlays.open(ActiveOverlay::Update {
-                            version: st.latest_version.clone(),
-                            notes: st.release_notes.clone(),
-                        });
-                    }
-                    snap.update = *st;
-                    if settings.open && !settings.minimized {
-                        settings.dirty = true;
-                    }
-                }
-                WorkerEvent::UpdateDownloaded(res) => {
-                    snap.update.downloading = false;
-                    match res {
-                        Ok(path) => {
-                            snap.update.downloaded_path = path.clone();
-                            snap.update.status_text = format!("下载完成：{path}");
-                            snap.update.error.clear();
-                            if pending_update_open_folder {
-                                pending_update_open_folder = false;
-                                // Cannot self-swap (dev/target folder): hand over the package instead of
-                                // pretending we upgraded.
-                                show_in_folder(&path);
-                                overlays.open(ActiveOverlay::Notice {
-                                    title: "升级包已下载".into(),
-                                    subtitle: "当前运行在开发目录，无法自动覆盖；已打开所在文件夹，解压到独立目录即可使用新版".into(),
-                                    expires_at: Instant::now() + Duration::from_secs(14),
-                                });
-                            } else if pending_update_install {
-                                pending_update_install = false;
-                                let outcome = install_portable_update(std::path::Path::new(&path), &logger);
-                                match outcome {
-                                    Ok(new_exe) => {
-                                        logger.info("updater", format!("更新文件已就位: {}", new_exe.display()));
-                                        if spawn_relaunched_app(&new_exe, &logger) {
-                                            relaunching = true;
-                                            running = false;
-                                        } else {
-                                            overlays.open(ActiveOverlay::Notice {
-                                                title: "升级完成，请手动重新打开 MacDesk".into(),
-                                                subtitle: "新版本文件已覆盖，自动重启失败".into(),
-                                                expires_at: Instant::now() + Duration::from_secs(12),
-                                            });
-                                        }
-                                    }
-                                    Err(err) => {
-                                        logger.warn("updater", format!("自动覆盖更新失败: {err:#}"));
-                                        overlays.open(ActiveOverlay::Notice {
-                                            title: "升级未完成，已恢复原文件".into(),
-                                            subtitle: format!("{err:#}"),
-                                            expires_at: Instant::now() + Duration::from_secs(12),
-                                        });
-                                    }
-                                }
-                            } else if update_download_silent {
-                                update_download_silent = false;
-                                // Background download for 稍后: quiet, the card is re-offered later.
-                                logger.info(
-                                    "updater",
-                                    format!("升级包已在后台下载完成: {path}"),
-                                );
-                            } else {
-                                show_in_folder(&path);
-                            }
+                    WorkerEvent::Update(event) => {
+                    let effects = match event {
+                        UpdateEvent::Checked(st) => {
+                            update_flow.checked(*st, !is_test_run && !desktop_test && cfg_store.data.updates.auto_check)
                         }
-                        Err(err) => {
-                            pending_update_install = false;
-                            pending_update_open_folder = false;
-                            snap.update.error = err;
-                            snap.update.status_text = "下载更新包失败".into();
-                        }
-                    }
-                    if settings.open && !settings.minimized {
-                        settings.dirty = true;
-                    }
+                        UpdateEvent::Downloaded { asset, result } => update_flow.download_finished(asset, result),
+                        UpdateEvent::Installed { id, result } => update_flow.install_finished(id, result),
+                    };
+                    run_update_effects(
+                        effects, &mut update_flow, &bg, &logger, &mut overlays,
+                        &cfg_store.data.updates.mirror,
+                    );
+                    snap.update = update_flow.status().clone();
+                    settings.dirty = true;
                 }
                 WorkerEvent::VolumeOsd { volume, muted } => {
                     let cc_open = matches!(popovers.active, ActivePopover::ControlCenter { .. });
@@ -3176,9 +3050,9 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::RestartAsAdmin => {
                     logger.info("auth", "用户请求以管理员身份重启 MacDesk");
-                    if relaunch_as_admin("--relaunch --settings") {
-                        relaunching = true;
-                        running = false;
+                    if !snap.update.installing && !is_test_run && !desktop_test
+                        && relaunch_as_admin("--relaunch --settings") {
+                        break 'main;
                     }
                 }
                 AppAction::ToggleNightShift => {
@@ -3456,128 +3330,34 @@ fn run() -> anyhow::Result<()> {
                     shell_open(&url, "");
                 }
                 AppAction::CheckUpdate => {
-                    if !snap.update.checking {
-                        snap.update.checking = true;
-                        snap.update.error.clear();
-                        snap.update.status_text = "正在连接 GitHub 检查最新版本...".into();
+                    if update_flow.begin_check() {
                         bg.send(WorkerCommand::CheckUpdate {
                             current_version: env!("CARGO_PKG_VERSION").to_string(),
-                            mirror: cfg_store.data.updates.mirror.clone(),
                         });
+                        snap.update = update_flow.status().clone();
                         settings.dirty = true;
                     }
                 }
-                AppAction::InstallUpdate => {
-                    let blocker = update_install_blocker();
-                    if let Some(reason) = blocker {
-                        // Running from a cargo/portable-less folder: never attempt the swap, just make
-                        // sure the package lands somewhere the user can grab it.
-                        if !snap.update.downloaded_path.is_empty() {
-                            logger.info("updater", format!("开发目录不自动覆盖：{reason}"));
-                            show_in_folder(&snap.update.downloaded_path);
-                            overlays.open(ActiveOverlay::Notice {
-                                title: "升级包已下载".into(),
-                                subtitle: format!("{reason}；已打开所在文件夹，解压到独立目录即可使用新版"),
-                                expires_at: Instant::now() + Duration::from_secs(14),
-                            });
-                        } else {
-                            pending_update_open_folder = true;
-                            if !snap.update.downloading && !snap.update.asset_url.is_empty() {
-                                snap.update.downloading = true;
-                                snap.update.error.clear();
-                                snap.update.status_text =
-                                    format!("正在下载 {} ...", snap.update.asset_name);
-                                bg.send(WorkerCommand::DownloadUpdate {
-                                    url: snap.update.asset_url.clone(),
-                                    name: snap.update.asset_name.clone(),
-                                    mirror: cfg_store.data.updates.mirror.clone(),
-                                });
-                            }
-                            overlays.open(ActiveOverlay::Notice {
-                                title: "当前是开发目录，无法自动覆盖".into(),
-                                subtitle: "升级包下载完成后会自动打开所在文件夹，解压到独立目录即可使用新版"
-                                    .into(),
-                                expires_at: Instant::now() + Duration::from_secs(10),
-                            });
+                AppAction::InstallUpdate | AppAction::DeferUpdate | AppAction::DownloadUpdate => {
+                    let effects = match act {
+                        AppAction::InstallUpdate => {
+                            let blocker = if is_test_run || desktop_test {
+                                Some("测试运行禁止覆盖程序".into())
+                            } else {
+                                update_install_blocker()
+                            };
+                            update_flow.install(blocker.as_deref())
                         }
-                        overlays.dirty = true;
-                        if settings.open && !settings.minimized {
-                            settings.dirty = true;
-                        }
-                    } else if !snap.update.downloaded_path.is_empty() {
-                        let zip = std::path::PathBuf::from(&snap.update.downloaded_path);
-                        match install_portable_update(&zip, &logger) {
-                            Ok(new_exe) => {
-                                logger.info("updater", format!("更新文件已就位: {}", new_exe.display()));
-                                if spawn_relaunched_app(&new_exe, &logger) {
-                                    relaunching = true;
-                                    running = false;
-                                }
-                            }
-                            Err(err) => {
-                                logger.warn("updater", format!("自动覆盖更新失败: {err:#}"));
-                                overlays.open(ActiveOverlay::Notice {
-                                    title: "升级未完成，已恢复原文件".into(),
-                                    subtitle: format!("{err:#}"),
-                                    expires_at: Instant::now() + Duration::from_secs(12),
-                                });
-                            }
-                        }
-                    } else if !snap.update.downloading && !snap.update.asset_url.is_empty() {
-                        pending_update_install = true;
-                        snap.update.downloading = true;
-                        snap.update.error.clear();
-                        snap.update.status_text = format!("正在下载 {} ...", snap.update.asset_name);
-                        bg.send(WorkerCommand::DownloadUpdate {
-                            url: snap.update.asset_url.clone(),
-                            name: snap.update.asset_name.clone(),
-                            mirror: cfg_store.data.updates.mirror.clone(),
-                        });
-                        overlays.dirty = true;
-                        if settings.open && !settings.minimized {
-                            settings.dirty = true;
-                        }
-                    }
-                }
-                AppAction::DeferUpdate => {
-                    // 稍后: keep the package coming in the background and offer the card again later,
-                    // so the reminder does not disappear until the next restart.
-                    update_defer_until = Some(Instant::now() + Duration::from_secs(30 * 60));
-                    if snap.update.downloaded_path.is_empty()
-                        && !snap.update.downloading
-                        && !snap.update.asset_url.is_empty()
-                    {
-                        update_download_silent = true;
-                        snap.update.downloading = true;
-                        snap.update.error.clear();
-                        snap.update.status_text =
-                            format!("正在后台下载 {} ...", snap.update.asset_name);
-                        bg.send(WorkerCommand::DownloadUpdate {
-                            url: snap.update.asset_url.clone(),
-                            name: snap.update.asset_name.clone(),
-                            mirror: cfg_store.data.updates.mirror.clone(),
-                        });
-                    }
-                    logger.info("updater", "用户选择稍后：后台下载，30 分钟后再次提醒");
-                    if settings.open && !settings.minimized {
-                        settings.dirty = true;
-                    }
-                }
-                AppAction::DownloadUpdate => {
-                    if !snap.update.downloading && !snap.update.asset_url.is_empty() {
-                        update_download_silent = false;
-                        snap.update.downloading = true;
-                        snap.update.error.clear();
-                        snap.update.status_text = format!("正在下载 {} ...", snap.update.asset_name);
-                        bg.send(WorkerCommand::DownloadUpdate {
-                            url: snap.update.asset_url.clone(),
-                            name: snap.update.asset_name.clone(),
-                            mirror: cfg_store.data.updates.mirror.clone(),
-                        });
-                        settings.dirty = true;
-                    } else if !snap.update.release_url.is_empty() {
-                        shell_open(&snap.update.release_url, "");
-                    }
+                        AppAction::DeferUpdate => update_flow.defer(Instant::now()),
+                        AppAction::DownloadUpdate => update_flow.download_for_user(),
+                        _ => unreachable!(),
+                    };
+                    run_update_effects(
+                        effects, &mut update_flow, &bg, &logger, &mut overlays,
+                        &cfg_store.data.updates.mirror,
+                    );
+                    snap.update = update_flow.status().clone();
+                    settings.dirty = true;
                 }
                 AppAction::OpenLogFolder => {
                     let dir = logger.log_dir().to_string_lossy().to_string();
@@ -3797,7 +3577,7 @@ fn run() -> anyhow::Result<()> {
                         g.signal_clean_exit();
                     }
                     end_session_restored = true;
-                    running = false;
+                    break 'main;
                 }
                 AppAction::SaveConfig => {
                     logger.debug("config", "保存配置并同步后台工作线程");
@@ -3917,7 +3697,7 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 AppAction::RefreshAll => bg.send(WorkerCommand::RefreshNow),
-                AppAction::Quit => running = false,
+                AppAction::Quit => break 'main,
             }
         }
 
@@ -4003,7 +3783,7 @@ fn run() -> anyhow::Result<()> {
                 configured_secondary_taskbar_hidden(&cfg_store.data)
             };
         let taskbar_policy_changed = !is_test_run && applied_secondary_taskbar_hidden != Some(hide_secondary_taskbars);
-        if !is_test_run && running && (taskbar_policy_changed || refresh_secondary_docks) {
+        if !is_test_run && (taskbar_policy_changed || refresh_secondary_docks) {
             set_secondary_taskbars_hidden(hide_secondary_taskbars);
             applied_secondary_taskbar_hidden = Some(hide_secondary_taskbars);
         }
@@ -4202,6 +3982,41 @@ fn run() -> anyhow::Result<()> {
         popovers.tick();
         widget_gallery.tick();
         any_animating |= overlays.tick();
+
+        // Resolve expiring overlays before relaunch and render any due offer in this frame.
+        if let Some(exe) = update_flow.take_restart(!matches!(overlays.active, ActiveOverlay::None)) {
+            let mut command = std::process::Command::new(&exe);
+            if let Some(dir) = exe.parent() {
+                command.current_dir(dir);
+            }
+            match command.arg("--relaunch").spawn() {
+                Ok(child) => {
+                    logger.info("updater", format!("已启动新版本 (pid={})", child.id()));
+                    break;
+                }
+                Err(err) => {
+                    logger.warn("updater", format!("启动新版本失败（{err}）"));
+                    let effects = update_flow.restart_failed(err.to_string());
+                    run_update_effects(
+                        effects, &mut update_flow, &bg, &logger, &mut overlays,
+                        &cfg_store.data.updates.mirror,
+                    );
+                    snap.update = update_flow.status().clone();
+                    settings.dirty = true;
+                }
+            }
+        }
+
+        {
+            let overlay_visible = !matches!(overlays.active, ActiveOverlay::None);
+            let effects = update_flow.tick(now, overlay_visible);
+            if !effects.is_empty() {
+                run_update_effects(
+                    effects, &mut update_flow, &bg, &logger, &mut overlays,
+                    &cfg_store.data.updates.mirror,
+                );
+            }
+        }
         prev_any_animating = any_animating;
 
         // Compute effective theme & glass material (Classic Frosted Matte vs Liquid Glass)
@@ -4509,34 +4324,12 @@ fn run() -> anyhow::Result<()> {
             bg.send(WorkerCommand::RebuildBackdrop(cfg_store.data.glass_blur));
         }
         if !auto_update_checked
-            && !is_test_run
+            && !is_test_run && !desktop_test
             && cfg_store.data.updates.auto_check
             && boot_at.elapsed() >= Duration::from_secs(5)
         {
             auto_update_checked = true;
             actions.push(AppAction::CheckUpdate);
-        }
-        // 稍后 only postpones: once the delay is up, put the card back on screen (the package is
-        // usually already downloaded by then, so 立即升级 is a single click).
-        if let Some(due) = update_defer_until
-            && now >= due
-            && snap.update.has_update
-            && !relaunching
-            && running
-            && !matches!(
-                overlays.active,
-                ActiveOverlay::Update { .. } | ActiveOverlay::Notice { .. }
-            )
-        {
-            update_defer_until = None;
-            logger.info(
-                "updater",
-                format!("稍后到期，再次提醒 v{}", snap.update.latest_version),
-            );
-            overlays.open(ActiveOverlay::Update {
-                version: snap.update.latest_version.clone(),
-                notes: snap.update.release_notes.clone(),
-            });
         }
         // Keep MenuBar pinned tray icons live without polling when unused (0 overhead if none pinned!)
         if !cfg_store.data.tray.pinned_apps.is_empty()
@@ -4762,7 +4555,12 @@ fn run() -> anyhow::Result<()> {
                     if !post_boot_wa_done && !is_test_run {
                         ms = ms.min(100);
                     }
-                    if !auto_update_checked && !is_test_run && cfg_store.data.updates.auto_check {
+                    if matches!(overlays.active, ActiveOverlay::None)
+                    && let Some(remaining) = update_flow.reminder_in(Instant::now())
+                {
+                    ms = ms.min(remaining.as_millis().max(1) as u32);
+                }
+                if !auto_update_checked && !is_test_run && !desktop_test && cfg_store.data.updates.auto_check {
                         let rem = Duration::from_secs(5).saturating_sub(boot_at.elapsed());
                         ms = ms.min(rem.as_millis().clamp(50, 5000) as u32);
                     }
@@ -4794,7 +4592,8 @@ fn run() -> anyhow::Result<()> {
     // Drop background runtime BEFORE exit so queued SaveConfigDisk writes flush & worker threads join cleanly!
     drop(bg);
     logger.info("shutdown", "MacDesk Native exiting cleanly");
-    if !is_test_run && !relaunching && !end_session_restored {
+    // A spawned process can fail during startup. Always return a usable desktop first.
+    if !is_test_run && !end_session_restored {
         set_taskbar_guard_hidden(false);
         set_secondary_taskbars_hidden(false);
         suppress_win10_native_osd(false);
@@ -4889,6 +4688,24 @@ fn detect_hot_corner_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relaunch_retries_until_the_previous_instance_releases_its_handle() {
+        let name = format!("Local\\MacDeskRS_Test_{}", std::process::id());
+        let old = acquire_instance(&name, Duration::ZERO).unwrap().unwrap();
+        assert!(acquire_instance(&name, Duration::ZERO).unwrap().is_none());
+        let next_name = name.clone();
+        let next = std::thread::spawn(move || {
+            acquire_instance(&next_name, Duration::from_secs(5)).unwrap().unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!next.is_finished());
+        drop(old);
+        let current = next.join().unwrap();
+        assert!(acquire_instance(&name, Duration::ZERO).unwrap().is_none());
+        drop(current);
+        assert!(acquire_instance(&name, Duration::ZERO).unwrap().is_some());
+    }
 
     #[test]
     fn dock_popover_window_actions_follow_their_display() {

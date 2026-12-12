@@ -1936,12 +1936,14 @@ impl SettingsView {
                     // Live Update Status Card
                     let up_card = RectF::new(content.x, fb.row_y, content.w, 122.0);
                     draw_settings_card(c, up_card, 16.0, theme, 1.02);
-                    let up_title = if snap.update.checking {
+                    let up_title = if snap.update.installing {
+                        "正在安装更新..."
+                    } else if snap.update.checking {
                         "正在检查更新..."
                     } else if snap.update.downloading {
                         "正在下载更新包..."
                     } else if !snap.update.error.is_empty() {
-                        "检查更新失败"
+                        "更新操作未完成"
                     } else if snap.update.has_update {
                         "发现新版本可供更新"
                     } else {
@@ -1990,7 +1992,7 @@ impl SettingsView {
                         true,
                     );
                     let sub_line = if !snap.update.release_notes.is_empty() {
-                        snap.update.release_notes.clone()
+                        snap.update.release_notes.lines().collect::<Vec<_>>().join(" / ")
                     } else {
                         format!(
                             "引擎遥测：内存 {:.1} MB | 活跃帧率 {:.0} FPS | 窗口 {} | 托盘 {} | 启动台 {} | 壁纸 {}",
@@ -2017,28 +2019,31 @@ impl SettingsView {
                     draw_pill_button(
                         c,
                         b_chk,
-                        if snap.update.checking { "检查中..." } else { "立即检查更新" },
+                        if snap.update.installing { "正在安装..." } else if snap.update.checking { "检查中..." } else { "立即检查更新" },
                         true,
                         hover_pos.is_some_and(|(x, y)| b_chk.contains(x, y)),
                         theme,
                     );
-                    fb.hits.push((b_chk, SettingHit::Action(AppAction::CheckUpdate)));
-
-                    let mut bx = b_chk.right() + 8.0;
-                    if snap.update.has_update && !snap.update.asset_url.is_empty() {
-                        let b_dl = RectF::new(bx, up_card.y + 82.0, 134.0, 29.0);
-                        draw_pill_button(
-                            c,
-                            b_dl,
-                            if snap.update.downloading { "下载中..." } else { "下载最新安装包" },
-                            false,
-                            hover_pos.is_some_and(|(x, y)| b_dl.contains(x, y)),
-                            theme,
-                        );
-                        fb.hits.push((b_dl, SettingHit::Action(AppAction::DownloadUpdate)));
-                        bx = b_dl.right() + 8.0;
+                    if !snap.update.checking && !snap.update.installing {
+                        fb.hits.push((b_chk, SettingHit::Action(AppAction::CheckUpdate)));
                     }
-                    if !snap.update.downloaded_path.is_empty() {
+
+                    let bx = b_chk.right() + 8.0;
+                    if snap.update.has_update && snap.update.downloaded_path.is_empty() {
+                        let b_dl = RectF::new(bx, up_card.y + 82.0, 134.0, 29.0);
+                        let (label, action) = if !snap.update.can_download() {
+                            ("打开官方发布页", Some(AppAction::OpenUrl(snap.update.release_url.clone())))
+                        } else if snap.update.downloading {
+                            ("下载中...", None)
+                        } else {
+                            ("下载最新安装包", Some(AppAction::DownloadUpdate))
+                        };
+                        draw_pill_button(c, b_dl, label, false,
+                            action.is_some() && hover_pos.is_some_and(|(x, y)| b_dl.contains(x, y)), theme);
+                        if let Some(action) = action {
+                            fb.hits.push((b_dl, SettingHit::Action(action)));
+                        }
+                    } else if !snap.update.installing && !snap.update.checking && snap.update.can_download() && !snap.update.downloaded_path.is_empty() {
                         let b_loc = RectF::new(bx, up_card.y + 82.0, 118.0, 29.0);
                         draw_pill_button(c, b_loc, "打开安装包位置", false, hover_pos.is_some_and(|(x, y)| b_loc.contains(x, y)), theme);
                         fb.hits.push((b_loc, SettingHit::Action(AppAction::ShowInFolder(snap.update.downloaded_path.clone()))));
