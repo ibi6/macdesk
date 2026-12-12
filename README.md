@@ -3,7 +3,7 @@
   <h1>MacDesk</h1>
   <p><strong>纯 Rust + DirectComposition 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.7.7-007aff?style=flat-square" alt="Version v1.7.7" />
+    <img src="https://img.shields.io/badge/Version-v1.7.8-007aff?style=flat-square" alt="Version v1.7.8" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
     <img src="https://img.shields.io/badge/UI-No%20WebView-34c759?style=flat-square" alt="原生界面，无 WebView" />
@@ -33,9 +33,9 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + Windows 原生绘图管线
 
 以下为 v1.3.0 发布时期的历史对比，未代表当前版本重新实测的结果。当前社区反馈的核对、修复及待验证项见[社区反馈记录](docs/community-feedback-2026-12-10.md)。
 
-[v1.7.7](docs/releases/v1.7.7.md) 改进了程序坞和升级体验。后续本地修订增加了官方 SHA-256 校验和替换失败时的文件回滚。程序坞会补扫被 Windows 暂时隐藏的新窗口，恢复窗口时保留最大化状态。
+[v1.7.8](docs/releases/v1.7.8.md) 改进了便携版更新。下载完成后和解压前都会核对官方 SHA-256 摘要，替换文件失败时会尝试恢复旧文件。程序坞改进了新窗口补扫和连续点击时的窗口唤起，具体改动和验证方法见[维护记录](docs/review-lessons-2026-12-12.md)。
 
-本地修订版可在「更新与关于」中开启自动检查。启动约 5 秒后查询 GitHub Releases，检查成功后每 6 小时再查一次，失败会自动重试。选择「稍后」会在后台下载，并在 30 分钟后再次提醒。重启后会先核对版本和官方摘要，再按剩余时间提醒。安装仍需手动确认。验证方法和适用范围见[维护记录](docs/review-lessons-2026-12-12.md)。
+在「偏好设置 → 更新与关于」中可开关自动检查。开启后，启动约 5 秒时查询 GitHub Releases，检查成功后每 6 小时再查一次，失败会自动重试。选择「稍后」会在后台下载，30 分钟后再次提醒。重启后会先核对版本和官方摘要，再按剩余时间提醒。安装仍需手动确认。
 
 「偏好设置 → AI 显示与排序」可设置额度来源的显隐、顺序、顶栏主来源和显示格式，额度面板内也有「自定义」入口。备忘录、待办、天气和倒数日支持双击编辑；备忘录和待办可分别选择字体、字号及加粗，保存后保留。
 
@@ -89,7 +89,7 @@ MacDesk 内置纯 MIT 原生外设电量引擎（无需安装厂商驱动、零�
 
 ### 直接下载便携版（推荐）
 
-前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.7.7-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
+前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.7.8-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
 
 1. 解压压缩包，双击运行 **`macdesk.exe`** 即可启动。
 2. 正常退出时自动完整恢复 Windows 原生任务栏与色温；若遇到异常退出，`macdesk-guard.exe` 会在毫秒内自动复原，也可随时双击同目录的 **`恢复Windows任务栏.bat`** 手动还原。
