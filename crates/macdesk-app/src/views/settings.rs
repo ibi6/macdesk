@@ -1917,8 +1917,8 @@ impl SettingsView {
 
                     // Update Preferences
                     fb.add_toggle(
-                        "启动时自动检查更新",
-                        "后台静默查询 GitHub Releases 最新版本（不卡顿主界面）",
+                        "自动检查更新",
+                        "启动后和每 6 小时检查一次，失败后自动重试",
                         cfg.updates.auto_check,
                         "updates.autoCheck",
                     );

@@ -280,6 +280,14 @@ pub fn download_release_asset(
         "无效的便携包文件名"
     );
     let dest = dir.join(asset_name);
+    // A prior session may have finished this exact download. A cache miss
+    // must not remove an older package before its replacement is verified.
+    if dest.is_file()
+        && let Ok(mut cached) = fs::File::open(&dest)
+        && hash_file(&mut cached).is_ok_and(|actual| actual == expected)
+    {
+        return Ok(dest);
+    }
     let incoming = dest.with_extension(format!("{}.download", std::process::id()));
     http_download_to_file(
         &apply_mirror(asset_url, mirror_prefix),
@@ -642,6 +650,21 @@ mod tests {
         );
         assert!(sha256_file(&tmp.join("missing.bin")).is_err());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cached_packages_are_reused_only_for_the_official_digest() {
+        let dir = std::env::temp_dir().join(format!("macdesk-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join(PACKAGE);
+        fs::write(&dest, b"verified").unwrap();
+        let expected = hash_file(&mut fs::File::open(&dest).unwrap()).unwrap();
+        // An invalid URL ensures the cache hit never needs a request.
+        assert_eq!(download_release_asset(&dir, "", PACKAGE, "", expected).unwrap(), dest);
+        fs::write(&dest, b"replaced").unwrap();
+        assert!(download_release_asset(&dir, "", PACKAGE, "", expected).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"replaced");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

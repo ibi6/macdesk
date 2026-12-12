@@ -19,7 +19,7 @@ use crate::views::widget_gallery::WidgetGalleryView;
 use crate::views::widgets::{
     next_widget_accent, next_widget_size, todo_clear_done, todo_delete_at, WidgetsView,
 };
-use crate::updater_flow::{UpdateEvent, UpdateFlow};
+use crate::updater_flow::{CheckSchedule, UpdateEvent, UpdateFlow};
 use crate::updater_ui::{run_update_effects, update_install_blocker};
 use crate::worker::{BackgroundRuntime, WorkerCommand, WorkerEvent};
 use crossbeam_channel::unbounded;
@@ -179,6 +179,13 @@ fn acquire_instance(name: &str, timeout: Duration) -> anyhow::Result<Option<Owne
         }
         std::thread::sleep(remaining.min(Duration::from_millis(100)));
     }
+}
+
+fn queue_save_cfg(bg: &BackgroundRuntime, store: &ConfigStore) {
+    bg.send(WorkerCommand::SaveConfigDisk {
+        dir: store.data_dir().to_path_buf(),
+        cfg: Box::new(store.data.clone()),
+    });
 }
 
 fn run() -> anyhow::Result<()> {
@@ -520,7 +527,6 @@ fn run() -> anyhow::Result<()> {
     let mut snap = AppSnapshot::default();
     snap.log_file_path = logger.log_file().to_string_lossy().to_string();
     snap.hibernate_available = macdesk_win32::windows::hibernate_available();
-    let mut auto_update_checked = false;
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
     // QA hooks for isolated `--smoke-test` instances only: render a panel without driving the mouse.
     if is_test_run {
@@ -531,6 +537,7 @@ fn run() -> anyhow::Result<()> {
                 snap.hibernate_available = true;
                 actions.push(AppAction::TogglePowerMenu { centered: true });
             }
+            "updates" => settings.open_tab(8),
             "compat" => {
                 settings.open_tab(10);
             }
@@ -575,6 +582,11 @@ fn run() -> anyhow::Result<()> {
     // The check → offer → download → install flow. It owns the update status; the
     // snapshot only ever holds a copy of it (see `updater_flow.rs`).
     let mut update_flow = UpdateFlow::new();
+    let allow_auto_check = !is_test_run && !desktop_test;
+    let mut auto_check = allow_auto_check && cfg_store.data.updates.auto_check;
+    if auto_check && let Some(saved) = &cfg_store.data.updates.reminder {
+        update_flow.restore_reminder(saved, Instant::now(), chrono::Utc::now().timestamp_millis());
+    }
     snap.update = update_flow.status().clone();
     // QA hook: render the upgrade popup without a real newer release (MACDESK_FAKE_UPDATE=1).
     if is_test_run && std::env::var("MACDESK_FAKE_UPDATE").is_ok_and(|v| v == "1") {
@@ -594,7 +606,7 @@ fn run() -> anyhow::Result<()> {
             &bg,
             &logger,
             &mut overlays,
-            &cfg_store.data.updates.mirror,
+            &mut cfg_store,
         );
         snap.update = update_flow.status().clone();
     }
@@ -622,6 +634,7 @@ fn run() -> anyhow::Result<()> {
     let mut lyrics_lookup_in_flight = None;
     let mut media_track_generation = 0u64;
     let boot_at = Instant::now();
+    let mut update_checks = CheckSchedule::new(boot_at);
     let mut vol_override_until: Option<Instant> = None;
     let mut bri_override_until: Option<Instant> = None;
     let mut last_os_env_refresh: Option<Instant> = None;
@@ -668,13 +681,6 @@ fn run() -> anyhow::Result<()> {
     let mut local_dismissed_notifs: HashSet<i64> = HashSet::new();
     let mut latest_local_ai_providers: Vec<AiProviderQuota> = Vec::new();
     let mut latest_relay_providers: Vec<AiProviderQuota> = Vec::new();
-
-    let queue_save_cfg = |bg: &BackgroundRuntime, store: &ConfigStore| {
-        bg.send(WorkerCommand::SaveConfigDisk {
-            dir: store.data_dir().to_path_buf(),
-            cfg: Box::new(store.data.clone()),
-        });
-    };
 
     'main: loop {
         // Pump all pending Win32 messages without blocking
@@ -1413,14 +1419,15 @@ fn run() -> anyhow::Result<()> {
                     WorkerEvent::Update(event) => {
                     let effects = match event {
                         UpdateEvent::Checked(st) => {
-                            update_flow.checked(*st, !is_test_run && !desktop_test && cfg_store.data.updates.auto_check)
+                            update_checks.completed(Instant::now(), &st);
+                            update_flow.checked(*st, auto_check)
                         }
                         UpdateEvent::Downloaded { asset, result } => update_flow.download_finished(asset, result),
                         UpdateEvent::Installed { id, result } => update_flow.install_finished(id, result),
                     };
                     run_update_effects(
                         effects, &mut update_flow, &bg, &logger, &mut overlays,
-                        &cfg_store.data.updates.mirror,
+                        &mut cfg_store,
                     );
                     snap.update = update_flow.status().clone();
                     settings.dirty = true;
@@ -1847,6 +1854,24 @@ fn run() -> anyhow::Result<()> {
             stage_wall.handle_events(&snap, &mut actions);
             widget_gallery.handle_events(&mut actions);
             settings.handle_events(&mut cfg_store.data, &mut actions);
+        }
+
+        // Apply update preferences before dispatching timers and queued actions.
+        let enabled = allow_auto_check && cfg_store.data.updates.auto_check;
+        if enabled != auto_check {
+            auto_check = enabled;
+            if enabled {
+                update_checks = CheckSchedule::new(Instant::now());
+            } else {
+                let effects = update_flow.cancel_offers();
+                run_update_effects(effects, &mut update_flow, &bg, &logger, &mut overlays, &mut cfg_store);
+            }
+        }
+        // Give explicit user actions priority. A busy updater will wake us on completion.
+        if actions.is_empty()
+            && update_checks.remaining(Instant::now(), auto_check, update_flow.status()) == Some(Duration::ZERO)
+        {
+            actions.push(AppAction::CheckUpdate);
         }
 
         // Execute all queued typed actions
@@ -3331,9 +3356,23 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::CheckUpdate => {
                     if update_flow.begin_check() {
-                        bg.send(WorkerCommand::CheckUpdate {
+                        let command = WorkerCommand::CheckUpdate {
                             current_version: env!("CARGO_PKG_VERSION").to_string(),
-                        });
+                        };
+                        if bg.cmd_tx.send(command).is_err() {
+                            let failure = UpdateStatus {
+                                current_version: update_flow.status().current_version.clone(),
+                                status_text: "检查更新失败".into(),
+                                error: "后台服务已停止".into(),
+                                ..Default::default()
+                            };
+                            update_checks.completed(Instant::now(), &failure);
+                            let effects = update_flow.checked(failure, false);
+                            run_update_effects(
+                                effects, &mut update_flow, &bg, &logger, &mut overlays,
+                                &mut cfg_store,
+                            );
+                        }
                         snap.update = update_flow.status().clone();
                         settings.dirty = true;
                     }
@@ -3348,13 +3387,16 @@ fn run() -> anyhow::Result<()> {
                             };
                             update_flow.install(blocker.as_deref())
                         }
-                        AppAction::DeferUpdate => update_flow.defer(Instant::now()),
+                        AppAction::DeferUpdate if auto_check => {
+                            update_flow.defer(Instant::now(), chrono::Utc::now().timestamp_millis())
+                        }
+                        AppAction::DeferUpdate => Vec::new(),
                         AppAction::DownloadUpdate => update_flow.download_for_user(),
                         _ => unreachable!(),
                     };
                     run_update_effects(
                         effects, &mut update_flow, &bg, &logger, &mut overlays,
-                        &cfg_store.data.updates.mirror,
+                        &mut cfg_store,
                     );
                     snap.update = update_flow.status().clone();
                     settings.dirty = true;
@@ -3999,7 +4041,7 @@ fn run() -> anyhow::Result<()> {
                     let effects = update_flow.restart_failed(err.to_string());
                     run_update_effects(
                         effects, &mut update_flow, &bg, &logger, &mut overlays,
-                        &cfg_store.data.updates.mirror,
+                        &mut cfg_store,
                     );
                     snap.update = update_flow.status().clone();
                     settings.dirty = true;
@@ -4007,13 +4049,14 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
+        let offers_blocked = session_locked || snap.shell_suspended() || stage_wall.open
+            || !matches!(overlays.active, ActiveOverlay::None);
         {
-            let overlay_visible = !matches!(overlays.active, ActiveOverlay::None);
-            let effects = update_flow.tick(now, overlay_visible);
+            let effects = update_flow.tick(now, offers_blocked);
             if !effects.is_empty() {
                 run_update_effects(
                     effects, &mut update_flow, &bg, &logger, &mut overlays,
-                    &cfg_store.data.updates.mirror,
+                    &mut cfg_store,
                 );
             }
         }
@@ -4323,14 +4366,6 @@ fn run() -> anyhow::Result<()> {
             backdrop_due_at = None;
             bg.send(WorkerCommand::RebuildBackdrop(cfg_store.data.glass_blur));
         }
-        if !auto_update_checked
-            && !is_test_run && !desktop_test
-            && cfg_store.data.updates.auto_check
-            && boot_at.elapsed() >= Duration::from_secs(5)
-        {
-            auto_update_checked = true;
-            actions.push(AppAction::CheckUpdate);
-        }
         // Keep MenuBar pinned tray icons live without polling when unused (0 overhead if none pinned!)
         if !cfg_store.data.tray.pinned_apps.is_empty()
             && !is_test_run
@@ -4555,16 +4590,14 @@ fn run() -> anyhow::Result<()> {
                     if !post_boot_wa_done && !is_test_run {
                         ms = ms.min(100);
                     }
-                    if matches!(overlays.active, ActiveOverlay::None)
-                    && let Some(remaining) = update_flow.reminder_in(Instant::now())
+                    if !offers_blocked && let Some(remaining) = update_flow.reminder_in(Instant::now())
                 {
-                    ms = ms.min(remaining.as_millis().max(1) as u32);
+                    ms = ms.min(remaining.as_millis().clamp(1, 60_000) as u32);
                 }
-                if !auto_update_checked && !is_test_run && !desktop_test && cfg_store.data.updates.auto_check {
-                        let rem = Duration::from_secs(5).saturating_sub(boot_at.elapsed());
-                        ms = ms.min(rem.as_millis().clamp(50, 5000) as u32);
-                    }
-                    if bench_dock && !bench_done {
+                if let Some(remaining) = update_checks.remaining(Instant::now(), auto_check, update_flow.status()) {
+                    ms = ms.min(remaining.as_millis().clamp(1, 60_000) as u32);
+                }
+                if bench_dock && !bench_done {
                         ms = ms.min(100);
                     }
                     if let Some(secs) = smoke_test_secs {

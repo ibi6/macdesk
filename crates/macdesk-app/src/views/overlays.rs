@@ -2243,8 +2243,15 @@ impl OverlayHost {
                     false,
                     true,
                 );
+                let hint = if snap.update.downloading {
+                    "选「后台下载」后将继续下载，30 分钟后提醒"
+                } else if !snap.update.downloaded_path.is_empty() {
+                    "更新包已就绪，选「稍后」将在 30 分钟后提醒"
+                } else {
+                    "选「稍后」将后台下载，30 分钟后提醒"
+                };
                 c.draw_text_ex(
-                    &format!("当前版本 v{} · 稍后会在后台下载，30 分钟后再次提醒", snap.update.current_version),
+                    &format!("当前版本 v{}    {hint}", snap.update.current_version),
                     RectF::new(panel.x + 22.0, panel.y + 46.0, panel.w - 44.0, 18.0),
                     11.0,
                     TextWeight::Normal,

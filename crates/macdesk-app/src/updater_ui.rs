@@ -2,6 +2,7 @@
 use crate::updater_flow::{Effect, InstallFailure, UpdateFlow};
 use crate::views::overlays::{ActiveOverlay, OverlayHost};
 use crate::worker::{BackgroundRuntime, WorkerCommand};
+use macdesk_core::config::ConfigStore;
 use macdesk_core::logger::Logger;
 use macdesk_win32::updater::{can_replace_install_dir, install_dir};
 use macdesk_win32::util::show_in_folder;
@@ -22,16 +23,26 @@ pub fn run_update_effects(
     bg: &BackgroundRuntime,
     logger: &Logger,
     overlays: &mut OverlayHost,
-    mirror: &str,
+    store: &mut ConfigStore,
 ) {
+    // Queue the preference even when a cached package means there is no I/O effect.
+    if store.data.updates.reminder.as_ref() != flow.saved_reminder() {
+        store.data.updates.reminder = flow.saved_reminder().cloned();
+        crate::queue_save_cfg(bg, store);
+    }
     let mut pending = VecDeque::from(effects);
     while let Some(effect) = pending.pop_front() {
         match effect {
             Effect::Download(asset) => {
-                bg.send(WorkerCommand::DownloadUpdate {
+                let command = WorkerCommand::DownloadUpdate {
                     asset,
-                    mirror: mirror.to_string(),
-                });
+                    mirror: store.data.updates.mirror.clone(),
+                };
+                if let Err(err) = bg.cmd_tx.send(command)
+                    && let WorkerCommand::DownloadUpdate { asset, .. } = err.0
+                {
+                    pending.extend(flow.download_finished(asset, Err("后台服务已停止".into())));
+                }
             }
             Effect::CloseCard => {
                 if matches!(overlays.active, ActiveOverlay::Update { .. }) {

@@ -6,9 +6,61 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use macdesk_core::config::UpdateReminder;
 use macdesk_core::state::UpdateStatus;
 
 pub const REMINDER_DELAY: Duration = Duration::from_secs(30 * 60);
+const STARTUP_DELAY: Duration = Duration::from_secs(5);
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const RETRY_MINUTES: [u64; 4] = [5, 15, 30, 60];
+
+// GitHub can expose the tag before the package or official checksum is ready.
+// Only a complete check can settle a saved reminder or supersede its cache.
+fn check_is_complete(result: &UpdateStatus) -> bool {
+    result.error.is_empty() && (!result.has_update || result.can_download())
+}
+
+/// The UI asks for the same deadline when dispatching actions and when going idle.
+/// Count from completion so a slow request or a long sleep never creates a backlog.
+#[derive(Debug)]
+pub struct CheckSchedule {
+    due: Instant,
+    retry: usize,
+}
+
+impl CheckSchedule {
+    pub fn new(boot: Instant) -> Self {
+        Self {
+            due: boot + STARTUP_DELAY,
+            retry: 0,
+        }
+    }
+
+    pub fn remaining(
+        &self,
+        now: Instant,
+        enabled: bool,
+        status: &UpdateStatus,
+    ) -> Option<Duration> {
+        if !enabled || status.checking || status.downloading || status.installing {
+            return None;
+        }
+        Some(self.due.saturating_duration_since(now))
+    }
+
+    /// Manual checks also satisfy a pending automatic check.
+    pub fn completed(&mut self, now: Instant, result: &UpdateStatus) {
+        let delay = if check_is_complete(result) {
+            self.retry = 0;
+            CHECK_INTERVAL
+        } else {
+            let minutes = RETRY_MINUTES[self.retry];
+            self.retry = (self.retry + 1).min(RETRY_MINUTES.len() - 1);
+            Duration::from_secs(minutes * 60)
+        };
+        self.due = now + delay;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallRequest {
@@ -74,6 +126,20 @@ pub struct AssetIdentity {
     pub sha256: [u8; 32],
 }
 
+#[derive(Debug)]
+struct DeferredOffer {
+    saved: UpdateReminder,
+    due: Instant,
+}
+
+impl DeferredOffer {
+    fn matches(&self, release: &UpdateStatus) -> bool {
+        release.can_download()
+            && self.saved.version == release.latest_version
+            && Some(self.saved.sha256) == release.asset_sha256
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct UpdateFlow {
     status: UpdateStatus,
@@ -83,7 +149,7 @@ pub struct UpdateFlow {
     download_id: u64,
     install_id: u64,
     restart: Option<PathBuf>,
-    deferred_until: Option<Instant>,
+    deferred: Option<DeferredOffer>,
     active: Option<(AssetIdentity, Intent)>,
 }
 
@@ -105,6 +171,29 @@ impl UpdateFlow {
         &self.status
     }
 
+    /// Convert wall time once at startup. Clock changes cannot extend the live
+    /// countdown, and a bogus far-future timestamp cannot suppress new offers.
+    pub fn restore_reminder(&mut self, saved: &UpdateReminder, now: Instant, unix_ms: i64) {
+        let remaining = saved.due_unix_ms.saturating_sub(unix_ms);
+        if (1..=REMINDER_DELAY.as_millis() as i64).contains(&remaining) {
+            self.deferred = Some(DeferredOffer {
+                saved: saved.clone(),
+                due: now + Duration::from_millis(remaining as u64),
+            });
+        }
+    }
+
+    pub fn saved_reminder(&self) -> Option<&UpdateReminder> {
+        self.deferred.as_ref().map(|offer| &offer.saved)
+    }
+
+    pub fn cancel_offers(&mut self) -> Vec<Effect> {
+        self.offer_pending = false;
+        self.prompted = false;
+        self.deferred = None;
+        vec![Effect::CloseCard]
+    }
+
     pub fn begin_check(&mut self) -> bool {
         if self.status.checking || self.status.installing {
             return false;
@@ -118,6 +207,10 @@ impl UpdateFlow {
     }
 
     pub fn checked(&mut self, fresh: UpdateStatus, allow_offer: bool) -> Vec<Effect> {
+        self.checked_at(fresh, allow_offer, Instant::now())
+    }
+
+    fn checked_at(&mut self, fresh: UpdateStatus, allow_offer: bool, now: Instant) -> Vec<Effect> {
         if self.status.installing {
             return Vec::new();
         }
@@ -164,14 +257,17 @@ impl UpdateFlow {
             if self.prompted {
                 effects.push(Effect::CloseCard);
             }
-            self.deferred_until = None;
+            let complete = check_is_complete(&fresh);
+            if complete && self.deferred.as_ref().is_some_and(|d| !d.matches(&fresh)) {
+                self.deferred = None;
+            }
             self.prompted = false;
             self.offer_pending = false;
             self.install_after_check = false;
             if let Some((_, intent)) = &mut self.active {
                 *intent = Intent::Superseded;
             }
-            if !old_package.is_empty() {
+            if complete && !old_package.is_empty() {
                 effects.push(Effect::DiscardPackage { path: old_package });
             }
         }
@@ -179,14 +275,22 @@ impl UpdateFlow {
         if self.install_after_check {
             self.install_after_check = false;
             effects.extend(self.start_install());
-        } else if allow_offer
-            && self.status.can_download()
-            && self.deferred_until.is_none()
-            && !self.prompted
-        {
-            self.offer_pending = true;
+        } else if allow_offer && self.status.can_download() && !self.prompted {
+            if self.deferred.is_none() {
+                self.offer_pending = true;
+            } else if !same_release
+                && self
+                    .deferred
+                    .as_ref()
+                    .is_some_and(|d| d.matches(&self.status) && d.due > now)
+            {
+                // Resume only once, after receiving fresh official metadata.
+                effects.extend(self.start_download(Intent::Silent));
+            }
         }
-        effects.push(Effect::StatusChanged);
+        if !effects.contains(&Effect::StatusChanged) {
+            effects.push(Effect::StatusChanged);
+        }
         effects
     }
 
@@ -220,13 +324,23 @@ impl UpdateFlow {
         vec![Effect::Download(asset), Effect::StatusChanged]
     }
 
-    pub fn defer(&mut self, now: Instant) -> Vec<Effect> {
+    pub fn defer(&mut self, now: Instant, unix_ms: i64) -> Vec<Effect> {
         if self.status.installing || !self.status.can_download() {
             return Vec::new();
         }
+        let Some(sha256) = self.status.asset_sha256 else {
+            return Vec::new();
+        };
         self.offer_pending = false;
         self.install_after_check = false;
-        self.deferred_until = Some(now + REMINDER_DELAY);
+        self.deferred = Some(DeferredOffer {
+            saved: UpdateReminder {
+                version: self.status.latest_version.clone(),
+                sha256,
+                due_unix_ms: unix_ms.saturating_add(REMINDER_DELAY.as_millis() as i64),
+            },
+            due: now + REMINDER_DELAY,
+        });
         if let Some((_, intent @ (Intent::Install | Intent::Reveal))) = &mut self.active {
             *intent = Intent::Silent;
         }
@@ -248,7 +362,7 @@ impl UpdateFlow {
                 seconds: 12,
             }];
         }
-        self.deferred_until = None;
+        self.deferred = None;
         self.offer_pending = false;
         self.prompted = true;
         let cached = !self.status.downloaded_path.is_empty();
@@ -297,7 +411,11 @@ impl UpdateFlow {
             if let Ok(path) = outcome {
                 effects.push(Effect::DiscardPackage { path });
             }
-            if self.deferred_until.is_some() {
+            if self
+                .deferred
+                .as_ref()
+                .is_some_and(|d| d.matches(&self.status))
+            {
                 effects.extend(self.start_download(Intent::Silent));
             }
             if !effects.contains(&Effect::StatusChanged) {
@@ -409,23 +527,28 @@ impl UpdateFlow {
     }
 
     pub fn reminder_in(&self, now: Instant) -> Option<Duration> {
+        if (!self.offer_pending && self.deferred.is_none())
+            || self.status.checking
+            || self.status.installing
+            || !self.status.can_download()
+        {
+            return None;
+        }
         if self.offer_pending {
             return Some(Duration::ZERO);
         }
-        self.deferred_until
-            .map(|due| due.saturating_duration_since(now))
+        self.deferred
+            .as_ref()
+            .filter(|offer| offer.matches(&self.status))
+            .map(|offer| offer.due.saturating_duration_since(now))
     }
 
-    pub fn tick(&mut self, now: Instant, overlay_visible: bool) -> Vec<Effect> {
-        if overlay_visible
-            || self.status.installing
-            || !self.status.can_download()
-            || (!self.offer_pending && self.deferred_until.is_none_or(|due| now < due))
-        {
+    pub fn tick(&mut self, now: Instant, blocked: bool) -> Vec<Effect> {
+        if blocked || self.reminder_in(now) != Some(Duration::ZERO) {
             return Vec::new();
         }
         self.offer_pending = false;
-        self.deferred_until = None;
+        self.deferred = None;
         self.prompted = true;
         vec![
             Effect::OfferCard {
@@ -486,6 +609,280 @@ mod tests {
     fn finish(flow: &mut UpdateFlow, result: Result<String, String>) -> Vec<Effect> {
         let request = flow.active.as_ref().unwrap().0.clone();
         flow.download_finished(request, result)
+    }
+
+    #[test]
+    fn startup_check_and_idle_deadlines_skip_disabled_and_busy_periods() {
+        let boot = Instant::now();
+        let checks = CheckSchedule::new(boot);
+        let status = UpdateStatus::default();
+        assert_eq!(
+            checks.remaining(boot, true, &status),
+            Some(Duration::from_secs(5))
+        );
+        let late = boot + Duration::from_secs(12 * 3600);
+        assert_eq!(checks.remaining(late, false, &status), None);
+        for busy in [
+            UpdateStatus {
+                checking: true,
+                ..Default::default()
+            },
+            UpdateStatus {
+                downloading: true,
+                ..Default::default()
+            },
+            UpdateStatus {
+                installing: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(checks.remaining(late, true, &busy), None);
+        }
+        assert_eq!(checks.remaining(late, true, &status), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn automatic_retries_are_capped_and_reset_by_a_successful_check() {
+        let mut now = Instant::now();
+        let mut checks = CheckSchedule::new(now);
+        let failed = UpdateStatus {
+            error: "offline".into(),
+            ..Default::default()
+        };
+        for minutes in [5, 15, 30, 60, 60, 60] {
+            checks.completed(now, &failed);
+            let wait = Duration::from_secs(minutes * 60);
+            assert_eq!(checks.remaining(now, true, &failed), Some(wait));
+            now += wait;
+            assert_eq!(checks.remaining(now, true, &failed), Some(Duration::ZERO));
+        }
+        let ok = UpdateStatus::default();
+        checks.completed(now, &ok);
+        assert_eq!(
+            checks.remaining(now, true, &ok),
+            Some(Duration::from_secs(6 * 3600))
+        );
+        checks.completed(now, &failed);
+        assert_eq!(
+            checks.remaining(now, true, &failed),
+            Some(Duration::from_secs(5 * 60))
+        );
+    }
+
+    #[test]
+    fn incomplete_release_is_rechecked_without_offering_an_unverified_package() {
+        let now = Instant::now();
+        let mut checks = CheckSchedule::new(now);
+        let mut flow = UpdateFlow::new();
+        let mut fresh = available().status;
+        fresh.asset_sha256 = None;
+        checks.completed(now, &fresh);
+        flow.checked(fresh, true);
+        assert_eq!(
+            checks.remaining(now, true, flow.status()),
+            Some(Duration::from_secs(300))
+        );
+        assert!(flow.tick(now, false).is_empty());
+        let ready = available().status;
+        checks.completed(now, &ready);
+        flow.checked(ready, true);
+        assert_eq!(
+            checks.remaining(now, true, flow.status()),
+            Some(CHECK_INTERVAL)
+        );
+        assert!(!flow.tick(now, false).is_empty());
+    }
+
+    #[test]
+    fn manual_check_replaces_startup_and_overdue_deadlines() {
+        let boot = Instant::now();
+        let mut checks = CheckSchedule::new(boot);
+        let mut flow = UpdateFlow::new();
+        assert!(flow.begin_check());
+        let wake = boot + STARTUP_DELAY;
+        assert_eq!(checks.remaining(wake, true, flow.status()), None);
+        let fresh = UpdateStatus::default();
+        checks.completed(wake, &fresh);
+        flow.checked(fresh, true);
+        assert_eq!(
+            checks.remaining(wake, true, flow.status()),
+            Some(CHECK_INTERVAL)
+        );
+        let late = wake + CHECK_INTERVAL * 5;
+        assert_eq!(
+            checks.remaining(late, true, flow.status()),
+            Some(Duration::ZERO)
+        );
+        checks.completed(late, flow.status());
+        assert_eq!(
+            checks.remaining(late, true, flow.status()),
+            Some(CHECK_INTERVAL)
+        );
+    }
+
+    fn deferred_release() -> (UpdateStatus, UpdateReminder) {
+        let mut flow = available();
+        let fresh = flow.status().clone();
+        flow.defer(Instant::now(), 0);
+        (fresh, flow.saved_reminder().unwrap().clone())
+    }
+
+    #[test]
+    fn incomplete_metadata_keeps_the_deadline_but_cannot_authorize_a_transfer() {
+        let (ready, saved) = deferred_release();
+        let mut partial = ready.clone();
+        partial.asset_sha256 = None;
+        let now = Instant::now();
+        for restarted in [true, false] {
+            let mut flow = UpdateFlow::new();
+            if restarted {
+                flow.restore_reminder(&saved, now, 0);
+            } else {
+                flow.checked_at(ready.clone(), true, now);
+                flow.tick(now, false);
+                flow.defer(now, 0);
+                finish(&mut flow, Ok("cached.zip".into()));
+            }
+            let effects = flow.checked_at(partial.clone(), true, now);
+            assert_eq!(flow.saved_reminder(), Some(&saved));
+            assert!(!flow.status().can_download());
+            assert!(flow.reminder_in(now).is_none());
+            assert_eq!(downloads(&effects), 0);
+            assert!(!installing(&effects));
+            assert!(
+                !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::DiscardPackage { .. }))
+            );
+            let later = now + Duration::from_secs(300);
+            let effects = flow.checked_at(ready.clone(), true, later);
+            assert_eq!(downloads(&effects), 1);
+            assert!(!installing(&effects));
+            assert_eq!(flow.reminder_in(later), Some(Duration::from_secs(25 * 60)));
+        }
+    }
+
+    #[test]
+    fn offline_restart_waits_for_metadata_and_resumes_only_the_remaining_time() {
+        let (fresh, saved) = deferred_release();
+        let boot = Instant::now();
+        let mut flow = UpdateFlow::new();
+        flow.restore_reminder(&saved, boot, 10 * 60_000);
+        assert_eq!(flow.reminder_in(boot), None);
+        let offline = UpdateStatus {
+            error: "offline".into(),
+            ..Default::default()
+        };
+        assert_eq!(downloads(&flow.checked_at(offline, true, boot)), 0);
+        assert_eq!(flow.saved_reminder(), Some(&saved));
+        assert_eq!(flow.reminder_in(boot), None);
+        let online = boot + Duration::from_secs(5 * 60);
+        let effects = flow.checked_at(fresh.clone(), true, online);
+        assert_eq!(downloads(&effects), 1);
+        assert_eq!(flow.reminder_in(online), Some(Duration::from_secs(15 * 60)));
+        let arrived = finish(&mut flow, Ok("cached.zip".into()));
+        assert!(arrived.contains(&Effect::PackageArrived));
+        assert!(!installing(&arrived));
+        assert_eq!(downloads(&flow.checked_at(fresh, true, online)), 0);
+        let due = boot + Duration::from_secs(20 * 60);
+        assert!(flow.tick(due - Duration::from_millis(1), false).is_empty());
+        assert!(flow.tick(due, true).is_empty());
+        assert_eq!(flow.saved_reminder(), Some(&saved));
+        assert!(flow.tick(due, false).contains(&Effect::OfferCard {
+            version: "9.9.9".into()
+        }));
+        assert!(flow.tick(due, false).is_empty());
+        assert!(flow.saved_reminder().is_none());
+    }
+
+    #[test]
+    fn expired_or_corrupt_reminder_never_suppresses_a_new_offer() {
+        let (fresh, mut saved) = deferred_release();
+        let boot = Instant::now();
+        for due in [0, -1, i64::MIN, i64::MAX, 1_800_001] {
+            saved.due_unix_ms = due;
+            let mut flow = UpdateFlow::new();
+            flow.restore_reminder(&saved, boot, 0);
+            assert_eq!(flow.saved_reminder(), None);
+            assert_eq!(downloads(&flow.checked_at(fresh.clone(), true, boot)), 0);
+            assert_eq!(flow.reminder_in(boot), Some(Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn reconnect_after_deadline_offers_immediately_without_starting_a_transfer() {
+        let (fresh, saved) = deferred_release();
+        let boot = Instant::now();
+        let mut flow = UpdateFlow::new();
+        flow.restore_reminder(&saved, boot, 29 * 60_000);
+        let late = boot + Duration::from_secs(300);
+        assert!(flow.tick(late, false).is_empty());
+        assert_eq!(downloads(&flow.checked_at(fresh, true, late)), 0);
+        assert!(!flow.tick(late, false).is_empty());
+        assert_eq!(flow.saved_reminder(), None);
+    }
+
+    #[test]
+    fn restored_defer_does_not_follow_a_changed_or_withdrawn_package() {
+        let (fresh, saved) = deferred_release();
+        let boot = Instant::now();
+        for replacement in [
+            UpdateStatus {
+                latest_version: "10.0.0".into(),
+                ..fresh.clone()
+            },
+            UpdateStatus {
+                asset_sha256: Some(digest(2)),
+                ..fresh.clone()
+            },
+            UpdateStatus::default(),
+        ] {
+            let mut flow = UpdateFlow::new();
+            flow.restore_reminder(&saved, boot, 0);
+            let expected = replacement.can_download().then_some(Duration::ZERO);
+            let effects = flow.checked_at(replacement, true, boot);
+            assert_eq!(downloads(&effects), 0);
+            assert!(!installing(&effects));
+            assert_eq!(flow.reminder_in(boot), expected);
+            assert!(flow.saved_reminder().is_none());
+        }
+    }
+
+    #[test]
+    fn disabling_automatic_checks_cancels_pending_and_deferred_cards() {
+        let (fresh, saved) = deferred_release();
+        let now = Instant::now();
+        for restore in [false, true] {
+            let mut flow = UpdateFlow::new();
+            if restore {
+                flow.restore_reminder(&saved, now, 0);
+            }
+            flow.checked_at(fresh.clone(), true, now);
+            assert!(flow.reminder_in(now).is_some());
+            assert_eq!(flow.cancel_offers(), vec![Effect::CloseCard]);
+            assert!(flow.saved_reminder().is_none());
+            assert!(flow.begin_check());
+            flow.checked_at(fresh.clone(), false, now);
+            assert!(flow.tick(now + REMINDER_DELAY, false).is_empty());
+            assert_eq!(flow.reminder_in(now), None);
+            assert!(flow.status().can_download());
+        }
+    }
+
+    #[test]
+    fn pending_card_waits_for_recheck_and_manual_install_clears_the_saved_deadline() {
+        let mut flow = available();
+        let fresh = flow.status().clone();
+        let now = Instant::now();
+        flow.defer(now, 0);
+        finish(&mut flow, Ok("cached.zip".into()));
+        assert!(flow.begin_check());
+        assert_eq!(flow.reminder_in(now + REMINDER_DELAY), None);
+        assert!(flow.tick(now + REMINDER_DELAY, false).is_empty());
+        flow.checked(fresh, true);
+        assert!(flow.saved_reminder().is_some());
+        assert!(installing(&flow.install(None)));
+        assert!(flow.saved_reminder().is_none());
     }
 
     #[test]
@@ -583,14 +980,14 @@ mod tests {
                 ..
             }
         )));
-        assert!(flow.defer(Instant::now()).is_empty());
+        assert!(flow.defer(Instant::now(), 0).is_empty());
     }
 
     #[test]
     fn deferred_download_reminds_after_thirty_minutes() {
         let now = Instant::now();
         let mut flow = available();
-        assert_eq!(downloads(&flow.defer(now)), 1);
+        assert_eq!(downloads(&flow.defer(now, 0)), 1);
         assert!(
             flow.tick(now + REMINDER_DELAY - Duration::from_secs(1), false)
                 .is_empty()
@@ -621,7 +1018,7 @@ mod tests {
     fn failed_recheck_preserves_a_verified_download_and_a_deferred_reminder() {
         let now = Instant::now();
         let mut flow = available();
-        flow.defer(now);
+        flow.defer(now, 0);
         flow.begin_check();
         flow.checked(
             UpdateStatus {
@@ -650,7 +1047,7 @@ mod tests {
         let mut flow = available();
         let now = Instant::now();
         flow.install(None);
-        assert_eq!(downloads(&flow.defer(now)), 0);
+        assert_eq!(downloads(&flow.defer(now, 0)), 0);
         let effects = finish(&mut flow, Err("offline".into()));
         assert_eq!(effects, vec![Effect::StatusChanged]);
         assert_eq!(flow.status().error, "offline");
@@ -660,7 +1057,7 @@ mod tests {
                     version: "9.9.9".into()
                 })
         );
-        assert_eq!(downloads(&flow.defer(now + REMINDER_DELAY)), 1);
+        assert_eq!(downloads(&flow.defer(now + REMINDER_DELAY, 0)), 1);
         assert_eq!(
             finish(&mut flow, Ok("a.zip".into())),
             vec![Effect::PackageArrived, Effect::StatusChanged]
@@ -675,7 +1072,7 @@ mod tests {
         let mut next = flow.status().clone();
         next.asset_sha256 = Some(digest(2));
         flow.checked(next, true);
-        flow.defer(Instant::now());
+        flow.defer(Instant::now(), 0);
         let effects = finish(&mut flow, Ok("a.zip".into()));
         assert!(effects.contains(&Effect::DiscardPackage {
             path: "a.zip".into()
@@ -733,7 +1130,7 @@ mod tests {
     fn pending_reminder_tracks_idle_wakeup_and_waits_for_other_overlays() {
         let mut flow = available();
         let now = Instant::now();
-        flow.defer(now);
+        flow.defer(now, 0);
         assert_eq!(flow.reminder_in(now), Some(REMINDER_DELAY));
         let due = now + REMINDER_DELAY;
         assert!(flow.tick(due, true).is_empty());
@@ -846,7 +1243,7 @@ mod tests {
         assert!(flow.checked(UpdateStatus::default(), true).is_empty());
         assert!(flow.install(None).is_empty());
         assert!(flow.download_for_user().is_empty());
-        assert!(flow.defer(Instant::now()).is_empty());
+        assert!(flow.defer(Instant::now(), 0).is_empty());
         assert!(flow.reminder_in(Instant::now()).is_none());
         flow.install_finished(
             id,

@@ -1262,12 +1262,32 @@ impl Default for LoggingConfig {
     }
 }
 
+/// A reminder is only a preference. Always look up the release and its digest
+/// again before resuming a deferred download. Never persist an install intent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateReminder {
+    pub version: String,
+    pub sha256: [u8; 32],
+    pub due_unix_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UpdatesConfig {
     pub auto_check: bool,
     pub skipped_version: String,
+    #[serde(default, deserialize_with = "read_reminder", skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<UpdateReminder>,
     pub mirror: String,
+}
+
+// A malformed optional reminder must not roll back the entire profile.
+fn read_reminder<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<UpdateReminder>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 impl Default for UpdatesConfig {
@@ -1275,6 +1295,7 @@ impl Default for UpdatesConfig {
         Self {
             auto_check: true,
             skipped_version: String::new(),
+            reminder: None,
             mirror: String::new(),
         }
     }
@@ -1472,6 +1493,37 @@ mod tests {
         assert!(secondary.auto_hide);
         assert!(!loaded.dock.auto_hide);
         assert_eq!(loaded.dock.icon_size, 54.0);
+    }
+
+    #[test]
+    fn malformed_reminder_does_not_reset_other_preferences() {
+        let cfg: MacDeskConfig = serde_json::from_str(
+            r#"{"theme":"dark","updates":{"autoCheck":false,"reminder":{"sha256":[1]}}}"#,
+        ).unwrap();
+        assert_eq!(cfg.theme, "dark");
+        assert!(!cfg.updates.auto_check);
+        assert!(cfg.updates.reminder.is_none());
+    }
+
+    #[test]
+    fn update_reminders_round_trip_without_changing_legacy_preferences() {
+        let legacy = r#"{"updates":{"autoCheck":true,"mirror":"direct"}}"#;
+        let mut cfg: MacDeskConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.updates.reminder, None);
+        assert_eq!(cfg.updates.mirror, "direct");
+        cfg.updates.reminder = Some(UpdateReminder {
+            version: "2.0.0".into(),
+            sha256: [7; 32],
+            due_unix_ms: 1_800_000_000_000,
+        });
+        let dir = std::env::temp_dir().join(format!("macdesk-reminder-{}", std::process::id()));
+        ConfigStore::save_config_to_dir(&dir, &cfg).unwrap();
+        let mut store = ConfigStore::load_from(&dir).unwrap();
+        assert_eq!(store.data.updates, cfg.updates);
+        store.data.updates.reminder = None;
+        store.save().unwrap();
+        assert_eq!(ConfigStore::load_from(&dir).unwrap().data.updates.reminder, None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
