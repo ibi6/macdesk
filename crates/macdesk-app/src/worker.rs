@@ -352,9 +352,14 @@ fn preview_interval(unchanged: u8, idle_ms: u32) -> Duration {
     if idle_ms >= 5_000 {
         return IDLE_PREVIEW_INTERVAL;
     }
-    // Keep moving windows responsive. After three identical samples, bound
-    // the age of a static preview to ~1 s until the next change or focus event.
-    if unchanged >= 3 { PREVIEW_ROLL_INTERVAL * 3 } else { PREVIEW_ROLL_INTERVAL }
+    // Keep moving windows responsive. Repeated identical samples back off first to ~1 s,
+    // then to ~2 s for long-lived static windows. Any pixel change resets the counter and
+    // returns to 350 ms, and focus/move/minimize-end events also restart the fast cadence.
+    match unchanged {
+        0..=2 => PREVIEW_ROLL_INTERVAL,
+        3..=5 => PREVIEW_ROLL_INTERVAL * 3,
+        _ => PREVIEW_ROLL_INTERVAL * 6,
+    }
 }
 
 struct AppIconCacheEntry {
@@ -518,6 +523,9 @@ pub enum WorkerCommand {
     OpenNativeTray,
     LoadDownloads,
     LoadCatalog,
+    /// Decode Launchpad's first two pages into the small packed cache off the UI and
+    /// command threads. No GPU textures are created until Launchpad requests them.
+    PreloadLaunchpadIcons(Vec<String>),
     ReleaseIdleResources,
     LoadWallpapers,
     LoadAudioAndBrightness,
@@ -847,7 +855,8 @@ impl BackgroundRuntime {
                     }
                     let mut installer: Option<std::thread::JoinHandle<()>> = None;
                     let mut catalog_loaded = false;
-                    let mut packed_icons = crate::shell_batch::PackedIcons::default();
+                    let packed_icons =
+                        Arc::new(Mutex::new(crate::shell_batch::PackedIcons::default()));
                     let mut cached_catalog: Vec<AppCatalogItem> = Vec::new();
                     let mut wallpapers_loaded = false;
                     let mut cached_wallpapers: Vec<WallpaperItem> = Vec::new();
@@ -1171,7 +1180,7 @@ impl BackgroundRuntime {
                                 }
                                 WorkerCommand::RefreshNow => {
                                     catalog_loaded = false;
-                                    packed_icons = crate::shell_batch::PackedIcons::default();
+                                    *packed_icons.lock() = crate::shell_batch::PackedIcons::default();
                                     wallpapers_loaded = false;
                                     let st = audio::query_audio_state();
                                     let _ = ev_tx.send(WorkerEvent::AudioUpdated(Box::new(st)));
@@ -1250,7 +1259,7 @@ impl BackgroundRuntime {
                                     for path in paths {
                                         if let Some(bmp) = app_icons_c.lock().get(&path, icon_px) {
                                             emit(path, bmp);
-                                        } else if let Some(image) = packed_icons.get(&path, icon_px) {
+                                        } else if let Some(image) = packed_icons.lock().get(&path, icon_px) {
                                             emit(path, Arc::new(image));
                                         } else {
                                             missing.push(path);
@@ -1259,7 +1268,7 @@ impl BackgroundRuntime {
                                     let images = crate::shell_batch::icons(&missing, icon_px);
                                     for (path, image) in missing.into_iter().zip(images) {
                                         if let Some(image) = image {
-                                            packed_icons.insert(&path, icon_px, &image);
+                                            packed_icons.lock().insert(&path, icon_px, &image);
                                             // Send each result immediately, including batches larger than the LRU.
                                             emit(path, Arc::new(image));
                                         }
@@ -1267,6 +1276,69 @@ impl BackgroundRuntime {
                                     if sent % 6 != 0 {
                                         notify();
                                     }
+                                }
+                                WorkerCommand::PreloadLaunchpadIcons(paths) => {
+                                    let icon_px = if *dpi_c.lock() >= 1.75 { 144 } else { 112 };
+                                    let packed = packed_icons.clone();
+                                    let app_icons = app_icons_c.clone();
+                                    let log_warm = log_c.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("macdesk-launchpad-warm".into())
+                                        .spawn(move || {
+                                            let mut missing = Vec::new();
+                                            for path in paths {
+                                                if app_icons.lock().get(&path, icon_px).is_some()
+                                                    || packed.lock().get(&path, icon_px).is_some()
+                                                {
+                                                    continue;
+                                                }
+                                                missing.push(path);
+                                            }
+                                            if missing.is_empty() {
+                                                return;
+                                            }
+                                            // Split a full-catalog warmup across at most three
+                                            // short-lived decoders so all pages settle in a few
+                                            // seconds instead of one long sequential batch.
+                                            let workers = missing.len().div_ceil(64).clamp(1, 3);
+                                            let chunk_size = missing.len().div_ceil(workers);
+                                            let images: Vec<_> = std::thread::scope(|scope| {
+                                                let handles: Vec<_> = missing
+                                                    .chunks(chunk_size)
+                                                    .map(|chunk| {
+                                                        scope.spawn(move || {
+                                                            crate::shell_batch::icons(
+                                                                chunk, icon_px,
+                                                            )
+                                                        })
+                                                    })
+                                                    .collect();
+                                                handles
+                                                    .into_iter()
+                                                    .flat_map(|handle| {
+                                                        handle.join().unwrap_or_default()
+                                                    })
+                                                    .collect()
+                                            });
+                                            let mut packed = packed.lock();
+                                            let mut cached = 0usize;
+                                            for (path, image) in missing.into_iter().zip(images) {
+                                                if let Some(image) = image {
+                                                    packed.insert(&path, icon_px, &image);
+                                                    cached += 1;
+                                                }
+                                            }
+                                            if cached > 0 {
+                                                let (total, bytes) = packed.stats();
+                                                log_warm.info(
+                                                    "launchpad",
+                                                    format!(
+                                                        "后台预热启动台图标完成: 本次 {cached} 个，缓存 {total} 项/{:.1}KB",
+                                                        bytes as f32 / 1024.0
+                                                    ),
+                                                );
+                                            }
+                                        });
                                 }
                                 WorkerCommand::ExtractWin11Icons(kinds) => {
                                     let icon_px = if *dpi_c.lock() >= 1.75 { 144 } else { 128 };
@@ -3182,7 +3254,8 @@ mod window_preview_tests {
     fn preview_backoff_is_bounded_and_resets_on_change() {
         assert_eq!(preview_interval(2, 0), Duration::from_millis(350));
         assert_eq!(preview_interval(3, 0), Duration::from_millis(1050));
-        assert_eq!(preview_interval(u8::MAX, 0), preview_interval(3, 0));
+        assert_eq!(preview_interval(6, 0), Duration::from_millis(2100));
+        assert_eq!(preview_interval(u8::MAX, 0), Duration::from_millis(2100));
         assert_eq!(preview_interval(0, 0), PREVIEW_ROLL_INTERVAL);
         assert_eq!(preview_interval(0, 4999), PREVIEW_ROLL_INTERVAL);
         assert_eq!(preview_interval(0, 5000), Duration::from_secs(3));

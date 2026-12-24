@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod frame_pacing;
 mod raw_mouse;
 mod shell_batch;
+mod subtitle_api;
 mod test_run;
 mod text_caret;
 mod updater_flow;
@@ -12,6 +14,10 @@ mod worker;
 mod wechat;
 
 use crate::actions::{is_known_beautify_preset, AppAction};
+use crate::frame_pacing::{
+    FramePacing, MonitorCadence, MonitorTarget, fastest_refresh_hz, max_allowed_fps,
+    monitor_target_fps, resolve_frame_pacing,
+};
 use crate::views::dock::DockView;
 use crate::views::island::DynamicIslandView;
 use crate::views::menubar::MenuBarView;
@@ -30,7 +36,8 @@ use macdesk_core::ai_quota::{merge_ai_quota_providers, AiProviderQuota};
 use macdesk_core::compatibility::{native_compatibility_app, native_system_surface, toggle_native_app};
 use macdesk_core::config::{
     should_reserve_menubar_work_area, AiRelayConfig, ConfigStore, DockPin, HotCornersConfig,
-    LaunchpadCategory, MacDeskConfig, SecondaryTaskbarMode, StageChainRule, WidgetItemConfig,
+    LaunchpadCategory, LyricsOnlineDecision, MacDeskConfig, SecondaryTaskbarMode, StageChainRule,
+    WidgetItemConfig,
 };
 use macdesk_core::dock_metrics::{should_reserve_dock_work_area, ScreenRect};
 use macdesk_core::island_model::format_net_speed_short;
@@ -64,6 +71,7 @@ use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, get_cursor_pos, secondary_monitor_rects,
     get_primary_monitor_rects,
     get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
+    monitor_modes,
     power_action, primary_bottom_taskbar_height_px,
     refit_maximized_windows_to_work_area, relaunch_as_admin, restore_default_work_area,
     restore_original_system_state, set_gamma_brightness, set_keep_awake, set_night_shift,
@@ -637,6 +645,28 @@ fn recover_settings_on_start(cfg: &MacDeskConfig, first_launch: bool, relaunch: 
     !first_launch && !relaunch && !cfg.launch_at_login && !cfg.menubar.enabled && !cfg.dock.enabled
 }
 
+fn format_monitor_refreshes(rates: &[MonitorTarget]) -> String {
+    let mut sorted = rates.to_vec();
+    sorted.sort_by_key(|monitor| (monitor.rect.left, monitor.rect.top));
+    if sorted.is_empty() {
+        return "未检测到".into();
+    }
+    sorted
+        .iter()
+        .map(|monitor| {
+            format!(
+                "{}x{}@{}Hz({},{})",
+                monitor.rect.width(),
+                monitor.rect.height(),
+                monitor.refresh_hz,
+                monitor.rect.left,
+                monitor.rect.top
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn queue_save_cfg(bg: &BackgroundRuntime, store: &ConfigStore) {
     bg.send(WorkerCommand::SaveConfigDisk {
         dir: store.data_dir().to_path_buf(),
@@ -983,6 +1013,11 @@ fn run() -> anyhow::Result<()> {
         &cfg_store,
         logger.clone(),
     );
+    let mut subtitle_api = crate::subtitle_api::SubtitleApiRuntime::new(
+        cfg_store.data_dir().to_path_buf(),
+        menubar.win.hwnd_isize(),
+        WM_APP_WAKE,
+    );
     let win11_icon_kinds = || -> Vec<String> {
         vec![
             "explorer".into(),
@@ -1193,6 +1228,18 @@ fn run() -> anyhow::Result<()> {
     let mut first_cursor_sync = true;
     let mut prev_any_animating = false;
     let mut woke_from_sleep = true;
+    let mut monitor_refreshes: Vec<MonitorTarget> = monitor_modes()
+        .into_iter()
+        .map(MonitorTarget::from_mode)
+        .collect();
+    let mut monitor_cadences = vec![MonitorCadence::default(); monitor_refreshes.len()];
+    let mut last_monitor_refresh_probe = Instant::now();
+    if !monitor_refreshes.is_empty() {
+        logger.info(
+            "display",
+            format!("各屏刷新率: {}", format_monitor_refreshes(&monitor_refreshes)),
+        );
+    }
     let mut smoke_baseline: Option<(Instant, ProcessTelemetry)> = None;
     let mut bench_done = false;
     let mut preview_uploads = 0u64;
@@ -1201,6 +1248,9 @@ fn run() -> anyhow::Result<()> {
     let mut has_preview_textures = false;
     let mut stage_preview_monitors = 0;
     let mut lyrics_lookup_in_flight = None;
+    // Track generation for which the undecided-app prompt was already surfaced, so
+    // switching tabs or collapsing the island is not undone every frame.
+    let mut lyrics_consent_offered: Option<u64> = None;
     let mut media_track_generation = 0u64;
     let mut last_played: Option<(String, String)> = None;
     let mut cover_generation = 0u64;
@@ -1261,10 +1311,59 @@ fn run() -> anyhow::Result<()> {
     let mut local_dismissed_notifs: HashSet<i64> = HashSet::new();
     let mut latest_local_ai_providers: Vec<AiProviderQuota> = Vec::new();
     let mut latest_relay_providers: Vec<AiProviderQuota> = Vec::new();
+    // Warm the Launchpad catalog and its first two icon pages after the boot burst settles.
+    // Icons land only in the compressed packed cache; no GPU textures are uploaded until
+    // Launchpad is actually opened.
+    let launchpad_prewarm_enabled = !is_test_run
+        || std::env::var("MACDESK_QA_PREWARM").ok().as_deref() == Some("1");
+    let mut launchpad_prewarm_at =
+        launchpad_prewarm_enabled.then(|| Instant::now() + Duration::from_millis(1500));
+    let mut launchpad_prewarm_icons_pending = false;
 
     'main: loop {
         // 帧看门狗用的迭代起点：只统计"这一轮主循环真正干活的时间"，不包含后面的休眠。
         let iter_t0 = Instant::now();
+        // Refresh rates can change without resolution/DPI changing (60 ↔ 160 Hz), so probe
+        // cheaply every couple of seconds and keep each physical display's own value.
+        if last_monitor_refresh_probe.elapsed() >= Duration::from_secs(2) {
+            last_monitor_refresh_probe = Instant::now();
+            let fresh: Vec<MonitorTarget> = monitor_modes()
+                .into_iter()
+                .map(MonitorTarget::from_mode)
+                .collect();
+            if !fresh.is_empty() && fresh != monitor_refreshes {
+                let old_monitors = std::mem::replace(&mut monitor_refreshes, fresh);
+                let next_cadences = monitor_refreshes
+                    .iter()
+                    .map(|monitor| {
+                        old_monitors
+                            .iter()
+                            .position(|old| old.device == monitor.device)
+                            .and_then(|index| monitor_cadences.get(index).cloned())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                monitor_cadences = next_cadences;
+                logger.debug(
+                    "display",
+                    format!("各屏刷新率更新: {}", format_monitor_refreshes(&monitor_refreshes)),
+                );
+            }
+        }
+        if !is_test_run {
+            if cfg_store.data.subtitle_api.enabled
+                && cfg_store.data.subtitle_api.token.trim().is_empty()
+            {
+                match crate::subtitle_api::generate_token() {
+                    Some(token) => {
+                        cfg_store.data.subtitle_api.token = token;
+                        queue_save_cfg(&bg, &cfg_store);
+                    }
+                    None => logger.warn("subtitle-api", "系统随机源不可用，无法生成字幕接口令牌"),
+                }
+            }
+            subtitle_api.sync(&cfg_store.data.subtitle_api, &logger);
+        }
         // Pump all pending Win32 messages without blocking
         unsafe {
             let mut msg = MSG::default();
@@ -1296,6 +1395,27 @@ fn run() -> anyhow::Result<()> {
 
         // Drain granular OS-event-driven background updates (zero monolithic AppSnapshot cloning!)
         bg.ack_ui_wake();
+        for event in subtitle_api.drain() {
+            match event {
+                crate::subtitle_api::SubtitleApiEvent::Show {
+                    text,
+                    translation,
+                    source,
+                    ttl_ms,
+                    sequence,
+                } => {
+                    logger.debug(
+                        "subtitle-api",
+                        format!("收到外部字幕 #{sequence}（{} 字符）", text.chars().count()),
+                    );
+                    island.show_external_subtitle(text, translation, source, ttl_ms);
+                    island.measure_external_subtitle(&gpu);
+                }
+                crate::subtitle_api::SubtitleApiEvent::Clear => {
+                    island.clear_external_subtitle();
+                }
+            }
+        }
         let mut had_bg_event = false;
         while let Ok(ev) = bg.event_rx.try_recv() {
             had_bg_event = true;
@@ -1679,6 +1799,8 @@ fn run() -> anyhow::Result<()> {
                 WorkerEvent::MediaLyricsMatched(lyrics) => {
                     if lyrics_lookup_in_flight.take() == Some(media_track_generation)
                         && cfg_store.data.island.auto_lyrics
+                        && cfg_store.data.island.lyrics_online_decision(&snap.media.app_name)
+                            == LyricsOnlineDecision::Allowed
                     {
                         logger.debug("media", if lyrics.is_some() { "已自动匹配同步歌词" } else { "未匹配到同步歌词" });
                         island.complete_lyrics_lookup(lyrics);
@@ -1931,6 +2053,18 @@ fn run() -> anyhow::Result<()> {
                     }
                     if settings.open && !settings.minimized {
                         settings.dirty = true;
+                    }
+                    if launchpad_prewarm_icons_pending {
+                        launchpad_prewarm_icons_pending = false;
+                        if overlays.active != ActiveOverlay::Launchpad {
+                            let keys = crate::views::launchpad::all_catalog_keys(
+                                &snap.catalog,
+                                &cfg_store.data.launchpad,
+                            );
+                            if !keys.is_empty() {
+                                bg.send(WorkerCommand::PreloadLaunchpadIcons(keys));
+                            }
+                        }
                     }
                 }
                 WorkerEvent::WallpapersUpdated { list, current } => {
@@ -3575,6 +3709,8 @@ fn run() -> anyhow::Result<()> {
                     } else {
                         logger.debug("ui", "打开悬浮启动台");
                         overlays.open(ActiveOverlay::Launchpad);
+                        launchpad_prewarm_at = None;
+                        launchpad_prewarm_icons_pending = false;
                         bg.send(WorkerCommand::LoadCatalog);
                     }
                 }
@@ -4048,6 +4184,37 @@ fn run() -> anyhow::Result<()> {
                         bg.send(WorkerCommand::PickMediaLyrics(media_track(&snap.media)));
                     }
                 }
+                AppAction::LyricsAllowApp(app) => {
+                    let app = app.trim().to_string();
+                    if cfg_store.data.island.allow_lyrics_app(&app) {
+                        queue_save_cfg(&bg, &cfg_store);
+                        logger.debug("media", format!("已允许来源应用联网匹配歌词: {app}"));
+                        lyrics_consent_offered = None;
+                        island.mark_state_dirty();
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::LyricsDenyApp(app) => {
+                    let app = app.trim().to_string();
+                    if cfg_store.data.island.deny_lyrics_app(&app) {
+                        queue_save_cfg(&bg, &cfg_store);
+                        logger.debug("media", format!("已拒绝来源应用联网匹配歌词: {app}"));
+                        lyrics_consent_offered = None;
+                        lyrics_lookup_in_flight = None;
+                        island.cancel_lyrics_lookup();
+                        island.mark_state_dirty();
+                        settings.dirty = true;
+                    }
+                }
+                AppAction::LyricsForgetApp(app) => {
+                    let app = app.trim().to_string();
+                    if cfg_store.data.island.forget_lyrics_app(&app) {
+                        queue_save_cfg(&bg, &cfg_store);
+                        lyrics_consent_offered = None;
+                        island.mark_state_dirty();
+                        settings.dirty = true;
+                    }
+                }
                 AppAction::SetMasterVolume(v) => {
                     snap.audio.volume = v;
                     if v > 0 {
@@ -4404,6 +4571,26 @@ fn run() -> anyhow::Result<()> {
                     island.mark_state_dirty();
                 }
                 AppAction::CopyText(txt) => copy_text_to_clipboard(&txt),
+                AppAction::CopySubtitleApiInfo => match subtitle_api.endpoint() {
+                    Some(base_url) => {
+                        let info = serde_json::json!({
+                            "baseUrl": base_url,
+                            "token": cfg_store.data.subtitle_api.token.trim(),
+                        });
+                        let text = serde_json::to_string_pretty(&info).unwrap_or_default();
+                        copy_text_to_clipboard(&text);
+                        overlays.open(ActiveOverlay::Notice {
+                            title: "已复制字幕接口连接信息".into(),
+                            subtitle: "包含 baseUrl 与 token；其他软件可从剪贴板读取".into(),
+                            expires_at: Instant::now() + Duration::from_secs(4),
+                        });
+                    }
+                    None => overlays.open(ActiveOverlay::Notice {
+                        title: "字幕接口未运行".into(),
+                        subtitle: "请确认已启用本机字幕接口，并检查端口占用或运行日志".into(),
+                        expires_at: Instant::now() + Duration::from_secs(4),
+                    }),
+                },
                 AppAction::NotifDismiss(id) => {
                     local_dismissed_notifs.insert(id);
                     snap.notifications.retain(|n| n.id != id);
@@ -5193,15 +5380,51 @@ fn run() -> anyhow::Result<()> {
             first_cursor_sync = true;
         }
 
-        // Advance 180Hz spring animations (NEVER inject a 50ms dt teleport spike on Frame 1 waking from 0Hz sleep!)
+        // Advance spring animations. Never inject a huge wall-clock dt on the first frame
+        // after event-driven sleep; use the configured cadence as that first step.
         let now = Instant::now();
+        if launchpad_prewarm_at.is_some_and(|at| now >= at) {
+            launchpad_prewarm_at = None;
+            if overlays.active != ActiveOverlay::Launchpad {
+                launchpad_prewarm_icons_pending = true;
+                bg.send(WorkerCommand::LoadCatalog);
+            }
+        }
         let raw_dt = now.duration_since(last_frame);
-        let dt = if woke_from_sleep {
-            1.0 / 180.0
+        let fallback_dt = if woke_from_sleep {
+            1.0 / 120.0
         } else {
-            raw_dt.as_secs_f32().clamp(0.001, 0.033)
+            raw_dt.as_secs_f32().clamp(0.001, 0.05)
         };
         last_frame = now;
+        // Each display owns its animation cadence: its own refresh rate, capped by its own
+        // configured limit. The main loop may run faster for another display; a display only
+        // ticks when its own deadline is due.
+        let frame_caps: Vec<Option<u32>> = monitor_refreshes
+            .iter()
+            .map(|monitor| cfg_store.data.frame_rate_cap_for_display(&monitor.device))
+            .collect();
+        let frame_targets: Vec<Option<u32>> = monitor_refreshes
+            .iter()
+            .enumerate()
+            .map(|(index, monitor)| monitor_target_fps(monitor.refresh_hz, frame_caps[index]))
+            .collect();
+        let mut tick_dts: Vec<Option<f32>> = Vec::with_capacity(monitor_refreshes.len());
+        for index in 0..monitor_refreshes.len() {
+            tick_dts.push(monitor_cadences[index].begin(
+                now,
+                frame_targets[index],
+                woke_from_sleep,
+            ));
+        }
+        let primary_monitor_index = monitor_refreshes
+            .iter()
+            .position(|monitor| monitor.rect == mon_rect);
+        let primary_dt = match primary_monitor_index {
+            Some(index) => tick_dts[index],
+            None => Some(fallback_dt),
+        };
+        let dt = primary_dt.unwrap_or(fallback_dt);
         if dt > 0.001 {
             let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
             smoothed_fps = smoothed_fps * 0.9 + inst_fps * 0.1;
@@ -5256,39 +5479,99 @@ fn run() -> anyhow::Result<()> {
             && !snap.shell_suspended()
             && cfg_store.data.widgets.enabled
             && widgets.media_visible();
-        let mut any_animating = false;
+        let mut monitor_active_flags = vec![false; monitor_refreshes.len()];
+        let mut unknown_active_monitors: Vec<ScreenRect> = Vec::new();
         if !stage_wall.open {
             dock.set_active_preview(if popovers.dock_monitor().is_none() {
                 popovers.dock_preview_source_uid()
             } else {
                 None
             });
-            any_animating |=
-                menubar.tick(dt, &cfg_store.data, &snap, popovers.is_top_popover_open() && popovers.dock_monitor().is_none());
-            anim_menubar = any_animating;
-            for bar in &mut secondary_menubars {
-                any_animating |= bar.tick(dt, &cfg_store.data, &snap,
-                    popovers.is_top_popover_open() && popovers.dock_monitor() == bar.monitor_rect());
+            if let Some(dt) = primary_dt {
+                let menu_anim = menubar.tick(
+                    dt,
+                    &cfg_store.data,
+                    &snap,
+                    popovers.is_top_popover_open() && popovers.dock_monitor().is_none(),
+                );
+                anim_menubar = menu_anim;
+                if let Some(index) = primary_monitor_index {
+                    monitor_active_flags[index] |= menu_anim;
+                } else if menu_anim {
+                    unknown_active_monitors.push(mon_rect);
+                }
+                let dock_anim = dock.tick(dt, &cfg_store.data.dock, &mut actions);
+                anim_dock = dock_anim;
+                if let Some(index) = primary_monitor_index {
+                    monitor_active_flags[index] |= dock_anim;
+                } else if dock_anim {
+                    unknown_active_monitors.push(dock.monitor_rect());
+                }
+                let island_anim = island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
+                anim_island = island_anim;
+                if let Some(index) = primary_monitor_index {
+                    monitor_active_flags[index] |= island_anim;
+                } else if island_anim {
+                    unknown_active_monitors.push(mon_rect);
+                }
             }
-            anim_menubar |= any_animating;
-            any_animating |= dock.tick(dt, &cfg_store.data.dock, &mut actions);
-            anim_dock = any_animating && !anim_menubar;
+            for bar in &mut secondary_menubars {
+                let bar_monitor = bar.monitor_rect();
+                let monitor_index = bar_monitor.and_then(|rect| {
+                    monitor_refreshes.iter().position(|monitor| monitor.rect == rect)
+                });
+                let bar_dt = match monitor_index {
+                    Some(index) => tick_dts[index],
+                    None => Some(fallback_dt),
+                };
+                if let Some(dt) = bar_dt {
+                    let anim = bar.tick(
+                        dt,
+                        &cfg_store.data,
+                        &snap,
+                        popovers.is_top_popover_open()
+                            && popovers.dock_monitor() == bar_monitor,
+                    );
+                    anim_menubar |= anim;
+                    if let Some(index) = monitor_index {
+                        monitor_active_flags[index] |= anim;
+                    } else if anim {
+                        if let Some(rect) = bar_monitor {
+                            unknown_active_monitors.push(rect);
+                        }
+                    }
+                }
+            }
             for secondary in &mut secondary_docks {
                 secondary.set_active_preview(if popovers.dock_monitor() == Some(secondary.monitor_rect()) {
                     popovers.dock_preview_source_uid()
                 } else {
                     None
                 });
-                any_animating |= secondary.tick(dt, &secondary_config, &mut actions);
+                let dock_monitor = secondary.monitor_rect();
+                let monitor_index = monitor_refreshes
+                    .iter()
+                    .position(|monitor| monitor.rect == dock_monitor);
+                let dock_dt = match monitor_index {
+                    Some(index) => tick_dts[index],
+                    None => Some(fallback_dt),
+                };
+                if let Some(dt) = dock_dt {
+                    let anim = secondary.tick(dt, &secondary_config, &mut actions);
+                    anim_dock |= anim;
+                    if let Some(index) = monitor_index {
+                        monitor_active_flags[index] |= anim;
+                    } else if anim {
+                        unknown_active_monitors.push(dock_monitor);
+                    }
+                }
             }
-            any_animating |= island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
             let attention = island.wechat_attention();
             let motion = !cfg_store.data.island.appearance.reduced_motion;
             dock.set_wechat_attention(attention, motion && cfg_store.data.dock.bounce);
             for secondary in &mut secondary_docks {
                 secondary.set_wechat_attention(attention, motion && secondary_config.bounce);
             }
-            anim_island = any_animating && !anim_menubar && !anim_dock;
         } else {
             stage_wall.tick();
         }
@@ -5305,7 +5588,13 @@ fn run() -> anyhow::Result<()> {
             cover_busy = true;
             bg.send(WorkerCommand::LoadCover(cover_generation, media_track(&snap.media)));
         }
-        if !cfg_store.data.island.auto_lyrics {
+        let lyrics_decision = cfg_store.data.island.lyrics_online_decision(&snap.media.app_name);
+        if lyrics_decision != LyricsOnlineDecision::Ask
+            || lyrics_consent_offered.is_some_and(|generation| generation != media_track_generation)
+        {
+            lyrics_consent_offered = None;
+        }
+        if lyrics_decision == LyricsOnlineDecision::Disabled {
             island.cancel_lyrics_lookup();
         } else if !is_test_run
             && !stage_wall.open
@@ -5313,11 +5602,28 @@ fn run() -> anyhow::Result<()> {
             && !snap.shell_suspended()
             && (media_widget_visible || (cfg_store.data.island.enabled && island.shows_media()))
             && snap.media.can_lookup_lyrics()
-            && lyrics_lookup_in_flight.is_none()
-            && island.begin_lyrics_lookup()
         {
-            lyrics_lookup_in_flight = Some(media_track_generation);
-            bg.send(WorkerCommand::LookupMediaLyrics(snap.media.clone()));
+            match lyrics_decision {
+                LyricsOnlineDecision::Allowed => {
+                    if lyrics_lookup_in_flight.is_none() && island.begin_lyrics_lookup() {
+                        lyrics_lookup_in_flight = Some(media_track_generation);
+                        bg.send(WorkerCommand::LookupMediaLyrics(snap.media.clone()));
+                    }
+                }
+                LyricsOnlineDecision::Ask => {
+                    if cfg_store.data.island.enabled
+                        && cfg_store.data.island.modules.media.enabled
+                        && !island.has_loaded_lyrics()
+                        && !island.external_subtitle_active()
+                        && island.visible_for_media(&cfg_store.data, &snap)
+                        && lyrics_consent_offered != Some(media_track_generation)
+                    {
+                        island.request_lyrics_consent();
+                        lyrics_consent_offered = Some(media_track_generation);
+                    }
+                }
+                LyricsOnlineDecision::Blocked | LyricsOnlineDecision::Disabled => {}
+            }
         }
         let widget_lyric = if media_widget_visible { island.current_lyric() } else { None };
         if widget_lyric != snap.media_lyric.as_deref() {
@@ -5326,8 +5632,45 @@ fn run() -> anyhow::Result<()> {
         }
         popovers.tick();
         widget_gallery.tick();
-        any_animating |= overlays.tick();
+        let overlays_anim = overlays.tick();
+        if overlays_anim {
+            if let Some(index) = primary_monitor_index {
+                if tick_dts[index].is_some() {
+                    monitor_active_flags[index] = true;
+                }
+            } else {
+                unknown_active_monitors.push(mon_rect);
+            }
+        }
         let anim_overlays = overlays.dirty;
+
+        // Only displays that actually ticked this iteration update their cadence state.
+        // Displays skipped because they were not due keep their previous animation state.
+        for index in 0..monitor_refreshes.len() {
+            if tick_dts[index].is_some() {
+                monitor_cadences[index].finish(
+                    now,
+                    monitor_active_flags[index],
+                    frame_targets[index],
+                );
+            }
+        }
+        let mut active_anim_monitors: Vec<ScreenRect> = Vec::new();
+        let mut any_animating = false;
+        for (index, cadence) in monitor_cadences.iter().enumerate() {
+            if cadence.animating() {
+                any_animating = true;
+                if let Some(monitor) = monitor_refreshes.get(index) {
+                    active_anim_monitors.push(monitor.rect);
+                }
+            }
+        }
+        for rect in unknown_active_monitors {
+            any_animating = true;
+            if !active_anim_monitors.contains(&rect) {
+                active_anim_monitors.push(rect);
+            }
+        }
 
         // Resolve expiring overlays before relaunch and render any due offer in this frame.
         if let Some(exe) = update_flow.take_restart(!matches!(overlays.active, ActiveOverlay::None)) {
@@ -5496,8 +5839,10 @@ fn run() -> anyhow::Result<()> {
             rendered_any = true;
         }
         let dcomp_pending = take_dcomp_needs_commit();
+        let presented_frame = rendered_any || dcomp_pending;
+        let render_started_at = Instant::now();
         let mut pace_non_anim_burst = false;
-        if rendered_any || dcomp_pending {
+        if presented_frame {
             gpu.commit_composition();
             if rendered_any && !any_animating {
                 let burst = last_non_anim_commit_at.elapsed() < Duration::from_millis(6);
@@ -5870,8 +6215,58 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
+        // Resolve the loop's pacing from each display's own limit and the displays whose
+        // animations are actually running. Per-display ticking above already keeps a slower
+        // display at its own cadence even when the loop runs faster for another display.
+        let mut pacing = resolve_frame_pacing(
+            &monitor_refreshes,
+            &frame_caps,
+            &active_anim_monitors,
+            pace_non_anim_burst,
+        );
+        // Some surfaces (for example an input-driven Stage Wall repaint) are not part of
+        // the tracked animation set. Bound those frames by the fastest allowed display.
+        let fastest_hz = fastest_refresh_hz(&monitor_refreshes);
+        let untracked_render = active_anim_monitors.is_empty() || pace_non_anim_burst;
+        let fallback_fps = if untracked_render {
+            max_allowed_fps(&monitor_refreshes, &frame_caps).or(fastest_hz)
+        } else {
+            None
+        };
+        if let Some(fps) = fallback_fps {
+            if !matches!(pacing, FramePacing::TimeLimit(_))
+                && (presented_frame || any_animating || pace_non_anim_burst)
+            {
+                pacing = FramePacing::TimeLimit(fps.max(1));
+            }
+        }
+        let pacing = match pacing {
+            FramePacing::TimeLimit(fps)
+                if matches!(gpu.renderer_mode, RendererMode::Warp | RendererMode::LowMemory)
+                    && any_animating =>
+            {
+                FramePacing::TimeLimit(fps.min(100))
+            }
+            other => other,
+        };
+        if let FramePacing::TimeLimit(fps) = pacing {
+            if presented_frame || any_animating || pace_non_anim_burst {
+                let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+                let elapsed = if presented_frame {
+                    render_started_at.elapsed()
+                } else {
+                    iter_t0.elapsed()
+                };
+                if elapsed < interval {
+                    std::thread::sleep(interval - elapsed);
+                }
+                woke_from_sleep = false;
+                continue;
+            }
+        }
+
         // True 0Hz Event-Driven Idle Frame Pacing:
-        // - Actively animating -> lock cleanly to DWM VSync (exact 180Hz!)
+        // - Actively animating in display-sync mode -> wait for DWM VSync
         // - Completely idle -> sleep until the exact next clock/OSD/deadline event (up to 60s!)
         //   and wake in <50us on ANY Raw Input mouse move/click, global hotkey, or OS worker event!
         unsafe {
@@ -5889,9 +6284,9 @@ fn run() -> anyhow::Result<()> {
                 MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 woke_from_sleep = false;
             } else if any_animating || pace_non_anim_burst {
-                // On 180Hz/240Hz monitors with software WARP, pace continuous spring animations
-                // smoothly to ~90Hz (~11ms) so 16 WARP CPU threads never thrash while Hardware GPU
-                // runs at full native 180Hz+ VSync!
+                // On high-refresh monitors with software WARP, pace continuous spring animations
+                // smoothly to ~100Hz (10ms) so WARP CPU threads never thrash while Hardware GPU
+                // runs at native display VSync!
                 if matches!(gpu.renderer_mode, RendererMode::Warp | RendererMode::LowMemory) && any_animating {
                     let elapsed = last_warp_anim_at.elapsed();
                     if elapsed < Duration::from_millis(10) {
@@ -6045,6 +6440,7 @@ fn run() -> anyhow::Result<()> {
         stop_osd_hook_thread();
     }
     // Drop background runtime BEFORE exit so queued SaveConfigDisk writes flush & worker threads join cleanly!
+    drop(subtitle_api);
     drop(bg);
     logger.info("shutdown", "MacDesk Native exiting cleanly");
     // A spawned process can fail during startup. Always return a usable desktop first.

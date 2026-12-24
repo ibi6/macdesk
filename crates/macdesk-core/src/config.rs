@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,9 @@ pub struct MacDeskConfig {
     pub settings_win_h: i32, // last user-chosen logical height of the Settings window
     pub brand_style: String, // clean | classic
     pub renderer: String,    // warp | hw | low-memory
+    /// Per-display animation cadence, keyed by Windows display-source name (`\\.\DISPLAY1`).
+    /// Values: `display` (follow that display's refresh) | `30` | `60` | `90` | `120`.
+    pub frame_rate_limits: HashMap<String, String>,
     pub launch_at_login: bool,
     pub start_as_admin: bool,
     pub dock: DockConfig,
@@ -55,6 +59,7 @@ pub struct MacDeskConfig {
     pub notifications: NotificationsConfig,
     pub ai_quota: AiQuotaConfig,
     pub island: IslandConfig,
+    pub subtitle_api: SubtitleApiConfig,
     pub window_snap: WindowSnapConfig,
     pub night_shift: NightShiftConfig,
     pub live_wallpaper: LiveWallpaperConfig,
@@ -83,6 +88,7 @@ impl Default for MacDeskConfig {
             settings_win_h: 720,
             brand_style: "clean".into(),
             renderer: "warp".into(),
+            frame_rate_limits: HashMap::new(),
             launch_at_login: false,
             start_as_admin: true,
             dock: DockConfig::default(),
@@ -96,6 +102,7 @@ impl Default for MacDeskConfig {
             notifications: NotificationsConfig::default(),
             ai_quota: AiQuotaConfig::default(),
             island: IslandConfig::default(),
+            subtitle_api: SubtitleApiConfig::default(),
             window_snap: WindowSnapConfig::default(),
             night_shift: NightShiftConfig::default(),
             live_wallpaper: LiveWallpaperConfig::default(),
@@ -107,6 +114,41 @@ impl Default for MacDeskConfig {
             updates: UpdatesConfig::default(),
             pins: Vec::new(),
             original: None,
+        }
+    }
+}
+
+impl MacDeskConfig {
+    /// Selected cadence for one display (stable Windows display-source name).
+    /// Missing or invalid entries follow that display's own refresh rate.
+    pub fn frame_rate_limit_for_display(&self, device: &str) -> &str {
+        self.frame_rate_limits
+            .get(device)
+            .map(String::as_str)
+            .filter(|value| matches!(*value, "30" | "60" | "90" | "120" | "display"))
+            .unwrap_or("display")
+    }
+
+    /// Explicit animation frame cap for one display. `None` follows that display.
+    pub fn frame_rate_cap_for_display(&self, device: &str) -> Option<u32> {
+        match self.frame_rate_limit_for_display(device) {
+            "30" => Some(30),
+            "60" => Some(60),
+            "90" => Some(90),
+            "120" => Some(120),
+            _ => None,
+        }
+    }
+
+    pub fn set_frame_rate_limit_for_display(&mut self, device: &str, value: &str) {
+        let value = match value {
+            "30" | "60" | "90" | "120" | "display" => value,
+            _ => "display",
+        };
+        if value == "display" {
+            self.frame_rate_limits.remove(device);
+        } else {
+            self.frame_rate_limits.insert(device.to_string(), value.to_string());
         }
     }
 }
@@ -915,6 +957,14 @@ pub struct IslandConfig {
     pub hover_expand: bool,
     pub enabled: bool,
     pub auto_lyrics: bool,
+    /// Only apps in `lyrics_whitelist` may trigger online lyric lookups.
+    pub lyrics_whitelist_enabled: bool,
+    /// Prompt in the island when an undecided app would trigger an online lookup.
+    pub lyrics_ask_unknown: bool,
+    /// SMTC source app ids explicitly allowed to send title/artist to lyric services.
+    pub lyrics_whitelist: Vec<String>,
+    /// SMTC source app ids explicitly denied; remembered so a denial is not re-asked.
+    pub lyrics_blocked: Vec<String>,
     pub placement: String, // split | below | notch
     pub takeover_osd: bool,
     pub collapse_when_all_off: bool,
@@ -933,6 +983,10 @@ impl Default for IslandConfig {
             appearance: IslandAppearance::default(),
             hover_expand: false,
             auto_lyrics: true,
+            lyrics_whitelist_enabled: true,
+            lyrics_ask_unknown: true,
+            lyrics_whitelist: Vec::new(),
+            lyrics_blocked: Vec::new(),
             placement: "split".into(),
             takeover_osd: true,
             collapse_when_all_off: true,
@@ -950,6 +1004,147 @@ impl Default for IslandConfig {
             modules: IslandModulesConfig::default(),
             important_dot: ImportantDotConfig::default(),
             quick_actions: QuickActionsConfig::default(),
+        }
+    }
+}
+
+/// How an SMTC source app is treated before any online lyric request is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricsOnlineDecision {
+    /// Allowed to query LRCLIB / NetEase automatically.
+    Allowed,
+    /// Undecided: show an explicit prompt before sending title/artist.
+    Ask,
+    /// Denied, unidentified, or unknown apps when prompting is disabled.
+    Blocked,
+    /// Global automatic lyric matching is switched off.
+    Disabled,
+}
+
+impl IslandConfig {
+    pub const LYRICS_APP_LIMIT: usize = 64;
+
+    /// Canonicalize persisted app ids: trim, drop empties, dedupe case-insensitively.
+    /// A whitelisted app always wins over a stale blocked entry.
+    pub fn normalize_lyrics_apps(&mut self) {
+        fn clean(list: &mut Vec<String>) {
+            let mut seen: Vec<String> = Vec::new();
+            list.retain_mut(|app| {
+                let trimmed = app.trim();
+                if trimmed.is_empty() || trimmed.len() > 260 {
+                    return false;
+                }
+                if seen.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+                    return false;
+                }
+                let owned = trimmed.to_string();
+                if owned != *app {
+                    *app = owned.clone();
+                }
+                seen.push(owned);
+                seen.len() <= IslandConfig::LYRICS_APP_LIMIT
+            });
+        }
+        clean(&mut self.lyrics_whitelist);
+        clean(&mut self.lyrics_blocked);
+        let allowed = self.lyrics_whitelist.clone();
+        self.lyrics_blocked.retain(|blocked| {
+            !allowed.iter().any(|app| app.eq_ignore_ascii_case(blocked))
+        });
+    }
+
+    pub fn lyrics_online_decision(&self, app_name: &str) -> LyricsOnlineDecision {
+        if !self.auto_lyrics {
+            return LyricsOnlineDecision::Disabled;
+        }
+        if !self.lyrics_whitelist_enabled {
+            return LyricsOnlineDecision::Allowed;
+        }
+        let app = app_name.trim();
+        if app.is_empty() {
+            return LyricsOnlineDecision::Blocked;
+        }
+        if self.lyrics_whitelist.iter().any(|entry| entry.trim().eq_ignore_ascii_case(app)) {
+            return LyricsOnlineDecision::Allowed;
+        }
+        if self.lyrics_blocked.iter().any(|entry| entry.trim().eq_ignore_ascii_case(app)) {
+            return LyricsOnlineDecision::Blocked;
+        }
+        if self.lyrics_ask_unknown {
+            LyricsOnlineDecision::Ask
+        } else {
+            LyricsOnlineDecision::Blocked
+        }
+    }
+
+    /// Remember "allow" for one source app. Returns true when the config changed.
+    pub fn allow_lyrics_app(&mut self, app_name: &str) -> bool {
+        let app = app_name.trim();
+        if app.is_empty() || app.len() > 260 {
+            return false;
+        }
+        let mut changed = false;
+        let before = self.lyrics_blocked.len();
+        self.lyrics_blocked.retain(|entry| !entry.trim().eq_ignore_ascii_case(app));
+        changed |= self.lyrics_blocked.len() != before;
+        if !self.lyrics_whitelist.iter().any(|entry| entry.trim().eq_ignore_ascii_case(app))
+            && self.lyrics_whitelist.len() < Self::LYRICS_APP_LIMIT
+        {
+            self.lyrics_whitelist.push(app.to_string());
+            changed = true;
+        }
+        changed
+    }
+
+    /// Remember "deny" for one source app. Returns true when the config changed.
+    pub fn deny_lyrics_app(&mut self, app_name: &str) -> bool {
+        let app = app_name.trim();
+        if app.is_empty() || app.len() > 260 {
+            return false;
+        }
+        let mut changed = false;
+        let before = self.lyrics_whitelist.len();
+        self.lyrics_whitelist.retain(|entry| !entry.trim().eq_ignore_ascii_case(app));
+        changed |= self.lyrics_whitelist.len() != before;
+        if !self.lyrics_blocked.iter().any(|entry| entry.trim().eq_ignore_ascii_case(app))
+            && self.lyrics_blocked.len() < Self::LYRICS_APP_LIMIT
+        {
+            self.lyrics_blocked.push(app.to_string());
+            changed = true;
+        }
+        changed
+    }
+
+    /// Forget an allow/deny decision so the app becomes unknown again.
+    pub fn forget_lyrics_app(&mut self, app_name: &str) -> bool {
+        let app = app_name.trim();
+        if app.is_empty() {
+            return false;
+        }
+        let before = self.lyrics_whitelist.len() + self.lyrics_blocked.len();
+        self.lyrics_whitelist.retain(|entry| !entry.trim().eq_ignore_ascii_case(app));
+        self.lyrics_blocked.retain(|entry| !entry.trim().eq_ignore_ascii_case(app));
+        self.lyrics_whitelist.len() + self.lyrics_blocked.len() != before
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubtitleApiConfig {
+    /// Local loopback HTTP subtitle API. Off until the user opts in.
+    pub enabled: bool,
+    /// 0 lets the OS pick an ephemeral port; default is a stable high port.
+    pub port: u16,
+    /// Bearer token; the app generates a 64-hex token when empty and enabled.
+    pub token: String,
+}
+
+impl Default for SubtitleApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 47800,
+            token: String::new(),
         }
     }
 }
@@ -1545,6 +1740,11 @@ impl ConfigStore {
         // Sanitize glass tuning bounds & Launchpad custom categories (guards against corrupted manual edits)
         data.glass_blur = data.glass_blur.min(100);
         data.glass_opacity = data.glass_opacity.clamp(20, 100);
+        data.island.normalize_lyrics_apps();
+        data.subtitle_api.token = data.subtitle_api.token.trim().to_string();
+        if data.subtitle_api.port != 0 && data.subtitle_api.port < 1024 {
+            data.subtitle_api.port = SubtitleApiConfig::default().port;
+        }
         data.launchpad
             .categories
             .retain(|c| !c.id.trim().is_empty() && !c.name.trim().is_empty());
@@ -1937,6 +2137,136 @@ mod tests {
         assert!(!off.hook_enabled);
         assert_eq!(serde_json::to_string(&off).unwrap().contains("\"hookEnabled\":false"), true);
     }
+
+    #[test]
+    fn lyrics_whitelist_defaults_gate_unknown_apps() {
+        let legacy: IslandConfig = serde_json::from_str(r#"{"autoLyrics":true}"#).unwrap();
+        assert!(legacy.lyrics_whitelist_enabled);
+        assert!(legacy.lyrics_ask_unknown);
+        assert_eq!(legacy.lyrics_online_decision("Spotify.exe"), LyricsOnlineDecision::Ask);
+        assert_eq!(legacy.lyrics_online_decision("  "), LyricsOnlineDecision::Blocked);
+
+        let mut cfg = legacy;
+        cfg.lyrics_ask_unknown = false;
+        assert_eq!(cfg.lyrics_online_decision("Spotify.exe"), LyricsOnlineDecision::Blocked);
+        cfg.lyrics_whitelist_enabled = false;
+        assert_eq!(cfg.lyrics_online_decision("Spotify.exe"), LyricsOnlineDecision::Allowed);
+        cfg.auto_lyrics = false;
+        assert_eq!(cfg.lyrics_online_decision("Spotify.exe"), LyricsOnlineDecision::Disabled);
+    }
+
+    #[test]
+    fn lyrics_whitelist_decisions_are_trimmed_case_insensitive_and_roundtrip() {
+        let mut cfg = IslandConfig::default();
+        assert_eq!(cfg.lyrics_online_decision(" Chrome "), LyricsOnlineDecision::Ask);
+        assert!(cfg.allow_lyrics_app(" Chrome "));
+        assert!(!cfg.allow_lyrics_app("chrome"));
+        assert_eq!(cfg.lyrics_whitelist, vec!["Chrome"]);
+        assert_eq!(cfg.lyrics_online_decision("chrome"), LyricsOnlineDecision::Allowed);
+
+        assert!(cfg.deny_lyrics_app("CHROME"));
+        assert!(cfg.lyrics_whitelist.is_empty());
+        assert_eq!(cfg.lyrics_blocked, vec!["CHROME"]);
+        assert_eq!(cfg.lyrics_online_decision("Chrome"), LyricsOnlineDecision::Blocked);
+
+        assert!(cfg.allow_lyrics_app("Chrome"));
+        assert!(cfg.lyrics_blocked.is_empty());
+        assert!(cfg.forget_lyrics_app("chrome"));
+        assert_eq!(cfg.lyrics_online_decision("Chrome"), LyricsOnlineDecision::Ask);
+        assert!(!cfg.forget_lyrics_app("Chrome"));
+        assert!(!cfg.allow_lyrics_app("   "));
+
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(saved.contains("\"lyricsWhitelistEnabled\":true"));
+        assert!(saved.contains("\"lyricsAskUnknown\":true"));
+        let loaded: MacDeskConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.island, cfg);
+    }
+
+    #[test]
+    fn lyrics_app_lists_normalize_and_stay_bounded() {
+        let mut cfg = IslandConfig::default();
+        cfg.lyrics_whitelist = vec![" Spotify.exe ".into(), "spotify.exe".into(), "".into(), "   ".into()];
+        cfg.lyrics_blocked = vec!["SPOTIFY.EXE".into(), " QQMusic.exe ".into(), "qqmusic.exe".into()];
+        cfg.normalize_lyrics_apps();
+        assert_eq!(cfg.lyrics_whitelist, vec!["Spotify.exe"]);
+        assert_eq!(cfg.lyrics_blocked, vec!["QQMusic.exe"]);
+
+        cfg.lyrics_whitelist = (0..IslandConfig::LYRICS_APP_LIMIT + 10)
+            .map(|i| format!("App{i}.exe"))
+            .collect();
+        cfg.normalize_lyrics_apps();
+        assert_eq!(cfg.lyrics_whitelist.len(), IslandConfig::LYRICS_APP_LIMIT);
+        for _ in 0..10 {
+            cfg.deny_lyrics_app("Extra.exe");
+        }
+        assert!(cfg.lyrics_blocked.len() <= IslandConfig::LYRICS_APP_LIMIT);
+    }
+
+    #[test]
+    fn subtitle_api_defaults_off_and_roundtrips() {
+        let legacy: MacDeskConfig = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(legacy.subtitle_api, SubtitleApiConfig::default());
+        assert!(!legacy.subtitle_api.enabled);
+        assert_eq!(legacy.subtitle_api.port, 47800);
+        assert!(legacy.subtitle_api.token.is_empty());
+
+        let mut cfg = legacy;
+        cfg.subtitle_api.enabled = true;
+        cfg.subtitle_api.port = 47999;
+        cfg.subtitle_api.token = "0123456789abcdef0123456789abcdef".into();
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(saved.contains("\"subtitleApi\""));
+        assert!(saved.contains("\"port\":47999"));
+        let loaded: MacDeskConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.subtitle_api, cfg.subtitle_api);
+    }
+
+    #[test]
+    fn frame_rate_limits_are_per_display_and_default_to_display() {
+        let defaults = MacDeskConfig::default();
+        assert!(defaults.frame_rate_limits.is_empty());
+        assert_eq!(defaults.frame_rate_limit_for_display(r"\\.\DISPLAY1"), "display");
+        assert_eq!(defaults.frame_rate_cap_for_display(r"\\.\DISPLAY1"), None);
+
+        let legacy: MacDeskConfig = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(legacy.frame_rate_limit_for_display(r"\\.\DISPLAY1"), "display");
+        assert_eq!(legacy.frame_rate_cap_for_display(r"\\.\DISPLAY1"), None);
+
+        let mut cfg = MacDeskConfig::default();
+        for (device, limit, expected) in [
+            (r"\\.\DISPLAY1", "30", Some(30)),
+            (r"\\.\DISPLAY1", "60", Some(60)),
+            (r"\\.\DISPLAY2", "90", Some(90)),
+            (r"\\.\DISPLAY2", "120", Some(120)),
+            (r"\\.\DISPLAY1", "display", None),
+        ] {
+            cfg.set_frame_rate_limit_for_display(device, limit);
+            assert_eq!(cfg.frame_rate_cap_for_display(device), expected, "{device} {limit}");
+        }
+        assert_eq!(cfg.frame_rate_limit_for_display(r"\\.\DISPLAY1"), "display");
+        assert_eq!(cfg.frame_rate_limit_for_display(r"\\.\DISPLAY2"), "120");
+
+        cfg.set_frame_rate_limit_for_display(r"\\.\DISPLAY2", "unexpected");
+        assert_eq!(cfg.frame_rate_limit_for_display(r"\\.\DISPLAY2"), "display");
+        assert!(!cfg.frame_rate_limits.contains_key(r"\\.\DISPLAY2"));
+
+        for (limit, expected) in [
+            ("display", None),
+            ("30", Some(30)),
+            ("60", Some(60)),
+            ("90", Some(90)),
+            ("120", Some(120)),
+        ] {
+            cfg.set_frame_rate_limit_for_display(r"\\.\DISPLAY1", limit);
+            let round_trip: MacDeskConfig =
+                serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(round_trip.frame_rate_cap_for_display(r"\\.\DISPLAY1"), expected);
+            assert_eq!(round_trip.frame_rate_limit_for_display(r"\\.\DISPLAY1"), limit);
+            assert_eq!(round_trip.frame_rate_limit_for_display(r"\\.\DISPLAY9"), "display");
+        }
+    }
+
 }
 
 #[cfg(test)]

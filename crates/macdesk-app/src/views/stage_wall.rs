@@ -2531,6 +2531,25 @@ impl StageWallView {
                         next_order.push(hwnd);
                         any_changed = true;
                     }
+                    StageMountOutcome::Prepared => {
+                        // `mount_real_window_in_stage` always promotes. If a prepared placement
+                        // still arrives, finish the topmost promotion immediately so the window
+                        // is not left under the cockpit.
+                        if macdesk_win32::windows::promote_prepared_real_window_in_stage(
+                            hwnd,
+                            !want_activate,
+                            allow_foreground,
+                        ) {
+                            self.mounted_rects.insert(hwnd, target);
+                            next_order.push(hwnd);
+                            any_changed = true;
+                        } else {
+                            self.restore_single_real_window(hwnd);
+                            self.uipi_fallback_hwnds.insert(hwnd);
+                            any_changed = true;
+                            any_uipi_fallback = true;
+                        }
+                    }
                     StageMountOutcome::Deferred => {
                         self.mounted_rects.remove(&hwnd);
                         any_changed = true;
@@ -5048,6 +5067,7 @@ impl StageWallView {
                                         bottom: (vp.bottom() * dpi).round() as i32,
                                     },
                                     src_crop,
+                                    cover: false,
                                 });
                             }
                         }

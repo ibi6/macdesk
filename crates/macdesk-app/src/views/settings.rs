@@ -29,6 +29,7 @@ enum SettingHit {
     ToggleResizeBlacklist(String),
     ClearResizeBlacklist,
     Choice(&'static str, String),
+    FrameRateChoice(String, String),
     RecordHotkey(HotkeySlot),
     EditHotkey(HotkeyEdit),
     ResetHotkeys,
@@ -139,7 +140,7 @@ impl SettingsView {
     /// Additional searchable control names that do not appear in the tab title/subtitle.
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
-            "", "", "", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
+            "帧率 帧率上限 动画帧率 刷新率 FPS 限帧 省电 后台 多屏 多显示器 跟随屏幕 每屏 分别设置", "", "", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 来源白名单 白名单 未知应用 隐私 字幕接口 外部字幕 字幕 API HTTP 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
             "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 实验 实时 预览 自动 重排 尺寸 排除名单",
             "", "", "", "", "", "",
         ]
@@ -343,6 +344,12 @@ impl SettingsView {
     /// Tabs whose form is taller than the workspace reuse the scrollable-form machinery.
     fn form_scroll_tab(tab: usize) -> bool {
         matches!(tab, 0 | 4 | 6)
+    }
+
+    /// Lyric-source privacy rows and the local subtitle endpoint entry are shown only after
+    /// "自动匹配歌词" is switched on, so turning it off does not leave orphaned controls behind.
+    fn lyrics_advanced_rows_visible(cfg: &MacDeskConfig) -> bool {
+        cfg.island.auto_lyrics
     }
 
     /// The window is a borderless popup, so it lays itself out at its real logical
@@ -882,6 +889,12 @@ impl SettingsView {
                                 }
                                 self.dirty = true;
                             }
+                            SettingHit::FrameRateChoice(device, value) => {
+                                self.stop_recording();
+                                cfg.set_frame_rate_limit_for_display(&device, &value);
+                                actions.push(AppAction::SaveConfig);
+                                self.dirty = true;
+                            }
                             SettingHit::RecordHotkey(slot) => {
                                 if self.recording_hotkey == Some(slot) {
                                     self.stop_recording();
@@ -1011,6 +1024,15 @@ impl SettingsView {
             "island.hoverExpand" => cfg.island.hover_expand = !cfg.island.hover_expand,
             "island.enabled" => cfg.island.enabled = !cfg.island.enabled,
             "island.autoLyrics" => cfg.island.auto_lyrics = !cfg.island.auto_lyrics,
+            "island.lyricsWhitelist" => {
+                cfg.island.lyrics_whitelist_enabled = !cfg.island.lyrics_whitelist_enabled;
+            }
+            "island.lyricsAskUnknown" => {
+                cfg.island.lyrics_ask_unknown = !cfg.island.lyrics_ask_unknown;
+            }
+            "subtitleApi.enabled" => {
+                cfg.subtitle_api.enabled = !cfg.subtitle_api.enabled;
+            }
             "island.takeoverOsd" => cfg.island.takeover_osd = !cfg.island.takeover_osd,
             "widgets.enabled" => cfg.widgets.enabled = !cfg.widgets.enabled,
             "widgets.clock" => cfg.widgets.clock = !cfg.widgets.clock,
@@ -1820,6 +1842,104 @@ impl SettingsView {
                     }
                     self.row_y += self.compact_spacing;
                 }
+
+                fn add_monitor_frame_rate(
+                    &mut self,
+                    title: &str,
+                    device: &str,
+                    cur: &str,
+                    opts: &[(&str, &str)],
+                ) {
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 66.0);
+                    draw_settings_card(self.c, card, 12.0, self.theme, 1.0);
+                    self.c.draw_text(
+                        title,
+                        RectF::new(card.x + 14.0, card.y + 6.0, card.w - 28.0, 18.0),
+                        12.2,
+                        TextWeight::SemiBold,
+                        self.theme.text,
+                        TextAlign::Left,
+                    );
+                    let n = opts.len() as f32;
+                    let area_w = card.w - 28.0;
+                    let bw = (area_w - (n - 1.0) * 6.0) / n;
+                    let start_x = card.x + 14.0;
+                    for (i, (lbl, val)) in opts.iter().enumerate() {
+                        let r = RectF::new(start_x + i as f32 * (bw + 6.0), card.y + 31.0, bw, 26.0);
+                        draw_pill_button(
+                            self.c,
+                            r,
+                            lbl,
+                            cur == *val,
+                            self.hover_pos.is_some_and(|(x, y)| r.contains(x, y)),
+                            self.theme,
+                        );
+                        self.hits.push((
+                            r,
+                            SettingHit::FrameRateChoice(device.to_string(), (*val).into()),
+                        ));
+                    }
+                    self.row_y += 72.0;
+                }
+
+                fn add_lyrics_app_list(
+                    &mut self,
+                    title: &str,
+                    empty_hint: &str,
+                    apps: &[String],
+                    action: impl Fn(&str) -> AppAction,
+                ) {
+                    self.c.draw_text(
+                        &format!("{title}（{}）", apps.len()),
+                        RectF::new(self.content.x + 4.0, self.row_y, self.content.w - 8.0, 20.0),
+                        12.0,
+                        TextWeight::SemiBold,
+                        self.theme.text,
+                        TextAlign::Left,
+                    );
+                    self.row_y += 24.0;
+                    if apps.is_empty() {
+                        self.c.draw_text_ex(
+                            empty_hint,
+                            RectF::new(self.content.x + 10.0, self.row_y, self.content.w - 20.0, 18.0),
+                            11.0,
+                            TextWeight::Normal,
+                            self.theme.text_muted,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        self.row_y += 26.0;
+                        return;
+                    }
+                    for app in apps {
+                        let r = RectF::new(self.content.x, self.row_y, self.content.w, 36.0);
+                        draw_settings_card(self.c, r, 11.0, self.theme, 1.0);
+                        self.c.draw_text_ex(
+                            app,
+                            RectF::new(r.x + 14.0, r.y, r.w - 100.0, r.h),
+                            12.0,
+                            TextWeight::Medium,
+                            self.theme.text,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        let btn = RectF::new(r.right() - 76.0, r.cy() - 12.0, 62.0, 24.0);
+                        draw_pill_button(
+                            self.c,
+                            btn,
+                            "移除",
+                            false,
+                            self.hover_pos.is_some_and(|(x, y)| btn.contains(x, y)),
+                            self.theme,
+                        );
+                        let act = action(app);
+                        self.hits.push((btn, SettingHit::Action(act)));
+                        self.row_y += 42.0;
+                    }
+                    self.row_y += 4.0;
+                }
             }
 
             // Everything pushed into `fb.hits` from here through the tab-0 branch belongs
@@ -2019,6 +2139,47 @@ impl SettingsView {
                     fb.add_compact_choices("图形渲染（重启生效）", &cfg.renderer, "renderer", &[
                         ("低内存", "low-memory"), ("软件 WARP", "warp"), ("硬件 GPU", "hw"),
                     ]);
+                    let frame_rate_options = [
+                        ("30", "30"),
+                        ("60", "60"),
+                        ("90", "90"),
+                        ("120", "120"),
+                        ("跟随屏幕", "display"),
+                    ];
+                    let mut frame_monitors = macdesk_win32::windows::monitor_modes();
+                    let primary_rect = macdesk_win32::windows::get_primary_monitor_rects().0;
+                    frame_monitors.sort_by_key(|monitor| {
+                        (
+                            monitor.rect != primary_rect,
+                            monitor.rect.left,
+                            monitor.rect.top,
+                        )
+                    });
+                    if frame_monitors.is_empty() {
+                        fb.add_note("帧率上限：未检测到显示器信息，将在显示器恢复后按“跟随屏幕”生效");
+                    } else {
+                        let mut secondary_index = 0u32;
+                        for monitor in &frame_monitors {
+                            let role = if monitor.rect == primary_rect {
+                                "主屏".to_string()
+                            } else {
+                                secondary_index += 1;
+                                format!("副屏 {secondary_index}")
+                            };
+                            let title = format!(
+                                "{role} · {}×{} · {}Hz",
+                                monitor.rect.width(),
+                                monitor.rect.height(),
+                                monitor.refresh_hz
+                            );
+                            fb.add_monitor_frame_rate(
+                                &title,
+                                &monitor.device,
+                                cfg.frame_rate_limit_for_display(&monitor.device),
+                                &frame_rate_options,
+                            );
+                        }
+                    }
 
                     let admin_row = RectF::new(content.x, fb.row_y, content.w, 48.0);
                     draw_settings_card(c, admin_row, 12.0, theme, 1.0);
@@ -2693,6 +2854,78 @@ impl SettingsView {
                     fb.add_toggle("接管音量 / 亮度 OSD", "调节音量或亮度时由灵动岛平滑弹出指示条", cfg.island.takeover_osd, "island.takeoverOsd");
                     fb.add_toggle("屏蔽 Win10 原生黑框 OSD", "接管媒体键并隐藏系统左上角黑色音量框", cfg.osd.replace_native, "osd.replaceNative");
                     fb.add_toggle("自动匹配歌词", "灵动岛或媒体小组件显示歌曲时，向 LRCLIB 和网易云音乐查找歌词", cfg.island.auto_lyrics, "island.autoLyrics");
+                    if Self::lyrics_advanced_rows_visible(cfg) {
+                        fb.add_toggle("按来源应用白名单", "只允许白名单内的来源应用联网匹配歌词；关闭后所有应用都可直接匹配", cfg.island.lyrics_whitelist_enabled, "island.lyricsWhitelist");
+                        if cfg.island.lyrics_whitelist_enabled {
+                            fb.add_toggle("未知应用先询问", "不在白名单或拒绝列表的来源应用播放时，先在灵动岛询问是否发送歌名和歌手", cfg.island.lyrics_ask_unknown, "island.lyricsAskUnknown");
+                            let current_source = snap.media.active
+                                .then(|| snap.media.app_name.trim())
+                                .filter(|app| !app.is_empty());
+                            if let Some(app) = current_source {
+                                let allowed = cfg.island.lyrics_whitelist.iter()
+                                    .any(|entry| entry.trim().eq_ignore_ascii_case(app));
+                                let blocked = cfg.island.lyrics_blocked.iter()
+                                    .any(|entry| entry.trim().eq_ignore_ascii_case(app));
+                                if !allowed && !blocked {
+                                    let card = RectF::new(content.x, fb.row_y, content.w, 50.0);
+                                    draw_settings_card(c, card, 12.0, theme, 1.0);
+                                    let status = if cfg.island.lyrics_ask_unknown {
+                                        "未决定 · 播放时会在灵动岛询问"
+                                    } else {
+                                        "未决定 · 当前不会联网匹配"
+                                    };
+                                    c.draw_text_ex(
+                                        &format!("当前播放来源：{app}"),
+                                        RectF::new(card.x + 14.0, card.y + 6.0, card.w - 170.0, 18.0),
+                                        12.5,
+                                        TextWeight::SemiBold,
+                                        theme.text,
+                                        TextAlign::Left,
+                                        false,
+                                        true,
+                                    );
+                                    c.draw_text_ex(
+                                        status,
+                                        RectF::new(card.x + 14.0, card.y + 25.0, card.w - 170.0, 16.0),
+                                        10.8,
+                                        TextWeight::Normal,
+                                        theme.text_muted,
+                                        TextAlign::Left,
+                                        false,
+                                        true,
+                                    );
+                                    let b_deny = RectF::new(card.right() - 88.0, card.cy() - 13.0, 54.0, 26.0);
+                                    let b_allow = RectF::new(b_deny.x - 58.0, card.cy() - 13.0, 54.0, 26.0);
+                                    draw_pill_button(c, b_allow, "允许", true, hover_pos.is_some_and(|(x, y)| b_allow.contains(x, y)), theme);
+                                    draw_pill_button(c, b_deny, "拒绝", false, hover_pos.is_some_and(|(x, y)| b_deny.contains(x, y)), theme);
+                                    fb.hits.push((b_allow, SettingHit::Action(AppAction::LyricsAllowApp(app.to_string()))));
+                                    fb.hits.push((b_deny, SettingHit::Action(AppAction::LyricsDenyApp(app.to_string()))));
+                                    fb.row_y += 58.0;
+                                }
+                            }
+                            fb.add_lyrics_app_list(
+                                "已允许联网匹配的应用",
+                                "白名单为空：开启“未知应用先询问”时，每个新来源首次播放都会先询问",
+                                &cfg.island.lyrics_whitelist,
+                                |app| AppAction::LyricsForgetApp(app.to_string()),
+                            );
+                            fb.add_lyrics_app_list(
+                                "已拒绝联网匹配的应用",
+                                "暂无已拒绝的应用",
+                                &cfg.island.lyrics_blocked,
+                                |app| AppAction::LyricsForgetApp(app.to_string()),
+                            );
+                        }
+                        fb.add_toggle("本机字幕接口", "在 127.0.0.1 开放带 Bearer 令牌的 HTTP 接口，供其他软件向灵动岛推送外部字幕；文档见 docs/subtitle-api.md", cfg.subtitle_api.enabled, "subtitleApi.enabled");
+                        if cfg.subtitle_api.enabled {
+                            fb.add_action(
+                                "复制字幕接口连接信息",
+                                "把实际 baseUrl 与 token 以 JSON 复制到剪贴板；实际端口同时写入配置目录 subtitle-api.json",
+                                "复制",
+                                AppAction::CopySubtitleApiInfo,
+                            );
+                        }
+                    }
                     c.draw_text("高级外观预览", RectF::new(content.x, fb.row_y, content.w, 36.0), 16.0, TextWeight::Bold, theme.text, TextAlign::Left);
                     fb.row_y += 40.0;
                     fb.add_choices("媒体宽度", &appearance.width.to_string(), "preview.width", &[("紧凑","252"),("标准","284"),("宽","320")]);
@@ -4079,6 +4312,65 @@ mod tests {
         assert_eq!(SettingsView::search_matches("自定义规则"), vec![6]);
         assert_eq!(SettingsView::search_matches("联动"), vec![6]);
         assert!(SettingsView::search_matches("没有这个页面").is_empty());
+    }
+
+    #[test]
+    fn frame_rate_limits_round_trip_per_display_and_are_searchable() {
+        let mut cfg = MacDeskConfig::default();
+        let primary = r"\\.\DISPLAY1";
+        let secondary = r"\\.\DISPLAY2";
+        assert_eq!(cfg.frame_rate_limit_for_display(primary), "display");
+        assert_eq!(cfg.frame_rate_cap_for_display(primary), None);
+
+        cfg.set_frame_rate_limit_for_display(primary, "60");
+        cfg.set_frame_rate_limit_for_display(secondary, "120");
+        let persisted: MacDeskConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(persisted.frame_rate_cap_for_display(primary), Some(60));
+        assert_eq!(persisted.frame_rate_cap_for_display(secondary), Some(120));
+        assert_eq!(persisted.frame_rate_limit_for_display(r"\\.\DISPLAY3"), "display");
+
+        for (value, expected) in [("30", Some(30)), ("90", Some(90)), ("display", None)] {
+            cfg.set_frame_rate_limit_for_display(primary, value);
+            let persisted: MacDeskConfig =
+                serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(persisted.frame_rate_limit_for_display(primary), value);
+            assert_eq!(persisted.frame_rate_cap_for_display(primary), expected);
+            assert_eq!(persisted.frame_rate_cap_for_display(secondary), Some(120));
+        }
+
+        cfg.set_frame_rate_limit_for_display(primary, "999");
+        assert_eq!(cfg.frame_rate_limit_for_display(primary), "display");
+        for keyword in ["帧率", "FPS", "刷新率", "跟随屏幕", "多屏", "每屏"] {
+            assert!(SettingsView::search_matches(keyword).contains(&0), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn lyrics_privacy_toggles_roundtrip_and_are_searchable() {
+        let mut cfg = MacDeskConfig::default();
+        assert!(cfg.island.lyrics_whitelist_enabled);
+        assert!(cfg.island.lyrics_ask_unknown);
+        SettingsView::apply_toggle(&mut cfg, "island.lyricsWhitelist", &mut Vec::new());
+        SettingsView::apply_toggle(&mut cfg, "island.lyricsAskUnknown", &mut Vec::new());
+        assert!(!cfg.island.lyrics_whitelist_enabled);
+        assert!(!cfg.island.lyrics_ask_unknown);
+        let persisted: MacDeskConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!persisted.island.lyrics_whitelist_enabled);
+        assert!(!persisted.island.lyrics_ask_unknown);
+        for keyword in ["白名单", "未知应用", "隐私"] {
+            assert!(SettingsView::search_matches(keyword).contains(&4), "{keyword}");
+        }
+        assert!(!cfg.subtitle_api.enabled);
+        SettingsView::apply_toggle(&mut cfg, "subtitleApi.enabled", &mut Vec::new());
+        assert!(cfg.subtitle_api.enabled);
+        let persisted: MacDeskConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(persisted.subtitle_api.enabled);
+        for keyword in ["字幕接口", "外部字幕", "API"] {
+            assert!(SettingsView::search_matches(keyword).contains(&4), "{keyword}");
+        }
     }
 
     #[test]
