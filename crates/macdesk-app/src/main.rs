@@ -24,7 +24,9 @@ use crate::views::menubar::MenuBarView;
 use crate::views::overlays::{ActiveOverlay, OverlayHost};
 use crate::views::popovers::{ActivePopover, PopoverHost};
 use crate::views::settings::SettingsView;
-use crate::views::stage_wall::{stage_display_slots, StageDisplaySlot, StageWallView};
+use crate::views::stage_wall::{
+    StageDisplaySlot, StageRenderTiming, StageWallView, stage_display_slots,
+};
 use crate::views::todo::{todo_clear_done, todo_delete_at};
 use crate::views::widget_gallery::WidgetGalleryView;
 use crate::views::widgets::{next_widget_accent, next_widget_size, WidgetsView};
@@ -70,8 +72,8 @@ use macdesk_win32::updater::GITHUB_URL;
 use macdesk_win32::windows::{
     close_window, copy_text_to_clipboard, get_cursor_pos, secondary_monitor_rects,
     get_primary_monitor_rects,
-    get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
     monitor_modes,
+    get_taskbar_auto_hide, is_any_mouse_button_down, is_window_foreground, minimize_window,
     power_action, primary_bottom_taskbar_height_px,
     refit_maximized_windows_to_work_area, relaunch_as_admin, restore_default_work_area,
     restore_original_system_state, set_gamma_brightness, set_keep_awake, set_night_shift,
@@ -118,10 +120,52 @@ fn stage_any_open(primary: &StageWallView, secondaries: &[StageWallView]) -> boo
 
 fn mark_stage_walls_dirty(primary: &mut StageWallView, secondaries: &mut [StageWallView]) {
     if primary.open {
+        primary.invalidate_mount_verify();
         primary.dirty = true;
     }
     for wall in secondaries.iter_mut().filter(|wall| wall.open) {
+        wall.invalidate_mount_verify();
         wall.dirty = true;
+    }
+}
+
+fn format_monitor_refreshes(rates: &[MonitorTarget]) -> String {
+    let mut sorted = rates.to_vec();
+    sorted.sort_by_key(|monitor| (monitor.rect.left, monitor.rect.top));
+    if sorted.is_empty() {
+        return "未检测到".into();
+    }
+    sorted
+        .iter()
+        .map(|monitor| {
+            format!(
+                "{}x{}@{}Hz({},{})",
+                monitor.rect.width(),
+                monitor.rect.height(),
+                monitor.refresh_hz,
+                monitor.rect.left,
+                monitor.rect.top
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+fn log_stage_render_timing(logger: &Logger, label: &str, timing: StageRenderTiming) {
+    if timing.total_us >= 50_000 || timing.commit_us >= 50_000 {
+        logger.warn(
+            "perf",
+            format!(
+                "台前渲染分段[{label}]: total {:.0}ms | prep {:.0} | canvas {:.0} (draw {:.0}) | dwm {:.0} | reconcile {:.0} | commit {:.0}",
+                timing.total_us as f32 / 1000.0,
+                timing.prep_us as f32 / 1000.0,
+                timing.canvas_us as f32 / 1000.0,
+                timing.canvas_draw_us as f32 / 1000.0,
+                timing.dwm_sync_us as f32 / 1000.0,
+                timing.reconcile_us as f32 / 1000.0,
+                timing.commit_us as f32 / 1000.0,
+            ),
+        );
     }
 }
 
@@ -219,7 +263,8 @@ fn close_secondary_stage_walls(
 }
 
 /// Pairs each open cockpit with one open peer monitor for its card transfer button:
-/// main → first open secondary, secondary → main. With no peer wall the action is hidden.
+/// main → first open secondary; any secondary → primary monitor even when the primary
+/// cockpit is closed (the window simply returns to the primary desktop in that case).
 fn sync_stage_transfer_targets(
     primary: &mut StageWallView,
     secondaries: &mut [StageWallView],
@@ -235,7 +280,7 @@ fn sync_stage_transfer_targets(
     };
     primary.set_transfer_target(primary_target);
     for wall in secondaries.iter_mut() {
-        wall.set_transfer_target((primary.open && wall.open).then_some(primary_rect));
+        wall.set_transfer_target(wall.open.then_some(primary_rect));
     }
 }
 
@@ -366,17 +411,29 @@ fn apply_stage_toggle_plan(
         StageTogglePlan::Close(monitor) => {
             if stage_monitor_is_primary(monitor) {
                 if primary.open {
+                    let close_started = Instant::now();
                     primary.close();
-                    logger.info("stage", "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）");
+                    logger.info(
+                        "stage",
+                        format!(
+                            "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）close_ms={:.1}",
+                            close_started.elapsed().as_secs_f32() * 1000.0
+                        ),
+                    );
                 }
-            } else if remove_secondary_stage_wall(monitor, secondaries, own_hwnd_set, bg) {
-                logger.info(
-                    "stage",
-                    format!(
-                        "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）",
-                        monitor.left, monitor.top
-                    ),
-                );
+            } else {
+                let close_started = Instant::now();
+                if remove_secondary_stage_wall(monitor, secondaries, own_hwnd_set, bg) {
+                    logger.info(
+                        "stage",
+                        format!(
+                            "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）close_ms={:.1}",
+                            monitor.left,
+                            monitor.top,
+                            close_started.elapsed().as_secs_f32() * 1000.0
+                        ),
+                    );
+                }
             }
         }
         StageTogglePlan::Open { trigger, cascade } => {
@@ -430,6 +487,180 @@ fn apply_stage_toggle_plan(
     sync_stage_transfer_targets(primary, secondaries);
     if opened {
         bg.send(WorkerCommand::LoadDownloads);
+    }
+}
+
+/// Keeps at most one hidden-in-place live Dock preview worker alive for the current hovered app.
+/// This is the opt-in "最小化窗口动态预览（实验性）" path; with the switch off it does nothing
+/// and Dock previews stay on the normal static-frame/DWM path.
+fn reconcile_dock_live_previews(
+    cfg: &MacDeskConfig,
+    snap: &AppSnapshot,
+    active: &ActivePopover,
+    session_locked: bool,
+    live: &mut HashSet<isize>,
+    attempted: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+) -> bool {
+    let enabled = cfg.dock.show_preview
+        && cfg.dock.experimental_live_minimized
+        && !session_locked
+        && !snap.shell_suspended();
+    let deck: Vec<isize> = if enabled {
+        match active {
+            ActivePopover::DockPreview { hwnds, .. } => {
+                hwnds.iter().take(5).map(|(hwnd, _, _)| *hwnd).collect()
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut changed = false;
+    live.retain(|hwnd| {
+        if deck.contains(hwnd) {
+            true
+        } else {
+            bg.send(WorkerCommand::StopDockLivePreview(*hwnd));
+            changed = true;
+            false
+        }
+    });
+    attempted.retain(|hwnd| deck.contains(hwnd));
+
+    // Start only one live source at a time. Multiple minimized Electron windows being
+    // restored simultaneously was the main cause of visible window churn.
+    if live.is_empty() {
+        for hwnd in deck {
+            if attempted.contains(&hwnd) {
+                continue;
+            }
+            let Some(win) = snap.windows.iter().find(|window| window.hwnd == hwnd) else {
+                continue;
+            };
+            if !win.minimized
+                || win.pid == 0
+                || native_compatibility_app(&cfg.compatibility, &win.exe_path)
+                || !macdesk_win32::window_preview::supports_live_minimized_preview(&win.exe_path)
+            {
+                continue;
+            }
+            bg.send(WorkerCommand::StartDockLivePreview {
+                hwnd,
+                pid: win.pid,
+            });
+            live.insert(hwnd);
+            changed = true;
+            break;
+        }
+    }
+    changed
+}
+
+/// Restores a hidden live-preview source before the user focuses, minimizes or closes it.
+fn stop_dock_live_preview(
+    hwnd: isize,
+    live: &mut HashSet<isize>,
+    attempted: &mut HashSet<isize>,
+    bg: &BackgroundRuntime,
+) {
+    if live.remove(&hwnd) {
+        macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+        bg.send(WorkerCommand::StopDockLivePreview(hwnd));
+        attempted.insert(hwnd);
+    }
+}
+
+/// Host-side state for one hidden-in-place Stage live capture (minimized Chromium/Electron
+/// card whose restore rect the requesting cockpit cannot cover).
+#[derive(Clone, Copy)]
+struct StageHiddenLiveState {
+    pid: u32,
+    started: bool,
+    frames: u64,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+/// Keeps the worker's hidden-in-place capture threads in sync with the Stage cards that need
+/// them. Runs before a Stage render (to detach any capture whose window is about to be mounted
+/// as a real hero window) and again right after rendering (to start/stop captures for the new
+/// card layout). Stopping restores the layered source synchronously before the Stop command, so
+/// a window about to be mounted as a real window is never left alpha-0/transparent.
+fn reconcile_stage_hidden_live(
+    cfg: &MacDeskConfig,
+    primary: &mut StageWallView,
+    secondaries: &mut [StageWallView],
+    session_locked: bool,
+    active: &mut HashMap<isize, StageHiddenLiveState>,
+    bg: &BackgroundRuntime,
+) {
+    let enabled = cfg.stage_wall.experimental_live_previews && !session_locked;
+    let mut desired: HashMap<isize, u32> = HashMap::new();
+    if enabled {
+        for wall in std::iter::once(&*primary).chain(secondaries.iter()) {
+            if wall.open {
+                for (&hwnd, &pid) in wall.hidden_live_wanted() {
+                    desired.entry(hwnd).or_insert(pid);
+                }
+            }
+        }
+    }
+    // Any card about to become a real window must first leave the hidden-in-place state.
+    let mut about_to_mount: Vec<isize> = Vec::new();
+    for wall in std::iter::once(&*primary).chain(secondaries.iter()) {
+        if wall.open {
+            if let Some(hwnd) = wall.pending_real_mount_hwnd() {
+                about_to_mount.push(hwnd);
+            }
+        }
+    }
+    for hwnd in &about_to_mount {
+        desired.remove(hwnd);
+    }
+    let to_stop: Vec<isize> = active
+        .keys()
+        .filter(|hwnd| !desired.contains_key(hwnd))
+        .copied()
+        .collect();
+    for hwnd in to_stop {
+        macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+        bg.send(WorkerCommand::StopStageHiddenLive(hwnd));
+        active.remove(&hwnd);
+        for wall in std::iter::once(&mut *primary).chain(secondaries.iter_mut()) {
+            wall.clear_hidden_live_frame(hwnd);
+        }
+    }
+    if !enabled {
+        return;
+    }
+    let now = Instant::now();
+    let mut wanted: Vec<(isize, u32)> = desired.into_iter().collect();
+    wanted.sort_unstable_by_key(|&(hwnd, _)| hwnd);
+    for (hwnd, pid) in wanted {
+        if let Some(state) = active.get_mut(&hwnd) {
+            if state.pid != pid {
+                macdesk_win32::window_preview::restore_offscreen_preview(hwnd);
+                bg.send(WorkerCommand::StopStageHiddenLive(hwnd));
+                active.remove(&hwnd);
+            } else if state.started {
+                continue;
+            } else if state.retry_at.is_some_and(|at| at > now) {
+                continue;
+            }
+        }
+        let state = active.entry(hwnd).or_insert(StageHiddenLiveState {
+            pid,
+            started: false,
+            frames: 0,
+            failures: 0,
+            retry_at: None,
+        });
+        state.pid = pid;
+        state.started = true;
+        state.retry_at = None;
+        bg.send(WorkerCommand::StartStageHiddenLive { hwnd, pid });
     }
 }
 
@@ -645,28 +876,6 @@ fn recover_settings_on_start(cfg: &MacDeskConfig, first_launch: bool, relaunch: 
     !first_launch && !relaunch && !cfg.launch_at_login && !cfg.menubar.enabled && !cfg.dock.enabled
 }
 
-fn format_monitor_refreshes(rates: &[MonitorTarget]) -> String {
-    let mut sorted = rates.to_vec();
-    sorted.sort_by_key(|monitor| (monitor.rect.left, monitor.rect.top));
-    if sorted.is_empty() {
-        return "未检测到".into();
-    }
-    sorted
-        .iter()
-        .map(|monitor| {
-            format!(
-                "{}x{}@{}Hz({},{})",
-                monitor.rect.width(),
-                monitor.rect.height(),
-                monitor.refresh_hz,
-                monitor.rect.left,
-                monitor.rect.top
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" / ")
-}
-
 fn queue_save_cfg(bg: &BackgroundRuntime, store: &ConfigStore) {
     bg.send(WorkerCommand::SaveConfigDisk {
         dir: store.data_dir().to_path_buf(),
@@ -806,6 +1015,23 @@ fn run() -> anyhow::Result<()> {
         }));
     }
 
+    // Durable preview-lease sweep: the guard's shared table only survives a single MacDesk
+    // crash. If both processes died together (or power was lost), restore still-matching
+    // windows from the data-directory mirror before any UI/worker can publish a new lease.
+    macdesk_win32::window_preview::set_preview_lease_data_dir(cfg_store.data_dir());
+    let preview_lease_sweep = macdesk_win32::window_preview::recover_persisted_previews();
+    if !preview_lease_sweep.is_empty() {
+        logger.info(
+            "preview",
+            format!(
+                "persisted preview lease sweep: restored={} dropped={} pending={}",
+                preview_lease_sweep.restored,
+                preview_lease_sweep.dropped,
+                preview_lease_sweep.pending
+            ),
+        );
+    }
+
     if cfg_store.data.original.is_none() {
         let orig = snapshot_original_system_state();
         let _ = cfg_store.save_original_once(orig);
@@ -824,6 +1050,16 @@ fn run() -> anyhow::Result<()> {
         .map(|o| o.taskbar_auto_hide)
         .unwrap_or(false);
     let mut guard = if is_test_run {
+        // Isolated smoke/benchmark runs intentionally skip `macdesk-guard.exe`. Give their
+        // opt-in preview smoke paths an explicit in-process lease table; production launches
+        // always use the real guard handshake (and fail closed if it is unavailable).
+        let installed = macdesk_win32::window_preview::install_test_lease_harness();
+        logger.info(
+            "preview",
+            format!(
+                "isolated test run: in-process preview lease harness installed={installed} (not crash-safe)"
+            ),
+        );
         None
     } else {
         Some(CrashGuardHandle::spawn(orig_autohide))
@@ -838,9 +1074,12 @@ fn run() -> anyhow::Result<()> {
     logger.info(
         "boot",
         format!(
-            "MacDesk Native v{} starting | renderer={} | {}",
+            "MacDesk Native v{} starting | renderer={} | exe={} | {}",
             env!("CARGO_PKG_VERSION"),
             gpu.renderer_name,
+            std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "unknown".into()),
             GITHUB_URL
         ),
     );
@@ -1101,6 +1340,14 @@ fn run() -> anyhow::Result<()> {
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
     // QA hooks for isolated `--smoke-test` instances only: render a panel without driving the mouse.
     let qa_panel = is_test_run.then(|| std::env::var("MACDESK_QA_PANEL").unwrap_or_default());
+    let qa_dock_preview_hwnd: Option<isize> = if is_test_run {
+        std::env::var("MACDESK_QA_DOCK_PREVIEW_HWND")
+            .ok()
+            .and_then(|s| s.parse().ok())
+    } else {
+        None
+    };
+    let mut qa_dock_preview_done = false;
     if let Some(panel) = qa_panel.as_deref() {
         match panel {
             "controlcenter" => actions.push(AppAction::ToggleControlCenter(0.0)),
@@ -1177,7 +1424,12 @@ fn run() -> anyhow::Result<()> {
     let mut pre_compat_taskbar_visible = false;
     let mut session_locked = false;
     let mut prev_mouse_down = false;
-    let mut smoothed_fps = 180.0f32;
+    // Real presented-frame telemetry over a 1s wall-clock window. Idle time is included,
+    // so a stopped animation truthfully reads 0 FPS instead of keeping a stale 180.
+    let mut displayed_fps = 0.0f32;
+    let mut fps_window_started = Instant::now();
+    let mut fps_window_frames: u32 = 0;
+    let mut skip_next_fps_frame = false;
     // The check → offer → download → install flow. It owns the update status; the
     // snapshot only ever holds a copy of it (see `updater_flow.rs`).
     let mut update_flow = UpdateFlow::new();
@@ -1319,7 +1571,9 @@ fn run() -> anyhow::Result<()> {
     let mut launchpad_prewarm_at =
         launchpad_prewarm_enabled.then(|| Instant::now() + Duration::from_millis(1500));
     let mut launchpad_prewarm_icons_pending = false;
-
+    let mut dock_live_previews: HashSet<isize> = HashSet::new();
+    let mut dock_live_attempted: HashSet<isize> = HashSet::new();
+    let mut stage_hidden_live: HashMap<isize, StageHiddenLiveState> = HashMap::new();
     'main: loop {
         // 帧看门狗用的迭代起点：只统计"这一轮主循环真正干活的时间"，不包含后面的休眠。
         let iter_t0 = Instant::now();
@@ -1562,6 +1816,11 @@ fn run() -> anyhow::Result<()> {
                     }
                     if matches!(overlays.active, ActiveOverlay::Switcher { .. }) {
                         overlays.dirty = true;
+                    }
+                }
+                WorkerEvent::WindowDragEnded => {
+                    if stage_any_open(&stage_wall, &secondary_stage_walls) {
+                        mark_stage_walls_dirty(&mut stage_wall, &mut secondary_stage_walls);
                     }
                 }
                 WorkerEvent::StatsUpdated(mut next) => {
@@ -2276,7 +2535,79 @@ fn run() -> anyhow::Result<()> {
                         preview_discarded += 1;
                     }
                 }
-                WorkerEvent::RecycleCountUpdated(count) => {
+                WorkerEvent::DockLivePreviewFrame { hwnd, bmp } => {
+                    let dock_wants = matches!(&popovers.active, ActivePopover::DockPreview { hwnds, .. }
+                        if hwnds.iter().any(|item| item.0 == hwnd));
+                    let current = bg.current_preview(hwnd, &bmp);
+                    if dock_wants
+                        && !session_locked
+                        && !snap.shell_suspended()
+                        && cfg_store.data.dock.experimental_live_minimized
+                        && current
+                        && gpu.put_window_preview(hwnd, bmp.width, bmp.height, &bmp.pixels)
+                    {
+                        has_preview_textures = true;
+                        popovers.dirty = true;
+                    }
+                }
+                    WorkerEvent::DockLivePreviewEnded { hwnd } => {
+                        dock_live_previews.remove(&hwnd);
+                        dock_live_attempted.insert(hwnd);
+                        if matches!(popovers.active, ActivePopover::DockPreview { .. }) {
+                            popovers.dirty = true;
+                        }
+                    }
+                    WorkerEvent::StageHiddenLiveFrame { hwnd, pid, bmp } => {
+                        let primary_wants = stage_wall.open && stage_wall.wants_hidden_live(hwnd, pid);
+                        let secondary_wants = secondary_stage_walls
+                            .iter()
+                            .any(|wall| wall.wants_hidden_live(hwnd, pid));
+                        if (primary_wants || secondary_wants)
+                            && stage_hidden_live
+                                .get(&hwnd)
+                                .is_some_and(|state| state.pid == pid && state.started)
+                            && !session_locked
+                            && !snap.shell_suspended()
+                            && cfg_store.data.stage_wall.experimental_live_previews
+                        {
+                            if let Some(bitmap) =
+                                gpu.create_preview_bitmap(bmp.width, bmp.height, &bmp.pixels)
+                            {
+                                if let Some(state) = stage_hidden_live.get_mut(&hwnd) {
+                                    state.frames = state.frames.saturating_add(1);
+                                    state.failures = 0;
+                                }
+                                if primary_wants {
+                                    stage_wall.receive_hidden_live_frame(hwnd, pid, &bitmap);
+                                }
+                                for wall in &mut secondary_stage_walls {
+                                    if wall.wants_hidden_live(hwnd, pid) {
+                                        wall.receive_hidden_live_frame(hwnd, pid, &bitmap);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    WorkerEvent::StageHiddenLiveEnded { hwnd, pid } => {
+                        if let Some(state) = stage_hidden_live.get_mut(&hwnd) {
+                            if state.pid == pid {
+                                state.started = false;
+                                state.failures = state.failures.saturating_add(1);
+                                let delay_ms = if state.failures >= 4 {
+                                    15_000
+                                } else {
+                                    400u64 << (state.failures.saturating_sub(1)).min(3)
+                                };
+                                state.retry_at =
+                                    Some(Instant::now() + Duration::from_millis(delay_ms));
+                            }
+                        }
+                        stage_wall.clear_hidden_live_frame(hwnd);
+                        for wall in &mut secondary_stage_walls {
+                            wall.clear_hidden_live_frame(hwnd);
+                        }
+                    }
+                    WorkerEvent::RecycleCountUpdated(count) => {
                     if snap.stats.recycle_count != count {
                         snap.stats.recycle_count = count;
                         mark_docks_dirty(&mut dock, &mut secondary_docks);
@@ -2702,13 +3033,15 @@ fn run() -> anyhow::Result<()> {
             let preview_dock = popovers.dock_monitor().and_then(|rect|
                 secondary_docks.iter().find(|dock| dock.monitor_rect() == rect)).unwrap_or(&dock);
             let preview_scale = popovers.win.dpi_scale.max(0.5);
-            popovers.update_dock_preview_hover(
-                gx_phys as f32 / preview_scale,
-                gy_phys as f32 / preview_scale,
-                preview_dock.hovered_uid(),
-                preview_dock.hovered_has_windows(),
-                preview_dock.is_hidden_or_hiding(),
-            );
+            if qa_dock_preview_hwnd.is_none() {
+                popovers.update_dock_preview_hover(
+                    gx_phys as f32 / preview_scale,
+                    gy_phys as f32 / preview_scale,
+                    preview_dock.hovered_uid(),
+                    preview_dock.hovered_has_windows(),
+                    preview_dock.is_hidden_or_hiding(),
+                );
+            }
 
             // Global Click-Outside Auto-Dismiss for ALL popovers, expanded Dynamic Island, & Widget Gallery!
             let mouse_just_pressed = if raw_sink_ok {
@@ -2889,6 +3222,18 @@ fn run() -> anyhow::Result<()> {
         // Execute the current action batch. Follow-up actions are queued for the
         // next frame, which lets workflows such as restoring a config reuse the
         // central SaveConfig synchronization path without borrowing the drain.
+        if let Some(hwnd) = qa_dock_preview_hwnd {
+            if !qa_dock_preview_done && snap.windows.iter().any(|w| w.hwnd == hwnd) {
+                logger.info("qa", format!("opening DockPreview for hwnd={hwnd}"));
+                actions.push(AppAction::ShowDockPreview {
+                    source_uid: "qa:discord".into(),
+                    anchor_x: 600.0,
+                    app_name: "Discord".into(),
+                    hwnds: vec![(hwnd, "Discord".into(), false)],
+                });
+                qa_dock_preview_done = true;
+            }
+        }
         let queued_actions = std::mem::take(&mut actions);
         for act in queued_actions {
             let (act, dock_monitor) = match act {
@@ -3026,7 +3371,10 @@ fn run() -> anyhow::Result<()> {
                         Some((monitor, (monitor.bottom - work.bottom).max(0))),
                     );
                 }
-                AppAction::ClosePopovers => popovers.close(),
+                AppAction::ClosePopovers => {
+                    logger.info("qa", "ClosePopovers action");
+                    popovers.close();
+                }
                 AppAction::TrayClick { item, right_click } => {
                     if right_click {
                         popovers.keep_tray_open_for_context_menu();
@@ -3797,6 +4145,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 AppAction::CloseStageWall { monitor, secondary } => {
                     if secondary {
+                        let close_started = Instant::now();
                         let closed = remove_secondary_stage_wall(
                             monitor,
                             &mut secondary_stage_walls,
@@ -3807,14 +4156,22 @@ fn run() -> anyhow::Result<()> {
                             logger.info(
                                 "stage",
                                 format!(
-                                    "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）",
+                                    "台前驾驶舱[副屏 @{},{}] -> 关闭（其他已打开的屏保持）close_ms={:.1}",
                                     monitor.left, monitor.top
+                                    , close_started.elapsed().as_secs_f32() * 1000.0
                                 ),
                             );
                         }
                     } else if stage_wall.open {
+                        let close_started = Instant::now();
                         stage_wall.close();
-                        logger.info("stage", "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）");
+                        logger.info(
+                            "stage",
+                            format!(
+                                "台前驾驶舱[主屏] -> 关闭（其他已打开的屏保持）close_ms={:.1}",
+                                close_started.elapsed().as_secs_f32() * 1000.0
+                            ),
+                        );
                     }
                     reconcile_stage_primary_filter(&mut stage_wall, &secondary_stage_walls);
                     sync_stage_transfer_targets(&mut stage_wall, &mut secondary_stage_walls);
@@ -3984,6 +4341,12 @@ fn run() -> anyhow::Result<()> {
                     actions.push(wechat_alert_action(pid, &snap));
                 }
                 AppAction::FocusWindow(h) => {
+                    stop_dock_live_preview(
+                        h,
+                        &mut dock_live_previews,
+                        &mut dock_live_attempted,
+                        &bg,
+                    );
                     // Issue #19: focusing a window costs 20-70ms (AttachThreadInput + foreground
                     // handoff). Running it inline dropped 4-12 frames at 180Hz — the "点击程序坞
                     // 图标会卡一会". Hand the whole carry+focus sequence to a worker and report the
@@ -4005,6 +4368,12 @@ fn run() -> anyhow::Result<()> {
                     );
                 }
                 AppAction::MinimizeWindow(h) => {
+                    stop_dock_live_preview(
+                        h,
+                        &mut dock_live_previews,
+                        &mut dock_live_attempted,
+                        &bg,
+                    );
                     // Dock activation already decided minimise vs. follow-the-Dock restore.
                     // Once here, a minimise request must always minimise even when the window
                     // lives on another monitor (previously it was silently changed to focus).
@@ -4015,7 +4384,15 @@ fn run() -> anyhow::Result<()> {
                         minimize_window(h);
                     }
                 }
-                AppAction::CloseWindow(h) => close_window(h),
+                AppAction::CloseWindow(h) => {
+                    stop_dock_live_preview(
+                        h,
+                        &mut dock_live_previews,
+                        &mut dock_live_attempted,
+                        &bg,
+                    );
+                    close_window(h);
+                }
                 AppAction::CloseAllWindows(hwnds) => {
                     for h in hwnds {
                         close_window(h);
@@ -5424,11 +5801,6 @@ fn run() -> anyhow::Result<()> {
             Some(index) => tick_dts[index],
             None => Some(fallback_dt),
         };
-        let dt = primary_dt.unwrap_or(fallback_dt);
-        if dt > 0.001 {
-            let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
-            smoothed_fps = smoothed_fps * 0.9 + inst_fps * 0.1;
-        }
 
         // Gate OS timezone clock lookup to <=5Hz (zero overhead during 180Hz animations / 1000Hz mouse sweeps)
         if now.duration_since(last_clock_poll) >= Duration::from_millis(200) {
@@ -5725,6 +6097,17 @@ fn run() -> anyhow::Result<()> {
             cfg_store.data.glass_opacity,
         );
 
+        if reconcile_dock_live_previews(
+            &cfg_store.data,
+            &snap,
+            &popovers.active,
+            session_locked,
+            &mut dock_live_previews,
+            &mut dock_live_attempted,
+            &bg,
+        ) {
+            popovers.dirty = true;
+        }
         // Only the primary Stage Wall replaces the desktop shell.
         if stage_wall.open != prev_stage_open {
             prev_stage_open = stage_wall.open;
@@ -5750,6 +6133,7 @@ fn run() -> anyhow::Result<()> {
         }
 
         // Render ONLY dirty windows, then commit DirectComposition atomically in ONE frame!
+        let render_started_at = Instant::now();
         let mut rendered_any = false;
         if !stage_wall.open {
             let menu_data_changed = menubar.dirty;
@@ -5816,16 +6200,41 @@ fn run() -> anyhow::Result<()> {
         let stage_changed = stage_preview_monitors != open_monitors || stage_wall.dirty
             || secondary_stage_walls.iter().any(|wall| wall.dirty);
         stage_preview_monitors = open_monitors;
+        let mut stage_rendered = false;
+        let mut secondary_stage_rendered = Vec::new();
+        // Detach hidden-in-place captures whose window is about to become a real hero card
+        // BEFORE the Stage mounts it; `pending_activate_hwnd` is set by handle_events.
+        reconcile_stage_hidden_live(
+            &cfg_store.data,
+            &mut stage_wall,
+            &mut secondary_stage_walls,
+            session_locked,
+            &mut stage_hidden_live,
+            &bg,
+        );
         if stage_wall.dirty {
             stage_wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
+            stage_rendered = stage_wall.open;
             rendered_any |= stage_wall.open;
         }
-        for wall in &mut secondary_stage_walls {
+        for (index, wall) in secondary_stage_walls.iter_mut().enumerate() {
             if wall.dirty {
                 wall.render(&gpu, &cfg_store.data, &snap, &theme, &mut actions);
+                if wall.open {
+                    secondary_stage_rendered.push(index);
+                }
                 rendered_any = true;
             }
         }
+        // Start/stop hidden captures for the card layout that was just rendered.
+        reconcile_stage_hidden_live(
+            &cfg_store.data,
+            &mut stage_wall,
+            &mut secondary_stage_walls,
+            session_locked,
+            &mut stage_hidden_live,
+            &bg,
+        );
         if stage_changed {
             bg.retain_stage_requests(|hwnd, pid| stage_wall.wants_preview(hwnd, pid)
                 || secondary_stage_walls.iter().any(|wall| wall.wants_preview(hwnd, pid)));
@@ -5835,19 +6244,70 @@ fn run() -> anyhow::Result<()> {
             rendered_any = true;
         }
         if settings.dirty {
-            settings.render(&gpu, &cfg_store.data, &snap, &theme, smoothed_fps);
+            settings.render(&gpu, &cfg_store.data, &snap, &theme, displayed_fps);
             rendered_any = true;
         }
         let dcomp_pending = take_dcomp_needs_commit();
         let presented_frame = rendered_any || dcomp_pending;
-        let render_started_at = Instant::now();
         let mut pace_non_anim_burst = false;
+        let commit_started = Instant::now();
         if presented_frame {
             gpu.commit_composition();
+            // Safety drain for any explicitly deferred window restores (normal Focus hero
+            // switches already restore outgoing windows inside reconcile before commit).
+            stage_wall.flush_deferred_releases();
+            for wall in &mut secondary_stage_walls {
+                wall.flush_deferred_releases();
+            }
             if rendered_any && !any_animating {
                 let burst = last_non_anim_commit_at.elapsed() < Duration::from_millis(6);
                 last_non_anim_commit_at = Instant::now();
                 pace_non_anim_burst = burst;
+            }
+        }
+        let commit_us = commit_started.elapsed().as_micros() as u64;
+        // Count real commits over wall-clock time. A wakeup with no frame, and the periodic
+        // redraw of the telemetry text itself, must not inflate the displayed FPS.
+        let telemetry_redraw = std::mem::take(&mut skip_next_fps_frame);
+        if presented_frame && !telemetry_redraw {
+            fps_window_frames = fps_window_frames.saturating_add(1);
+        }
+        let fps_now = Instant::now();
+        let fps_elapsed = fps_now.duration_since(fps_window_started);
+        if fps_elapsed >= Duration::from_secs(1) {
+            let measured = fps_window_frames as f32 / fps_elapsed.as_secs_f32().max(0.001);
+            let changed = (displayed_fps < 0.5) != (measured < 0.5)
+                || (measured - displayed_fps).abs() >= 1.0;
+            displayed_fps = measured;
+            fps_window_started = fps_now;
+            fps_window_frames = 0;
+            if changed && settings.telemetry_visible() {
+                settings.dirty = true;
+                skip_next_fps_frame = true;
+            }
+        }
+        if stage_rendered {
+            stage_wall.note_render_commit(commit_us);
+            log_stage_render_timing(&logger, "主屏", stage_wall.last_render_timing());
+        }
+        for line in stage_wall.take_diagnostics() {
+            logger.info("stage-diag", format!("主屏 {line}"));
+        }
+        for (index, wall) in secondary_stage_walls.iter_mut().enumerate() {
+            if secondary_stage_rendered.contains(&index) {
+                wall.note_render_commit(commit_us);
+                let rect = wall.monitor_rect();
+                log_stage_render_timing(
+                    &logger,
+                    &format!("副屏@{},{}", rect.left, rect.top),
+                    wall.last_render_timing(),
+                );
+            }
+            for line in wall.take_diagnostics() {
+                logger.info(
+                    "stage-diag",
+                    format!("副屏@{},{} {line}", wall.monitor_rect().left, wall.monitor_rect().top),
+                );
             }
         }
 
@@ -6245,6 +6705,8 @@ fn run() -> anyhow::Result<()> {
                 if matches!(gpu.renderer_mode, RendererMode::Warp | RendererMode::LowMemory)
                     && any_animating =>
             {
+                // Keep the historical WARP thrash guard (~100Hz ceiling) while a timer cap
+                // is active. Display-sync mode keeps its separate 10ms guard below.
                 FramePacing::TimeLimit(fps.min(100))
             }
             other => other,
@@ -6258,6 +6720,9 @@ fn run() -> anyhow::Result<()> {
                     iter_t0.elapsed()
                 };
                 if elapsed < interval {
+                    // This is the frame limiter itself. Queued window messages are drained on
+                    // the next loop after the remaining slice; unlike DwmFlush this wait counts
+                    // from the start of rendering and therefore preserves the cap.
                     std::thread::sleep(interval - elapsed);
                 }
                 woke_from_sleep = false;
@@ -6340,6 +6805,15 @@ fn run() -> anyhow::Result<()> {
                                 ms = ms.min(d);
                             }
                         }
+                    }
+                    // While the telemetry page is visible, drop a stale active FPS reading to
+                    // idle at the end of its 1s window, then stop waking until the next frame.
+                    if settings.telemetry_visible()
+                        && (displayed_fps >= 0.5 || fps_window_frames > 0)
+                    {
+                        let rem = Duration::from_millis(1000)
+                            .saturating_sub(fps_window_started.elapsed());
+                        ms = ms.min(rem.as_millis().clamp(1, 1000) as u32);
                     }
                     if let Some(due) = devices_refresh_due {
                         let rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
@@ -6539,6 +7013,41 @@ fn detect_hot_corner_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_stage_can_always_transfer_back_to_the_primary_monitor() -> anyhow::Result<()> {
+        let mut primary = StageWallView::new(1280, 720)?;
+        let primary_rect = primary.monitor_rect();
+        let secondary_rect = ScreenRect {
+            left: primary_rect.right,
+            top: primary_rect.top,
+            right: primary_rect.right + 1280,
+            bottom: primary_rect.bottom,
+        };
+        let secondary = StageWallView::new_for_monitor(secondary_rect)?;
+        let mut secondaries = vec![secondary];
+        secondaries[0].set_transfer_target(Some(secondary_rect));
+        assert_eq!(secondaries[0].transfer_target(), None);
+
+        // Primary cockpit is closed: the secondary cockpit must still offer its way home.
+        primary.open = false;
+        secondaries[0].open = true;
+        sync_stage_transfer_targets(&mut primary, &mut secondaries);
+        assert_eq!(secondaries[0].transfer_target(), Some(primary_rect));
+        assert_eq!(primary.transfer_target(), None);
+
+        // With both cockpits open both directions are available.
+        primary.open = true;
+        sync_stage_transfer_targets(&mut primary, &mut secondaries);
+        assert_eq!(secondaries[0].transfer_target(), Some(primary_rect));
+        assert_eq!(primary.transfer_target(), Some(secondary_rect));
+
+        // A closed secondary exposes no transfer target.
+        secondaries[0].open = false;
+        sync_stage_transfer_targets(&mut primary, &mut secondaries);
+        assert_eq!(secondaries[0].transfer_target(), None);
+        Ok(())
+    }
 
     #[test]
     fn wechat_click_never_launches_or_guesses_between_windows() -> anyhow::Result<()> {

@@ -218,6 +218,15 @@ pub struct DockConfig {
     pub show_preview: bool,
     /// Keep a last visible frame for minimized apps so Dock hover previews stay informative.
     pub minimized_preview: bool,
+    /// Opt-in experimental live preview for minimized Chromium/Electron windows in the Dock.
+    /// Off by default; only runs while the user hovers that app's Dock preview.
+    pub experimental_live_minimized: bool,
+    /// Width in logical pixels of each minimized-window preview card in the Dock popover.
+    pub minimized_preview_width: f32,
+    /// Height in logical pixels of each minimized-window preview card in the Dock popover.
+    pub minimized_preview_height: f32,
+    /// Capture rate for the opt-in minimized-window live preview (2..30 fps).
+    pub experimental_live_fps: u32,
     pub show_tooltip: bool,
     pub opacity: u8,
     pub hide_mode: String,          // never | dodge | always
@@ -257,6 +266,10 @@ impl Default for DockConfig {
             bounce: true,
             show_preview: true,
             minimized_preview: true,
+            experimental_live_minimized: false,
+            minimized_preview_width: 224.0,
+            minimized_preview_height: 142.0,
+            experimental_live_fps: 10,
             show_tooltip: true,
             opacity: 76,
             hide_mode: "never".into(),
@@ -347,6 +360,34 @@ impl DockConfig {
         dock.show_preview = self.secondary.show_preview.unwrap_or(self.show_preview);
         dock.show_running = self.secondary.show_running.unwrap_or(self.show_running);
         dock
+    }
+
+    /// The static last-frame capture and the experimental live preview are two mutually
+    /// exclusive modes for minimized-window Dock cards: live on => static capture off;
+    /// live off => the official static last-frame mode on. Normalizing legacy/hand-edited
+    /// configs therefore also upgrades a "both off" config (which could only show the
+    /// placeholder) to the static mode, while keeping live preview opt-in (default off).
+    pub fn normalize_preview_modes(&mut self) {
+        if self.experimental_live_minimized {
+            self.minimized_preview = false;
+        } else {
+            self.minimized_preview = true;
+        }
+    }
+
+    /// Flip one of the two minimized-preview mode switches while keeping them exclusive.
+    /// Turning the active mode off selects the other, so there is always exactly one mode on
+    /// and the Dock can never fall back to the bare "window minimized" placeholder.
+    pub fn toggle_preview_mode(&mut self, live: bool) {
+        if live {
+            let new_live = !self.experimental_live_minimized;
+            self.experimental_live_minimized = new_live;
+            self.minimized_preview = !new_live;
+        } else {
+            let new_static = !self.minimized_preview;
+            self.minimized_preview = new_static;
+            self.experimental_live_minimized = !new_static;
+        }
     }
 }
 
@@ -1764,6 +1805,7 @@ impl ConfigStore {
                 };
             }
         }
+        data.dock.normalize_preview_modes();
         // Normalize icon style & menubar hideMode / logoStyle
         data.stage_wall.normalize_chain_settings();
         if !matches!(data.icon_style.as_str(), "macos" | "win11") {
@@ -2267,6 +2309,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn minimized_preview_modes_are_mutually_exclusive_with_static_default() {
+        let mut dock = DockConfig::default();
+        assert!(dock.minimized_preview, "official static last-frame mode is the default");
+        assert!(!dock.experimental_live_minimized, "experimental live preview stays opt-in");
+        dock.normalize_preview_modes();
+        assert!(dock.minimized_preview && !dock.experimental_live_minimized);
+
+        // Legacy configs from when the switches were independent:
+        // both off -> static mode (otherwise the Dock could only show a placeholder).
+        dock.minimized_preview = false;
+        dock.experimental_live_minimized = false;
+        dock.normalize_preview_modes();
+        assert!(dock.minimized_preview && !dock.experimental_live_minimized);
+        // both on -> live wins and static capture is off.
+        dock.minimized_preview = true;
+        dock.experimental_live_minimized = true;
+        dock.normalize_preview_modes();
+        assert!(!dock.minimized_preview && dock.experimental_live_minimized);
+
+        // Toggling live on disables static; toggling live off re-enables static.
+        dock.minimized_preview = true;
+        dock.experimental_live_minimized = false;
+        dock.toggle_preview_mode(true);
+        assert!(dock.experimental_live_minimized && !dock.minimized_preview);
+        dock.toggle_preview_mode(true);
+        assert!(!dock.experimental_live_minimized && dock.minimized_preview);
+        // Toggling static off selects live; toggling static on returns to static.
+        dock.toggle_preview_mode(false);
+        assert!(!dock.minimized_preview && dock.experimental_live_minimized);
+        dock.toggle_preview_mode(false);
+        assert!(dock.minimized_preview && !dock.experimental_live_minimized);
+        // Persisting keeps the exclusive pair intact.
+        let cfg: MacDeskConfig = serde_json::from_str(&serde_json::to_string(&MacDeskConfig::default()).unwrap()).unwrap();
+        assert!(cfg.dock.minimized_preview && !cfg.dock.experimental_live_minimized);
+        let legacy: MacDeskConfig = serde_json::from_str(
+            r#"{"dock":{"minimizedPreview":false,"experimentalLiveMinimized":false}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.dock.minimized_preview && !legacy.dock.experimental_live_minimized);
+
+        // ConfigStore::load_from normalizes legacy/hand-edited files as well.
+        let dir = std::env::temp_dir().join(format!(
+            "macdesk-preview-modes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"dock":{"minimizedPreview":false,"experimentalLiveMinimized":false}}"#,
+        )
+        .unwrap();
+        let loaded = ConfigStore::load_from(&dir).unwrap();
+        assert!(
+            loaded.data.dock.minimized_preview && !loaded.data.dock.experimental_live_minimized,
+            "both-off legacy config must load as static last-frame mode"
+        );
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"dock":{"minimizedPreview":true,"experimentalLiveMinimized":true}}"#,
+        )
+        .unwrap();
+        let loaded = ConfigStore::load_from(&dir).unwrap();
+        assert!(
+            !loaded.data.dock.minimized_preview && loaded.data.dock.experimental_live_minimized,
+            "both-on legacy config must load as exclusive live mode"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

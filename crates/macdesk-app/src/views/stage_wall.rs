@@ -11,13 +11,18 @@ use macdesk_gfx::theme::{Color, Theme};
 use macdesk_win32::dwm_thumb::{DwmThumbManager, ThumbSlot};
 use macdesk_win32::windows::{
     BackgroundChatApp, RealWindowSnapshot, StageMountOutcome, clear_stage_confined_slots,
-    focus_window, get_primary_monitor_rects, is_live_app_window, monitor_device_names,
-    mount_real_window_in_stage,
-    remove_stage_confined_slot, restore_real_window_snapshot, scan_background_tray_chat_apps,
-    secondary_monitor_rects, set_stage_confined_slots, snapshot_real_window, stage_tray_wake_chat,
+    focus_window, get_primary_monitor_rects, get_window_screen_rect, is_live_app_window,
+    is_window_minimized, monitor_device_names, mount_real_window_in_stage,
+    raise_mounted_window_to_topmost, raise_stage_above_foreign_topmost,
+    release_real_window_after_user_move,
+    remove_stage_confined_slot, reposition_mounted_window_in_stage,
+    restore_real_window_snapshot, scan_background_tray_chat_apps, secondary_monitor_rects,
+    set_stage_confined_slots, snapshot_real_window, stage_tray_wake_chat,
     stage_tray_wake_keeps_icon_with_visible_window, stage_tray_wake_rank,
-    stage_window_is_mounted_in_slot, sync_stage_below_real_windows, window_belongs_to_process,
-    window_restore_rect,
+    stage_has_foreign_topmost_above, stage_is_topmost, stage_window_frame_insets,
+    stage_window_in_user_movesize,
+    stage_window_is_mounted_in_slot,
+    sync_stage_below_real_windows, window_belongs_to_process, window_restore_rect,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -41,6 +46,10 @@ enum StageCardContentMode {
     NativeOpen,
     MinimizedFrame,
     DwmLive,
+    /// An auto-live lease owns the source but its temporary restore is still in flight. Never
+    /// fall back to the PR28 cold-capture frame here: that is what made a small frozen window
+    /// appear layered underneath/alongside the live thumbnail during layout/restore changes.
+    LivePending,
 }
 
 fn stage_card_content_mode(win: &WindowInfo, native_only: bool) -> StageCardContentMode {
@@ -51,6 +60,41 @@ fn stage_card_content_mode(win: &WindowInfo, native_only: bool) -> StageCardCont
     } else {
         StageCardContentMode::DwmLive
     }
+}
+
+/// True when a physical monitor rect fully contains the minimized window's restore rect, so a
+/// topmost cockpit covering exactly that monitor can temporarily restore it invisibly.
+fn stage_restore_rect_covered(monitor: ScreenRect, hwnd: isize) -> bool {
+    let Some(rect) = window_restore_rect(hwnd) else {
+        return false;
+    };
+    rect.left >= monitor.left
+        && rect.top >= monitor.top
+        && rect.right <= monitor.right
+        && rect.bottom <= monitor.bottom
+}
+
+fn stage_card_content_mode_with_live(
+    win: &WindowInfo,
+    native_only: bool,
+    live_owned: bool,
+    live_expected: bool,
+    source_iconic: bool,
+) -> StageCardContentMode {
+    if native_only {
+        return StageCardContentMode::NativeOpen;
+    }
+    if live_owned {
+        return if source_iconic {
+            StageCardContentMode::LivePending
+        } else {
+            StageCardContentMode::DwmLive
+        };
+    }
+    if live_expected && win.minimized {
+        return StageCardContentMode::LivePending;
+    }
+    stage_card_content_mode(win, native_only)
 }
 
 struct PreviewCard {
@@ -90,9 +134,15 @@ fn fit_stage_preview_rect(vp: RectF, source_w: f32, source_h: f32) -> Option<Rec
     ))
 }
 
+/// Every Stage preview card shows the complete source window (aspect-fit inside the viewport).
+/// Aspect-fill cropping cut off window chrome, borders and side panes in Spatial and Focus
+/// (#97/#101); the cockpit card background fills the remaining letterbox area cleanly.
+fn stage_live_thumb_cover(_layout_mode: CockpitLayoutMode) -> bool {
+    false
+}
+
 #[derive(Clone)]
 enum CockpitHit {
-    LivePreview(isize, u32),
     CloseCockpit,
     UnmountAllRealWindows,
     ToggleAllRealMode,
@@ -1042,6 +1092,46 @@ fn best_visible_monitor(rect: ScreenRect, monitors: &[ScreenRect]) -> Option<usi
         .map(|(idx, _, _)| idx)
 }
 
+/// True when the window's largest visible overlap belongs to a different monitor than the
+/// cockpit's own monitor. Used after a user drag to distinguish a cross-display release from
+/// a same-display move that should still be clamped into the golden slot.
+#[cfg(test)]
+fn window_drop_on_other_monitor(
+    window_rect: ScreenRect,
+    owner_monitor: ScreenRect,
+    monitors: &[ScreenRect],
+) -> bool {
+    best_visible_monitor(window_rect, monitors)
+        .and_then(|owner| monitors.get(owner))
+        .is_some_and(|monitor| *monitor != owner_monitor)
+}
+
+fn window_rect_on_monitor(
+    window_rect: ScreenRect,
+    owner_monitor: ScreenRect,
+    monitors: &[ScreenRect],
+) -> bool {
+    best_visible_monitor(window_rect, monitors)
+        .and_then(|owner| monitors.get(owner))
+        .is_some_and(|monitor| *monitor == owner_monitor)
+}
+
+/// Snapshot-based ownership check. Minimized windows are parked off-screen by Windows,
+/// so their restore rectangle is the only trustworthy monitor owner. A rectangle with no
+/// visible overlap belongs to no monitor (same as the geometry filter).
+fn window_info_on_monitor(
+    win: &WindowInfo,
+    owner_monitor: ScreenRect,
+    monitors: &[ScreenRect],
+) -> bool {
+    let rect = if win.minimized {
+        window_restore_rect(win.hwnd)
+    } else {
+        win.rect
+    };
+    rect.is_some_and(|rect| window_rect_on_monitor(rect, owner_monitor, monitors))
+}
+
 /// Smallest row-aligned rail offset that reveals `last_new`, or `current` when it is already in
 /// the viewport. Used only when a newly discovered window would otherwise sit below the fold.
 fn focus_offset_to_reveal(
@@ -1173,6 +1263,10 @@ pub struct StageWallView {
     /// Windows explicitly sent to another cockpit; hidden here until the OS snapshot shows
     /// them centred on the target monitor (prevents the source wall grabbing them back).
     handoff_out: HashSet<isize>,
+    /// Real windows the user pulled out of a Stage slot onto another display. They stay out of
+    /// this cockpit's automatic mounting while they are away (even for the primary-only wall,
+    /// which otherwise owns every desktop window) and are re-eligible when they come back.
+    user_released: HashSet<isize>,
     pub layout_mode: CockpitLayoutMode,
     pub theme_mode: StageThemeMode,
     agent_only: bool,
@@ -1231,6 +1325,15 @@ pub struct StageWallView {
     // Remember failures and explicit user actions until the card leaves the viewport.
     auto_suppressed: HashMap<isize, u32>,
     auto_attempted: HashSet<(isize, u32)>,
+    /// Consecutive failed temporary-restore attempts per (hwnd, pid) plus the earliest time a
+    /// retry may start again. Bounded: a transient failure (window not yet shown, DWM busy,
+    /// layout change) must never permanently disable a live preview for the rest of the session.
+    auto_failures: HashMap<(isize, u32), (u8, Instant)>,
+    /// Minimized Chromium/Electron cards whose restore rect this cockpit cannot cover (or whose
+    /// DWM lease kept failing). The worker restores those sources hidden-in-place (alpha-0
+    /// layered) and streams WGC frames shown directly inside the card while listed here.
+    hidden_live_wanted: HashMap<isize, u32>,
+    hidden_live_frames: HashMap<isize, windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
     reflow_policy: Option<(CockpitLayoutMode, Vec<String>)>,
     auto_retry: Option<(Instant, u8)>,
     hits: Vec<(RectF, CockpitHit)>,
@@ -1248,8 +1351,64 @@ pub struct StageWallView {
     /// if no window scan was published (e.g. another app cleared WS_EX_TOPMOST or a native
     /// minimize animation completed without a fresh signature). 4Hz only while mounted.
     mount_health_at: Option<Instant>,
+    /// When every mounted window last passed the live slot check (fed by `tick` and by
+    /// `reconcile_real_windows`). `None` forces the next reconcile to re-verify.
+    mount_verified_at: Option<Instant>,
+    /// Invisible DWM border insets measured when each real window was mounted. Reused by the
+    /// async geometry-only fast path so dragging a card does not re-query DWM every frame.
+    mounted_insets: HashMap<isize, (i32, i32, i32, i32)>,
+    /// Bounded DWM geometry settle schedule (see `schedule_dwm_refresh`).
+    dwm_refresh_at: Option<Instant>,
+    dwm_refresh_passes_left: u8,
+    /// Thumbnail slots of the last rendered Stage frame. Deferred outgoing-hero restores
+    /// reuse these to refresh DWM geometry immediately without repainting the whole stage.
+    /// Short DWM-only retries after a deferred release changes a source's real size.
+    /// Source windows currently shown via DWM thumbnails, and a signature of their rects so
+    /// an external resize can invalidate cached source geometry without polling every frame.
+    rendered_live_hwnds: HashSet<isize>,
+    dwm_source_sig: u64,
+    /// Snapshots of no-longer-desired real windows released from the cockpit logically in this
+    /// frame. They are physically restored only after the next Stage frame commits, so the
+    /// outgoing hero stays underneath the incoming one until the new header/layout is on screen.
+    pending_real_releases: Vec<RealWindowSnapshot>,
+    /// Strip-mode real windows placed at their final slot below the cockpit, waiting for the
+    /// new Stage frame to commit before being promoted into the topmost band:
+    /// `(hwnd, no_activate, allow_foreground)`.
+    pending_real_promotions: Vec<(isize, bool, bool)>,
+    /// Window whose promotion should foreground it after commit (clicking a Strip card).
+    pending_real_activation: Option<isize>,
+    /// Strip wheel scrolling accumulates notches for a brief settle window before one
+    /// whole-page swap, so a burst of wheel events never triggers repeated real-window remounts.
+    strip_wheel_pending: i32,
+    strip_wheel_due: Option<Instant>,
+    /// When each auto-live source was first observed restored; the card stays `LivePending`
+    /// until the short restore-animation settle hold elapses.
+    live_ready_at: HashMap<isize, Instant>,
+    /// Low-volume diagnostics drained by `main` into the stage log scope.
+    pending_diag: Vec<String>,
+    last_diag_sig: u64,
+    last_diag_at: Instant,
     scroll_offset: usize,
     pub dirty: bool,
+    /// Per-frame timing split of the last `render` (microseconds). The host adds the
+    /// DComp commit time after calling `render`, so slow frames can be attributed
+    /// without guessing whether drawing, DWM sync, reconcile or commit blocked.
+    last_render_timing: StageRenderTiming,
+}
+
+/// Wall-clock cost of one Stage Wall render, split into the phases that can block the UI thread.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StageRenderTiming {
+    pub total_us: u64,
+    pub prep_us: u64,
+    /// Entire `ComposedWindow::render` (D2D draw, EndDraw and swap-chain Present).
+    pub canvas_us: u64,
+    /// Just the `GlassCanvas` draw closure (commands issued, before EndDraw/Present).
+    pub canvas_draw_us: u64,
+    pub dwm_sync_us: u64,
+    pub reconcile_us: u64,
+    /// Filled in by the caller after `GpuDevice::commit_composition`.
+    pub commit_us: u64,
 }
 
 /// Builds the ordered top-bar wake list in v1.7.2's chat-app order.
@@ -1358,6 +1517,59 @@ fn resize_blacklist_matches(win: &WindowInfo, blacklist: &[String]) -> bool {
             .any(|entry| resize_blacklist_entry_matches_exe(&win.exe_path, entry))
 }
 
+/// Hover-only stage repaints can run at up to ~22 Hz. Reuse the last successful live
+/// mounted-window verification for this long instead of re-issuing the cross-process
+/// IsWindow/IsIconic/GetWindowRect/GetWindowLongPtr/DwmGetWindowAttribute bundle per window.
+/// The 250 ms `mount_health_at` tick keeps this stamp fresh while windows stay healthy.
+const MOUNT_VERIFY_TRUST: Duration = Duration::from_millis(450);
+/// How many minimized cards may launch their temporary restore in one render. Each launch
+/// wakes a real app (and with reflow also resizes it to the card aspect), so a large page
+/// would otherwise restore every window at once. Further launches happen on the existing
+/// 50 ms→800 ms retry ticks until the page is covered.
+const AUTO_LIVE_STARTS_PER_RENDER: usize = 2;
+/// Retry ticks granted to a live-preview lease to become DWM-live after the last launch
+/// wave. Without a hard stop, a stuck app would keep the whole cockpit rendering forever.
+const AUTO_LIVE_MAX_WAIT_ATTEMPTS: u8 = 6;
+/// Total temporary-restore attempts per window before the DWM lease path gives up for this
+/// view state. Each failed lease is retried with backoff (400ms, 800ms); Chromium/Electron
+/// cards that still cannot become DWM-live fall back to the hidden WGC frame path.
+const AUTO_LIVE_MAX_ATTEMPTS: u8 = 3;
+
+/// What to do after a temporary-restore lease ended before becoming DWM-live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoLeaseFailure {
+    RetryAfter(Duration),
+    GiveUp,
+}
+
+/// `previous_failures` is the count already recorded before this failure (0 for the first).
+fn auto_lease_failure_policy(previous_failures: u8) -> AutoLeaseFailure {
+    let count = previous_failures.saturating_add(1);
+    if count >= AUTO_LIVE_MAX_ATTEMPTS {
+        AutoLeaseFailure::GiveUp
+    } else {
+        // 400ms then 800ms: both fit inside the 50→1600ms DWM-settle retry cadence.
+        AutoLeaseFailure::RetryAfter(Duration::from_millis(400u64 << (count - 1).min(1)))
+    }
+}
+/// A mount that stays `Deferred` (restore animation / DWM cloak) must not retry forever
+/// at 640 ms and force a full cockpit render every time. After this many backoff rounds,
+/// the card falls back to the DWM/thumbnail path until the user clicks it again.
+const MOUNT_RETRY_MAX_ATTEMPTS: u32 = 5;
+/// A newly live source may still be finishing its temporary restore / DWM animation when the
+/// first thumbnail properties are applied. Keep a bounded refresh schedule alive so the
+/// transient geometry is re-measured even if the cockpit would otherwise stop rendering.
+const DWM_SETTLE_FIRST_REFRESH_MS: u64 = 140;
+const DWM_SETTLE_RETRY_MS: u64 = 240;
+const DWM_SETTLE_REFRESH_PASSES: u8 = 3;
+/// Strip is a 3-column page surface: wait this long after the last wheel notch, then advance
+/// a whole page once instead of remounting a new real window for every individual notch.
+const STRIP_WHEEL_SETTLE_MS: u64 = 70;
+
+/// After an auto-live lease restores a source, wait briefly before binding a DWM thumbnail.
+/// Binding during the restore animation can capture a taskbar-sized mid-animation surface
+/// (the small "window with shadow" frame in the card).
+const LIVE_RESTORE_SETTLE_HOLD: Duration = Duration::from_millis(220);
 impl StageWallView {
     pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
         Self::new_at(screen_w, screen_h, None)
@@ -1421,6 +1633,7 @@ impl StageWallView {
             pending_reveal_hwnd: None,
             pending_reveal_until: None,
             handoff_out: HashSet::new(),
+            user_released: HashSet::new(),
             layout_mode: CockpitLayoutMode::Spatial,
             theme_mode: StageThemeMode::Dusk,
             agent_only: false,
@@ -1466,6 +1679,9 @@ impl StageWallView {
             auto_live: HashMap::new(),
             auto_suppressed: HashMap::new(),
             auto_attempted: HashSet::new(),
+            auto_failures: HashMap::new(),
+            hidden_live_wanted: HashMap::new(),
+            hidden_live_frames: HashMap::new(),
             reflow_policy: None,
             auto_retry: None,
             hits: Vec::new(),
@@ -1478,9 +1694,34 @@ impl StageWallView {
             mount_retry_at: None,
             mount_retry_attempts: 0,
             mount_health_at: None,
+            mount_verified_at: None,
+            mounted_insets: HashMap::new(),
+            dwm_refresh_at: None,
+            dwm_refresh_passes_left: 0,
+            rendered_live_hwnds: HashSet::new(),
+            dwm_source_sig: 0,
+            pending_real_releases: Vec::new(),
+            pending_real_promotions: Vec::new(),
+            pending_real_activation: None,
+            strip_wheel_pending: 0,
+            strip_wheel_due: None,
+            live_ready_at: HashMap::new(),
+            pending_diag: Vec::new(),
+            last_diag_sig: 0,
+            last_diag_at: Instant::now() - Duration::from_secs(1),
             scroll_offset: 0,
             dirty: false,
+            last_render_timing: StageRenderTiming::default(),
         })
+    }
+
+    pub fn last_render_timing(&self) -> StageRenderTiming {
+        self.last_render_timing
+    }
+
+    /// Host-side DComp commit is outside this view; record it on the frame it belongs to.
+    pub fn note_render_commit(&mut self, commit_us: u64) {
+        self.last_render_timing.commit_us = commit_us;
     }
 
     pub fn clear_previews(&mut self) {
@@ -1488,14 +1729,102 @@ impl StageWallView {
         self.live_preview = None;
         self.auto_live.clear();
         self.auto_attempted.clear();
+        self.auto_failures.clear();
+        self.hidden_live_wanted.clear();
+        self.hidden_live_frames.clear();
         self.auto_retry = None;
+        self.mount_verified_at = None;
+        self.rendered_live_hwnds.clear();
+        self.dwm_source_sig = 0;
+        self.live_ready_at.clear();
+        self.dwm_refresh_at = None;
+        self.dwm_refresh_passes_left = 0;
         self.dirty |= self.open;
+    }
+
+    /// Any externally-driven repaint (window scan, drag end, mode/config change) should
+    /// re-verify mounted windows instead of trusting the hover-repaint cache.
+    pub fn invalidate_mount_verify(&mut self) {
+        self.mount_verified_at = None;
+    }
+
+    /// Drain diagnostics collected by the last render(s) so the host can write them through
+    /// the normal logger (views do not own a logger handle).
+    pub fn take_diagnostics(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_diag)
+    }
+
+    /// Drain any still-pending deferred physical restores. Normal hero switches restore
+    /// synchronously inside `reconcile_real_windows` before `sync_slots_ex` and commit; this
+    /// remains as the safety drain for `close`/`restore_all_real_windows` and explicit deferrals.
+    /// Also runs after `commit_composition()` to promote Strip windows that were prepared below
+    /// the cockpit while the new frame was being built.
+    pub fn flush_deferred_releases(&mut self) {
+        for snap in self.pending_real_releases.drain(..) {
+            restore_real_window_snapshot(snap);
+        }
+        let pending = std::mem::take(&mut self.pending_real_promotions);
+        if pending.is_empty() {
+            self.pending_real_activation = None;
+            return;
+        }
+        let mut failed = Vec::new();
+        let mut promoted_any = false;
+        for (hwnd, no_activate, allow_foreground) in pending {
+            if !self.mounted_rects.contains_key(&hwnd)
+                || !self.original_snapshots.contains_key(&hwnd)
+            {
+                continue;
+            }
+            if macdesk_win32::windows::promote_prepared_real_window_in_stage(
+                hwnd,
+                no_activate,
+                allow_foreground,
+            ) {
+                promoted_any = true;
+            } else {
+                failed.push(hwnd);
+            }
+        }
+        if let Some(hwnd) = self.pending_real_activation.take() {
+            if self.mounted_rects.contains_key(&hwnd) {
+                let _ = focus_window(hwnd);
+            }
+        }
+        let all_ok = failed.is_empty();
+        for hwnd in failed {
+            self.restore_single_real_window(hwnd);
+            self.uipi_fallback_hwnds.insert(hwnd);
+            self.dirty = true;
+        }
+        if !self.mounted_order.is_empty() {
+            sync_stage_below_real_windows(self.win.hwnd_isize(), &self.mounted_order);
+        }
+        if promoted_any && all_ok {
+            self.mount_verified_at = Some(Instant::now());
+        }
+    }
+
+    /// Re-measure DWM source geometry a few times after a transition that can change a live
+    /// source's size/frame (layout switch, card resize end, lease restore, external resize).
+    /// Each scheduled pass invalidates the geometry cache and requests exactly one render;
+    /// the stage then returns to idle, so this never becomes per-frame polling.
+    fn schedule_dwm_refresh(&mut self) {
+        self.dwm_refresh_at = Some(Instant::now() + Duration::from_millis(DWM_SETTLE_FIRST_REFRESH_MS));
+        self.dwm_refresh_passes_left = self.dwm_refresh_passes_left.max(DWM_SETTLE_REFRESH_PASSES);
+    }
+
+    fn cancel_dwm_refresh(&mut self) {
+        self.dwm_refresh_at = None;
+        self.dwm_refresh_passes_left = 0;
     }
 
     fn minimize_card(&mut self, hwnd: isize, snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
         if let Some(win) = snap.windows.iter().find(|w| w.hwnd == hwnd) {
             self.auto_suppressed.insert(hwnd, win.pid);
         }
+        self.auto_failures.retain(|&(h, _), _| h != hwnd);
+        self.auto_attempted.retain(|&(h, _)| h != hwnd);
         self.restore_single_real_window(hwnd);
         // A temporary source was already minimized before preview. Let its worker
         // restore the saved placement, including the pre-reflow normal rectangle.
@@ -1520,6 +1849,7 @@ impl StageWallView {
         if !enabled {
             self.auto_live.clear();
             self.auto_attempted.clear();
+            self.auto_failures.clear();
             self.auto_retry = None;
             return;
         }
@@ -1527,8 +1857,45 @@ impl StageWallView {
             !self.native_paths.contains_key(&hwnd)
                 && visible.iter().any(|w| w.hwnd == hwnd && w.pid == pid)
         };
-        self.auto_attempted.retain(|&(hwnd, pid)| eligible(hwnd, pid));
-        self.auto_live.retain(|&hwnd, live| eligible(hwnd, live.pid) && !live.finished());
+        self.auto_failures.retain(|&(hwnd, pid), _| eligible(hwnd, pid) && !real.contains(&hwnd));
+        self.auto_attempted.retain(|&(hwnd, pid)| eligible(hwnd, pid) && !real.contains(&hwnd));
+        let now = Instant::now();
+        // A lease that finishes before its DWM thumbnail becomes live (source not yet
+        // visible, a failed restore, DWM busy …) is retried a bounded number of times with
+        // backoff. Previously the first launch inserted the window into `auto_attempted`
+        // forever, so one transient failure left that card on its placeholder for the whole
+        // cockpit session (observed for minimized Chrome and on the first open frame).
+        let mut died: Vec<isize> = Vec::new();
+        self.auto_live.retain(|&hwnd, live| {
+            let keep = eligible(hwnd, live.pid) && !live.finished();
+            if !keep {
+                died.push(hwnd);
+            }
+            keep
+        });
+        for hwnd in died {
+            if real.contains(&hwnd) {
+                continue;
+            }
+            let Some(win) = visible.iter().find(|w| w.hwnd == hwnd) else {
+                continue;
+            };
+            let (id, pid) = (win.hwnd, win.pid);
+            if self.auto_suppressed.get(&id) == Some(&pid) {
+                continue;
+            }
+            let previous = self.auto_failures.get(&(id, pid)).map_or(0, |(c, _)| *c);
+            match auto_lease_failure_policy(previous) {
+                AutoLeaseFailure::GiveUp => {
+                    self.auto_failures.remove(&(id, pid));
+                    self.auto_attempted.insert((id, pid));
+                }
+                AutoLeaseFailure::RetryAfter(delay) => {
+                    self.auto_failures.insert((id, pid), (previous.saturating_add(1), now + delay));
+                }
+            }
+        }
+        let mut launched = 0usize;
         for (idx, win) in visible.iter().enumerate() {
             let (id, pid) = (win.hwnd, win.pid);
             if self.auto_suppressed.get(&id) == Some(&pid) || id <= 0 || pid == 0 || real.contains(&id) || self.uipi_fallback_hwnds.contains(&id)
@@ -1539,11 +1906,35 @@ impl StageWallView {
             {
                 continue;
             }
+            // This cockpit's topmost surface can only hide a temporary restore on its own
+            // monitor. Sources restoring elsewhere (e.g. a minimized Chrome on the secondary
+            // display while only the primary cockpit is open) are served by the hidden-in-
+            // place WGC path instead of a lease that `covered_source` would reject.
+            if !self.stage_covers_restore_rect(id) {
+                continue;
+            }
+            if macdesk_win32::window_preview::offscreen_preview_active(id) {
+                continue;
+            }
+            if let Some(&(_, at)) = self.auto_failures.get(&(id, pid)) {
+                if at > now {
+                    waiting = true;
+                    continue;
+                }
+                self.auto_failures.remove(&(id, pid));
+            }
             if macdesk_win32::window_preview::StageLivePreview::busy(id) {
                 waiting = true;
                 continue;
             }
             if !macdesk_win32::windows::is_window_minimized(id) { continue; }
+            if launched >= AUTO_LIVE_STARTS_PER_RENDER {
+                // More eligible cards remain: keep the retry loop alive so the next
+                // 50ms→800ms tick launches the next small wave instead of waking every
+                // minimized app in the same frame.
+                waiting = true;
+                continue;
+            }
             let aspect = self.reflow_policy.as_ref()
                 .filter(|(_, blocked)| !resize_blacklist_matches(win, blocked))
                 .and_then(|_| card_rects.get(idx))
@@ -1557,8 +1948,8 @@ impl StageWallView {
             if let Some(live) = macdesk_win32::window_preview::StageLivePreview::start_auto(
                 self.win.hwnd_isize(), id, pid, aspect,
             ) {
-                self.auto_attempted.insert((id, pid));
                 self.auto_live.insert(id, live);
+                launched += 1;
             } else {
                 waiting = true;
             }
@@ -1566,13 +1957,19 @@ impl StageWallView {
         // ShowWindow is asynchronous to this UI thread. Allow a short handoff
         // from the previous viewport even if the scan signature never changes.
         waiting |= self.auto_live.keys().any(|&id| !self.dwm_thumbs.is_live(id));
+        waiting |= self.auto_failures.values().any(|(_, at)| *at > now);
         if !waiting {
             self.auto_retry = None;
         } else {
-            let now = Instant::now();
-            let (due, attempts) = self.auto_retry.unwrap_or((now, 0));
-            if due <= now && attempts < 5 {
-                self.auto_retry = Some((now + Duration::from_millis(50 << attempts), attempts + 1));
+            let (mut due, mut attempts) = self.auto_retry.unwrap_or((now, 0));
+            if launched > 0 {
+                // A fresh wave is progress: restart the wait budget for DWM settle.
+                due = now;
+                attempts = 0;
+            }
+            if due <= now && attempts < AUTO_LIVE_MAX_WAIT_ATTEMPTS {
+                let delay = 50u64 << attempts.min(4);
+                self.auto_retry = Some((now + Duration::from_millis(delay), attempts + 1));
             }
         }
     }
@@ -1599,8 +1996,51 @@ impl StageWallView {
         }
     }
 
+    /// True when this cockpit's topmost window fully covers the minimized source's restore
+    /// rect, so temporarily restoring it for a DWM thumbnail cannot expose it to the user.
+    /// Windows restore on another monitor (e.g. a secondary-screen Chrome while only the
+    /// primary cockpit is open) must use the hidden-in-place WGC path instead.
+    fn stage_covers_restore_rect(&self, hwnd: isize) -> bool {
+        stage_restore_rect_covered(self.monitor_rect(), hwnd)
+    }
+
+    /// The hidden-live cards this cockpit currently wants, drained by the host so it can keep
+    /// the worker's hidden-in-place capture threads in sync.
+    pub fn hidden_live_wanted(&self) -> &HashMap<isize, u32> {
+        &self.hidden_live_wanted
+    }
+
+    pub fn wants_hidden_live(&self, hwnd: isize, pid: u32) -> bool {
+        self.open && self.hidden_live_wanted.get(&hwnd) == Some(&pid)
+    }
+
+    pub fn receive_hidden_live_frame(
+        &mut self,
+        hwnd: isize,
+        pid: u32,
+        bitmap: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap1,
+    ) {
+        if self.wants_hidden_live(hwnd, pid) {
+            self.hidden_live_frames.insert(hwnd, bitmap.clone());
+            self.dirty = true;
+        }
+    }
+
+    pub fn clear_hidden_live_frame(&mut self, hwnd: isize) {
+        if self.hidden_live_frames.remove(&hwnd).is_some() {
+            self.dirty |= self.open;
+        }
+    }
+
+    /// Window the host must finish detaching (restoring any hidden-live preview first) before
+    /// this cockpit mounts it as a real window on the next render.
+    pub fn pending_real_mount_hwnd(&self) -> Option<isize> {
+        self.pending_activate_hwnd
+    }
+
     pub fn drop_gpu_resources(&mut self) {
         self.preview_cards.clear();
+        self.hidden_live_frames.clear();
         self.win.drop_gpu_resources();
         if self.open {
             self.dirty = true;
@@ -1652,6 +2092,7 @@ impl StageWallView {
         self.auto_suppressed.clear();
         self.clear_previews();
         self.handoff_out.clear();
+        self.user_released.clear();
         self.pending_reveal_hwnd = None;
         self.pending_reveal_until = None;
         self.pending_activate_hwnd = None;
@@ -1661,6 +2102,7 @@ impl StageWallView {
         self.mount_retry_at = None;
         self.mount_retry_attempts = 0;
         self.mount_health_at = None;
+        self.schedule_dwm_refresh();
         self.win.set_no_raise_on_click(false);
         self.dirty = true;
     }
@@ -1697,6 +2139,11 @@ impl StageWallView {
         }
     }
 
+    #[cfg(test)]
+    pub fn transfer_target(&self) -> Option<ScreenRect> {
+        self.transfer_target
+    }
+
     pub fn reveal_incoming_window(&mut self, hwnd: isize) {
         self.pending_reveal_hwnd = Some(hwnd);
         self.pending_reveal_until = Some(Instant::now() + Duration::from_secs(3));
@@ -1727,6 +2174,7 @@ impl StageWallView {
             restore_real_window_snapshot(snapshot);
         }
         self.mounted_rects.remove(&hwnd);
+        self.mounted_insets.remove(&hwnd);
         self.mounted_order.retain(|&h| h != hwnd);
         self.manual_real_hwnds.retain(|&h| h != hwnd);
         self.pinned_order.retain(|&h| h != hwnd);
@@ -1765,6 +2213,7 @@ impl StageWallView {
             return;
         }
         let monitors = stage_monitor_rects();
+        let owner = self.monitor_rect();
         let still_on_source: HashSet<isize> = self
             .handoff_out
             .iter()
@@ -1778,10 +2227,99 @@ impl StageWallView {
                 let Some(win) = snap.windows.iter().find(|w| w.hwnd == *hwnd) else {
                     return true;
                 };
-                self.window_on_this_monitor(win, &monitors)
+                window_info_on_monitor(win, owner, &monitors)
             })
             .collect();
         self.handoff_out.retain(|hwnd| still_on_source.contains(hwnd));
+    }
+
+    /// Drops user-release suppression once the window is gone or has been brought back onto
+    /// this cockpit's display, so normal Stage ownership can resume from a fresh scan.
+    fn refresh_user_released(&mut self, snap: &AppSnapshot) {
+        if self.user_released.is_empty() {
+            return;
+        }
+        let monitors = stage_monitor_rects();
+        let owner = self.monitor_rect();
+        self.user_released.retain(|hwnd| {
+            let Some(win) = snap.windows.iter().find(|w| w.hwnd == *hwnd) else {
+                return false;
+            };
+            !window_info_on_monitor(win, owner, &monitors)
+        });
+    }
+
+    /// True when a live visible mounted window has actually left this cockpit's display.
+    /// Minimized windows are parked off-screen by Windows and must not count as moved away.
+    fn window_left_this_monitor(&self, hwnd: isize, pid: u32) -> bool {
+        if is_window_minimized(hwnd) || !is_live_app_window(hwnd, pid) {
+            return false;
+        }
+        let Some(rect) = get_window_screen_rect(hwnd) else {
+            return false;
+        };
+        let monitors = stage_monitor_rects();
+        let owner = self.monitor_rect();
+        // Synthetic/test cockpits can be sized differently from the physical monitor. Use
+        // the real monitor that owns most of the cockpit instead of treating every window
+        // as having left the display just because the rectangles are not exactly equal.
+        let owner_monitor = if monitors.contains(&owner) {
+            Some(owner)
+        } else {
+            best_visible_monitor(owner, &monitors).and_then(|idx| monitors.get(idx).copied())
+        };
+        owner_monitor.is_some_and(|monitor| !window_rect_on_monitor(rect, monitor, &monitors))
+    }
+
+    /// A user dragged a mounted real window to another display. Hand it back to the desktop
+    /// (or to an open destination cockpit) without restoring the old pre-Stage rectangle:
+    /// only the pre-Stage topmost flag is restored, and the window's final drop position stays.
+    fn release_window_taken_over_by_user(&mut self, hwnd: isize) -> bool {
+        if !self.original_snapshots.contains_key(&hwnd) && !self.mounted_rects.contains_key(&hwnd)
+        {
+            return false;
+        }
+        self.take_preview(hwnd);
+        remove_stage_confined_slot(self.stage_owner, hwnd);
+        // If another cockpit already mounted this window on the destination display,
+        // leave its new topmost state alone; only release our stale source ownership.
+        let claimed_by_peer = macdesk_win32::windows::stage_window_has_confined_slot(hwnd);
+        if let Some(snapshot) = self.original_snapshots.remove(&hwnd) {
+            if !claimed_by_peer {
+                release_real_window_after_user_move(hwnd, snapshot.pid, snapshot.was_topmost);
+            }
+        }
+        self.mounted_rects.remove(&hwnd);
+        self.mounted_insets.remove(&hwnd);
+        self.mounted_order.retain(|&h| h != hwnd);
+        self.manual_real_hwnds.retain(|&h| h != hwnd);
+        self.pinned_order.retain(|&h| h != hwnd);
+        self.strip_suppressed_hwnds.remove(&hwnd);
+        self.uipi_fallback_hwnds.remove(&hwnd);
+        self.cropped_hwnds.remove(&hwnd);
+        self.session_order.retain(|&h| h != hwnd);
+        if self.selected_hwnd == hwnd {
+            self.selected_hwnd = 0;
+        }
+        if self.focused_hero_hwnd == hwnd {
+            self.focused_hero_hwnd = 0;
+        }
+        if self.pending_activate_hwnd == Some(hwnd) {
+            self.pending_activate_hwnd = None;
+        }
+        if self.pending_reveal_hwnd == Some(hwnd) {
+            self.pending_reveal_hwnd = None;
+            self.pending_reveal_until = None;
+        }
+        self.mount_retry_at = None;
+        self.mount_retry_attempts = 0;
+        self.user_released.insert(hwnd);
+        self.handoff_out.insert(hwnd);
+        self.focus_template = None;
+        self.needs_z_sync = true;
+        self.sync_click_raise_guard();
+        self.dirty = true;
+        true
     }
 
     pub fn tick(&mut self) {
@@ -1798,17 +2336,33 @@ impl StageWallView {
                 self.dirty = true;
             }
             if self.mount_health_at.is_some_and(|due| now >= due) {
-                if self.mounted_order.is_empty() {
+                if self.mounted_rects.is_empty() {
                     self.mount_health_at = None;
                 } else {
                     // Do not trust cached mounted_rects alone: another app can clear
                     // WS_EX_TOPMOST, or the user can minimize the real hero, without a
                     // new window-list signature to trigger a repaint.
-                    if self.mounted_order.iter().any(|hwnd| {
-                        self.mounted_rects
-                            .get(hwnd)
-                            .is_none_or(|slot| !stage_window_is_mounted_in_slot(*hwnd, *slot))
-                    }) {
+                    let mut all_healthy = true;
+                    let mut skipped_dragging = false;
+                    for (hwnd, slot) in &self.mounted_rects {
+                        // A native move/resize is user intent in progress: never fight it
+                        // by re-mounting or restoring the previous slot before MOUSEUP.
+                        if stage_window_in_user_movesize(*hwnd) {
+                            skipped_dragging = true;
+                            continue;
+                        }
+                        if !stage_window_is_mounted_in_slot(*hwnd, *slot) {
+                            all_healthy = false;
+                            break;
+                        }
+                    }
+                    if all_healthy {
+                        if !skipped_dragging {
+                            // Hover-only repaints may reuse this pass for the next 450 ms.
+                            self.mount_verified_at = Some(now);
+                        }
+                    } else {
+                        self.mount_verified_at = None;
                         self.dirty = true;
                     }
                     self.mount_health_at = Some(now + Duration::from_millis(250));
@@ -1820,7 +2374,36 @@ impl StageWallView {
                     self.dirty = true;
                 }
             }
-        }
+            if self.dwm_refresh_at.is_some_and(|due| now >= due) {
+                // Source restore/resize can leave the first measured DWM geometry stale.
+                // Force a re-query + re-apply, then schedule the next bounded settle pass.
+                self.dwm_thumbs.invalidate_geometry();
+                self.dirty = true;
+                self.dwm_refresh_passes_left = self.dwm_refresh_passes_left.saturating_sub(1);
+                if self.dwm_refresh_passes_left > 0 {
+                    self.dwm_refresh_at =
+                        Some(now + Duration::from_millis(DWM_SETTLE_RETRY_MS));
+                } else {
+                    self.dwm_refresh_at = None;
+                }
+            }
+            if self.layout_mode != CockpitLayoutMode::Strip {
+                self.strip_wheel_pending = 0;
+                self.strip_wheel_due = None;
+            } else if self.strip_wheel_due.is_some_and(|due| now >= due) {
+                self.strip_wheel_due = None;
+                let pages = std::mem::take(&mut self.strip_wheel_pending);
+                if pages != 0 {
+                    let log_w = (self.screen_w as f32 / self.win.dpi_scale.max(0.5)).round();
+                    let ps = self.page_size(log_w) as isize;
+                    self.scroll_offset = self
+                        .scroll_offset
+                        .saturating_add_signed(pages as isize * ps);
+                    // `render` clamps the offset against the real window count before layout.
+                    self.dirty = true;
+                }
+            }
+       }
     }
 
     pub fn next_deadline_ms(&self) -> Option<u32> {
@@ -1841,6 +2424,14 @@ impl StageWallView {
         if let Some(due) = self.mount_health_at {
             let health_rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
             rem = Some(rem.map_or(health_rem, |current| current.min(health_rem)));
+        }
+        if let Some(due) = self.dwm_refresh_at {
+            let refresh_rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
+            rem = Some(rem.map_or(refresh_rem, |current| current.min(refresh_rem)));
+        }
+        if let Some(due) = self.strip_wheel_due {
+            let strip_rem = due.saturating_duration_since(Instant::now()).as_millis() as u32;
+            rem = Some(rem.map_or(strip_rem, |current| current.min(strip_rem)));
         }
         // Legacy tray callbacks (e.g. QQ) need a continuous WM_MOUSEMOVE stream while
         // the top-bar background icon is hovered, just like the MenuBar's pinned tray icon.
@@ -2009,24 +2600,31 @@ impl StageWallView {
         }
     }
 
-    fn combined_windows(&self, snap: &AppSnapshot) -> Vec<WindowInfo> {
-        let monitors = self.filter_to_monitor.then(stage_monitor_rects);
+    /// Borrow the snapshot's window entries instead of cloning every `WindowInfo`
+    /// (and its Strings) on each render. The returned lifetime belongs to `snap`, not
+    /// `self`, so callers may still mutate the view while holding the list.
+    fn combined_windows<'a>(&self, snap: &'a AppSnapshot) -> Vec<&'a WindowInfo> {
+        let monitors =
+            (self.filter_to_monitor || !self.user_released.is_empty()).then(stage_monitor_rects);
         let mut seen_hwnds: HashSet<isize> = HashSet::with_capacity(snap.windows.len());
         snap.windows
             .iter()
             .filter(|w| {
                 w.hwnd != self.win.hwnd_isize()
                     && !self.handoff_out.contains(&w.hwnd)
+                    && !(self.user_released.contains(&w.hwnd)
+                        && monitors.as_deref().is_some_and(|monitors| {
+                            !window_info_on_monitor(w, self.monitor_rect(), monitors)
+                        }))
                     && monitors.as_deref().is_none_or(|monitors| {
                         self.window_on_this_monitor(w, monitors)
                     })
                     && seen_hwnds.insert(w.hwnd)
             })
-            .cloned()
             .collect()
     }
 
-    fn sync_session_order(&mut self, windows: &[WindowInfo]) {
+    fn sync_session_order(&mut self, windows: &[&WindowInfo]) {
         let live_hwnds: Vec<isize> = windows.iter().map(|w| w.hwnd).collect();
         sync_frozen_window_order(&mut self.session_order, &live_hwnds);
     }
@@ -2039,13 +2637,18 @@ impl StageWallView {
     fn restore_all_real_windows(&mut self) {
         // Clear confinement FIRST so restoring originally-maximized desktop windows is never clamped!
         clear_stage_confined_slots(self.stage_owner);
+        self.pending_real_promotions.clear();
+        self.pending_real_activation = None;
+        self.flush_deferred_releases();
         self.mounted_rects.clear();
+        self.mounted_insets.clear();
         self.mounted_order.clear();
         self.manual_real_hwnds.clear();
         self.pending_activate_hwnd = None;
         self.mount_retry_at = None;
         self.mount_retry_attempts = 0;
         self.mount_health_at = None;
+        self.mount_verified_at = None;
         self.win.set_no_raise_on_click(false);
         for (_, snap) in self.original_snapshots.drain() {
             restore_real_window_snapshot(snap);
@@ -2054,12 +2657,18 @@ impl StageWallView {
 
     fn restore_single_real_window(&mut self, hwnd: isize) {
         remove_stage_confined_slot(self.stage_owner, hwnd);
+        self.pending_real_promotions.retain(|(h, _, _)| *h != hwnd);
+        if self.pending_real_activation == Some(hwnd) {
+            self.pending_real_activation = None;
+        }
         self.mounted_rects.remove(&hwnd);
+        self.mounted_insets.remove(&hwnd);
         self.mounted_order.retain(|&h| h != hwnd);
         self.manual_real_hwnds.retain(|&h| h != hwnd);
         if let Some(snap) = self.original_snapshots.remove(&hwnd) {
             restore_real_window_snapshot(snap);
         }
+        self.mount_verified_at = None;
         self.sync_click_raise_guard();
     }
 
@@ -2070,6 +2679,7 @@ impl StageWallView {
         self.dwm_thumbs.clear();
         self.session_order.clear();
         self.handoff_out.clear();
+        self.user_released.clear();
         self.pending_reveal_hwnd = None;
         self.pending_reveal_until = None;
         self.transfer_target = None;
@@ -2092,6 +2702,12 @@ impl StageWallView {
         self.mount_retry_at = None;
         self.mount_retry_attempts = 0;
         self.mount_health_at = None;
+        self.mount_verified_at = None;
+        self.pending_real_promotions.clear();
+        self.pending_real_activation = None;
+        self.strip_wheel_pending = 0;
+        self.strip_wheel_due = None;
+        self.cancel_dwm_refresh();
         self.win.set_no_raise_on_click(false);
         self.win.hide_and_release();
         self.dirty = false;
@@ -2113,10 +2729,12 @@ impl StageWallView {
         if self.open {
             clear_stage_confined_slots(self.stage_owner);
             self.mounted_rects.clear();
+            self.mounted_insets.clear();
             self.mount_retry_at = None;
             self.mount_retry_attempts = 0;
             self.mount_health_at = None;
             self.needs_z_sync = true;
+            self.schedule_dwm_refresh();
             self.dirty = true;
         }
     }
@@ -2135,10 +2753,11 @@ impl StageWallView {
 
     /// Pure in-cockpit category auto-arrange (AI -> Dev -> Chat -> Browser -> Proxy -> App).
     /// NEVER moves or resizes the user's real desktop windows!
-    fn auto_arrange_in_cockpit(&mut self, all_windows: &[WindowInfo]) {
+    fn auto_arrange_in_cockpit(&mut self, all_windows: &[&WindowInfo]) {
         let pinned_set: HashSet<isize> = self.pinned_order.iter().copied().collect();
         let mut unpinned: Vec<&WindowInfo> = all_windows
             .iter()
+            .copied()
             .filter(|w| !pinned_set.contains(&w.hwnd))
             .collect();
         unpinned.sort_by(|a, b| {
@@ -2154,10 +2773,11 @@ impl StageWallView {
         self.dirty = true;
     }
 
-    fn ordered_windows<'a>(&self, all_windows: &'a [WindowInfo]) -> Vec<&'a WindowInfo> {
+    fn ordered_windows<'a>(&self, all_windows: &[&'a WindowInfo]) -> Vec<&'a WindowInfo> {
         let q = self.search_query.trim().to_ascii_lowercase();
         let live: Vec<&WindowInfo> = all_windows
             .iter()
+            .copied()
             .filter(|w| {
                 if self.agent_only {
                     let cat = classify_stage_window(&w.exe_path, &w.title);
@@ -2382,6 +3002,8 @@ impl StageWallView {
             locked,
         });
         self.focus_template = None;
+        self.needs_z_sync = true;
+        self.schedule_dwm_refresh();
         self.dirty = true;
     }
 
@@ -2413,20 +3035,42 @@ impl StageWallView {
         true
     }
 
+    /// Steps the non-Focus pager by whole pages. Strip's page indicator and column layout
+    /// are page-based; moving by one window previously slid two already-mounted real windows
+    /// across columns and remounted one per notch, which was both expensive and visibly unstable.
+    fn paged_scroll(&mut self, count: usize, page_size: usize, pages: i32) -> bool {
+        if page_size == 0 || count == 0 || pages == 0 {
+            return false;
+        }
+        let max_offset = count.saturating_sub(page_size);
+        let old = self.scroll_offset.min(max_offset);
+        let step = pages.unsigned_abs() as usize * page_size;
+        let next = if pages > 0 {
+            old.saturating_add(step).min(max_offset)
+        } else {
+            old.saturating_sub(step)
+        };
+        if next == self.scroll_offset {
+            return false;
+        }
+        self.scroll_offset = next;
+        true
+    }
+
     /// Applies a pending cross-monitor hand-off once the window is actually owned by this
     /// cockpit. A single post-move snapshot may omit the window while Windows applies the
     /// asynchronous placement, so absence must not cancel the intent immediately. Keep the
     /// request for a short bounded interval; when it arrives, make it the visible hero/page.
-    fn apply_pending_reveal(
+    fn apply_pending_reveal<T: std::borrow::Borrow<WindowInfo>>(
         &mut self,
-        all_windows: &[WindowInfo],
+        all_windows: &[T],
         ordered: &[&WindowInfo],
         page_size: usize,
     ) {
         let Some(reveal) = self.pending_reveal_hwnd else {
             return;
         };
-        if all_windows.iter().any(|win| win.hwnd == reveal) {
+        if all_windows.iter().any(|win| win.borrow().hwnd == reveal) {
             self.selected_hwnd = reveal;
             match self.layout_mode {
                 CockpitLayoutMode::Focus => {
@@ -2461,10 +3105,21 @@ impl StageWallView {
     /// - Retries transient restore/cloak states with bounded backoff instead of leaking a blank hero
     /// - Returns `true` if any UIPI-protected window fell back to DWM preview (triggers clean repaint)
     fn reconcile_real_windows(&mut self, desired: &[(isize, ScreenRect)]) -> bool {
+        let reconcile_started = Instant::now();
+        let mut diag_notes: Vec<String> = Vec::new();
+        let mut full_mounts = 0usize;
+        let mut fast_moves = 0usize;
         let desired_ids: HashSet<isize> = desired.iter().map(|(h, _)| *h).collect();
         let mut any_changed = false;
         let mut any_uipi_fallback = false;
         let mut deferred_any = false;
+        let mut dragging_hold: Vec<isize> = Vec::new();
+        let trust_recent = self
+            .mount_verified_at
+            .is_some_and(|t| t.elapsed() < MOUNT_VERIFY_TRUST);
+        let focus_resizing = self.focus_resize_drag.is_some();
+        let fast_mount_trust = trust_recent || focus_resizing;
+        let strip_defer_promotion = self.layout_mode == CockpitLayoutMode::Strip;
 
         let to_release: Vec<isize> = self
             .original_snapshots
@@ -2472,15 +3127,16 @@ impl StageWallView {
             .copied()
             .filter(|h| !desired_ids.contains(h))
             .collect();
-        for h in to_release {
-            self.restore_single_real_window(h);
-            any_changed = true;
-        }
-
         let activate_target = self.pending_activate_hwnd.take();
         let mut next_order: Vec<isize> = Vec::with_capacity(desired.len());
         for &(hwnd, target) in desired {
             if hwnd <= 0 || self.uipi_fallback_hwnds.contains(&hwnd) {
+                continue;
+            }
+            let user_dragging = stage_window_in_user_movesize(hwnd);
+            if user_dragging && !self.original_snapshots.contains_key(&hwnd) {
+                // Do not adopt a window another cockpit/user is still dragging: wait for
+                // MOUSEUP and the fresh snapshot before mounting it into a destination slot.
                 continue;
             }
             if !self.original_snapshots.contains_key(&hwnd) {
@@ -2495,28 +3151,78 @@ impl StageWallView {
                 any_changed = true;
             }
             let pid = self.original_snapshots[&hwnd].pid;
-            if !window_belongs_to_process(hwnd, pid) {
-                self.restore_single_real_window(hwnd);
-                any_changed = true;
-                continue;
-            }
-            if !is_live_app_window(hwnd, pid) {
-                // Minimized windows remain visible; this branch is a hidden client or a
-                // DWM-cloaked transition. Keep the original snapshot, withdraw the mount
-                // claim without pretending ownership ended, and retry shortly.
-                if self.mounted_rects.remove(&hwnd).is_some() {
+            let cached_match = self.mounted_rects.get(&hwnd) == Some(&target);
+            let already_mounted = self.mounted_rects.contains_key(&hwnd);
+            // Hover-only repaints reuse the 250 ms health tick's result for a short window
+            // instead of repeating ~8 cross-process queries per mounted window at 22 Hz.
+            let skip_live_checks = already_mounted && fast_mount_trust;
+            if !skip_live_checks {
+                if !window_belongs_to_process(hwnd, pid) {
+                    self.restore_single_real_window(hwnd);
                     any_changed = true;
+                    continue;
                 }
-                deferred_any = true;
-                continue;
+                if !is_live_app_window(hwnd, pid) {
+                    // Minimized windows remain visible; this branch is a hidden client or a
+                    // DWM-cloaked transition. Keep the original snapshot, withdraw the mount
+                    // claim without pretending ownership ended, and retry shortly.
+                    if self.mounted_rects.remove(&hwnd).is_some() {
+                        self.mounted_insets.remove(&hwnd);
+                        any_changed = true;
+                    }
+                    deferred_any = true;
+                    continue;
+                }
             }
             // The cached target is not proof of attachment. After a native minimize (or an
             // external move/topmost change) the cached rect still matches while the real hero
             // is absent/off-screen — leaving that blank focus area forever. Verify live state.
-            let rect_changed = self.mounted_rects.get(&hwnd) != Some(&target)
-                || !stage_window_is_mounted_in_slot(hwnd, target);
+            let rect_changed = !cached_match
+                || (!skip_live_checks && !stage_window_is_mounted_in_slot(hwnd, target));
             let want_activate = activate_target == Some(hwnd);
             if rect_changed {
+                if user_dragging {
+                    // Our own mounted window is being moved by the user. Leave its geometry
+                    // untouched until the gesture ends; MOVESIZEEND will clamp in-slot moves
+                    // or release cross-display drops.
+                    if self.mounted_rects.contains_key(&hwnd) {
+                        next_order.push(hwnd);
+                    }
+                    continue;
+                }
+                // Focus resize drags change the target every pointer move. Once the window is
+                // already mounted and tick verification stamped it healthy, only its geometry
+                // changed: push it asynchronously (deferred to the target thread) instead of a
+                // blocking cross-process SetWindowPos on the UI thread.
+                if !strip_defer_promotion && already_mounted && !want_activate && fast_mount_trust {
+                    let insets = self
+                        .mounted_insets
+                        .get(&hwnd)
+                        .copied()
+                        .unwrap_or_else(|| stage_window_frame_insets(hwnd));
+                    self.mounted_insets.insert(hwnd, insets);
+                    let op_started = Instant::now();
+                    if reposition_mounted_window_in_stage(hwnd, target, insets) {
+                        fast_moves += 1;
+                        if op_started.elapsed() >= Duration::from_millis(5) {
+                            diag_notes.push(format!(
+                                "fast {:x} {:.1}ms",
+                                hwnd,
+                                op_started.elapsed().as_secs_f32() * 1000.0
+                            ));
+                        }
+                        self.mounted_rects.insert(hwnd, target);
+                        next_order.push(hwnd);
+                        any_changed = true;
+                        continue;
+                    }
+                }
+                if self.window_left_this_monitor(hwnd, pid) {
+                    if self.release_window_taken_over_by_user(hwnd) {
+                        any_changed = true;
+                    }
+                    continue;
+                }
                 // Temporarily release any previous slot confinement before moving to the new slot
                 remove_stage_confined_slot(self.stage_owner, hwnd);
                 // First adoption/user-directed reveal may foreground the target so Windows
@@ -2525,33 +3231,60 @@ impl StageWallView {
                 let allow_foreground = want_activate
                     || self.pending_reveal_hwnd == Some(hwnd)
                     || (self.reflow_policy.is_none() && !self.mounted_rects.contains_key(&hwnd));
-                match mount_real_window_in_stage(hwnd, target, want_activate, allow_foreground) {
+                let mount_started = Instant::now();
+                full_mounts += 1;
+                let outcome = if strip_defer_promotion {
+                    macdesk_win32::windows::prepare_real_window_in_stage(
+                        hwnd,
+                        target,
+                        false,
+                        allow_foreground,
+                    )
+                } else {
+                    mount_real_window_in_stage(hwnd, target, want_activate, allow_foreground)
+                };
+                let mount_ms = mount_started.elapsed().as_secs_f32() * 1000.0;
+                diag_notes.push(format!(
+                    "full {:x} {:?} {:.1}ms want_act={} allow_fg={} cached={} mounted={} trust={} resizing={} skip={} rect_chg={}",
+                    hwnd,
+                    outcome,
+                    mount_ms,
+                    want_activate,
+                    allow_foreground,
+                    cached_match,
+                    already_mounted,
+                    trust_recent,
+                    focus_resizing,
+                    skip_live_checks,
+                    rect_changed
+                ));
+                match outcome {
                     StageMountOutcome::Mounted => {
                         self.mounted_rects.insert(hwnd, target);
+                        self.mounted_insets
+                            .insert(hwnd, stage_window_frame_insets(hwnd));
                         next_order.push(hwnd);
                         any_changed = true;
                     }
                     StageMountOutcome::Prepared => {
-                        // `mount_real_window_in_stage` always promotes. If a prepared placement
-                        // still arrives, finish the topmost promotion immediately so the window
-                        // is not left under the cockpit.
-                        if macdesk_win32::windows::promote_prepared_real_window_in_stage(
+                        self.mounted_rects.insert(hwnd, target);
+                        self.mounted_insets
+                            .insert(hwnd, stage_window_frame_insets(hwnd));
+                        self.pending_real_promotions.push((
                             hwnd,
                             !want_activate,
                             allow_foreground,
-                        ) {
-                            self.mounted_rects.insert(hwnd, target);
-                            next_order.push(hwnd);
-                            any_changed = true;
-                        } else {
-                            self.restore_single_real_window(hwnd);
-                            self.uipi_fallback_hwnds.insert(hwnd);
-                            any_changed = true;
-                            any_uipi_fallback = true;
+                        ));
+                        if want_activate {
+                            self.pending_real_activation = Some(hwnd);
                         }
+                        self.mount_verified_at = None;
+                        next_order.push(hwnd);
+                        any_changed = true;
                     }
                     StageMountOutcome::Deferred => {
                         self.mounted_rects.remove(&hwnd);
+                        self.mounted_insets.remove(&hwnd);
                         any_changed = true;
                         deferred_any = true;
                     }
@@ -2571,6 +3304,65 @@ impl StageWallView {
                 next_order.push(hwnd);
             }
         }
+        // Restore windows that are no longer desired AFTER the incoming real window has been
+        // mounted above them. Releasing first left the outgoing hero missing for the whole
+        // synchronous remount; restoring after mount keeps the incoming window covering the
+        // hero slot while the old one returns to its desktop placement.
+        for h in to_release {
+            if stage_window_in_user_movesize(h) {
+                // Snapshot filters may hide a window mid-drag when it crosses a display
+                // boundary. Keep ownership until MOUSEUP so we neither snap it back nor
+                // restore its old placement underneath the active gesture.
+                dragging_hold.push(h);
+                continue;
+            }
+            let op_started = Instant::now();
+            let pid = self.original_snapshots[&h].pid;
+            if self.window_left_this_monitor(h, pid) {
+                // The user dragged/dropped it on another display: relinquish ownership
+                // without restoring the pre-Stage rectangle.
+                if self.release_window_taken_over_by_user(h) {
+                    any_changed = true;
+                }
+                if op_started.elapsed() >= Duration::from_millis(5) {
+                    diag_notes.push(format!(
+                        "release-takeover {:x} {:.1}ms",
+                        h,
+                        op_started.elapsed().as_secs_f32() * 1000.0
+                    ));
+                }
+                continue;
+            }
+            // Physically restore outgoing real windows here (after new heroes have been mounted
+            // above them, before `sync_slots_ex` and commit). Dropping them to HWND_NOTOPMOST first
+            // hides the resize behind the topmost Stage window; measuring `sync_slots_ex` AFTER
+            // this restore binds their returning sidebar thumbnail with the restored desktop
+            // source size on the very first push (no hero-sized rcSource after commit).
+            remove_stage_confined_slot(self.stage_owner, h);
+            self.pending_real_promotions.retain(|(p, _, _)| *p != h);
+            if self.pending_real_activation == Some(h) {
+                self.pending_real_activation = None;
+            }
+            self.mounted_rects.remove(&h);
+            self.mounted_insets.remove(&h);
+            self.mounted_order.retain(|&x| x != h);
+            self.manual_real_hwnds.retain(|&x| x != h);
+            if let Some(snap) = self.original_snapshots.remove(&h) {
+                restore_real_window_snapshot(snap);
+            }
+            self.mount_verified_at = None;
+            any_changed = true;
+            diag_notes.push(format!(
+                "release-restore {:x} {:.1}ms",
+                h,
+                op_started.elapsed().as_secs_f32() * 1000.0
+            ));
+        }
+        for hwnd in dragging_hold {
+            if self.mounted_rects.contains_key(&hwnd) && !next_order.contains(&hwnd) {
+                next_order.push(hwnd);
+            }
+        }
 
         let order_changed = next_order != self.mounted_order;
         self.mounted_order = next_order;
@@ -2578,26 +3370,129 @@ impl StageWallView {
         // Keep this invariant on every render, not only when geometry changed: clicking or
         // activating the cockpit can put its own topmost surface back above the embedded real
         // hero, leaving the hero's rectangle looking completely blank until another click.
-        self.needs_z_sync = false;
-        if !self.mounted_order.is_empty() {
-            sync_stage_below_real_windows(self.win.hwnd_isize(), &self.mounted_order);
+        let z_started = Instant::now();
+        let z_requested = std::mem::take(&mut self.needs_z_sync);
+        let pending_promotions: HashSet<isize> = self
+            .pending_real_promotions
+            .iter()
+            .map(|(h, _, _)| *h)
+            .collect();
+        let active_mounted: Vec<isize> = self
+            .mounted_order
+            .iter()
+            .copied()
+            .filter(|h| !pending_promotions.contains(h))
+            .collect();
+        if z_requested {
+            // Opening, layout switches and pointer activation must put the cockpit back at the
+            // head of the topmost band above foreign topmost apps. Mounted real windows are
+            // then re-positioned above it by the invariant sync immediately below.
+            // Windows detached earlier this frame are still physically above the cockpit
+            // until the deferred release is flushed after commit; do not mistake them for
+            // foreign topmost thieves and reorder the whole band on every switch.
+            let mut keep_above = active_mounted.clone();
+            keep_above.extend(self.pending_real_releases.iter().map(|snap| snap.hwnd));
+            let foreign_above =
+                stage_has_foreign_topmost_above(self.win.hwnd_isize(), &keep_above);
+            let should_raise =
+                foreign_above || !stage_is_topmost(self.win.hwnd_isize());
+            if should_raise {
+                raise_stage_above_foreign_topmost(self.win.hwnd_isize());
+                if foreign_above && !active_mounted.is_empty() {
+                    // A foreign topmost window sat above both the cockpit and its mounted real
+                    // windows: stack the mounted windows back on top (reverse iteration leaves
+                    // the first mounted window highest).
+                    for &hwnd in active_mounted.iter().rev() {
+                        raise_mounted_window_to_topmost(hwnd);
+                    }
+                } else if !active_mounted.is_empty() {
+                    sync_stage_below_real_windows(self.win.hwnd_isize(), &active_mounted);
+                }
+            } else if !active_mounted.is_empty() {
+                sync_stage_below_real_windows(self.win.hwnd_isize(), &active_mounted);
+            }
+        } else if !active_mounted.is_empty() {
+            sync_stage_below_real_windows(self.win.hwnd_isize(), &active_mounted);
+        }
+        if z_started.elapsed() >= Duration::from_millis(5) {
+            diag_notes.push(format!(
+                "z requested={} {:.1}ms mounted={}",
+                z_requested,
+                z_started.elapsed().as_secs_f32() * 1000.0,
+                self.mounted_order.len()
+            ));
         }
         if any_changed || order_changed {
             set_stage_confined_slots(self.stage_owner, &self.mounted_rects);
         }
         if deferred_any {
             if self.mount_retry_at.is_none() {
-                let delay_ms = [40_u64, 80, 160, 320, 640][self
-                    .mount_retry_attempts
-                    .min(4) as usize];
-                self.mount_retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
-                self.mount_retry_attempts = self.mount_retry_attempts.saturating_add(1);
+                if self.mount_retry_attempts >= MOUNT_RETRY_MAX_ATTEMPTS {
+                    let stuck: Vec<isize> = desired
+                        .iter()
+                        .filter(|(h, _)| !self.mounted_rects.contains_key(h))
+                        .map(|(h, _)| *h)
+                        .collect();
+                    for h in stuck {
+                        if self.original_snapshots.contains_key(&h) {
+                            self.restore_single_real_window(h);
+                        }
+                        // Same visual fallback as an unacceptable elevated window: show the
+                        // live DWM thumbnail instead of leaving a permanently blank real card.
+                        self.uipi_fallback_hwnds.insert(h);
+                    }
+                    self.mount_retry_at = None;
+                    self.mount_retry_attempts = 0;
+                    any_uipi_fallback = true;
+                } else {
+                    let delay_ms = [40_u64, 80, 160, 320, 640][self
+                        .mount_retry_attempts
+                        .min(4) as usize];
+                    self.mount_retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                    self.mount_retry_attempts = self.mount_retry_attempts.saturating_add(1);
+                }
             }
         } else if !desired.is_empty() {
             self.mount_retry_at = None;
             self.mount_retry_attempts = 0;
         }
+        let all_mounted = !desired.is_empty()
+            && self.pending_real_promotions.is_empty()
+            && desired
+                .iter()
+                .all(|(h, t)| self.mounted_rects.get(h) == Some(t));
+        if !deferred_any && all_mounted {
+            if !focus_resizing {
+                // A completed reconcile may have refreshed the stamp after a release/mount;
+                // do not clear it and force a second full reposition pass on the next frame.
+                // The independent 250 ms health tick still re-verifies every mounted window.
+                self.mount_verified_at = Some(Instant::now());
+            }
+        } else {
+            self.mount_verified_at = None;
+        }
         self.sync_click_raise_guard();
+        let reconcile_elapsed = reconcile_started.elapsed();
+        if reconcile_elapsed >= Duration::from_millis(20) || !diag_notes.is_empty() {
+            let mut mounted: Vec<String> = self
+                .mounted_rects
+                .keys()
+                .map(|id| format!("{:x}", id))
+                .collect();
+            mounted.sort();
+            self.pending_diag.push(format!(
+                "reconcile {:.1}ms layout={:?} desired={} focus_resizing={} trust={} full={} fast={} mounted=[{}] notes=[{}]",
+                reconcile_elapsed.as_secs_f32() * 1000.0,
+                self.layout_mode,
+                desired.len(),
+                focus_resizing,
+                trust_recent,
+                full_mounts,
+                fast_moves,
+                mounted.join(","),
+                diag_notes.join(" | ")
+            ));
+        }
         any_uipi_fallback
     }
 
@@ -2623,21 +3518,21 @@ impl StageWallView {
         self.auto_live.retain(|_, live| !live.finished());
         self.dirty |= before != self.auto_live.len();
         self.refresh_handoffs(snap);
+        self.refresh_user_released(snap);
         let events = self.win.drain_events();
         if events.is_empty() {
             return;
         }
-        if !self.mounted_order.is_empty()
-            && events.iter().any(|e| {
-                matches!(
-                    e,
-                    WindowEvent::PointerDown { .. } | WindowEvent::PointerUp { .. }
-                )
-            })
-        {
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                WindowEvent::PointerDown { .. } | WindowEvent::PointerUp { .. }
+            )
+        }) {
             // A pointer activation may raise the cockpit surface above its mounted real
-            // windows. Force a repaint so reconcile restores the backdrop below them.
-            self.needs_z_sync = true;
+            // windows. A repaint is enough: reconcile's per-frame invariant already calls
+            // sync_stage_below_real_windows. Avoid the expensive foreign-topmost probe and
+            // band reordering on every click/scroll.
             self.dirty = true;
         }
         let has_non_move = events
@@ -2663,7 +3558,6 @@ impl StageWallView {
             self.layout_mode,
             self.search_query.clone(),
             self.agent_only,
-            self.focused_hero_hwnd,
         );
 
         for ev in events {
@@ -2698,7 +3592,10 @@ impl StageWallView {
                     self.strip_suppressed_hwnds.clear();
                     self.scroll_offset = 0;
                     self.focus_rail_offset = 0;
+                    self.strip_wheel_pending = 0;
+                    self.strip_wheel_due = None;
                     self.needs_z_sync = true;
+                    self.schedule_dwm_refresh();
                     self.dirty = true;
                 }
                 WindowEvent::KeyDown { vk: 0x08 } => {
@@ -2731,10 +3628,12 @@ impl StageWallView {
                         if self.focus_scroll_by(&ordered, focus_area, false) {
                             self.dirty = true;
                         }
-                    } else if self.scroll_offset > 0 {
-                        self.scroll_offset -= 1;
-                        self.needs_z_sync = true;
-                        self.dirty = true;
+                    } else {
+                        let count = self.ordered_windows(&all_windows).len();
+                        let ps = self.page_size(log_w);
+                        if self.paged_scroll(count, ps, -1) {
+                            self.dirty = true;
+                        }
                     }
                 }
                 WindowEvent::KeyDown { vk: 0x27 } if !self.search_focused => {
@@ -2746,9 +3645,7 @@ impl StageWallView {
                     } else {
                         let count = self.ordered_windows(&all_windows).len();
                         let ps = self.page_size(log_w);
-                        if self.scroll_offset + ps < count {
-                            self.scroll_offset += 1;
-                            self.needs_z_sync = true;
+                        if self.paged_scroll(count, ps, 1) {
                             self.dirty = true;
                         }
                     }
@@ -2812,15 +3709,28 @@ impl StageWallView {
                         if self.focus_scroll_by(&ordered, focus_area, forward) {
                             self.dirty = true;
                         }
+                    } else if self.layout_mode == CockpitLayoutMode::Strip {
+                        // Accumulate notches and apply one whole-page swap after the wheel
+                        // settles. This coalesces bursts that would otherwise queue a blocking
+                        // real-window remount for every notch.
+                        if delta != 0 {
+                            let down = if delta < 0 { 1 } else { -1 };
+                            if self.strip_wheel_pending != 0
+                                && self.strip_wheel_pending.signum() != down
+                            {
+                                self.strip_wheel_pending = 0;
+                            }
+                            self.strip_wheel_pending += down;
+                            self.strip_wheel_due =
+                                Some(Instant::now() + Duration::from_millis(STRIP_WHEEL_SETTLE_MS));
+                        }
                     } else {
                         let ps = self.page_size(log_w);
                         if delta < 0 && self.scroll_offset + ps < count {
                             self.scroll_offset += 1;
-                            self.needs_z_sync = true;
                             self.dirty = true;
                         } else if delta > 0 && self.scroll_offset > 0 {
                             self.scroll_offset -= 1;
-                            self.needs_z_sync = true;
                             self.dirty = true;
                         }
                     }
@@ -2933,6 +3843,7 @@ impl StageWallView {
                         self.focus_template = None;
                         self.focus_resize_drag = None;
                         actions.push(AppAction::ResetStageFocusHeroSize);
+                        self.schedule_dwm_refresh();
                         self.dirty = true;
                     } else {
                         let on_size_control = self
@@ -2979,22 +3890,14 @@ impl StageWallView {
                     {
                         if let CockpitHit::CardSelectViewport(h) | CockpitHit::CardToggleReal(h)
                             | CockpitHit::CardFocusHero(h) | CockpitHit::CardTransfer(h)
-                            | CockpitHit::LivePreview(h, _) | CockpitHit::CardClose(h) = &hit
+                            | CockpitHit::CardClose(h) = &hit
                         {
                             self.auto_suppressed.remove(h);
+                            self.auto_failures.retain(|&(id, _), _| id != *h);
+                            self.auto_attempted.retain(|&(id, _)| id != *h);
                             self.take_preview(*h);
                         }
                         match hit {
-                            CockpitHit::LivePreview(hwnd, pid) => {
-                                if !snap.shell_suspended() && self.wants_preview(hwnd, pid)
-                                    && self.live_preview.is_none()
-                                {
-                                    self.live_preview = macdesk_win32::window_preview::StageLivePreview::start(
-                                        self.win.hwnd_isize(), hwnd, pid,
-                                    );
-                                    self.dirty = true;
-                                }
-                            }
                             CockpitHit::CloseCockpit => {
                                 self.request_close(actions);
                                 return;
@@ -3020,6 +3923,7 @@ impl StageWallView {
                                     self.all_real_spatial = true;
                                 }
                                 self.needs_z_sync = true;
+                                self.schedule_dwm_refresh();
                                 self.dirty = true;
                             }
                             CockpitHit::SetLayout(m) => {
@@ -3027,6 +3931,8 @@ impl StageWallView {
                                 self.strip_suppressed_hwnds.clear();
                                 self.scroll_offset = 0;
                                 self.focus_rail_offset = 0;
+                                self.strip_wheel_pending = 0;
+                                self.strip_wheel_due = None;
                                 if m == CockpitLayoutMode::Focus {
                                     if self.selected_hwnd > 0 {
                                         self.focused_hero_hwnd = self.selected_hwnd;
@@ -3036,6 +3942,7 @@ impl StageWallView {
                                     }
                                 }
                                 self.needs_z_sync = true;
+                                self.schedule_dwm_refresh();
                                 self.dirty = true;
                             }
                             CockpitHit::ToggleAgentFilter => {
@@ -3084,18 +3991,16 @@ impl StageWallView {
                                 self.dirty = true;
                             }
                             CockpitHit::PrevPage => {
-                                if self.scroll_offset > 0 {
-                                    self.scroll_offset -= 1;
-                                    self.needs_z_sync = true;
+                                let count = self.ordered_windows(&all_windows).len();
+                                let ps = self.page_size(log_w);
+                                if self.paged_scroll(count, ps, -1) {
                                     self.dirty = true;
                                 }
                             }
                             CockpitHit::NextPage => {
                                 let count = self.ordered_windows(&all_windows).len();
                                 let ps = self.page_size(log_w);
-                                if self.scroll_offset + ps < count {
-                                    self.scroll_offset += 1;
-                                    self.needs_z_sync = true;
+                                if self.paged_scroll(count, ps, 1) {
                                     self.dirty = true;
                                 }
                             }
@@ -3156,6 +4061,7 @@ impl StageWallView {
                                 self.pending_activate_hwnd = Some(h);
                                 self.scroll_offset = 0;
                                 self.needs_z_sync = true;
+                                self.schedule_dwm_refresh();
                                 self.dirty = true;
                             }
                             CockpitHit::CardTogglePin(h) => {
@@ -3219,6 +4125,7 @@ impl StageWallView {
                                     }
                                 }
                                 self.needs_z_sync = true;
+                                self.schedule_dwm_refresh();
                                 self.dirty = true;
                             }
                             CockpitHit::CardSelectViewport(h) => {
@@ -3253,6 +4160,7 @@ impl StageWallView {
                                     }
                                 }
                                 self.needs_z_sync = true;
+                                self.schedule_dwm_refresh();
                                 self.dirty = true;
                             }
                             CockpitHit::CardTransfer(h) => {
@@ -3371,10 +4279,10 @@ impl StageWallView {
             self.layout_mode,
             self.search_query.clone(),
             self.agent_only,
-            self.focused_hero_hwnd,
         );
-        // Explicit user actions (filter/search/mode/hero switch) rebuild the template.
-        // Ordinary new-window discovery must NOT rebuild it (that would move the hero).
+        // Only filter/search/mode changes rebuild the template. Switching which window is the
+        // hero keeps the rail card geometry frozen, so cards do not resize/reflow on every
+        // switch. Ordinary new-window discovery must not rebuild it either.
         if focus_ctx_after != focus_ctx_before {
             self.focus_template = None;
         }
@@ -3388,10 +4296,12 @@ impl StageWallView {
         _theme: &Theme,
         actions: &mut Vec<AppAction>,
     ) {
+        let render_started = Instant::now();
         if !self.open {
             self.restore_all_real_windows();
             self.win.hide_and_release();
             self.dirty = false;
+            self.last_render_timing = StageRenderTiming::default();
             return;
         }
 
@@ -3717,15 +4627,20 @@ impl StageWallView {
             (vis, rects, None)
         };
 
-        // Determine desired real-window set for this frame (skipping UIPI-elevated fallbacks & synthetic tray sentinels)
-        let live = cfg.stage_wall.experimental_live_previews && !snap.shell_suspended();
-        let reflow = live && cfg.stage_wall.experimental_live_resize;
+        // Opt-in Stage Wall dynamic monitoring: cards of minimized windows in Spatial/Focus
+        // may temporarily restore their source beneath the topmost cockpit for live DWM
+        // thumbnails, then re-minimize on leave/close. Automatic card-aspect resizing,
+        // reflow and all-real Strip/Spatial remain disabled so Stage Wall never moves or
+        // resizes the user's windows just to draw cards.
+        let live = cfg.stage_wall.experimental_live_previews;
+        let reflow = false;
         let blocked = &cfg.stage_wall.experimental_live_resize_blacklist;
-        let force_real = reflow && matches!(self.layout_mode, CockpitLayoutMode::Spatial | CockpitLayoutMode::Strip);
-        let policy = reflow.then_some((self.layout_mode, blocked));
+        let force_real = false;
+        let policy: Option<(CockpitLayoutMode, &Vec<String>)> = None;
         if self.reflow_policy.as_ref().map(|(mode, list)| (*mode, list)) != policy {
             self.auto_live.clear();
             self.auto_attempted.clear();
+            self.auto_failures.clear();
             self.auto_retry = None;
             if self.reflow_policy.is_some() {
                 self.restore_all_real_windows();
@@ -3805,6 +4720,12 @@ impl StageWallView {
             && (force_real || self.all_real_spatial
                 || self.layout_mode == CockpitLayoutMode::Strip
                 || (self.layout_mode == CockpitLayoutMode::Focus && !visible.is_empty()));
+        // A window that becomes a real card (hero / all-real) starts a fresh live history so
+        // when it later returns to a minimized side card it may auto-restore again.
+        for id in &desired_real_ids {
+            self.auto_failures.retain(|&(h, _), _| h != *id);
+            self.auto_attempted.retain(|&(h, _)| h != *id);
+        }
 
         let layout_mode = self.layout_mode;
         let theme_mode = self.theme_mode;
@@ -3836,12 +4757,32 @@ impl StageWallView {
         let automatic = live && (reflow || self.layout_mode != CockpitLayoutMode::Strip);
         for &id in &desired_real_ids {
             self.take_preview(id);
+            // A hidden-in-place WGC source must be returned to its real minimized placement
+            // (and lose the alpha-0 layered style) before it is mounted as a real hero window.
+            // Covers layout switches that make such a card real without a pending click.
+            if macdesk_win32::window_preview::offscreen_preview_active(id) {
+                macdesk_win32::window_preview::restore_offscreen_preview(id);
+            }
         }
         let waiting = !restoring.is_empty();
         restoring.extend(&desired_real_ids);
         self.sync_auto_live(automatic, &visible, &restoring, &card_rects, waiting);
+        let live_now = Instant::now();
+        let auto_live_ids: Vec<isize> = self.auto_live.keys().copied().collect();
+        self.live_ready_at
+            .retain(|id, _| auto_live_ids.contains(id));
+        for &id in &auto_live_ids {
+            if macdesk_win32::windows::is_window_minimized(id) {
+                self.live_ready_at.remove(&id);
+            } else {
+                self.live_ready_at
+                    .entry(id)
+                    .or_insert(live_now + LIVE_RESTORE_SETTLE_HOLD);
+            }
+        }
         let allow_preview = cfg.dock.minimized_preview && !snap.shell_suspended();
         let mut requested_minimized_previews: Vec<(isize, u32, f32, f32)> = Vec::new();
+        let mut hidden_live_wanted: HashMap<isize, u32> = HashMap::new();
         if let Some(live) = &self.live_preview {
             if desired_real_ids.contains(&live.hwnd) {
                 self.live_preview.take().unwrap().take_over();
@@ -3850,8 +4791,9 @@ impl StageWallView {
             }
         }
         let preview_cards = &self.preview_cards;
-        let live_active = automatic || self.live_preview.is_some();
-        let mut desired_mounts: Vec<(isize, ScreenRect)> = Vec::with_capacity(8);
+        let hidden_live_frames = &self.hidden_live_frames;
+        let stage_monitor_rect = self.monitor_rect();
+            let mut desired_mounts: Vec<(isize, ScreenRect)> = Vec::with_capacity(8);
         let focus_resize_dragging = self.focus_resize_drag.is_some();
         let focus_portrait = area.h > area.w;
         let focus_size_locked = if focus_portrait {
@@ -3917,7 +4859,12 @@ impl StageWallView {
         };
         let mut focus_grip_hit_this: Option<RectF> = None;
 
+        let canvas_started = Instant::now();
+        let prep_us = canvas_started.duration_since(render_started).as_micros() as u64;
+        let mut canvas_draw_us = 0u64;
+        let mut card_diag: Vec<String> = Vec::with_capacity(12);
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
+            let draw_started = Instant::now();
             // 1. Direct zero-extra-bitmap Cosmic Sky Canvas (saves 8-16 MB RAM vs full-screen offscreen bake!)
             c.fill_gradient_rounded_rect(RectF::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bot);
             if pal.is_dark {
@@ -4991,9 +5938,16 @@ impl StageWallView {
                     );
                     card_viewports.push((vp, win.hwnd));
                     hits.push((vp, CockpitHit::CardSelectViewport(win.hwnd)));
-                    if !is_real {
-                        c.fill_rounded_rect(vp, 9.0, pal.vp_bg);
+                    if is_real {
+                        card_diag.push(format!(
+                            "{:x}:Real vp={:.0},{:.0},{:.0}x{:.0}",
+                            win.hwnd, vp.x, vp.y, vp.w, vp.h
+                        ));
                     }
+                    // Underlay for every card: DWM aspect-fit previews draw their letterbox
+                    // bars on this, and Strip's real-window DWM underlay keeps the card filled
+                    // during page transitions before the prepared real window is promoted.
+                    c.fill_rounded_rect(vp, 9.0, pal.vp_bg);
 
                     if is_real {
                         let allow_expand = layout_mode == CockpitLayoutMode::Spatial
@@ -5009,13 +5963,96 @@ impl StageWallView {
                                 bottom: self.screen_top + (mount_vp.bottom() * dpi).round() as i32,
                             },
                         ));
+                        if layout_mode == CockpitLayoutMode::Strip {
+                            // Strip keeps a synced DWM copy behind each real window. When a page
+                            // switch restores outgoing real windows (dropping them below the
+                            // topmost cockpit), the still-displayed old Stage frame keeps showing
+                            // their last picture instead of empty card backgrounds; the new frame
+                            // has matching previews until post-commit promotion lifts its windows.
+                            thumb_slots.push(ThumbSlot {
+                                src_hwnd: win.hwnd,
+                                dst_rect: ScreenRect {
+                                    left: (vp.x * dpi).round() as i32,
+                                    top: (vp.y * dpi).round() as i32,
+                                    right: (vp.right() * dpi).round() as i32,
+                                    bottom: (vp.bottom() * dpi).round() as i32,
+                                },
+                                src_crop: None,
+                                cover: false,
+                            });
+                        }
                     } else {
-                        // The scanner can lag behind the asynchronous restore. Use the
-                        // actual window state as soon as the source can be composed.
-                        let restored = self.auto_live.contains_key(&win.hwnd)
-                            && !macdesk_win32::windows::is_window_minimized(win.hwnd);
-                        let mode = if restored { StageCardContentMode::DwmLive }
-                            else { stage_card_content_mode(win, native_only) };
+                        // The scanner can lag behind the asynchronous restore. Use the actual
+                        // source state and never show/request the PR28 cold frame while an
+                        // auto-live lease exists (or is about to be launched for this wave).
+                        let live_owned = automatic && self.auto_live.contains_key(&win.hwnd);
+                        let source_iconic = live_owned
+                            && macdesk_win32::windows::is_window_minimized(win.hwnd);
+                        let live_settled = live_owned
+                            && self
+                                .live_ready_at
+                                .get(&win.hwnd)
+                                .is_some_and(|ready| live_now >= *ready);
+                        // Hidden-in-place WGC capture: used for minimized Chromium/Electron
+                        // cards whose restore rect this cockpit cannot cover (e.g. a Chrome
+                        // window on the secondary display while only the primary cockpit is
+                        // open), or after the bounded DWM lease attempts were exhausted. The
+                        // source stays on its own monitor, invisible (alpha-0 layered), while
+                        // frames are drawn directly into the card.
+                        let source_minimized = win.minimized
+                            || macdesk_win32::window_preview::offscreen_preview_active(win.hwnd);
+                        let hidden_live = automatic
+                            && !native_only
+                            && !live_owned
+                            && win.hwnd > 0
+                            && win.pid != 0
+                            && source_minimized
+                            && !self.auto_suppressed.contains_key(&win.hwnd)
+                            && macdesk_win32::window_preview::supports_live_minimized_preview(
+                                &win.exe_path,
+                            )
+                            && (!stage_restore_rect_covered(stage_monitor_rect, win.hwnd)
+                                || self.auto_attempted.contains(&(win.hwnd, win.pid)));
+                        if hidden_live {
+                            hidden_live_wanted.insert(win.hwnd, win.pid);
+                            card_diag.push(format!(
+                                "{:x}:HiddenLive vp={:.0},{:.0},{:.0}x{:.0}",
+                                win.hwnd, vp.x, vp.y, vp.w, vp.h
+                            ));
+                            if let Some(bmp) = hidden_live_frames.get(&win.hwnd) {
+                                let sz = unsafe { bmp.GetSize() };
+                                if let Some(dst) = fit_stage_preview_rect(vp, sz.width, sz.height) {
+                                    c.draw_bitmap_rounded(bmp, dst, 8.0, 1.0);
+                                    c.stroke_rounded_rect(dst, 8.0, pal.pill_rim, 0.8);
+                                }
+                            } else {
+                                c.draw_text(
+                                    "正在恢复实时预览…",
+                                    vp.inset(8.0, 8.0),
+                                    11.0,
+                                    TextWeight::Medium,
+                                    pal.muted,
+                                    TextAlign::Center,
+                                );
+                            }
+                            continue;
+                        }
+                        let live_expected = automatic
+                            && win.minimized
+                            && !self.auto_suppressed.contains_key(&win.hwnd)
+                            && !self.auto_attempted.contains(&(win.hwnd, win.pid))
+                            && stage_restore_rect_covered(stage_monitor_rect, win.hwnd);
+                        let mode = stage_card_content_mode_with_live(
+                            win,
+                            native_only,
+                            live_owned,
+                            live_expected,
+                            source_iconic || (live_owned && !live_settled),
+                        );
+                        card_diag.push(format!(
+                            "{:x}:{:?} vp={:.0},{:.0},{:.0}x{:.0}",
+                            win.hwnd, mode, vp.x, vp.y, vp.w, vp.h
+                        ));
                         match mode {
                             StageCardContentMode::NativeOpen => {
                                 c.draw_text(
@@ -5033,24 +6070,48 @@ impl StageWallView {
                                 if eligible {
                                     requested_minimized_previews.push((win.hwnd, win.pid, vp.w * dpi, vp.h * dpi));
                                 }
-                                let frame = preview_cards.get(&win.hwnd)
-                                    .filter(|card| eligible && card.request.pid == win.pid)
-                                    .and_then(|card| card.frame.as_ref());
-                                if let Some(bmp) = frame {
-                                    let sz = unsafe { bmp.GetSize() };
-                                    if let Some(dst) = fit_stage_preview_rect(vp, sz.width, sz.height) {
-                                        c.draw_bitmap_rounded(bmp, dst, 8.0, 1.0);
-                                        c.stroke_rounded_rect(dst, 8.0, pal.pill_rim, 0.8);
+                                if !allow_preview {
+                                    c.draw_text(
+                                        "窗口已最小化 · 点击卡片恢复",
+                                        vp.inset(8.0, 8.0),
+                                        11.0,
+                                        TextWeight::Medium,
+                                        pal.muted,
+                                        TextAlign::Center,
+                                    );
+                                } else {
+                                    let frame = preview_cards.get(&win.hwnd)
+                                        .filter(|card| eligible && card.request.pid == win.pid)
+                                        .and_then(|card| card.frame.as_ref());
+                                    if let Some(bmp) = frame {
+                                        let sz = unsafe { bmp.GetSize() };
+                                        if let Some(dst) = fit_stage_preview_rect(vp, sz.width, sz.height) {
+                                            c.draw_bitmap_rounded(bmp, dst, 8.0, 1.0);
+                                            c.stroke_rounded_rect(dst, 8.0, pal.pill_rim, 0.8);
+                                        }
+                                    } else {
+                                        // Fork v1.8.3 / PR28: request one cold capture at the card aspect.
+                                        // No manual or automatic persistent real-window preview.
+                                        c.draw_text(
+                                            "正在准备最小化前预览…",
+                                            vp.inset(8.0, 8.0),
+                                            11.0,
+                                            TextWeight::Medium,
+                                            pal.muted,
+                                            TextAlign::Center,
+                                        );
                                     }
                                 }
-                                if eligible && (frame.is_none() || is_hov) && !live_active && vp.w >= 114.0 && vp.h >= 38.0 {
-                                    let button = RectF::new(vp.cx() - 55.0, vp.bottom() - 36.0, 110.0, 32.0);
-                                    c.fill_rounded_rect(button, 7.0, pal.pill_bg.with_alpha(1.0));
-                                    c.draw_text("临时还原预览", button, 14.0, TextWeight::Medium, pal.text, TextAlign::Center);
-                                    hits.push((button, CockpitHit::LivePreview(win.hwnd, win.pid)));
-                                } else if frame.is_none() {
-                                    c.draw_text("点击恢复窗口", vp, 14.0, TextWeight::Medium, pal.text, TextAlign::Center);
-                                }
+                            }
+                            StageCardContentMode::LivePending => {
+                                c.draw_text(
+                                    "正在恢复实时预览…",
+                                    vp.inset(8.0, 8.0),
+                                    11.0,
+                                    TextWeight::Medium,
+                                    pal.muted,
+                                    TextAlign::Center,
+                                );
                             }
                             StageCardContentMode::DwmLive => {
                                 let src_crop = if is_cropped {
@@ -5067,7 +6128,7 @@ impl StageWallView {
                                         bottom: (vp.bottom() * dpi).round() as i32,
                                     },
                                     src_crop,
-                                    cover: false,
+                                    cover: stage_live_thumb_cover(layout_mode),
                                 });
                             }
                         }
@@ -5126,7 +6187,16 @@ impl StageWallView {
                     }
                 }
             }
+            canvas_draw_us = draw_started.elapsed().as_micros() as u64;
         });
+        let canvas_us = canvas_started.elapsed().as_micros() as u64;
+
+        // The wanted set is rebuilt by every render from the visible card layout: cards that
+        // became real, scrolled away, switched layout, or lost the experimental switch are
+        // dropped here and the host stops their hidden capture threads.
+        self.hidden_live_wanted = hidden_live_wanted;
+        self.hidden_live_frames
+            .retain(|hwnd, _| self.hidden_live_wanted.contains_key(hwnd));
 
         self.preview_cards.retain(|hwnd, card| requested_minimized_previews.iter()
             .any(|&(h, pid, _, _)| h == *hwnd && card.request.pid == pid));
@@ -5151,13 +6221,119 @@ impl StageWallView {
         } else {
             self.win.clear_ime_caret();
         }
+        // Mount incoming real windows and restore outgoing ones to desktop geometry BEFORE
+        // syncing DWM thumbnails and committing the Stage frame. Restoring the outgoing hero
+        // after commit left its newly bound sidebar thumbnail using hero-sized rcSource until
+        // the next sync, producing transient black bands and a sudden full-card jump.
+        let reconcile_started = Instant::now();
+        let needs_fallback_repaint = self.reconcile_real_windows(&desired_mounts);
+        let reconcile_us = reconcile_started.elapsed().as_micros() as u64;
+
+        let dwm_sync_started = Instant::now();
         if !thumb_slots.is_empty() {
             self.dwm_thumbs.sync_slots_ex(self.win.hwnd_isize(), &thumb_slots);
         } else {
             self.dwm_thumbs.clear();
         }
+        let dwm_sync_us = dwm_sync_started.elapsed().as_micros() as u64;
 
-        if self.auto_retry.is_some_and(|(due, attempts)| attempts >= 5 && Instant::now() >= due) {
+        if self.last_diag_at.elapsed() >= Duration::from_millis(250) {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (self.layout_mode as u8).hash(&mut hasher);
+            focus_resize_dragging.hash(&mut hasher);
+            for card in &card_diag {
+                card.hash(&mut hasher);
+            }
+            let debug_strings: Vec<String> = thumb_slots
+                .iter()
+                .map(|slot| self.dwm_thumbs.debug_entry(slot.src_hwnd))
+                .collect();
+            for (slot, dbg) in thumb_slots.iter().zip(debug_strings.iter()) {
+                slot.src_hwnd.hash(&mut hasher);
+                (
+                    slot.dst_rect.left,
+                    slot.dst_rect.top,
+                    slot.dst_rect.right,
+                    slot.dst_rect.bottom,
+                )
+                    .hash(&mut hasher);
+                slot.src_crop
+                    .map(|c| (c.0.to_bits(), c.1.to_bits(), c.2.to_bits(), c.3.to_bits()))
+                    .hash(&mut hasher);
+                dbg.hash(&mut hasher);
+            }
+            let sig = hasher.finish();
+            if sig != self.last_diag_sig {
+                self.last_diag_sig = sig;
+                self.last_diag_at = Instant::now();
+                let mut slots_diag = Vec::with_capacity(thumb_slots.len());
+                for (slot, dbg) in thumb_slots.iter().zip(debug_strings.iter()) {
+                    slots_diag.push(format!(
+                        "{:x}->dst({},{},{},{}) crop={:?} {}",
+                        slot.src_hwnd,
+                        slot.dst_rect.left,
+                        slot.dst_rect.top,
+                        slot.dst_rect.right,
+                        slot.dst_rect.bottom,
+                        slot.src_crop,
+                        dbg
+                    ));
+                }
+                let mut live_ids: Vec<String> =
+                    self.auto_live.keys().map(|id| format!("{:x}", id)).collect();
+                live_ids.sort();
+                let mut mounted: Vec<String> = self
+                    .mounted_rects
+                    .keys()
+                    .map(|id| format!("{:x}", id))
+                    .collect();
+                mounted.sort();
+                self.pending_diag.push(format!(
+                    "render layout={:?} resizing={} dpi={:.2} auto_retry_attempt={:?} auto_live=[{}] mounted=[{}] cards=[{}] thumbs=[{}]",
+                    self.layout_mode,
+                    focus_resize_dragging,
+                    self.win.dpi_scale,
+                    self.auto_retry.map(|(_, attempts)| attempts),
+                    live_ids.join(","),
+                    mounted.join(","),
+                    card_diag.join(" | "),
+                    slots_diag.join(" | "),
+                ));
+            }
+        }
+
+        // A source may have just become live or changed size; keep a short bounded settle
+        // schedule so cached source geometry is re-measured after the transient state ends,
+        // even though the cockpit will otherwise go idle once DWM thumbnails are registered.
+        let current_live: HashSet<isize> =
+            thumb_slots.iter().map(|slot| slot.src_hwnd).collect();
+        let live_set_changed = current_live != self.rendered_live_hwnds;
+        self.rendered_live_hwnds = current_live;
+        let source_sig = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for slot in &thumb_slots {
+                slot.src_hwnd.hash(&mut hasher);
+                if let Some(win) = visible.iter().find(|win| win.hwnd == slot.src_hwnd) {
+                    if let Some(rect) = win.rect {
+                        (rect.left, rect.top, rect.right, rect.bottom).hash(&mut hasher);
+                    }
+                    win.minimized.hash(&mut hasher);
+                }
+            }
+            hasher.finish()
+        };
+        let source_changed = self.dwm_source_sig != 0 && self.dwm_source_sig != source_sig;
+        self.dwm_source_sig = source_sig;
+        if !thumb_slots.is_empty() && (live_set_changed || source_changed) {
+            self.schedule_dwm_refresh();
+        }
+
+        if self
+            .auto_retry
+            .is_some_and(|(due, attempts)| attempts >= AUTO_LIVE_MAX_WAIT_ATTEMPTS && Instant::now() >= due)
+        {
             self.auto_live.retain(|&id, _| self.dwm_thumbs.is_live(id));
             self.auto_retry = None;
             for win in &visible {
@@ -5171,9 +6347,15 @@ impl StageWallView {
             }
         }
 
-        // Sync live mounted real windows in deterministic zero-flicker Z-order!
-        let needs_fallback_repaint = self.reconcile_real_windows(&desired_mounts);
-
+        if self.mount_verified_at.is_some()
+            && desired_mounts
+                .iter()
+                .any(|(h, _)| visible.iter().any(|w| w.hwnd == *h && w.minimized))
+        {
+            // The newest snapshot says a mounted window was minimized/hidden: never let a
+            // stale trust stamp mask it until the next 250 ms health tick.
+            self.mount_verified_at = None;
+        }
         self.hits = hits;
         self.bg_icon_hits = bg_chat_rects;
         self.card_viewports = card_viewports;
@@ -5181,12 +6363,21 @@ impl StageWallView {
         self.focus_grip_hit = focus_grip_hit_this;
         self.last_hover_paint_at = Instant::now();
         self.hover_repaint_due = None;
-        self.mount_health_at = if self.mounted_order.is_empty() {
+        self.mount_health_at = if self.mounted_rects.is_empty() {
             None
         } else {
             Some(Instant::now() + Duration::from_millis(250))
         };
         self.dirty = needs_fallback_repaint;
+        self.last_render_timing = StageRenderTiming {
+            total_us: render_started.elapsed().as_micros() as u64,
+            prep_us,
+            canvas_us,
+            canvas_draw_us,
+            dwm_sync_us,
+            reconcile_us,
+            commit_us: 0,
+        };
     }
 }
 
@@ -5294,6 +6485,128 @@ mod tests {
     }
 
     #[test]
+    fn cross_display_drop_is_distinct_from_same_monitor_slot_overflow() {
+        let primary = ScreenRect { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let secondary = ScreenRect { left: -1440, top: -1120, right: 0, bottom: 1440 };
+        let monitors = [primary, secondary];
+        // Still inside the primary display: the golden-slot clamp remains appropriate.
+        assert!(!window_drop_on_other_monitor(
+            ScreenRect { left: 100, top: 120, right: 900, bottom: 700 },
+            primary,
+            &monitors,
+        ));
+        // Dropped wholly on the secondary display: this is a user takeover/hand-off.
+        assert!(window_drop_on_other_monitor(
+            ScreenRect { left: -1200, top: 100, right: -400, bottom: 700 },
+            primary,
+            &monitors,
+        ));
+        // Mostly still on the owner display: keep ownership and clamp.
+        assert!(!window_drop_on_other_monitor(
+            ScreenRect { left: -300, top: 100, right: 700, bottom: 700 },
+            primary,
+            &monitors,
+        ));
+        // And a window returned to the secondary cockpit belongs to that cockpit again.
+        assert!(!window_drop_on_other_monitor(
+            ScreenRect { left: -1200, top: 100, right: -400, bottom: 700 },
+            secondary,
+            &monitors,
+        ));
+        let on_secondary = WindowInfo {
+            rect: Some(ScreenRect { left: -1200, top: 100, right: -400, bottom: 700 }),
+            ..Default::default()
+        };
+        assert!(!window_info_on_monitor(&on_secondary, primary, &monitors));
+        assert!(window_info_on_monitor(&on_secondary, secondary, &monitors));
+    }
+
+    #[test]
+    fn user_dragged_out_window_keeps_drop_position_and_is_forgotten() -> anyhow::Result<()> {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+            SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+        };
+
+        let mut view = StageWallView::new(1280, 720)?;
+        view.open = true;
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let id = hwnd.0 as isize;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let original = snapshot_real_window(id).expect("snapshot fixture");
+        let slot = ScreenRect { left: 140, top: 160, right: 640, bottom: 500 };
+        assert_eq!(
+            mount_real_window_in_stage(id, slot, false, false),
+            StageMountOutcome::Mounted
+        );
+        view.original_snapshots.insert(id, original);
+        view.mounted_rects.insert(id, slot);
+        view.mounted_order.push(id);
+        view.manual_real_hwnds.push(id);
+        view.selected_hwnd = id;
+        view.focused_hero_hwnd = id;
+        assert!(stage_window_is_mounted_in_slot(id, slot));
+
+        // Simulate the user dropping the mounted window on another display region.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                760,
+                420,
+                520,
+                360,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+        let dropped = get_window_screen_rect(id).expect("dropped rect");
+        assert!(view.release_window_taken_over_by_user(id));
+        assert!(view.original_snapshots.is_empty());
+        assert!(view.mounted_rects.is_empty());
+        assert!(view.mounted_order.is_empty());
+        assert!(view.manual_real_hwnds.is_empty());
+        assert_eq!(view.selected_hwnd, 0);
+        assert_eq!(view.focused_hero_hwnd, 0);
+        assert!(view.user_released.contains(&id));
+        assert!(view.handoff_out.contains(&id));
+        assert_eq!(
+            get_window_screen_rect(id),
+            Some(dropped),
+            "user takeover must not restore the pre-Stage rectangle"
+        );
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_eq!(
+            ex & WS_EX_TOPMOST.0,
+            0,
+            "topmost state returns to the pre-Stage value"
+        );
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn new_window_below_fold_scrolls_into_view_without_moving_existing_cards() {
         // Single-column rail: 4 slots, the newly appended fifth card needs a one-row scroll.
         assert_eq!(focus_offset_to_reveal(0, 4, 4, 1, 5), 1);
@@ -5398,6 +6711,37 @@ mod tests {
         }];
         let apps = merge_background_chat_apps(&other_visible, Vec::new(), &[]);
         assert!(apps.is_empty());
+    }
+
+    #[test]
+    fn discord_development_wake_icon_matches_stable_behavior() {
+        let tray_item = |exe: &str, title: &str| TrayAppItem {
+            exe_path: exe.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let dev = r"C:\Apps\DiscordDevelopment.exe";
+        let stable = r"C:\Apps\Discord.exe";
+        let tray = vec![
+            tray_item(stable, "Discord"),
+            tray_item(dev, "Discord Development"),
+        ];
+        let apps = merge_background_chat_apps(&[], Vec::new(), &tray);
+        assert_eq!(apps.len(), 2, "stable and development stay independent icons");
+        assert_eq!(apps[0].group, "discord");
+        assert_eq!(apps[1].group, "discorddevelopment");
+        assert_eq!(apps[1].app_name, "Discord Development");
+
+        // Like stable Discord, a visible development window owns its own icon and hides it.
+        let visible_dev = vec![WindowInfo {
+            hwnd: 0x3001,
+            exe_path: dev.into(),
+            title: "Discord".into(),
+            ..Default::default()
+        }];
+        let apps = merge_background_chat_apps(&visible_dev, Vec::new(), &tray);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].group, "discord");
     }
 
     #[test]
@@ -6370,6 +7714,60 @@ mod tests {
         }
     }
 
+    /// The cockpit launches auto-live previews in small waves (2 per render) so a page of
+    /// minimized apps does not wake all at once. Pump tick/render until every requested
+    /// lease exists and its DWM thumbnail is live.
+    fn settle_live_previews(
+        wall: &mut StageWallView,
+        gpu: &GpuDevice,
+        cfg: &MacDeskConfig,
+        snap: &mut AppSnapshot,
+        actions: &mut Vec<AppAction>,
+        want: usize,
+    ) {
+        use macdesk_win32::windows::is_window_minimized;
+        let mut max = StageRenderTiming::default();
+        let mut slow_frames = 0usize;
+        let mut rendered_frames = 0usize;
+        for _ in 0..60 {
+            for win in &mut snap.windows {
+                win.minimized = is_window_minimized(win.hwnd);
+            }
+            wall.tick();
+            wall.handle_events(snap, actions);
+            wall.render(gpu, cfg, snap, &Theme::LIGHT, actions);
+            let timing = wall.last_render_timing();
+            rendered_frames += 1;
+            if timing.total_us >= 50_000 {
+                slow_frames += 1;
+            }
+            max.total_us = max.total_us.max(timing.total_us);
+            max.prep_us = max.prep_us.max(timing.prep_us);
+            max.canvas_us = max.canvas_us.max(timing.canvas_us);
+            max.canvas_draw_us = max.canvas_draw_us.max(timing.canvas_draw_us);
+            max.dwm_sync_us = max.dwm_sync_us.max(timing.dwm_sync_us);
+            max.reconcile_us = max.reconcile_us.max(timing.reconcile_us);
+            pump_preview(60);
+            if wall.auto_live.len() == want
+                && wall
+                    .auto_live
+                    .keys()
+                    .all(|&id| wall.dwm_thumbs.is_live(id) && !is_window_minimized(id))
+            {
+                break;
+            }
+        }
+        eprintln!(
+            "render timing max over {rendered_frames} frames ({slow_frames} >=50ms): total={:.1}ms prep={:.1} canvas={:.1} (draw={:.1}) dwm={:.1} reconcile={:.1}",
+            max.total_us as f32 / 1000.0,
+            max.prep_us as f32 / 1000.0,
+            max.canvas_us as f32 / 1000.0,
+            max.canvas_draw_us as f32 / 1000.0,
+            max.dwm_sync_us as f32 / 1000.0,
+            max.reconcile_us as f32 / 1000.0,
+        );
+    }
+
     #[test]
     #[ignore = "requires isolated desktop"]
     fn multi_live_preview_lifecycle() -> anyhow::Result<()> {
@@ -6404,11 +7802,7 @@ mod tests {
         cfg.stage_wall.experimental_live_previews = true;
         for mode in [CockpitLayoutMode::Spatial, CockpitLayoutMode::Focus] {
             wall.layout_mode = mode;
-            wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
-            pump_preview(400);
-            for win in &mut snap.windows { win.minimized = is_window_minimized(win.hwnd); }
-            wall.handle_events(&snap, &mut actions);
-            wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+            settle_live_previews(&mut wall, &gpu, &cfg, &mut snap, &mut actions, 8);
             eprintln!("{mode:?} cards={} leases={}", wall.card_viewports.len(), wall.auto_live.len());
             assert_eq!(wall.card_viewports.len(), 8);
             assert_eq!(wall.auto_live.len(), 8);
@@ -6427,13 +7821,24 @@ mod tests {
         cfg.stage_wall.experimental_live_previews = true;
         cfg.dock.minimized_preview = false;
         for win in &mut snap.windows { win.minimized = true; }
-        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
-        pump_preview(360);
-        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        settle_live_previews(&mut wall, &gpu, &cfg, &mut snap, &mut actions, 8);
         assert_eq!(wall.auto_live.len(), 8);
         assert!(windows.iter().all(|&(h, _)| wall.dwm_thumbs.is_live(h)));
         wall.take_preview(windows[0].0);
+        let close_started = Instant::now();
         wall.close();
+        let close_call_ms = close_started.elapsed().as_secs_f32() * 1000.0;
+        let restore_started = Instant::now();
+        while windows.iter().skip(1).any(|&(id, _)| !is_window_minimized(id))
+            && restore_started.elapsed() < Duration::from_secs(3)
+        {
+            pump_preview(10);
+        }
+        eprintln!(
+            "close call {:.1}ms; auto leases re-minimized in {:.1}ms",
+            close_call_ms,
+            restore_started.elapsed().as_secs_f32() * 1000.0
+        );
         pump_preview(360);
         for (i, &(id, original)) in windows.iter().enumerate() {
             assert_eq!(is_window_minimized(id), i != 0);
@@ -6446,11 +7851,24 @@ mod tests {
         snap.windows[0].minimized = false;
         wall.open_with_config(&cfg);
         wall.focused_hero_hwnd = windows[0].0;
-        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
-        pump_preview(320);
-        wall.tick();
-        assert!(wall.dirty);
-        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        for _ in 0..60 {
+            wall.tick();
+            wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+            pump_preview(60);
+            for win in &mut snap.windows {
+                win.minimized = is_window_minimized(win.hwnd);
+            }
+            wall.handle_events(&snap, &mut actions);
+            if wall.mounted_rects.contains_key(&windows[0].0)
+                && wall.auto_live.len() == 7
+                && wall
+                    .auto_live
+                    .keys()
+                    .all(|&id| wall.dwm_thumbs.is_live(id) && !is_window_minimized(id))
+            {
+                break;
+            }
+        }
         assert!(wall.mounted_rects.contains_key(&windows[0].0));
         assert_eq!(wall.auto_live.len(), 7);
         for &(id, _) in &windows[1..] {
@@ -6466,6 +7884,90 @@ mod tests {
             unsafe { DestroyWindow(windows::Win32::Foundation::HWND(id as _))?; }
         }
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated desktop"]
+    fn minimized_chrome_outside_the_cockpit_monitor_uses_hidden_live_frames() -> anyhow::Result<()> {
+        use macdesk_win32::windows::is_window_minimized;
+        use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.stage_wall.default_mode = "spatial".into();
+        cfg.stage_wall.experimental_live_previews = true;
+        cfg.stage_wall.experimental_live_resize = false;
+        let mut wall = StageWallView::new(1920, 1080)?;
+        // A minimized fixture whose restore rect lies beyond this cockpit's 1920x1080 monitor
+        // rect simulates Chrome minimized on the secondary display while only the primary
+        // cockpit is open. Restoring it in place for DWM would expose it on that display.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!("Chrome fixture"),
+                WS_POPUP,
+                2600,
+                120,
+                640,
+                420,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let id = hwnd.0 as isize;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        }
+        assert!(is_window_minimized(id));
+        assert!(!stage_restore_rect_covered(wall.monitor_rect(), id));
+        let mut win = WindowInfo::default();
+        win.hwnd = id;
+        win.pid = std::process::id();
+        win.minimized = true;
+        win.app_name = "Chrome".into();
+        win.exe_path = r"C:\Apps\chrome.exe".into();
+        win.title = "Chrome fixture".into();
+        let snap = AppSnapshot { windows: vec![win], ..Default::default() };
+        let mut actions = Vec::new();
+        wall.open_with_config(&cfg);
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert!(wall.auto_live.is_empty(), "cannot restore onto another uncovered monitor");
+        assert_eq!(wall.hidden_live_wanted.get(&id), Some(&std::process::id()));
+        assert!(is_window_minimized(id), "rendering must not touch the source window");
+        // The worker's hidden capture is what restores it; simulated frames land in the card.
+        let bitmap: ID2D1Bitmap1 = gpu
+            .create_preview_bitmap(64, 64, &vec![0x80u8; 64 * 64 * 4])
+            .ok_or_else(|| anyhow::anyhow!("no preview bitmap"))?;
+        wall.receive_hidden_live_frame(id, std::process::id(), &bitmap);
+        assert!(wall.hidden_live_frames.contains_key(&id));
+        wall.clear_hidden_live_frame(id);
+        assert!(!wall.hidden_live_frames.contains_key(&id));
+        // Switching the experimental live previews off drops the hidden-live request.
+        cfg.stage_wall.experimental_live_previews = false;
+        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
+        assert!(wall.hidden_live_wanted.is_empty());
+        wall.close();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_auto_live_leases_retry_with_backoff_then_give_up() {
+        assert_eq!(
+            auto_lease_failure_policy(0),
+            AutoLeaseFailure::RetryAfter(Duration::from_millis(400))
+        );
+        assert_eq!(
+            auto_lease_failure_policy(1),
+            AutoLeaseFailure::RetryAfter(Duration::from_millis(800))
+        );
+        assert_eq!(auto_lease_failure_policy(2), AutoLeaseFailure::GiveUp);
+        assert_eq!(auto_lease_failure_policy(200), AutoLeaseFailure::GiveUp);
     }
 
     #[test]
@@ -6512,14 +8014,31 @@ mod tests {
         let mut initial = AppSnapshot::default();
         initial.windows.clone_from(&snap.windows);
         let mut settle = |wall: &mut StageWallView, cfg: &MacDeskConfig| {
+            let mut max = StageRenderTiming::default();
             for _ in 0..4 {
                 for win in &mut snap.windows { win.minimized = is_window_minimized(win.hwnd); }
                 wall.handle_events(&snap, &mut actions);
                 wall.render(&gpu, cfg, &snap, &Theme::LIGHT, &mut actions);
+                let timing = wall.last_render_timing();
+                max.total_us = max.total_us.max(timing.total_us);
+                max.prep_us = max.prep_us.max(timing.prep_us);
+                max.canvas_us = max.canvas_us.max(timing.canvas_us);
+                max.canvas_draw_us = max.canvas_draw_us.max(timing.canvas_draw_us);
+                max.dwm_sync_us = max.dwm_sync_us.max(timing.dwm_sync_us);
+                max.reconcile_us = max.reconcile_us.max(timing.reconcile_us);
                 pump_preview(160);
             }
             eprintln!("{:?} resize={} mounted={:?} leases={:?}", wall.layout_mode,
                 cfg.stage_wall.experimental_live_resize, wall.mounted_rects.keys(), wall.auto_live.keys());
+            eprintln!(
+                "reflow render timing max: total={:.1}ms prep={:.1} canvas={:.1} (draw={:.1}) dwm={:.1} reconcile={:.1}",
+                max.total_us as f32 / 1000.0,
+                max.prep_us as f32 / 1000.0,
+                max.canvas_us as f32 / 1000.0,
+                max.canvas_draw_us as f32 / 1000.0,
+                max.dwm_sync_us as f32 / 1000.0,
+                max.reconcile_us as f32 / 1000.0,
+            );
         };
         wall.layout_mode = CockpitLayoutMode::Focus;
         settle(&mut wall, &cfg);
@@ -6586,7 +8105,6 @@ mod tests {
     #[test]
     #[ignore = "requires isolated desktop"]
     fn stage_preview_lifecycle() -> anyhow::Result<()> {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::*;
         use macdesk_win32::windows::is_window_minimized;
 
@@ -6640,19 +8158,8 @@ mod tests {
         wall.clear_previews();
         wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
         assert!(!wall.wants_capture(id, &old_request));
-        let (r, _) = wall.hits.iter().find(|(_, hit)| matches!(hit, CockpitHit::LivePreview(..))).unwrap();
-        let x = (r.cx() * wall.win.dpi_scale) as isize;
-        let y = ((r.y + r.h / 2.0) * wall.win.dpi_scale) as isize;
-        unsafe {
-            let _ = SendMessageW(wall.win.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(x | (y << 16))));
-        }
-        wall.handle_events(&snap, &mut actions);
-        assert!(wall.live_preview.is_some());
-        pump_preview(320);
-        assert!(!is_window_minimized(id), "explicit live preview must restore");
-        snap.windows[0].minimized = false;
-        wall.render(&gpu, &cfg, &snap, &Theme::LIGHT, &mut actions);
-        assert!(wall.preview_cards.is_empty());
+        // Fork v1.8.3 / PR28: no manual persistent live-restore button exists.
+        assert!(actions.iter().all(|a| !matches!(a, AppAction::RequestStagePreview { .. }) || is_window_minimized(id)));
         wall.close();
         pump_preview(320);
         assert!(is_window_minimized(id));
@@ -6748,6 +8255,192 @@ mod tests {
     }
 
     #[test]
+    fn stage_live_previews_show_complete_windows_in_every_layout() {
+        assert!(!stage_live_thumb_cover(CockpitLayoutMode::Spatial));
+        assert!(!stage_live_thumb_cover(CockpitLayoutMode::Focus));
+        assert!(!stage_live_thumb_cover(CockpitLayoutMode::Strip));
+
+        // Regression geometry from the reported Spatial screenshot ([stage-diag] log):
+        // non-minimized, non-real Explorer card -> DwmLive with sz=1782x990, dst 1232x912.
+        // cover=true cropped src to (228, 0, 1553, 981), trimming ~228px off both the left
+        // (tab text, back/up buttons, most of the nav tree) and right (search box, min/max/close).
+        // With cover=false the whole window fits inside vp without cropping or stretching.
+        let vp = RectF::new(22.0, 144.0, 821.0, 608.0);
+        let fitted = fit_stage_preview_rect(vp, 1782.0, 990.0).expect("fit Spatial preview");
+        assert!(fitted.x >= vp.x && fitted.right() <= vp.right());
+        assert!(fitted.y >= vp.y && fitted.bottom() <= vp.bottom());
+        assert!((fitted.w / fitted.h - 1782.0 / 990.0).abs() < 0.001);
+        assert!((fitted.w - vp.w).abs() < 0.01);
+        assert!((fitted.cx() - vp.cx()).abs() < 0.01);
+        assert!((fitted.cy() - vp.cy()).abs() < 0.01);
+
+        // Focus sidebar geometry from the live [stage-diag] log: a 2094x2007 (1.043)
+        // source inside a 689x532 (1.295) card must show the whole window and its borders,
+        // not crop the top/bottom off with aspect-fill cover.
+        let focus_vp = RectF::new(21.0, 493.0, 689.0, 532.0);
+        let focus_fit = fit_stage_preview_rect(focus_vp, 2094.0, 2007.0).expect("fit Focus preview");
+        assert!(focus_fit.x >= focus_vp.x && focus_fit.right() <= focus_vp.right());
+        assert!(focus_fit.y >= focus_vp.y && focus_fit.bottom() <= focus_vp.bottom());
+        assert!((focus_fit.w / focus_fit.h - 2094.0 / 2007.0).abs() < 0.002);
+        assert!((focus_fit.h - focus_vp.h).abs() < 0.01);
+        assert!((focus_fit.cx() - focus_vp.cx()).abs() < 0.01);
+    }
+
+    #[test]
+    fn strip_paging_steps_whole_pages_and_wheel_coalesces_into_one_tick() -> anyhow::Result<()> {
+        let mut view = StageWallView::new(1280, 720)?;
+        view.open = true;
+        view.layout_mode = CockpitLayoutMode::Strip;
+        view.scroll_offset = 0;
+        assert!(view.paged_scroll(6, 3, 1));
+        assert_eq!(view.scroll_offset, 3, "Strip must advance one whole column page");
+        assert!(!view.paged_scroll(6, 3, 1), "last page must stop at max offset");
+        assert!(view.paged_scroll(6, 3, -1));
+        assert_eq!(view.scroll_offset, 0);
+
+        // A wheel notch only schedules a debounced page step; the tick advances once.
+        view.strip_wheel_pending = 1;
+        view.strip_wheel_due = Some(Instant::now() - Duration::from_millis(1));
+        view.dirty = false;
+        view.tick();
+        assert_eq!(view.scroll_offset, 3);
+        assert!(view.dirty);
+        assert_eq!(view.strip_wheel_pending, 0);
+        assert!(view.next_deadline_ms().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn strip_real_windows_are_prepared_below_and_promoted_after_commit() -> anyhow::Result<()> {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ShowWindow, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+
+        let mut view = StageWallView::new(1280, 720)?;
+        view.open = true;
+        view.layout_mode = CockpitLayoutMode::Strip;
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                80,
+                80,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let id = hwnd.0 as isize;
+        unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+        let original = snapshot_real_window(id).expect("snapshot fixture");
+        let slot = ScreenRect { left: 140, top: 160, right: 640, bottom: 500 };
+        assert!(!view.reconcile_real_windows(&[(id, slot)]));
+        assert_eq!(view.pending_real_promotions.len(), 1, "Strip mount must await commit");
+        assert!(view.mounted_rects.contains_key(&id));
+        assert!(view.mount_verified_at.is_none(), "unpromoted window is not verified");
+        view.flush_deferred_releases();
+        assert!(view.pending_real_promotions.is_empty());
+        assert!(view.mount_verified_at.is_some(), "post-commit promotion completes verification");
+        assert!(macdesk_win32::windows::stage_window_is_mounted_in_slot(id, slot));
+
+        view.restore_all_real_windows();
+        assert_eq!(get_window_screen_rect(id), Some(original.normal_rect));
+        unsafe { let _ = DestroyWindow(hwnd); }
+        Ok(())
+    }
+
+    #[test]
+    fn strip_page_switch_prepares_new_page_and_restores_old_page_atomically() -> anyhow::Result<()> {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ShowWindow, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+
+        let mut view = StageWallView::new(1920, 1080)?;
+        view.open = true;
+        view.layout_mode = CockpitLayoutMode::Strip;
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let mut fixtures = Vec::new();
+        for n in 0..6 {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    PCWSTR(class.as_ptr()),
+                    PCWSTR::null(),
+                    WS_OVERLAPPEDWINDOW,
+                    50 + n * 20,
+                    60 + n * 15,
+                    420,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?
+            };
+            let id = hwnd.0 as isize;
+            unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+            let original = snapshot_real_window(id).expect("snapshot fixture");
+            fixtures.push((id, original));
+        }
+        let page0 = [(fixtures[0].0, ScreenRect { left: 20, top: 140, right: 620, bottom: 1000 }),
+                     (fixtures[1].0, ScreenRect { left: 640, top: 140, right: 1240, bottom: 1000 }),
+                     (fixtures[2].0, ScreenRect { left: 1260, top: 140, right: 1860, bottom: 1000 })];
+        let page1 = [(fixtures[3].0, ScreenRect { left: 20, top: 140, right: 620, bottom: 1000 }),
+                     (fixtures[4].0, ScreenRect { left: 640, top: 140, right: 1240, bottom: 1000 }),
+                     (fixtures[5].0, ScreenRect { left: 1260, top: 140, right: 1860, bottom: 1000 })];
+
+        assert!(!view.reconcile_real_windows(&page0));
+        assert_eq!(view.pending_real_promotions.len(), 3);
+        for &(id, slot) in &page0 {
+            assert!(!macdesk_win32::windows::stage_window_is_mounted_in_slot(id, slot),
+                "prepared page is below the cockpit until commit");
+        }
+        view.flush_deferred_releases();
+        for &(id, slot) in &page0 {
+            assert!(macdesk_win32::windows::stage_window_is_mounted_in_slot(id, slot));
+        }
+
+        // Whole-page switch: outgoing page restores under the old frame, incoming page is
+        // prepared below and only promoted after the new frame commits.
+        assert!(!view.reconcile_real_windows(&page1));
+        assert_eq!(view.pending_real_promotions.len(), 3);
+        assert!(view.mount_verified_at.is_none());
+        for (id, original) in fixtures.iter().take(3) {
+            assert_eq!(get_window_screen_rect(*id), Some(original.normal_rect));
+            assert!(!macdesk_win32::windows::stage_window_is_mounted_in_slot(*id, page0.iter().find(|x| x.0 == *id).unwrap().1));
+        }
+        for &(id, slot) in &page1 {
+            assert!(view.mounted_rects.contains_key(&id));
+            assert!(!macdesk_win32::windows::stage_window_is_mounted_in_slot(id, slot),
+                "incoming Strip page must stay hidden until after commit");
+        }
+        view.flush_deferred_releases();
+        assert!(view.pending_real_promotions.is_empty());
+        for &(id, slot) in &page1 {
+            assert!(macdesk_win32::windows::stage_window_is_mounted_in_slot(id, slot));
+        }
+
+        view.restore_all_real_windows();
+        for (id, original) in &fixtures {
+            assert_eq!(get_window_screen_rect(*id), Some(original.normal_rect));
+        }
+        for (id, _) in &fixtures {
+            unsafe { let _ = DestroyWindow(windows::Win32::Foundation::HWND(*id as _)); }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires isolated desktop"]
     fn minimized_focus_aspect_reads_restore_placement_not_parked_rect() {
         use windows::core::PCWSTR;
@@ -6800,5 +8493,516 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn live_transition_never_falls_back_to_a_cold_minimized_frame() {
+        let mut win = WindowInfo {
+            hwnd: 7,
+            pid: 9,
+            minimized: true,
+            ..Default::default()
+        };
+        // Lease exists but the asynchronous restore has not completed yet.
+        assert_eq!(
+            stage_card_content_mode_with_live(&win, false, true, true, true),
+            StageCardContentMode::LivePending
+        );
+        // Actual source is restored even though the scanner snapshot still says minimized.
+        assert_eq!(
+            stage_card_content_mode_with_live(&win, false, true, true, false),
+            StageCardContentMode::DwmLive
+        );
+        // Lease launch is still queued for a later wave (limit 2 per render).
+        assert_eq!(
+            stage_card_content_mode_with_live(&win, false, false, true, false),
+            StageCardContentMode::LivePending
+        );
+        // No lease, no pending expectation -> the existing PR28 cold frame path is allowed.
+        assert_eq!(
+            stage_card_content_mode_with_live(&win, false, false, false, false),
+            StageCardContentMode::MinimizedFrame
+        );
+        win.minimized = false;
+        assert_eq!(
+            stage_card_content_mode_with_live(&win, false, false, false, false),
+            StageCardContentMode::DwmLive
+        );
+        assert_eq!(
+            stage_card_content_mode_with_live(&win, true, true, true, true),
+            StageCardContentMode::NativeOpen
+        );
+    }
+
+    #[test]
+    fn dwm_settle_refresh_is_bounded_and_wakes_the_stage() -> anyhow::Result<()> {
+        let mut view = StageWallView::new(1280, 720)?;
+        view.open = true;
+        view.dirty = false;
+        view.schedule_dwm_refresh();
+        assert_eq!(view.dwm_refresh_passes_left, DWM_SETTLE_REFRESH_PASSES);
+        for expected_left in (0..DWM_SETTLE_REFRESH_PASSES).rev() {
+            view.dirty = false;
+            view.dwm_refresh_at = Some(Instant::now() - Duration::from_millis(1));
+            view.tick();
+            assert!(view.dirty, "each settle pass must request one render");
+            assert_eq!(view.dwm_refresh_passes_left, expected_left);
+        }
+        assert!(view.dwm_refresh_at.is_none(), "settle schedule must end");
+        view.tick();
+        assert!(
+            view.next_deadline_ms().is_none(),
+            "after settle passes the stage must return to idle with no polling deadline"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn outgoing_hero_is_physically_restored_in_reconcile_before_flush() -> anyhow::Result<()> {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER,
+            SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+
+        let mut view = StageWallView::new(1280, 720)?;
+        view.open = true;
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                80,
+                80,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let id = hwnd.0 as isize;
+        unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+        let original = snapshot_real_window(id).expect("snapshot fixture");
+        let slot = ScreenRect { left: 140, top: 160, right: 640, bottom: 500 };
+        unsafe { SetWindowPos(hwnd, None, 140, 160, 500, 340, SWP_NOZORDER | SWP_NOACTIVATE)?; }
+        view.original_snapshots.insert(id, original);
+        view.mounted_rects.insert(id, slot);
+        view.mounted_order.push(id);
+
+        assert!(!view.reconcile_real_windows(&[]));
+        let restored = get_window_screen_rect(id).expect("fixture still alive");
+        assert_eq!(restored, original.normal_rect, "outgoing hero must be physically restored inside reconcile before sync_slots_ex/commit");
+        assert!(view.pending_real_releases.is_empty(), "no deferred release may remain after reconcile");
+        assert!(view.original_snapshots.is_empty());
+        assert!(view.mounted_rects.is_empty());
+        unsafe { let _ = DestroyWindow(hwnd); }
+        Ok(())
+    }
+
+    fn test_focus_select_card(wall: &mut StageWallView, h: isize) {
+        // Exact Focus branch of `CockpitHit::CardSelectViewport` in handle_events.
+        wall.selected_hwnd = h;
+        wall.search_focused = false;
+        wall.uipi_fallback_hwnds.remove(&h);
+        wall.strip_suppressed_hwnds.remove(&h);
+        wall.focused_hero_hwnd = h;
+        wall.pending_activate_hwnd = Some(h);
+        wall.needs_z_sync = true;
+        wall.schedule_dwm_refresh();
+        wall.dirty = true;
+    }
+
+    /// Manual real-desktop harness (non-elevated, runs alongside an already running user instance).
+    /// Drives a real `StageWallView` on the primary monitor with real windows and switches Focus hero
+    /// using the exact same state mutations as `CockpitHit::CardSelectViewport` in Focus mode.
+    /// Run with `--ignored --nocapture --test-threads=1` and `HARNESS_*` env vars; pair with an
+    /// external ddagrab / DWM probe recorder.
+    #[test]
+    #[ignore = "manual real desktop harness; run explicitly with HARNESS_* env vars"]
+    fn real_desktop_focus_explorer_switch_harness() -> anyhow::Result<()> {
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::core::BOOL;
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::*;
+
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        fn unix_ms() -> u64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        }
+        let explorer_id: isize = std::env::var("HARNESS_EXPLORER_HWND")
+            .expect("HARNESS_EXPLORER_HWND")
+            .parse()?;
+        let peer_id: isize = std::env::var("HARNESS_PEER_HWND")
+            .expect("HARNESS_PEER_HWND")
+            .parse()?;
+        let out_dir = std::env::var("HARNESS_OUT_DIR").expect("HARNESS_OUT_DIR");
+        std::fs::create_dir_all(&out_dir)?;
+        let cycles: usize = std::env::var("HARNESS_CYCLES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(15);
+        let interval_ms: u64 = std::env::var("HARNESS_INTERVAL_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(850);
+
+        let mut log_file = std::fs::File::create(format!("{out_dir}\\harness-events.log"))?;
+        let log_line = |f: &mut std::fs::File, s: &str| {
+            let _ = writeln!(f, "{} {}", unix_ms(), s);
+        };
+
+        let gpu = macdesk_gfx::device::GpuDevice::new()?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.stage_wall.default_mode = "focus".into();
+        cfg.stage_wall.experimental_live_previews = true;
+        cfg.stage_wall.focus_columns = "single".into();
+        cfg.stage_wall.focus_hero_side = "left".into();
+        cfg.stage_wall.focus_hero_width_ratio = 0.8395306;
+        cfg.stage_wall.focus_hero_height_ratio = 0.5665166;
+        cfg.stage_wall.focus_hero_width_locked = true;
+        cfg.stage_wall.focus_hero_height_locked = true;
+
+        // Collect real visible non-minimized windows on primary monitor (size >= 300x200) so the
+        // Focus right rail has realistic card density/aspect like the user's live layout.
+        let mut snap = AppSnapshot::default();
+        unsafe {
+            #[allow(unsafe_op_in_unsafe_fn)]
+            unsafe extern "system" fn enum_cb(h: HWND, l: LPARAM) -> BOOL {
+                let list = &mut *(l.0 as *mut Vec<(isize, u32, String, String, ScreenRect)>);
+                if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                    return BOOL(1);
+                }
+                let mut wr = windows::Win32::Foundation::RECT::default();
+                if GetWindowRect(h, &mut wr).is_err() {
+                    return BOOL(1);
+                }
+                let w = wr.right - wr.left;
+                let hh = wr.bottom - wr.top;
+                if w < 300 || hh < 200 {
+                    return BOOL(1);
+                }
+                // Primary monitor only (rect center within 0..3840, 0..2160).
+                let cx = (wr.left + wr.right) / 2;
+                let cy = (wr.top + wr.bottom) / 2;
+                if !(0..3840).contains(&cx) || !(0..2160).contains(&cy) {
+                    return BOOL(1);
+                }
+                let mut cls = [0u16; 64];
+                let cn = GetClassNameW(h, &mut cls);
+                let class_name = String::from_utf16_lossy(&cls[..cn as usize]);
+                if matches!(
+                    class_name.as_str(),
+                    "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TextInputHost"
+                ) || class_name.starts_with("CEF-OSC")
+                {
+                    return BOOL(1);
+                }
+                let mut title = [0u16; 256];
+                let tn = GetWindowTextW(h, &mut title);
+                let title_s = String::from_utf16_lossy(&title[..tn as usize]);
+                if title_s.is_empty() || class_name == "MacDeskRS_ComposedSurface" {
+                    return BOOL(1);
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                list.push((
+                    h.0 as isize,
+                    pid,
+                    title_s,
+                    class_name,
+                    ScreenRect {
+                        left: wr.left,
+                        top: wr.top,
+                        right: wr.right,
+                        bottom: wr.bottom,
+                    },
+                ));
+                BOOL(1)
+            }
+            let mut raw: Vec<(isize, u32, String, String, ScreenRect)> = Vec::new();
+            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut raw as *mut _ as isize));
+            for (h, pid, title, cls, rect) in raw {
+                let exe_path = if cls == "CabinetWClass" {
+                    "C:\\Windows\\explorer.exe".to_string()
+                } else if cls.starts_with("Chrome_WidgetWin") {
+                    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe".to_string()
+                } else {
+                    format!("C:\\Windows\\System32\\{}.exe", cls)
+                };
+                snap.windows.push(WindowInfo {
+                    hwnd: h,
+                    pid,
+                    minimized: false,
+                    title,
+                    app_name: exe_path
+                        .rsplit('\\')
+                        .next()
+                        .unwrap_or("app")
+                        .to_string(),
+                    exe_path,
+                    rect: Some(rect),
+                    ..Default::default()
+                });
+            }
+        }
+        log_line(
+            &mut log_file,
+            &format!(
+                "SNAP windows={} has_explorer={} has_peer={}",
+                snap.windows.len(),
+                snap.windows.iter().any(|w| w.hwnd == explorer_id),
+                snap.windows.iter().any(|w| w.hwnd == peer_id)
+            ),
+        );
+        if !snap.windows.iter().any(|w| w.hwnd == explorer_id) {
+            return Err(anyhow::anyhow!("explorer hwnd not in snap.windows"));
+        }
+        if !snap.windows.iter().any(|w| w.hwnd == peer_id) {
+            return Err(anyhow::anyhow!("peer hwnd not in snap.windows"));
+        }
+
+        let mut wall = StageWallView::new(3840, 2160)?;
+        wall.open_with_config(&cfg);
+        wall.layout_mode = CockpitLayoutMode::Focus;
+        test_focus_select_card(&mut wall, explorer_id);
+
+        let mut actions: Vec<AppAction> = Vec::new();
+        let state_path = format!("{out_dir}\\harness-state.txt");
+        let render_map_path = format!("{out_dir}\\render-map.csv");
+        let mut render_map = std::io::BufWriter::new(
+            std::fs::File::create(&render_map_path)?,
+        );
+        let _ = writeln!(render_map, "epoch_ms,exp_mode,dl,dt,dr,db");
+        let step_loop = |wall: &mut StageWallView,
+                         snap: &mut AppSnapshot,
+                         actions: &mut Vec<AppAction>,
+                         log_file: &mut std::fs::File,
+                         render_map: &mut std::io::BufWriter<std::fs::File>,
+                         dur_ms: u64,
+                         last_snap_at: &mut Instant| {
+            let start = Instant::now();
+            let mut last_state_write = Instant::now() - Duration::from_millis(50);
+            while start.elapsed() < Duration::from_millis(dur_ms) {
+                pump_preview(3);
+                if last_snap_at.elapsed() >= Duration::from_millis(200) {
+                    for win in &mut snap.windows {
+                        win.minimized = macdesk_win32::windows::is_window_minimized(win.hwnd);
+                        if let Some(r) = get_window_screen_rect(win.hwnd) {
+                            win.rect = Some(r);
+                        }
+                    }
+                    *last_snap_at = Instant::now();
+                }
+                wall.tick();
+                wall.handle_events(snap, actions);
+                actions.clear();
+                if wall.dirty {
+                    wall.render(&gpu, &cfg, snap, &Theme::LIGHT, actions);
+                    actions.clear();
+                    gpu.commit_composition();
+                    wall.flush_deferred_releases();
+                    let mut dl = wall.monitor_rect().left;
+                    let mut dt = wall.monitor_rect().top;
+                    let mut dr = dl;
+                    let mut db = dt;
+                    let mut emode = "None";
+                    let dpi = wall.win.dpi_scale;
+                    for &(vp, h) in &wall.card_viewports {
+                        if h == explorer_id {
+                            dl = wall.monitor_rect().left + (vp.x * dpi).round() as i32;
+                            dt = wall.monitor_rect().top + (vp.y * dpi).round() as i32;
+                            dr = wall.monitor_rect().left + (vp.right() * dpi).round() as i32;
+                            db = wall.monitor_rect().top + (vp.bottom() * dpi).round() as i32;
+                            emode = "DwmLive";
+                        }
+                    }
+                    if let Some(r) = wall.mounted_rects.get(&explorer_id) {
+                        dl = r.left;
+                        dt = r.top;
+                        dr = r.right;
+                        db = r.bottom;
+                        emode = "Real";
+                    }
+                    let _ = writeln!(
+                        render_map,
+                        "{},{},{},{},{},{}",
+                        unix_ms(),
+                        emode,
+                        dl,
+                        dt,
+                        dr,
+                        db
+                    );
+                    let _ = std::io::Write::flush(render_map);
+                    for line in wall.take_diagnostics() {
+                        log_line(log_file, &format!("DIAG {line}"));
+                    }
+                }
+                if last_state_write.elapsed() >= Duration::from_millis(8) {
+                    last_state_write = Instant::now();
+                    let mut sl = wall.monitor_rect().left;
+                    let mut st = wall.monitor_rect().top;
+                    let mut sr = sl;
+                    let mut sb = st;
+                    let mut mode = "None".to_string();
+                    let dpi = wall.win.dpi_scale;
+                    for &(vp, h) in &wall.card_viewports {
+                        if h == explorer_id {
+                            sl = wall.monitor_rect().left + (vp.x * dpi).round() as i32;
+                            st = wall.monitor_rect().top + (vp.y * dpi).round() as i32;
+                            sr = wall.monitor_rect().left + (vp.right() * dpi).round() as i32;
+                            sb = wall.monitor_rect().top + (vp.bottom() * dpi).round() as i32;
+                            mode = "DwmLive".into();
+                        }
+                    }
+                    if let Some(r) = wall.mounted_rects.get(&explorer_id) {
+                        sl = r.left;
+                        st = r.top;
+                        sr = r.right;
+                        sb = r.bottom;
+                        mode = "Real".into();
+                    }
+                    let state = format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                        unix_ms(),
+                        sl,
+                        st,
+                        sr,
+                        sb,
+                        mode,
+                        wall.focused_hero_hwnd
+                    );
+                    let tmp = format!("{state_path}.tmp");
+                    if std::fs::write(&tmp, state).is_ok() {
+                        let _ = std::fs::rename(&tmp, &state_path);
+                    }
+                }
+            }
+        };
+
+        let mut last_snap_at = Instant::now() - Duration::from_millis(300);
+        step_loop(
+            &mut wall,
+            &mut snap,
+            &mut actions,
+            &mut log_file,
+            &mut render_map,
+            3200,
+            &mut last_snap_at,
+        );
+        // Three fullscreen magenta calibration flashes (custom class WM_ERASEBKGND paints true magenta).
+        #[repr(C)]
+        struct RawRect { l: i32, t: i32, r: i32, b: i32 }
+        #[link(name = "gdi32")]
+        unsafe extern "system" {
+            fn CreateSolidBrush(color: u32) -> *mut core::ffi::c_void;
+            fn DeleteObject(obj: *mut core::ffi::c_void) -> i32;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn FillRect(hdc: *mut core::ffi::c_void, rc: *const RawRect, brush: *mut core::ffi::c_void) -> i32;
+            fn RegisterClassW(wc: *const RawWndClass) -> u16;
+        }
+        #[repr(C)]
+        struct RawWndClass {
+            style: u32, wndproc: usize, cb_cls: i32, cb_wnd: i32, inst: isize, icon: isize, cursor: isize, bg: isize, menu: *const u16, name: *const u16,
+        }
+        unsafe extern "system" fn cal_proc(h: HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> isize {
+            if msg == 0x0014 { // WM_ERASEBKGND
+                let b = unsafe { CreateSolidBrush(0x00FF00FF) };
+                let rc = RawRect { l: -10, t: -10, r: 10000, b: 10000 };
+                unsafe { FillRect(wp.0 as *mut core::ffi::c_void, &rc, b); let _ = DeleteObject(b); }
+                return 1;
+            }
+            unsafe { DefWindowProcW(h, msg, wp, lp).0 as isize }
+        }
+        let cls_name: Vec<u16> = "MacDeskCalMagenta\0".encode_utf16().collect();
+        let wnd_proc_ptr = cal_proc as *const () as usize;
+        let _ = unsafe { RegisterClassW(&RawWndClass { style: 3, wndproc: wnd_proc_ptr, cb_cls: 0, cb_wnd: 0, inst: 0, icon: 0, cursor: 0, bg: 0, menu: core::ptr::null(), name: cls_name.as_ptr() }) };
+        let cal_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                windows::core::PCWSTR(cls_name.as_ptr()),
+                windows::core::w!("cal-magenta"),
+                WS_POPUP,
+                0,
+                0,
+                3840,
+                2160,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let run_flash = |idx: usize, log_file: &mut std::fs::File| {
+            unsafe {
+                let _ = ShowWindow(cal_hwnd, SW_SHOWNA);
+                let _ = SetWindowPos(cal_hwnd, Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST), 0, 0, 3840, 2160, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            }
+            pump_preview(30);
+            let t_on = unix_ms();
+            pump_preview(220);
+            let t_off = unix_ms();
+            unsafe { let _ = ShowWindow(cal_hwnd, SW_HIDE); }
+            pump_preview(60);
+            log_line(log_file, &format!("CAL_FLASH {} on={} off={}", idx, t_on, t_off));
+        };
+
+        log_line(&mut log_file, "PHASE_WARMUP_DONE");
+        run_flash(0, &mut log_file);
+        for i in 0..cycles {
+            // Irregular but deterministic intervals (avoid periodic aliasing in video alignment).
+            let off_a = ((i * 53 + 29) % 360) as u64;
+            let off_b = ((i * 37 + 113) % 360) as u64;
+            // Switch Explorer -> peer (Explorer returns to sidebar DWM thumbnail).
+            test_focus_select_card(&mut wall, peer_id);
+            log_line(&mut log_file, &format!("SWITCH {i} explorer_to_peer"));
+            step_loop(
+                &mut wall,
+                &mut snap,
+                &mut actions,
+                &mut log_file,
+                &mut render_map,
+                interval_ms + off_a,
+                &mut last_snap_at,
+            );
+            // Switch peer -> Explorer (Explorer becomes hero again).
+            test_focus_select_card(&mut wall, explorer_id);
+            log_line(&mut log_file, &format!("SWITCH {i} peer_to_explorer"));
+            step_loop(
+                &mut wall,
+                &mut snap,
+                &mut actions,
+                &mut log_file,
+                &mut render_map,
+                interval_ms + off_b,
+                &mut last_snap_at,
+            );
+            if i == cycles / 2 {
+                run_flash(1, &mut log_file);
+            }
+        }
+        run_flash(2, &mut log_file);
+        unsafe {
+            let _ = DestroyWindow(cal_hwnd);
+        }
+        wall.close();
+        pump_preview(600);
+        log_line(&mut log_file, "HARNESS_DONE");
+        Ok(())
     }
 }

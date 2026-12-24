@@ -16,6 +16,7 @@ use macdesk_win32::updater::{GITHUB_ISSUES_URL, GITHUB_RELEASES_URL, GITHUB_REPO
 use std::path::Path;
 
 #[derive(Clone)]
+#[allow(dead_code)]
 enum SettingHit {
     Tab(usize),
     FocusSearch,
@@ -140,8 +141,8 @@ impl SettingsView {
     /// Additional searchable control names that do not appear in the tab title/subtitle.
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
-            "帧率 帧率上限 动画帧率 刷新率 FPS 限帧 省电 后台 多屏 多显示器 跟随屏幕 每屏 分别设置", "", "", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 来源白名单 白名单 未知应用 隐私 字幕接口 外部字幕 字幕 API HTTP 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
-            "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 实验 实时 预览 自动 重排 尺寸 排除名单",
+            "帧率 帧率上限 动画帧率 刷新率 FPS 限帧 省电 后台 多屏 多显示器 跟随屏幕 每屏 分别设置", "", "窗口预览 静态截图 动态预览 动态预览帧率 截屏帧率 临时还原 实时预览 预览大小 最小化 预览窗口大小 卡片宽度 卡片高度 窗口高度 悬停", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 来源白名单 白名单 未知应用 隐私 字幕接口 外部字幕 字幕 API HTTP 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
+            "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 动态监控 多窗口实时预览 实时预览 动态预览 实验性",
             "", "", "", "", "", "",
         ]
     }
@@ -245,6 +246,12 @@ impl SettingsView {
         self.dock_meters_tab = true;
     }
 
+    /// True only while the update/about page (which owns the live telemetry line)
+    /// is actually on screen. Minimized or closed Settings must not trigger repaints.
+    pub fn telemetry_visible(&self) -> bool {
+        self.open && !self.minimized && self.active_tab == 8
+    }
+
     fn stop_recording(&mut self) {
         if self.hotkey_notice.take().is_some() {
             self.dirty = true;
@@ -344,6 +351,12 @@ impl SettingsView {
     /// Tabs whose form is taller than the workspace reuse the scrollable-form machinery.
     fn form_scroll_tab(tab: usize) -> bool {
         matches!(tab, 0 | 4 | 6)
+    }
+
+    /// The experimental Dock live-preview frame-rate row only belongs to
+    /// "最小化窗口动态预览（实验性）" and is hidden while that switch is off.
+    fn dock_live_fps_row_visible(cfg: &MacDeskConfig) -> bool {
+        cfg.dock.experimental_live_minimized
     }
 
     /// Lyric-source privacy rows and the local subtitle endpoint entry are shown only after
@@ -951,6 +964,12 @@ impl SettingsView {
             "dock.secondary.iconSize" => cfg.dock.secondary.icon_size = Some(val.round().clamp(32.0, 68.0)),
             "dock.secondary.bottomOffset" => cfg.dock.secondary.bottom_offset = Some(val.round().clamp(0.0, 20.0)),
             "dock.magnifySize" => cfg.dock.magnify_size = val.round().clamp(56.0, 112.0),
+            "dock.minimizedPreviewWidth" => {
+                cfg.dock.minimized_preview_width = val.round().clamp(160.0, 300.0);
+            }
+            "dock.minimizedPreviewHeight" => {
+                cfg.dock.minimized_preview_height = val.round().clamp(100.0, 260.0);
+            }
             "dock.magnifyRange" => cfg.dock.magnify_range = (val * 10.0).round() / 10.0,
             "dock.iconGap" => cfg.dock.icon_gap = val.round().clamp(2.0, 16.0),
             "glass.blur" => {
@@ -995,7 +1014,10 @@ impl SettingsView {
             "dock.magnify" => cfg.dock.magnify = !cfg.dock.magnify,
             "dock.bounce" => cfg.dock.bounce = !cfg.dock.bounce,
             "dock.showPreview" => cfg.dock.show_preview = !cfg.dock.show_preview,
-            "dock.minimizedPreview" => cfg.dock.minimized_preview = !cfg.dock.minimized_preview,
+            // Static last-frame capture and experimental live preview are mutually exclusive
+            // modes; turning off the active one selects the other (never both off).
+            "dock.minimizedPreview" => cfg.dock.toggle_preview_mode(false),
+            "dock.experimentalLiveMinimized" => cfg.dock.toggle_preview_mode(true),
             "dock.showTooltip" => cfg.dock.show_tooltip = !cfg.dock.show_tooltip,
             "dock.adaptiveBackdrop" => cfg.dock.adaptive_backdrop = !cfg.dock.adaptive_backdrop,
             "dock.showFinder" => cfg.dock.show_finder = !cfg.dock.show_finder,
@@ -1144,6 +1166,9 @@ impl SettingsView {
             },
             "dock.hoverStyle" => cfg.dock.hover_style = val,
             "dock.revealSensitivity" => cfg.dock.reveal_sensitivity = val,
+            "dock.experimentalLiveFps" => {
+                cfg.dock.experimental_live_fps = val.parse().unwrap_or(10).clamp(2, 30);
+            }
             "dock.hideMode" => {
                 cfg.dock.auto_hide = val == "always";
                 cfg.dock.hide_mode = val;
@@ -1751,6 +1776,67 @@ impl SettingsView {
                     self.row_y += 42.0;
                 }
 
+                /// Per-source lyric permission list: each row can be forgotten so the
+                /// app returns to the undecided state and may be asked again.
+                fn add_lyrics_app_list(
+                    &mut self,
+                    title: &str,
+                    empty_hint: &str,
+                    apps: &[String],
+                    action: impl Fn(&str) -> AppAction,
+                ) {
+                    self.c.draw_text(
+                        &format!("{title}（{}）", apps.len()),
+                        RectF::new(self.content.x + 4.0, self.row_y, self.content.w - 8.0, 20.0),
+                        12.0,
+                        TextWeight::SemiBold,
+                        self.theme.text,
+                        TextAlign::Left,
+                    );
+                    self.row_y += 24.0;
+                    if apps.is_empty() {
+                        self.c.draw_text_ex(
+                            empty_hint,
+                            RectF::new(self.content.x + 10.0, self.row_y, self.content.w - 20.0, 18.0),
+                            11.0,
+                            TextWeight::Normal,
+                            self.theme.text_muted,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        self.row_y += 26.0;
+                        return;
+                    }
+                    for app in apps {
+                        let r = RectF::new(self.content.x, self.row_y, self.content.w, 36.0);
+                        draw_settings_card(self.c, r, 11.0, self.theme, 1.0);
+                        self.c.draw_text_ex(
+                            app,
+                            RectF::new(r.x + 14.0, r.y, r.w - 100.0, r.h),
+                            12.0,
+                            TextWeight::Medium,
+                            self.theme.text,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        let btn = RectF::new(r.right() - 76.0, r.cy() - 12.0, 62.0, 24.0);
+                        draw_pill_button(
+                            self.c,
+                            btn,
+                            "移除",
+                            false,
+                            self.hover_pos.is_some_and(|(x, y)| btn.contains(x, y)),
+                            self.theme,
+                        );
+                        let act = action(app);
+                        self.hits.push((btn, SettingHit::Action(act)));
+                        self.row_y += 42.0;
+                    }
+                    self.row_y += 4.0;
+                }
+
                 /// One source-screen card for the custom chain graph: target chips wrap into
                 /// additional rows for wider setups, so every connected screen stays selectable.
                 fn add_chain_targets(
@@ -1880,65 +1966,6 @@ impl SettingsView {
                         ));
                     }
                     self.row_y += 72.0;
-                }
-
-                fn add_lyrics_app_list(
-                    &mut self,
-                    title: &str,
-                    empty_hint: &str,
-                    apps: &[String],
-                    action: impl Fn(&str) -> AppAction,
-                ) {
-                    self.c.draw_text(
-                        &format!("{title}（{}）", apps.len()),
-                        RectF::new(self.content.x + 4.0, self.row_y, self.content.w - 8.0, 20.0),
-                        12.0,
-                        TextWeight::SemiBold,
-                        self.theme.text,
-                        TextAlign::Left,
-                    );
-                    self.row_y += 24.0;
-                    if apps.is_empty() {
-                        self.c.draw_text_ex(
-                            empty_hint,
-                            RectF::new(self.content.x + 10.0, self.row_y, self.content.w - 20.0, 18.0),
-                            11.0,
-                            TextWeight::Normal,
-                            self.theme.text_muted,
-                            TextAlign::Left,
-                            false,
-                            true,
-                        );
-                        self.row_y += 26.0;
-                        return;
-                    }
-                    for app in apps {
-                        let r = RectF::new(self.content.x, self.row_y, self.content.w, 36.0);
-                        draw_settings_card(self.c, r, 11.0, self.theme, 1.0);
-                        self.c.draw_text_ex(
-                            app,
-                            RectF::new(r.x + 14.0, r.y, r.w - 100.0, r.h),
-                            12.0,
-                            TextWeight::Medium,
-                            self.theme.text,
-                            TextAlign::Left,
-                            false,
-                            true,
-                        );
-                        let btn = RectF::new(r.right() - 76.0, r.cy() - 12.0, 62.0, 24.0);
-                        draw_pill_button(
-                            self.c,
-                            btn,
-                            "移除",
-                            false,
-                            self.hover_pos.is_some_and(|(x, y)| btn.contains(x, y)),
-                            self.theme,
-                        );
-                        let act = action(app);
-                        self.hits.push((btn, SettingHit::Action(act)));
-                        self.row_y += 42.0;
-                    }
-                    self.row_y += 4.0;
                 }
             }
 
@@ -2502,7 +2529,7 @@ impl SettingsView {
                     let core_toggles = [
                         ("主屏程序坞", cfg.dock.enabled, "dock.enabled"),
                         ("预留底部工作区", cfg.dock.reserve, "dock.reserve"),
-                        ("悬停实时预览", cfg.dock.show_preview, "dock.showPreview"),
+                        ("悬停显示窗口预览", cfg.dock.show_preview, "dock.showPreview"),
                     ];
                     let seg_w = (top_card.w - 24.0) / core_toggles.len() as f32;
                     for (i, (lbl, on, key)) in core_toggles.iter().enumerate() {
@@ -2531,7 +2558,7 @@ impl SettingsView {
                         TextAlign::Left,
                     );
                     c.draw_text(
-                        "悬停程序坞时显示最小化前最后一帧；关闭可减少截图开销",
+                        "悬停程序坞时显示最小化前最后一帧；与动态预览二选一，开启本项会关闭动态预览",
                         RectF::new(mp_card.x + 14.0, mp_card.y + 24.0, mp_card.w - 80.0, 18.0),
                         11.0,
                         TextWeight::Normal,
@@ -2541,6 +2568,31 @@ impl SettingsView {
                     let mp_sw = RectF::new(mp_card.right() - 52.0, mp_card.cy() - 10.5, 38.0, 21.0);
                     draw_mac_switch(c, mp_sw, cfg.dock.minimized_preview, theme);
                     fb.hits.push((mp_sw.inset(-8.0, -8.0), SettingHit::Toggle("dock.minimizedPreview")));
+                    fb.row_y += 53.0;
+                    let live_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    draw_settings_card(c, live_card, 13.0, theme, 1.0);
+                    c.draw_text(
+                        "最小化窗口动态预览（实验性）",
+                        RectF::new(live_card.x + 14.0, live_card.y, live_card.w - 80.0, 24.0),
+                        12.8,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        "悬停时临时还原该应用窗口播放实时画面；与截图预览二选一，开启本项会关闭截图预览；默认关闭",
+                        RectF::new(live_card.x + 14.0, live_card.y + 24.0, live_card.w - 80.0, 18.0),
+                        11.0,
+                        TextWeight::Normal,
+                        theme.text_muted,
+                        TextAlign::Left,
+                    );
+                    let live_sw = RectF::new(live_card.right() - 52.0, live_card.cy() - 10.5, 38.0, 21.0);
+                    draw_mac_switch(c, live_sw, cfg.dock.experimental_live_minimized, theme);
+                    fb.hits.push((
+                        live_sw.inset(-8.0, -8.0),
+                        SettingHit::Toggle("dock.experimentalLiveMinimized"),
+                    ));
                     fb.row_y += 53.0;
 
                     // 2. Compact Choice Cards: Hover Effect / Hide Mode / Reveal Sensitivity
@@ -2559,9 +2611,88 @@ impl SettingsView {
                         }
                         fb.row_y += 50.0;
                     };
+                    if Self::dock_live_fps_row_visible(cfg) {
+                        let live_fps = cfg.dock.experimental_live_fps.clamp(2, 30).to_string();
+                        draw_compact_choices(
+                            "动态预览帧率",
+                            &live_fps,
+                            "dock.experimentalLiveFps",
+                            &[("5 fps", "5"), ("10 fps", "10"), ("15 fps", "15"), ("20 fps", "20")],
+                        );
+                    }
                     draw_compact_choices("悬停放大效果", &cfg.dock.hover_style, "dock.hoverStyle", &[("高斯波浪", "wave"), ("轻弹", "pop"), ("微抬", "lift"), ("关闭", "none")]);
                     draw_compact_choices("自动隐藏模式", &cfg.dock.hide_mode, "dock.hideMode", &[("常驻显示", "never"), ("智能避让", "dodge"), ("始终隐藏", "always")]);
                     draw_compact_choices("隐藏呼出灵敏度", &cfg.dock.reveal_sensitivity, "dock.revealSensitivity", &[("灵敏", "sensitive"), ("均衡", "balanced"), ("防误触", "strict")]);
+                    let size_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
+                    draw_settings_card(c, size_card, 12.0, theme, 1.0);
+                    let preview_w = cfg.dock.minimized_preview_width.clamp(160.0, 300.0);
+                    c.draw_text(
+                        "最小化预览窗口大小（卡片宽度）",
+                        RectF::new(size_card.x + 14.0, size_card.y + 6.0, size_card.w - 120.0, 18.0),
+                        11.8,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        &format!("{}px", preview_w.round() as i32),
+                        RectF::new(size_card.right() - 90.0, size_card.y + 6.0, 76.0, 18.0),
+                        11.8,
+                        TextWeight::Bold,
+                        theme.accent,
+                        TextAlign::Right,
+                    );
+                    let size_track = RectF::new(
+                        size_card.x + 22.0,
+                        size_card.y + 32.0,
+                        size_card.w - 44.0,
+                        12.0,
+                    );
+                    let size_pct = ((preview_w - 160.0) / 140.0 * 100.0).clamp(0.0, 100.0).round();
+                    draw_mac_slider(c, size_track, size_pct, theme.accent, theme);
+                    fb.sliders.push(SliderHit {
+                        rect: size_track,
+                        key: "dock.minimizedPreviewWidth",
+                        min: 160.0,
+                        max: 300.0,
+                    });
+                    fb.row_y += 60.0;
+                    let height_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
+                    draw_settings_card(c, height_card, 12.0, theme, 1.0);
+                    let preview_h = cfg.dock.minimized_preview_height.clamp(100.0, 260.0);
+                    c.draw_text(
+                        "最小化预览窗口高度（卡片高度）",
+                        RectF::new(height_card.x + 14.0, height_card.y + 6.0, height_card.w - 120.0, 18.0),
+                        11.8,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    c.draw_text(
+                        &format!("{}px", preview_h.round() as i32),
+                        RectF::new(height_card.right() - 90.0, height_card.y + 6.0, 76.0, 18.0),
+                        11.8,
+                        TextWeight::Bold,
+                        theme.accent,
+                        TextAlign::Right,
+                    );
+                    let height_track = RectF::new(
+                        height_card.x + 22.0,
+                        height_card.y + 32.0,
+                        height_card.w - 44.0,
+                        12.0,
+                    );
+                    let height_pct = ((preview_h - 100.0) / 160.0 * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round();
+                    draw_mac_slider(c, height_track, height_pct, theme.accent, theme);
+                    fb.sliders.push(SliderHit {
+                        rect: height_track,
+                        key: "dock.minimizedPreviewHeight",
+                        min: 100.0,
+                        max: 260.0,
+                    });
+                    fb.row_y += 60.0;
 
                     // 3. Side-by-side Icon Size & Magnify Size Sliders
                     let sl_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
@@ -2854,6 +2985,9 @@ impl SettingsView {
                     fb.add_toggle("接管音量 / 亮度 OSD", "调节音量或亮度时由灵动岛平滑弹出指示条", cfg.island.takeover_osd, "island.takeoverOsd");
                     fb.add_toggle("屏蔽 Win10 原生黑框 OSD", "接管媒体键并隐藏系统左上角黑色音量框", cfg.osd.replace_native, "osd.replaceNative");
                     fb.add_toggle("自动匹配歌词", "灵动岛或媒体小组件显示歌曲时，向 LRCLIB 和网易云音乐查找歌词", cfg.island.auto_lyrics, "island.autoLyrics");
+                    // Lyric-source privacy controls and the local subtitle endpoint are only
+                    // relevant when automatic album-art/lyrics matching is on; hide them until
+                    // then (same conditional pattern as the Dock live-preview frame rate).
                     if Self::lyrics_advanced_rows_visible(cfg) {
                         fb.add_toggle("按来源应用白名单", "只允许白名单内的来源应用联网匹配歌词；关闭后所有应用都可直接匹配", cfg.island.lyrics_whitelist_enabled, "island.lyricsWhitelist");
                         if cfg.island.lyrics_whitelist_enabled {
@@ -3045,182 +3179,12 @@ impl SettingsView {
                     let ai_mode = if cfg.ai_quota.show_used_pct { "used" } else { "remaining" };
                     fb.add_choices("额度百分比显示模式", ai_mode, "aiQuota.displayMode", &[("显示剩余%", "remaining"), ("显示已用%", "used")]);
                     fb.add_toggle("在菜单栏显示台前调度入口", "一键打开 Stage Wall 实时窗口驾驶舱", cfg.stage_wall.show_in_menu_bar, "stageWall.showInMenuBar");
-                    let live_row = RectF::new(content.x, fb.row_y, content.w, 52.0);
-                    draw_settings_card(c, live_row, 12.0, theme, 1.0);
-                    c.draw_text("多窗口实时预览 · 实验性", RectF::new(live_row.x + 14.0, live_row.y,
-                        live_row.w - 84.0, live_row.h), 14.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
-                    let live_switch = RectF::new(live_row.right() - 54.0, live_row.cy() - 11.0, 38.0, 22.0);
-                    draw_mac_switch(c, live_switch, cfg.stage_wall.experimental_live_previews, theme);
-                    fb.hits.push((live_switch.inset(-7.0, -7.0), SettingHit::Toggle("stageWall.experimentalLivePreviews")));
-                    fb.row_y += 58.0;
-                    if cfg.stage_wall.experimental_live_previews {
-                        let live_row = RectF::new(content.x, fb.row_y, content.w, 52.0);
-                        draw_settings_card(c, live_row, 12.0, theme, 1.0);
-                        c.draw_text("按卡片重排窗口，空间和联排自动挂载真窗", RectF::new(live_row.x + 14.0, live_row.y,
-                            live_row.w - 84.0, live_row.h), 14.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
-                        let live_switch = RectF::new(live_row.right() - 54.0, live_row.cy() - 11.0, 38.0, 22.0);
-                        draw_mac_switch(c, live_switch, cfg.stage_wall.experimental_live_resize, theme);
-                        fb.hits.push((live_switch.inset(-7.0, -7.0), SettingHit::Toggle("stageWall.experimentalLiveResize")));
-                        fb.row_y += 58.0;
-                        if cfg.stage_wall.experimental_live_resize {
-                            let mut live_apps: Vec<(String, String)> = Vec::new();
-                            for win in &snap.windows {
-                                let path = win.exe_path.trim();
-                                if path.is_empty()
-                                    || live_apps
-                                        .iter()
-                                        .any(|(existing, _)| existing.eq_ignore_ascii_case(path))
-                                {
-                                    continue;
-                                }
-                                let label = if win.app_name.trim().is_empty() {
-                                    std::path::Path::new(path)
-                                        .file_name()
-                                        .and_then(|name| name.to_str())
-                                        .unwrap_or(path)
-                                        .to_string()
-                                } else {
-                                    win.app_name.trim().to_string()
-                                };
-                                live_apps.push((path.to_string(), label));
-                            }
-                            for rule in &cfg.stage_wall.experimental_live_resize_blacklist {
-                                if !live_apps.iter().any(|(path, _)| super::stage_wall::resize_blacklist_entry_matches_exe(path, rule)) {
-                                    live_apps.push((rule.clone(), "未运行".into()));
-                                }
-                            }
-                            live_apps.sort_by(|a, b| {
-                                a.1.to_ascii_lowercase()
-                                    .cmp(&b.1.to_ascii_lowercase())
-                                    .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
-                            });
-                            let blacklist_rows = live_apps.len().max(1) as f32;
-                            let blacklist_card = RectF::new(
-                                fb.content.x,
-                                fb.row_y,
-                                fb.content.w,
-                                50.0 + blacklist_rows * 38.0 + 8.0,
-                            );
-                            draw_settings_card(c, blacklist_card, 14.0, theme, 1.0);
-                            c.draw_text(
-                                "点击应用可排除或允许自动重排",
-                                RectF::new(
-                                    blacklist_card.x + 16.0,
-                                    blacklist_card.y + 9.0,
-                                    blacklist_card.w - 110.0,
-                                    20.0,
-                                ),
-                                14.0,
-                                TextWeight::SemiBold,
-                                theme.text,
-                                TextAlign::Left,
-                            );
-                            if !cfg.stage_wall.experimental_live_resize_blacklist.is_empty() {
-                                let clear_btn = RectF::new(
-                                    blacklist_card.right() - 76.0,
-                                    blacklist_card.y + 7.0,
-                                    58.0,
-                                    24.0,
-                                );
-                                draw_pill_button(
-                                    c,
-                                    clear_btn,
-                                    "清空",
-                                    false,
-                                    hover_pos.is_some_and(|(x, y)| clear_btn.contains(x, y)),
-                                    theme,
-                                );
-                                fb.hits.push((clear_btn, SettingHit::ClearResizeBlacklist));
-                            }
-                            let mut blacklist_y = blacklist_card.y + 42.0;
-                            if live_apps.is_empty() {
-                                c.draw_text(
-                                    "当前没有可选的打开应用",
-                                    RectF::new(
-                                        blacklist_card.x + 16.0,
-                                        blacklist_y,
-                                        blacklist_card.w - 32.0,
-                                        30.0,
-                                    ),
-                                    14.0,
-                                    TextWeight::Normal,
-                                    theme.text,
-                                    TextAlign::Left,
-                                );
-                            }
-                            for (exe_path, label) in &live_apps {
-                                let blocked = cfg
-                                    .stage_wall
-                                    .experimental_live_resize_blacklist
-                                    .iter()
-                                    .any(|entry| {
-                                        super::stage_wall::resize_blacklist_entry_matches_exe(
-                                            exe_path, entry,
-                                        )
-                                    });
-                                let row = RectF::new(
-                                    blacklist_card.x + 12.0,
-                                    blacklist_y,
-                                    blacklist_card.w - 24.0,
-                                    34.0,
-                                );
-                                let row_hover = hover_pos.is_some_and(|(x, y)| row.contains(x, y));
-                                c.fill_rounded_rect(
-                                    row,
-                                    10.0,
-                                    if blocked {
-                                        theme.danger.with_alpha(0.14)
-                                    } else if row_hover {
-                                        theme.accent.with_alpha(0.14)
-                                    } else {
-                                        theme.text.with_alpha(0.045)
-                                    },
-                                );
-                                c.stroke_rounded_rect(
-                                    row.inset(0.5, 0.5),
-                                    10.0,
-                                    if blocked {
-                                        theme.danger.with_alpha(0.42)
-                                    } else {
-                                        theme.text.with_alpha(0.09)
-                                    },
-                                    0.8,
-                                );
-                                let exe_name = std::path::Path::new(exe_path)
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or(exe_path);
-                                c.draw_text_ex(
-                                    &format!("{label}  ·  {exe_name}"),
-                                    RectF::new(row.x + 12.0, row.y, row.w - 126.0, row.h),
-                                    14.0,
-                                    TextWeight::Medium,
-                                    theme.text,
-                                    TextAlign::Left,
-                                    false,
-                                    true,
-                                );
-                                c.draw_text(
-                                    if blocked {
-                                        "已排除"
-                                    } else {
-                                        "允许重排"
-                                    },
-                                    RectF::new(row.right() - 118.0, row.y, 106.0, row.h),
-                                    14.0,
-                                    TextWeight::SemiBold,
-                                    if blocked { theme.danger } else { theme.text },
-                                    TextAlign::Right,
-                                );
-                                fb.hits.push((
-                                    row,
-                                    SettingHit::ToggleResizeBlacklist(exe_path.clone()),
-                                ));
-                                blacklist_y += 38.0;
-                            }
-                            fb.row_y = blacklist_card.bottom() + 10.0;
-                        }
-                    }
+                    fb.add_toggle(
+                        "台前多窗口动态预览（实验性）",
+                        "空间平铺与聚焦模式下，在驾驶舱覆盖范围内临时还原可见的最小化窗口并实时刷新卡片；不自动改窗口尺寸/不按卡片重排；退出或接管后恢复最小化；默认关闭",
+                        cfg.stage_wall.experimental_live_previews,
+                        "stageWall.experimentalLivePreviews",
+                    );
                     for slot in &stage_screens {
                         let monitor = slot.rect;
                         fb.add_action(
@@ -3710,14 +3674,17 @@ impl SettingsView {
                     let sub_line = if !snap.update.release_notes.is_empty() {
                         snap.update.release_notes.lines().collect::<Vec<_>>().join(" / ")
                     } else {
+                        let fps_text = if fps < 0.5 {
+                            "空闲".to_string()
+                        } else {
+                            format!("{fps:.0} FPS")
+                        };
                         format!(
-                            "引擎遥测：内存 {:.1} MB | 活跃帧率 {:.0} FPS | 窗口 {} | 托盘 {} | 启动台 {} | 壁纸 {}",
+                            "引擎遥测：内存 {:.1} MB | 帧率 {fps_text} · 上限按屏设置 | 窗口 {} | 托盘 {} | 启动台 {}",
                             snap.stats.process_mem_mb,
-                            fps,
                             snap.windows.len(),
                             snap.tray_items.len(),
-                            snap.catalog.len(),
-                            snap.wallpapers.len()
+                            snap.catalog.len()
                         )
                     };
                     c.draw_text_ex(
@@ -4180,6 +4147,274 @@ mod tests {
             assert_eq!(cfg.stage_wall.experimental_live_previews, enabled);
             assert_eq!(cfg.dock.minimized_preview, dock);
         }
+        for keyword in ["台前", "动态监控", "多窗口实时预览", "实时预览"] {
+            assert!(SettingsView::search_matches(keyword).contains(&6), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn dock_live_minimized_preview_is_opt_in_and_round_trips() {
+        let mut cfg = MacDeskConfig::default();
+        assert!(!cfg.dock.experimental_live_minimized);
+        assert!(cfg.dock.minimized_preview, "static last-frame mode is the default");
+        assert_eq!(cfg.dock.experimental_live_fps, 10);
+        assert_eq!(cfg.dock.minimized_preview_width, 224.0);
+        assert_eq!(cfg.dock.minimized_preview_height, 142.0);
+        SettingsView::apply_toggle(
+            &mut cfg,
+            "dock.experimentalLiveMinimized",
+            &mut Vec::new(),
+        );
+        assert!(cfg.dock.experimental_live_minimized);
+        // Mutually exclusive: enabling the experimental live mode turns static capture off.
+        assert!(!cfg.dock.minimized_preview);
+        SettingsView::apply_choice(
+            &mut cfg,
+            "dock.experimentalLiveFps",
+            "15".into(),
+            &mut Vec::new(),
+        );
+        SettingsView::apply_slider(
+            &mut cfg,
+            "dock.minimizedPreviewWidth",
+            260.0,
+            &mut Vec::new(),
+        );
+        SettingsView::apply_slider(
+            &mut cfg,
+            "dock.minimizedPreviewHeight",
+            200.0,
+            &mut Vec::new(),
+        );
+        assert_eq!(cfg.dock.experimental_live_fps, 15);
+        assert_eq!(cfg.dock.minimized_preview_width, 260.0);
+        assert_eq!(cfg.dock.minimized_preview_height, 200.0);
+        let persisted: MacDeskConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!persisted.dock.minimized_preview);
+        assert!(persisted.dock.experimental_live_minimized);
+        assert_eq!(persisted.dock.experimental_live_fps, 15);
+        assert_eq!(persisted.dock.minimized_preview_width, 260.0);
+        assert_eq!(persisted.dock.minimized_preview_height, 200.0);
+        let legacy: MacDeskConfig = serde_json::from_str(r#"{"dock":{}}"#).unwrap();
+        assert!(!legacy.dock.experimental_live_minimized);
+        assert_eq!(legacy.dock.experimental_live_fps, 10);
+        assert_eq!(legacy.dock.minimized_preview_width, 224.0);
+        assert_eq!(legacy.dock.minimized_preview_height, 142.0);
+        // Turning live off automatically returns to the static last-frame mode.
+        SettingsView::apply_toggle(
+            &mut cfg,
+            "dock.experimentalLiveMinimized",
+            &mut Vec::new(),
+        );
+        assert!(!cfg.dock.experimental_live_minimized);
+        assert!(cfg.dock.minimized_preview);
+        // Toggling static off selects live instead; toggling it back returns to static.
+        SettingsView::apply_toggle(&mut cfg, "dock.minimizedPreview", &mut Vec::new());
+        assert!(!cfg.dock.minimized_preview);
+        assert!(cfg.dock.experimental_live_minimized);
+        SettingsView::apply_toggle(&mut cfg, "dock.minimizedPreview", &mut Vec::new());
+        assert!(cfg.dock.minimized_preview);
+        assert!(!cfg.dock.experimental_live_minimized);
+        // Legacy configs with both switches off normalize to the static mode on load.
+        let mut legacy = MacDeskConfig::default();
+        legacy.dock.minimized_preview = false;
+        legacy.dock.experimental_live_minimized = false;
+        legacy.dock.normalize_preview_modes();
+        assert!(legacy.dock.minimized_preview && !legacy.dock.experimental_live_minimized);
+        for keyword in [
+            "动态预览",
+            "临时还原",
+            "实时预览",
+            "动态预览帧率",
+            "预览窗口大小",
+            "卡片宽度",
+            "卡片高度",
+            "窗口高度",
+        ] {
+            assert!(SettingsView::search_matches(keyword).contains(&2), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn frame_rate_limits_round_trip_per_display_and_are_searchable() {
+        let mut cfg = MacDeskConfig::default();
+        let primary = r"\\.\DISPLAY1";
+        let secondary = r"\\.\DISPLAY2";
+        assert_eq!(cfg.frame_rate_limit_for_display(primary), "display");
+        assert_eq!(cfg.frame_rate_cap_for_display(primary), None);
+
+        cfg.set_frame_rate_limit_for_display(primary, "60");
+        cfg.set_frame_rate_limit_for_display(secondary, "120");
+        let persisted: MacDeskConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(persisted.frame_rate_cap_for_display(primary), Some(60));
+        assert_eq!(persisted.frame_rate_cap_for_display(secondary), Some(120));
+        assert_eq!(persisted.frame_rate_limit_for_display(r"\\.\DISPLAY3"), "display");
+
+        for (value, expected) in [("30", Some(30)), ("90", Some(90)), ("display", None)] {
+            cfg.set_frame_rate_limit_for_display(primary, value);
+            let persisted: MacDeskConfig =
+                serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(persisted.frame_rate_limit_for_display(primary), value);
+            assert_eq!(persisted.frame_rate_cap_for_display(primary), expected);
+            assert_eq!(persisted.frame_rate_cap_for_display(secondary), Some(120));
+        }
+
+        // Unknown/legacy values must not leave the UI on a non-selectable state.
+        cfg.set_frame_rate_limit_for_display(primary, "999");
+        assert_eq!(cfg.frame_rate_limit_for_display(primary), "display");
+        for keyword in ["帧率", "FPS", "刷新率", "跟随屏幕", "多屏", "每屏"] {
+            assert!(SettingsView::search_matches(keyword).contains(&0), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn lyrics_privacy_toggles_roundtrip_and_are_searchable() {
+        let mut cfg = MacDeskConfig::default();
+        assert!(cfg.island.lyrics_whitelist_enabled);
+        assert!(cfg.island.lyrics_ask_unknown);
+        SettingsView::apply_toggle(&mut cfg, "island.lyricsWhitelist", &mut Vec::new());
+        SettingsView::apply_toggle(&mut cfg, "island.lyricsAskUnknown", &mut Vec::new());
+        assert!(!cfg.island.lyrics_whitelist_enabled);
+        assert!(!cfg.island.lyrics_ask_unknown);
+        let persisted: MacDeskConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!persisted.island.lyrics_whitelist_enabled);
+        assert!(!persisted.island.lyrics_ask_unknown);
+        for keyword in ["白名单", "未知应用", "隐私"] {
+            assert!(SettingsView::search_matches(keyword).contains(&4), "{keyword}");
+        }
+        assert!(!cfg.subtitle_api.enabled);
+        SettingsView::apply_toggle(&mut cfg, "subtitleApi.enabled", &mut Vec::new());
+        assert!(cfg.subtitle_api.enabled);
+        let persisted: MacDeskConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(persisted.subtitle_api.enabled);
+        for keyword in ["字幕接口", "外部字幕", "API"] {
+            assert!(SettingsView::search_matches(keyword).contains(&4), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn dock_live_fps_row_is_gated_by_experimental_live_preview() {
+        let mut cfg = MacDeskConfig::default();
+        assert!(!cfg.dock.experimental_live_minimized);
+        // Off by default: the frame-rate row must not be rendered.
+        assert!(!SettingsView::dock_live_fps_row_visible(&cfg));
+        SettingsView::apply_toggle(
+            &mut cfg,
+            "dock.experimentalLiveMinimized",
+            &mut Vec::new(),
+        );
+        assert!(SettingsView::dock_live_fps_row_visible(&cfg));
+        assert!(!cfg.dock.minimized_preview, "live mode turns static capture off");
+        SettingsView::apply_choice(
+            &mut cfg,
+            "dock.experimentalLiveFps",
+            "15".into(),
+            &mut Vec::new(),
+        );
+        // Turning the experimental switch back off hides the row again, but keeps the saved value.
+        SettingsView::apply_toggle(
+            &mut cfg,
+            "dock.experimentalLiveMinimized",
+            &mut Vec::new(),
+        );
+        assert!(!SettingsView::dock_live_fps_row_visible(&cfg));
+        assert_eq!(cfg.dock.experimental_live_fps, 15);
+        // Turning live off auto-selects the static mode; its frame-rate row stays hidden.
+        assert!(cfg.dock.minimized_preview);
+        assert!(!SettingsView::dock_live_fps_row_visible(&cfg));
+    }
+
+    #[test]
+    fn lyrics_whitelist_ask_and_subtitle_api_rows_are_gated_by_auto_lyrics() {
+        let mut cfg = MacDeskConfig::default();
+        assert!(cfg.island.auto_lyrics);
+        assert!(SettingsView::lyrics_advanced_rows_visible(&cfg));
+        // Turning automatic lyrics matching off hides the whitelist / ask / subtitle API rows.
+        SettingsView::apply_toggle(&mut cfg, "island.autoLyrics", &mut Vec::new());
+        assert!(!cfg.island.auto_lyrics);
+        assert!(!SettingsView::lyrics_advanced_rows_visible(&cfg));
+        // Sub-values keep their own state while hidden and reappear unchanged.
+        cfg.subtitle_api.enabled = true;
+        cfg.island.lyrics_whitelist_enabled = false;
+        cfg.island.lyrics_ask_unknown = false;
+        SettingsView::apply_toggle(&mut cfg, "island.autoLyrics", &mut Vec::new());
+        assert!(cfg.island.auto_lyrics);
+        assert!(SettingsView::lyrics_advanced_rows_visible(&cfg));
+        assert!(cfg.subtitle_api.enabled);
+        assert!(!cfg.island.lyrics_whitelist_enabled);
+        assert!(!cfg.island.lyrics_ask_unknown);
+    }
+
+    #[test]
+    #[ignore = "requires isolated desktop"]
+    fn settings_rows_follow_parent_toggles_in_rendered_ui() -> anyhow::Result<()> {
+        fn has_hit(view: &SettingsView, pred: impl Fn(&SettingHit) -> bool) -> bool {
+            view.hits.iter().any(|(_, hit)| pred(hit))
+        }
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let snap = AppSnapshot::default();
+        let mut view = SettingsView::new()?;
+        view.win.set_bounds(0, 0, 900, 1400);
+
+        // Dock tab (2): the frame-rate row exists only while experimental live preview is on.
+        view.open_tab(2);
+        let mut cfg = MacDeskConfig::default();
+        assert!(!cfg.dock.experimental_live_minimized);
+        view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+        assert!(has_hit(&view, |h| matches!(h, SettingHit::Toggle("dock.experimentalLiveMinimized"))));
+        assert!(!has_hit(&view, |h| matches!(h, SettingHit::Choice("dock.experimentalLiveFps", _))));
+        SettingsView::apply_toggle(&mut cfg, "dock.experimentalLiveMinimized", &mut Vec::new());
+        assert!(cfg.dock.experimental_live_minimized && !cfg.dock.minimized_preview);
+        view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+        assert!(has_hit(&view, |h| matches!(h, SettingHit::Choice("dock.experimentalLiveFps", _))));
+        // Selecting static again turns live off and hides the frame-rate row.
+        SettingsView::apply_toggle(&mut cfg, "dock.minimizedPreview", &mut Vec::new());
+        assert!(cfg.dock.minimized_preview && !cfg.dock.experimental_live_minimized);
+        view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+        assert!(!has_hit(&view, |h| matches!(h, SettingHit::Choice("dock.experimentalLiveFps", _))));
+
+        // Island tab (4): whitelist / ask / lists / subtitle API + copy row exist only while
+        // auto lyrics matching is on.
+        view.open_tab(4);
+        let mut cfg = MacDeskConfig::default();
+        cfg.island.lyrics_whitelist = vec!["chrome.exe".into()];
+        cfg.island.lyrics_blocked = vec!["notepad.exe".into()];
+        cfg.subtitle_api.enabled = true;
+        view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+        for name in ["island.lyricsWhitelist", "island.lyricsAskUnknown", "subtitleApi.enabled"] {
+            assert!(has_hit(&view, |h| matches!(h, SettingHit::Toggle(k) if *k == name)), "{name} should be visible when autoLyrics is on");
+        }
+        assert!(has_hit(&view, |h| matches!(h, SettingHit::Action(AppAction::CopySubtitleApiInfo))));
+        assert!(has_hit(&view, |h| matches!(h, SettingHit::Action(AppAction::LyricsForgetApp(app)) if app == "chrome.exe")));
+        assert!(has_hit(&view, |h| matches!(h, SettingHit::Action(AppAction::LyricsForgetApp(app)) if app == "notepad.exe")));
+
+        cfg.island.auto_lyrics = false;
+        view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+        for name in ["island.lyricsWhitelist", "island.lyricsAskUnknown", "subtitleApi.enabled"] {
+            assert!(!has_hit(&view, |h| matches!(h, SettingHit::Toggle(k) if *k == name)), "{name} should be hidden when autoLyrics is off");
+        }
+        assert!(!has_hit(&view, |h| matches!(h, SettingHit::Action(AppAction::CopySubtitleApiInfo))));
+        assert!(!has_hit(&view, |h| matches!(h, SettingHit::Action(AppAction::LyricsForgetApp(_)))));
+        // The parent toggle itself and unrelated island rows remain visible.
+        assert!(has_hit(&view, |h| matches!(h, SettingHit::Toggle("island.autoLyrics"))));
+        assert!(has_hit(&view, |h| matches!(h, SettingHit::Toggle("island.enabled"))));
+        assert!(has_hit(&view, |h| matches!(h, SettingHit::Toggle("island.takeoverOsd"))));
+
+        cfg.island.auto_lyrics = true;
+        view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+        for name in ["island.lyricsWhitelist", "island.lyricsAskUnknown", "subtitleApi.enabled"] {
+            assert!(has_hit(&view, |h| matches!(h, SettingHit::Toggle(k) if *k == name)), "{name} should reappear when autoLyrics is on");
+        }
+        assert!(has_hit(&view, |h| matches!(h, SettingHit::Action(AppAction::CopySubtitleApiInfo))));
+
+        // Hide the test window.
+        view.open = false;
+        view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+        Ok(())
     }
 
     #[test]
@@ -4303,7 +4538,7 @@ mod tests {
 
     #[test]
     fn settings_search_matches_names_and_subtitles_case_insensitively() {
-        for keyword in ["灵动岛", "动态效果", "自动匹配歌词", "Dynamic Island", "OSD"] {
+        for keyword in ["灵动岛", "动态效果", "自动匹配歌词", "白名单", "Dynamic Island", "OSD"] {
             assert!(SettingsView::search_matches(keyword).contains(&4));
         }
         assert_eq!(SettingsView::search_matches("AI"), vec![6, 11]);
@@ -4312,65 +4547,6 @@ mod tests {
         assert_eq!(SettingsView::search_matches("自定义规则"), vec![6]);
         assert_eq!(SettingsView::search_matches("联动"), vec![6]);
         assert!(SettingsView::search_matches("没有这个页面").is_empty());
-    }
-
-    #[test]
-    fn frame_rate_limits_round_trip_per_display_and_are_searchable() {
-        let mut cfg = MacDeskConfig::default();
-        let primary = r"\\.\DISPLAY1";
-        let secondary = r"\\.\DISPLAY2";
-        assert_eq!(cfg.frame_rate_limit_for_display(primary), "display");
-        assert_eq!(cfg.frame_rate_cap_for_display(primary), None);
-
-        cfg.set_frame_rate_limit_for_display(primary, "60");
-        cfg.set_frame_rate_limit_for_display(secondary, "120");
-        let persisted: MacDeskConfig =
-            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(persisted.frame_rate_cap_for_display(primary), Some(60));
-        assert_eq!(persisted.frame_rate_cap_for_display(secondary), Some(120));
-        assert_eq!(persisted.frame_rate_limit_for_display(r"\\.\DISPLAY3"), "display");
-
-        for (value, expected) in [("30", Some(30)), ("90", Some(90)), ("display", None)] {
-            cfg.set_frame_rate_limit_for_display(primary, value);
-            let persisted: MacDeskConfig =
-                serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-            assert_eq!(persisted.frame_rate_limit_for_display(primary), value);
-            assert_eq!(persisted.frame_rate_cap_for_display(primary), expected);
-            assert_eq!(persisted.frame_rate_cap_for_display(secondary), Some(120));
-        }
-
-        cfg.set_frame_rate_limit_for_display(primary, "999");
-        assert_eq!(cfg.frame_rate_limit_for_display(primary), "display");
-        for keyword in ["帧率", "FPS", "刷新率", "跟随屏幕", "多屏", "每屏"] {
-            assert!(SettingsView::search_matches(keyword).contains(&0), "{keyword}");
-        }
-    }
-
-    #[test]
-    fn lyrics_privacy_toggles_roundtrip_and_are_searchable() {
-        let mut cfg = MacDeskConfig::default();
-        assert!(cfg.island.lyrics_whitelist_enabled);
-        assert!(cfg.island.lyrics_ask_unknown);
-        SettingsView::apply_toggle(&mut cfg, "island.lyricsWhitelist", &mut Vec::new());
-        SettingsView::apply_toggle(&mut cfg, "island.lyricsAskUnknown", &mut Vec::new());
-        assert!(!cfg.island.lyrics_whitelist_enabled);
-        assert!(!cfg.island.lyrics_ask_unknown);
-        let persisted: MacDeskConfig =
-            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert!(!persisted.island.lyrics_whitelist_enabled);
-        assert!(!persisted.island.lyrics_ask_unknown);
-        for keyword in ["白名单", "未知应用", "隐私"] {
-            assert!(SettingsView::search_matches(keyword).contains(&4), "{keyword}");
-        }
-        assert!(!cfg.subtitle_api.enabled);
-        SettingsView::apply_toggle(&mut cfg, "subtitleApi.enabled", &mut Vec::new());
-        assert!(cfg.subtitle_api.enabled);
-        let persisted: MacDeskConfig =
-            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert!(persisted.subtitle_api.enabled);
-        for keyword in ["字幕接口", "外部字幕", "API"] {
-            assert!(SettingsView::search_matches(keyword).contains(&4), "{keyword}");
-        }
     }
 
     #[test]

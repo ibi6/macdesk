@@ -250,6 +250,16 @@ dependencies = [
 name = "macdesk-guard"
 version = "1.8.7"
 dependencies = [
+ "macdesk-preview-lease",
+ "windows",
+]
+
+[[package]]
+name = "macdesk-preview-lease"
+version = "1.8.7"
+dependencies = [
+ "serde",
+ "serde_json",
  "windows",
 ]
 
@@ -262,6 +272,7 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "macdesk-core",
+ "macdesk-preview-lease",
  "parking_lot",
  "roxmltree",
  "serde",
