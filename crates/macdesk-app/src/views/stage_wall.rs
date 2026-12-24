@@ -8365,7 +8365,10 @@ mod tests {
             WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
         };
 
-        let mut view = StageWallView::new(1920, 1080)?;
+        // GitHub Windows runners commonly expose a 1024x768 desktop. Keep every fixture
+        // and Strip slot inside that box so an outgoing page is restored instead of being
+        // treated as having left the cockpit monitor.
+        let mut view = StageWallView::new(1024, 768)?;
         view.open = true;
         view.layout_mode = CockpitLayoutMode::Strip;
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
@@ -8377,10 +8380,10 @@ mod tests {
                     PCWSTR(class.as_ptr()),
                     PCWSTR::null(),
                     WS_OVERLAPPEDWINDOW,
-                    50 + n * 20,
-                    60 + n * 15,
-                    420,
-                    300,
+                    40 + n * 16,
+                    48 + n * 12,
+                    280,
+                    200,
                     None,
                     None,
                     None,
@@ -8392,12 +8395,12 @@ mod tests {
             let original = snapshot_real_window(id).expect("snapshot fixture");
             fixtures.push((id, original));
         }
-        let page0 = [(fixtures[0].0, ScreenRect { left: 20, top: 140, right: 620, bottom: 1000 }),
-                     (fixtures[1].0, ScreenRect { left: 640, top: 140, right: 1240, bottom: 1000 }),
-                     (fixtures[2].0, ScreenRect { left: 1260, top: 140, right: 1860, bottom: 1000 })];
-        let page1 = [(fixtures[3].0, ScreenRect { left: 20, top: 140, right: 620, bottom: 1000 }),
-                     (fixtures[4].0, ScreenRect { left: 640, top: 140, right: 1240, bottom: 1000 }),
-                     (fixtures[5].0, ScreenRect { left: 1260, top: 140, right: 1860, bottom: 1000 })];
+        let page0 = [(fixtures[0].0, ScreenRect { left: 16, top: 80, right: 320, bottom: 700 }),
+                     (fixtures[1].0, ScreenRect { left: 336, top: 80, right: 640, bottom: 700 }),
+                     (fixtures[2].0, ScreenRect { left: 656, top: 80, right: 960, bottom: 700 })];
+        let page1 = [(fixtures[3].0, ScreenRect { left: 16, top: 80, right: 320, bottom: 700 }),
+                     (fixtures[4].0, ScreenRect { left: 336, top: 80, right: 640, bottom: 700 }),
+                     (fixtures[5].0, ScreenRect { left: 656, top: 80, right: 960, bottom: 700 })];
 
         assert!(!view.reconcile_real_windows(&page0));
         assert_eq!(view.pending_real_promotions.len(), 3);
