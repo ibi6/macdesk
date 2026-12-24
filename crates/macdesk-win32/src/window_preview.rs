@@ -17,7 +17,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, ROP_CODE, SRCCOPY,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -30,7 +30,6 @@ use windows_core::Interface;
 /// Longest edge keeps thumbnails crisp at high DPI without wasting VRAM.
 pub const PREVIEW_MAX_WIDTH: u32 = 480;
 pub const PREVIEW_MAX_HEIGHT: u32 = 320;
-const CAPTUREBLT: u32 = 0x4000_0000;
 
 struct Dib {
     dc: HDC,
@@ -297,7 +296,9 @@ pub fn capture_snapshot_timed(hwnd_id: isize, conversion_us: &mut u64) -> Option
         };
         // A screen DC is origin-anchored at the primary monitor; virtual-desktop
         // coordinates (negative on monitors left/above the primary) go straight in.
-        let copied = BitBlt(dib.dc, 0, 0, width, height, Some(screen), left, top, SRCCOPY | ROP_CODE(CAPTUREBLT)).is_ok();
+        // SRCCOPY only: CAPTUREBLT forces DWM to include layered windows and can
+        // stall the compositor for the whole desktop while this rolling capture runs.
+        let copied = BitBlt(dib.dc, 0, 0, width, height, Some(screen), left, top, SRCCOPY).is_ok();
         ReleaseDC(None, screen);
         if !copied || GetForegroundWindow() != hwnd || IsIconic(hwnd).as_bool() {
             return None;

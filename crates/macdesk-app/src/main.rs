@@ -6644,9 +6644,10 @@ fn run() -> anyhow::Result<()> {
                 logger.warn(
                     "perf",
                     format!(
-                        "帧看门狗: 本轮耗时 {work_ms:.0}ms（消息泵 {t_pump_ms:.0} | tick {:.0} | 渲染/提交 {:.0}）animating={} menubar={anim_menubar} dock={anim_dock} island={anim_island} overlays={anim_overlays} stage={} settings={} gallery={} popover={} windows={}）",
+                        "帧看门狗: 本轮耗时 {work_ms:.0}ms（消息泵 {t_pump_ms:.0} | tick {:.0} | 渲染/提交 {:.0} | 预览截屏 {}ms）animating={} menubar={anim_menubar} dock={anim_dock} island={anim_island} overlays={anim_overlays} stage={} settings={} gallery={} popover={} windows={}）",
                         t_tick_ms - t_pump_ms,
                         t_render_ms - t_tick_ms,
+                        worker::last_preview_capture_ms(),
                         anim_menubar || anim_dock || anim_island || anim_overlays,
                         stage_wall.open,
                         settings.win.visible,
@@ -6760,7 +6761,15 @@ fn run() -> anyhow::Result<()> {
                     }
                     last_warp_anim_at = Instant::now();
                 }
+                let flush_started = Instant::now();
                 let _ = DwmFlush();
+                let flush_ms = flush_started.elapsed().as_secs_f32() * 1000.0;
+                if flush_ms > 200.0 {
+                    logger.warn(
+                        "perf",
+                        format!("DwmFlush 耗时 {flush_ms:.0}ms（预览截屏 {}ms）", worker::last_preview_capture_ms()),
+                    );
+                }
                 woke_from_sleep = false;
             } else {
                 let sleep_ms = if session_locked || snap.shell_suspended() {

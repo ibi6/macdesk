@@ -85,6 +85,11 @@ static FALLBACK_US: AtomicU64 = AtomicU64::new(0);
 static FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
 static PREVIEW_HITS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_US: AtomicU64 = AtomicU64::new(0);
+static LAST_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn last_preview_capture_ms() -> u64 {
+    LAST_CAPTURE_MS.load(Ordering::Relaxed)
+}
 
 pub fn smoke_counters() -> String {
     format!("scans={} scan_us={} changed={} captures={} capture_us={} conversion_us={} peripheral_queries={} peripheral_us={} fallback_calls={} fallback_us={} cache_hits={}",
@@ -394,7 +399,9 @@ fn capture_live_preview(hwnd: isize) -> Option<IconBitmap> {
     let result = macdesk_win32::window_preview::capture_snapshot_timed(hwnd, &mut conversion);
     CONVERSION_US.fetch_add(conversion, Ordering::Relaxed);
     CAPTURES.fetch_add(1, Ordering::Relaxed);
-    CAPTURE_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let elapsed = started.elapsed();
+    CAPTURE_US.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    LAST_CAPTURE_MS.store(elapsed.as_millis() as u64, Ordering::Relaxed);
     result.filter(|_| macdesk_win32::windows::window_belongs_to_process(hwnd, owner))
 }
 
@@ -466,6 +473,8 @@ fn scan_fallback(unchanged: u8, hook_running: bool) -> Duration {
 const PREVIEW_ROLL_INTERVAL: Duration = Duration::from_millis(350);
 
 const IDLE_PREVIEW_INTERVAL: Duration = Duration::from_secs(3);
+const SLOW_CAPTURE_MS: u64 = 200;
+const SLOW_CAPTURE_BACKOFF: Duration = Duration::from_secs(3);
 
 fn preview_interval(unchanged: u8, idle_ms: u32) -> Duration {
     // A playing video changes every frame even when nobody is interacting.
@@ -481,6 +490,14 @@ fn preview_interval(unchanged: u8, idle_ms: u32) -> Duration {
         0..=2 => PREVIEW_ROLL_INTERVAL,
         3..=5 => PREVIEW_ROLL_INTERVAL * 3,
         _ => PREVIEW_ROLL_INTERVAL * 6,
+    }
+}
+
+fn preview_interval_after_capture(base: Duration, capture_ms: u64) -> Duration {
+    if capture_ms >= SLOW_CAPTURE_MS {
+        base.max(SLOW_CAPTURE_BACKOFF)
+    } else {
+        base
     }
 }
 
@@ -2581,8 +2598,11 @@ impl BackgroundRuntime {
                                     unchanged = update_visible_preview(&preview_cache_h, fg) == Some(false);
                                 }
                                 unchanged_frames = if unchanged { unchanged_frames.saturating_add(1) } else { 0 };
-                                let interval = preview_interval(unchanged_frames, idle_ms);
-                                preview_idle = interval == IDLE_PREVIEW_INTERVAL;
+                                let interval = preview_interval_after_capture(
+                                    preview_interval(unchanged_frames, idle_ms),
+                                    last_preview_capture_ms(),
+                                );
+                                preview_idle = interval >= IDLE_PREVIEW_INTERVAL;
                                 next_preview_capture = Some(Instant::now() + interval);
                             }
                             for (event, hwnd) in window_events {
@@ -3541,6 +3561,18 @@ mod window_preview_tests {
         assert_eq!(preview_interval(0, 4999), PREVIEW_ROLL_INTERVAL);
         assert_eq!(preview_interval(0, 5000), Duration::from_secs(3));
         assert_eq!(preview_interval(255, 60_000), Duration::from_secs(3));
+        assert_eq!(
+            preview_interval_after_capture(Duration::from_millis(350), 12),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            preview_interval_after_capture(Duration::from_millis(350), 200),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            preview_interval_after_capture(Duration::from_secs(3), 450),
+            Duration::from_secs(3)
+        );
     }
 
     #[test]

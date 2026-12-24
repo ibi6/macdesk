@@ -197,6 +197,20 @@ fn hook_state() -> &'static Mutex<HookState> {
     STATE.get_or_init(|| Mutex::new(HookState::default()))
 }
 
+/// Low-level hooks must never wait on a mutex. If the UI thread is inside a slow
+/// Win32/DWM call while holding this lock, a blocking `lock()` would freeze keyboard
+/// input for the whole desktop until that call returns.
+fn try_hook_state() -> Option<parking_lot::MutexGuard<'static, HookState>> {
+    hook_state().try_lock()
+}
+
+fn try_compiled_hotkeys() -> Option<CompiledHotkeys> {
+    COMPILED_HOTKEYS
+        .get_or_init(|| Mutex::new(CompiledHotkeys::default()))
+        .try_lock()
+        .map(|guard| *guard)
+}
+
 /// Clears latched modifier/swallow state (called on desktop session unlock / power resume).
 pub fn reset_hook_state() {
     if let Some(lock) = STATE.get() {
@@ -285,8 +299,10 @@ fn send_key_inputs(items: &[(u16, bool)]) {
 
 fn emit(ev: HotkeyEvent) {
     if let Some(lock) = HOOK_TX.get() {
-        if let Some(tx) = lock.lock().as_ref() {
-            let _ = tx.try_send(ev);
+        if let Some(guard) = lock.try_lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.try_send(ev);
+            }
         }
     }
     let h = WAKE_HWND.load(Ordering::Relaxed);
@@ -300,8 +316,10 @@ fn emit(ev: HotkeyEvent) {
 
 fn enqueue_mask(cmd: MaskCmd) {
     if let Some(lock) = MASK_TX.get() {
-        if let Some(tx) = lock.lock().as_ref() {
-            let _ = tx.try_send(cmd);
+        if let Some(guard) = lock.try_lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.try_send(cmd);
+            }
         }
     }
 }
@@ -324,7 +342,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             }
             if NATIVE_COMPATIBILITY_BYPASS.load(Ordering::Relaxed) {
                 {
-                    let mut state = hook_state().lock();
+                    let Some(mut state) = try_hook_state() else {
+                        return CallNextHookEx(None, code, wparam, lparam);
+                    };
                     state.win_down = false;
                     state.other_key = false;
                     state.win_down_at = None;
@@ -365,10 +385,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             }
 
             // 2. Win Key Pure-Tap vs Win+Combo State Machine (zero broken Win+D / Win+E / Win+Shift+S!)
-            let st_lock = hook_state();
-
             if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
-                let mut st = st_lock.lock();
+                let Some(mut st) = try_hook_state() else {
+                    return CallNextHookEx(None, code, wparam, lparam);
+                };
                 if is_down {
                     if !st.win_down {
                         st.win_down = true;
@@ -403,7 +423,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             }
 
             {
-                let mut st = st_lock.lock();
+                let Some(mut st) = try_hook_state() else {
+                    return CallNextHookEx(None, code, wparam, lparam);
+                };
                 let stale_win = st
                     .win_down_at
                     .is_some_and(|t| t.elapsed() > Duration::from_secs(10));
@@ -441,9 +463,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         && !FULLSCREEN_BYPASS.load(Ordering::Relaxed)
                         && GLOBAL_HOTKEYS_ENABLED.load(Ordering::Relaxed)
                     {
-                        let hk = *COMPILED_HOTKEYS
-                            .get_or_init(|| Mutex::new(CompiledHotkeys::default()))
-                            .lock();
+                        let Some(hk) = try_compiled_hotkeys() else {
+                            return CallNextHookEx(None, code, wparam, lparam);
+                        };
                         let ev = if CompiledHotkeys::matches(
                             hk.launchpad, win, ctrl, alt, shift, vk,
                         ) {
@@ -529,9 +551,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 && !FULLSCREEN_BYPASS.load(Ordering::Relaxed)
                 && GLOBAL_HOTKEYS_ENABLED.load(Ordering::Relaxed)
             {
-                let hk = *COMPILED_HOTKEYS
-                    .get_or_init(|| Mutex::new(CompiledHotkeys::default()))
-                    .lock();
+                let Some(hk) = try_compiled_hotkeys() else {
+                    return CallNextHookEx(None, code, wparam, lparam);
+                };
                 let mut ev: Option<HotkeyEvent> = None;
                 if CompiledHotkeys::matches(hk.launchpad, false, ctrl, alt, shift, vk) {
                     ev = Some(HotkeyEvent::ToggleLaunchpad);
@@ -554,7 +576,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 }
 
                 if let Some(event) = ev {
-                    st_lock.lock().swallowed_hotkey_vk = vk;
+                    let Some(mut st) = try_hook_state() else {
+                        return CallNextHookEx(None, code, wparam, lparam);
+                    };
+                    st.swallowed_hotkey_vk = vk;
                     if alt {
                         // Mask pure Alt release so the foreground app doesn't focus its Win32 menu bar.
                         enqueue_mask(MaskCmd::MaskOnly);
