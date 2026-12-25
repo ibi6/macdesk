@@ -103,6 +103,9 @@ pub(super) fn search<'a>(
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_lowercase();
+        let reading = macdesk_win32::pinyin::reading(&app.name);
+        let compact: String = query.chars().filter(|c| c.is_alphanumeric()).collect();
+        let pinyin_rank = macdesk_core::pinyin::hit(&app.name, &reading, &compact);
         let rank = if name == query {
             0
         } else if stem == query {
@@ -111,8 +114,20 @@ pub(super) fn search<'a>(
             2
         } else if name.contains(&query) || stem.contains(&query) {
             3
-        } else if terms.len() > 1 && terms.iter().all(|t| name.contains(t) || stem.contains(t)) {
+        } else if pinyin_rank == Some(0) {
             4
+        } else if pinyin_rank == Some(1) {
+            5
+        } else if pinyin_rank == Some(2) {
+            6
+        } else if terms.len() > 1
+            && terms.iter().all(|term| {
+                name.contains(term)
+                    || stem.contains(term)
+                    || macdesk_core::pinyin::hit(&app.name, &reading, term).is_some()
+            })
+        {
+            7
         } else {
             continue;
         };
@@ -237,6 +252,28 @@ mod tests {
         assert_eq!(paths("代  CODE"), ["Code.exe"]);
         assert_eq!(paths("editor code"), ["b.exe"]);
         assert!(paths("editor missing").is_empty());
+    }
+
+    #[test]
+    fn search_finds_chinese_apps_by_pinyin_and_initials() {
+        let catalog = [
+            app("微信", "wechat.exe"),
+            app("企业微信", "wecom.exe"),
+            app("网易云音乐", "cloudmusic.exe"),
+            app("Visual Studio Code", "code.exe"),
+        ];
+        let config = LaunchpadConfig::default();
+        let paths = |q| {
+            search(&catalog, &config, None, q)
+                .iter()
+                .map(|a| a.path.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths("wx")[0], "wechat.exe");
+        assert!(paths("weixin").contains(&"wechat.exe"));
+        assert!(paths("qywx").contains(&"wecom.exe"));
+        assert!(paths("wyyyy").contains(&"cloudmusic.exe") || paths("wangyiyun").contains(&"cloudmusic.exe"));
+        assert_eq!(paths("vsc")[0], "code.exe");
     }
 
     #[test]

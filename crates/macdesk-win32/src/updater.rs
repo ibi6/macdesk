@@ -406,7 +406,34 @@ pub fn stage_portable_update(
     let _ = fs::remove_dir_all(&staging);
     result?;
     let _ = fs::remove_file(zip);
+    let _ = fs::write(install_dir.join(".macdesk-update-pending"), b"pending");
     Ok(install_dir.join("macdesk.exe"))
+}
+
+pub fn update_pending(install_dir: &Path) -> bool {
+    install_dir.join(".macdesk-update-pending").is_file()
+        && install_dir.join(".macdesk-backup").join("macdesk.exe").is_file()
+}
+
+pub fn confirm_portable_update(install_dir: &Path) {
+    let _ = fs::remove_file(install_dir.join(".macdesk-update-pending"));
+}
+
+/// Put the previous portable files back after a newly installed build fails to start.
+pub fn rollback_portable_update(install_dir: &Path) -> Result<()> {
+    let backup = install_dir.join(".macdesk-backup");
+    ensure!(backup.join("macdesk.exe").is_file(), "没有可恢复的上一版程序");
+    for name in ["macdesk.exe", "macdesk-guard.exe", "恢复Windows任务栏.bat", "readme.txt", "macdesk_trayhook.dll"] {
+        let from = backup.join(name);
+        if from.is_file() {
+            let to = install_dir.join(name);
+            let _ = fs::remove_file(&to);
+            fs::rename(&from, &to).with_context(|| format!("无法恢复 {name}"))?;
+        }
+    }
+    confirm_portable_update(install_dir);
+    let _ = fs::remove_dir_all(&backup);
+    Ok(())
 }
 
 fn replace_portable_files(source: &Path, install: &Path) -> Result<()> {

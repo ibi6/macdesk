@@ -750,6 +750,7 @@ fn wrap_actions_on_monitor(actions: &mut [AppAction], monitor: ScreenRect, botto
             action,
             AppAction::LaunchPath(_)
                 | AppAction::LaunchNewInstance(_)
+                | AppAction::LaunchJump { .. }
                 | AppAction::OpenFinder
                 | AppAction::OpenDownloadsFolder
                 | AppAction::FocusWindow(_)
@@ -1083,6 +1084,9 @@ fn run() -> anyhow::Result<()> {
             GITHUB_URL
         ),
     );
+    if let Ok(dir) = macdesk_win32::updater::install_dir() {
+        macdesk_win32::updater::confirm_portable_update(&dir);
+    }
     let (mut mon_rect, _) = get_primary_monitor_rects();
     let mut screen_w = mon_rect.width().max(1280);
     let mut screen_h = mon_rect.height().max(720);
@@ -1201,7 +1205,11 @@ fn run() -> anyhow::Result<()> {
             0
         };
         let preserve_tb = cfg.taskbar.mode == "normal";
+        macdesk_win32::desktop_icons::remember();
         let changed = set_primary_work_area_insets(top_px, bottom_px, preserve_tb);
+        if changed {
+            macdesk_win32::desktop_icons::restore();
+        }
         if refit || changed {
             refit_maximized_windows_to_work_area(own, &cfg.compatibility);
         }
@@ -1225,11 +1233,13 @@ fn run() -> anyhow::Result<()> {
             } else {
                 0
             };
+        macdesk_win32::desktop_icons::remember();
         let _ = set_primary_work_area_insets(
             top_px,
             bottom_px,
             cfg_store.data.taskbar.mode == "normal",
         );
+        macdesk_win32::desktop_icons::restore();
     }
     if cfg_store.data.night_shift.enabled && !is_test_run {
         set_night_shift(true, cfg_store.data.night_shift.warmth);
@@ -1987,6 +1997,23 @@ fn run() -> anyhow::Result<()> {
                         popovers.dirty = true;
                     }
                 }
+                WorkerEvent::WifiUpdated(wifi) => {
+                    snap.wifi = macdesk_core::state::WifiSnapshot {
+                        available: wifi.available,
+                        radio_on: wifi.radio_on,
+                        error: wifi.error,
+                        networks: wifi.networks.into_iter().map(|n| macdesk_core::state::WifiNetwork {
+                            ssid: n.ssid,
+                            signal: n.signal,
+                            secured: n.secured,
+                            connected: n.connected,
+                            saved: n.saved,
+                        }).collect(),
+                    };
+                    if matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
+                        popovers.dirty = true;
+                    }
+                }
                 WorkerEvent::SeekCompleted(track, accepted) => {
                     if track == media_track(&snap.media) {
                         if !accepted { logger.debug("media", "播放器拒绝跳转，保持实际播放进度"); }
@@ -2490,7 +2517,8 @@ fn run() -> anyhow::Result<()> {
                         && (stage_wall.wants_capture(hwnd, &request)
                             || secondary_stage_walls.iter().any(|wall| wall.wants_capture(hwnd, &request)))
                         && macdesk_win32::windows::window_belongs_to_process(hwnd, request.pid)
-                        && macdesk_win32::windows::is_window_minimized(hwnd)
+                        && (macdesk_win32::windows::is_window_minimized(hwnd)
+                            || macdesk_win32::window_preview::cold_capture_active(hwnd))
                     {
                         if let Some(bitmap) = gpu.create_preview_bitmap(bmp.width, bmp.height, &bmp.pixels) {
                             for wall in std::iter::once(&mut stage_wall).chain(secondary_stage_walls.iter_mut()) {
@@ -3255,6 +3283,7 @@ fn run() -> anyhow::Result<()> {
                     popovers.toggle_on_dock_monitor(ActivePopover::ControlCenter { anchor_x: ax }, dock_monitor);
                     if matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
                         bg.send(WorkerCommand::LoadAudioAndBrightness);
+                        bg.send(WorkerCommand::ScanWifi);
                     }
                 }
                 AppAction::ToggleCalendar(ax) => {
@@ -4325,6 +4354,14 @@ fn run() -> anyhow::Result<()> {
                 AppAction::LaunchPath(p) | AppAction::LaunchNewInstance(p) if qa_panel.as_deref() == Some("launchpad") => {
                     logger.info("qa", format!("Launchpad selection: {p}"));
                 }
+                AppAction::LaunchJump { target, args } => {
+                    bg.send(WorkerCommand::LaunchApp { mode: LaunchMode::WakeOrLaunch, path: target, args, monitor: launch_monitor });
+                }
+                AppAction::ScanWifi => bg.send(WorkerCommand::ScanWifi),
+                AppAction::ConnectWifi { ssid, password } => {
+                    bg.send(WorkerCommand::ConnectWifi { ssid, password });
+                }
+                AppAction::DisconnectWifi => bg.send(WorkerCommand::DisconnectWifi),
                 AppAction::LaunchPath(ref p) | AppAction::LaunchNewInstance(ref p) => {
                     let mode = if matches!(act, AppAction::LaunchNewInstance(_)) {
                         LaunchMode::NewInstance
@@ -6051,9 +6088,39 @@ fn run() -> anyhow::Result<()> {
                 command.current_dir(dir);
             }
             match command.arg("--relaunch").spawn() {
-                Ok(child) => {
+                Ok(mut child) => {
                     logger.info("updater", format!("已启动新版本 (pid={})", child.id()));
-                    break;
+                    let deadline = Instant::now() + Duration::from_secs(12);
+                    let mut failed = false;
+                    while Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                logger.warn("updater", format!("新版本提前退出（{status}）"));
+                                failed = true;
+                                break;
+                            }
+                            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+                            Err(_) => break,
+                        }
+                    }
+                    if failed {
+                        if let Ok(dir) = macdesk_win32::updater::install_dir() {
+                            if let Err(err) = macdesk_win32::updater::rollback_portable_update(&dir) {
+                                logger.warn("updater", format!("恢复上一版失败（{err:#}）"));
+                            } else {
+                                logger.info("updater", "新版本未能启动，已换回上一版");
+                            }
+                        }
+                        let effects = update_flow.restart_failed("新版本未能启动，已换回上一版".into());
+                        run_update_effects(
+                            effects, &mut update_flow, &bg, &logger, &mut overlays,
+                            &mut cfg_store,
+                        );
+                        snap.update = update_flow.status().clone();
+                        settings.dirty = true;
+                    } else {
+                        break;
+                    }
                 }
                 Err(err) => {
                     logger.warn("updater", format!("启动新版本失败（{err}）"));
@@ -6956,6 +7023,7 @@ fn run() -> anyhow::Result<()> {
         } else {
             restore_default_work_area(get_taskbar_auto_hide());
         }
+        macdesk_win32::desktop_icons::restore();
     }
     if let Some(ref mut g) = guard {
         if !end_session_restored {

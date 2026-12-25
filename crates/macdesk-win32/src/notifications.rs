@@ -157,6 +157,74 @@ impl Drop for NotificationDirWatcher {
     }
 }
 
+fn read_listener_notifications(limit: usize) -> Option<Vec<NotificationItem>> {
+    use windows::UI::Notifications::Management::{
+        UserNotificationListener, UserNotificationListenerAccessStatus,
+    };
+    let listener = UserNotificationListener::Current().ok()?;
+    let status = listener.GetAccessStatus().ok()?;
+    let status = if status == UserNotificationListenerAccessStatus::Unspecified {
+        listener.RequestAccessAsync().ok()?.join().ok()?
+    } else {
+        status
+    };
+    if status != UserNotificationListenerAccessStatus::Allowed {
+        return None;
+    }
+    let list = listener
+        .GetNotificationsAsync(windows::UI::Notifications::NotificationKinds::Toast)
+        .ok()?
+        .join()
+        .ok()?;
+    let mut out = Vec::new();
+    let count = list.Size().ok()? as usize;
+    for i in 0..count.min(limit.clamp(1, 40)) {
+        let Ok(note) = list.GetAt(i as u32) else { continue };
+        let id = note.Id().unwrap_or(0) as i64;
+        let app = note
+            .AppInfo()
+            .ok()
+            .and_then(|info| info.DisplayInfo().ok())
+            .and_then(|display| display.DisplayName().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let visual = note.Notification().ok().and_then(|n| n.Visual().ok());
+        let mut texts = Vec::new();
+        if let Some(visual) = visual {
+            if let Ok(bindings) = visual.Bindings() {
+                for binding in bindings {
+                    if let Ok(elements) = binding.GetTextElements() {
+                        for element in elements {
+                            if let Ok(text) = element.Text() {
+                                let text = text.to_string();
+                                if !text.trim().is_empty() {
+                                    texts.push(text);
+                                }
+                            }
+                        }
+                    }
+                    if !texts.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if texts.is_empty() {
+            continue;
+        }
+        let created = note.CreationTime().ok().map(|t| t.UniversalTime).unwrap_or(0);
+        let unix_sec = ((created / 10_000_000) - 11_644_473_600).max(0);
+        out.push(NotificationItem {
+            id,
+            app_name: map_friendly_notif_app(&app),
+            title: texts[0].clone(),
+            body: texts.get(1..).unwrap_or(&[]).join(" "),
+            timestamp_sec: unix_sec,
+        });
+    }
+    Some(out)
+}
+
 /// Reads Windows notifications ONLY when `wpndatabase.db` or `wpndatabase.db-wal` actually changed.
 /// Returns `None` with ZERO disk reads/writes when unchanged!
 pub fn read_windows_notifications_if_changed(
@@ -167,7 +235,9 @@ pub fn read_windows_notifications_if_changed(
     if last_stamp.as_ref() == Some(&cur) {
         return None;
     }
-    let items = read_windows_notifications(limit);
+    let items = read_listener_notifications(limit)
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(|| read_windows_notifications(limit));
     *last_stamp = Some(cur);
     Some(items)
 }

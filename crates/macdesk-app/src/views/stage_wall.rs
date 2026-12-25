@@ -62,6 +62,14 @@ fn stage_card_content_mode(win: &WindowInfo, native_only: bool) -> StageCardCont
     }
 }
 
+/// Cold capture briefly restores a minimized window, and the scanner can lag one
+/// frame behind the re-minimize. Either case must keep the card on its frozen frame.
+fn stage_window_held_minimized(win: &WindowInfo) -> bool {
+    win.minimized
+        || is_window_minimized(win.hwnd)
+        || macdesk_win32::window_preview::cold_capture_active(win.hwnd)
+}
+
 /// True when a physical monitor rect fully contains the minimized window's restore rect, so a
 /// topmost cockpit covering exactly that monitor can temporarily restore it invisibly.
 fn stage_restore_rect_covered(monitor: ScreenRect, hwnd: isize) -> bool {
@@ -1124,7 +1132,7 @@ fn window_info_on_monitor(
     owner_monitor: ScreenRect,
     monitors: &[ScreenRect],
 ) -> bool {
-    let rect = if win.minimized {
+    let rect = if stage_window_held_minimized(win) {
         window_restore_rect(win.hwnd)
     } else {
         win.rect
@@ -2587,7 +2595,8 @@ impl StageWallView {
         // Minimized windows are parked off-screen; their restore placement is the only
         // trustworthy monitor owner. Only fall back to the primary wall when Windows
         // cannot supply a usable rectangle at all.
-        let rect = if win.minimized {
+        let held_minimized = stage_window_held_minimized(win);
+        let rect = if held_minimized {
             window_restore_rect(win.hwnd)
         } else {
             win.rect
@@ -2596,7 +2605,7 @@ impl StageWallView {
             Some(rect) => {
                 best_visible_monitor(rect, monitors).is_some_and(|owner| Some(owner) == target)
             }
-            None => !self.secondary && (win.minimized || win.rect.is_none()),
+            None => !self.secondary && (held_minimized || win.rect.is_none()),
         }
     }
 
@@ -4711,8 +4720,9 @@ impl StageWallView {
             !self.native_paths.contains_key(hwnd)
                 && (force_real || self.pending_activate_hwnd == Some(*hwnd)
                     || self.original_snapshots.contains_key(hwnd)
-                    || (!visible.iter().any(|w| w.hwnd == *hwnd && w.minimized)
+                    || (!visible.iter().any(|w| w.hwnd == *hwnd && stage_window_held_minimized(w))
                         && !macdesk_win32::windows::is_window_minimized(*hwnd)
+                        && !macdesk_win32::window_preview::cold_capture_active(*hwnd)
                         && !self.auto_live.contains_key(hwnd)
                         && !self.live_preview.as_ref().is_some_and(|live| live.hwnd == *hwnd)))
         });
@@ -5999,7 +6009,7 @@ impl StageWallView {
                         // open), or after the bounded DWM lease attempts were exhausted. The
                         // source stays on its own monitor, invisible (alpha-0 layered), while
                         // frames are drawn directly into the card.
-                        let source_minimized = win.minimized
+                        let source_minimized = stage_window_held_minimized(win)
                             || macdesk_win32::window_preview::offscreen_preview_active(win.hwnd);
                         let hidden_live = automatic
                             && !native_only
@@ -6037,18 +6047,29 @@ impl StageWallView {
                             }
                             continue;
                         }
+                        let cold_capture =
+                            macdesk_win32::window_preview::cold_capture_active(win.hwnd);
                         let live_expected = automatic
                             && win.minimized
+                            && !cold_capture
                             && !self.auto_suppressed.contains_key(&win.hwnd)
                             && !self.auto_attempted.contains(&(win.hwnd, win.pid))
                             && stage_restore_rect_covered(stage_monitor_rect, win.hwnd);
-                        let mode = stage_card_content_mode_with_live(
-                            win,
-                            native_only,
-                            live_owned,
-                            live_expected,
-                            source_iconic || (live_owned && !live_settled),
-                        );
+                        let mode = if !native_only
+                            && !live_owned
+                            && (cold_capture
+                                || (!win.minimized && is_window_minimized(win.hwnd)))
+                        {
+                            StageCardContentMode::MinimizedFrame
+                        } else {
+                            stage_card_content_mode_with_live(
+                                win,
+                                native_only,
+                                live_owned,
+                                live_expected,
+                                source_iconic || (live_owned && !live_settled),
+                            )
+                        };
                         card_diag.push(format!(
                             "{:x}:{:?} vp={:.0},{:.0},{:.0}x{:.0}",
                             win.hwnd, mode, vp.x, vp.y, vp.w, vp.h
@@ -6198,8 +6219,11 @@ impl StageWallView {
         self.hidden_live_frames
             .retain(|hwnd, _| self.hidden_live_wanted.contains_key(hwnd));
 
-        self.preview_cards.retain(|hwnd, card| requested_minimized_previews.iter()
-            .any(|&(h, pid, _, _)| h == *hwnd && card.request.pid == pid));
+        self.preview_cards.retain(|hwnd, card| {
+            macdesk_win32::window_preview::cold_capture_active(*hwnd)
+                || requested_minimized_previews.iter()
+                    .any(|&(h, pid, _, _)| h == *hwnd && card.request.pid == pid)
+        });
         let count = requested_minimized_previews.len();
         for (hwnd, pid, w, h) in requested_minimized_previews {
             let bounds = stage_bounds(w, h, count);
@@ -8531,6 +8555,10 @@ mod tests {
             stage_card_content_mode_with_live(&win, false, false, false, false),
             StageCardContentMode::DwmLive
         );
+        macdesk_win32::window_preview::set_cold_capture_active_for_test(win.hwnd, true);
+        assert!(stage_window_held_minimized(&win));
+        macdesk_win32::window_preview::set_cold_capture_active_for_test(win.hwnd, false);
+        assert!(!stage_window_held_minimized(&win));
         assert_eq!(
             stage_card_content_mode_with_live(&win, true, true, true, true),
             StageCardContentMode::NativeOpen

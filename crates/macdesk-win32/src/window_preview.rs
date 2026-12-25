@@ -950,6 +950,53 @@ pub fn capture_window_modern_fit(hwnd_id: isize, bounds: (u32, u32)) -> Option<I
     capture_window_print_fit(hwnd_id, bounds)
 }
 
+/// Windows currently restored only for a Stage Wall cold capture. The scanner sees
+/// `IsIconic == false` during that brief restore; callers must keep treating the
+/// source as minimized until the original placement is put back.
+static COLD_CAPTURES: std::sync::LazyLock<Mutex<std::collections::HashSet<isize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+struct ColdCaptureMark {
+    hwnd: isize,
+}
+
+impl ColdCaptureMark {
+    fn begin(hwnd: isize) -> Self {
+        COLD_CAPTURES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(hwnd);
+        Self { hwnd }
+    }
+}
+
+impl Drop for ColdCaptureMark {
+    fn drop(&mut self) {
+        COLD_CAPTURES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.hwnd);
+    }
+}
+
+/// True while `capture_minimized_window_preview` has the window temporarily restored.
+pub fn cold_capture_active(hwnd_id: isize) -> bool {
+    hwnd_id != 0
+        && COLD_CAPTURES
+            .lock()
+            .map_or(false, |active| active.contains(&hwnd_id))
+}
+
+/// Test hook: Cargo does not enable a dependency's `cfg(test)` for downstream crates.
+pub fn set_cold_capture_active_for_test(hwnd_id: isize, active: bool) {
+    let mut captures = COLD_CAPTURES.lock().unwrap_or_else(|err| err.into_inner());
+    if active {
+        captures.insert(hwnd_id);
+    } else {
+        captures.remove(&hwnd_id);
+    }
+}
+
 struct MinimizedPlacementGuard {
     hwnd: HWND,
     placement: WINDOWPLACEMENT,
@@ -1019,6 +1066,9 @@ pub fn capture_minimized_window_preview(hwnd_id: isize, target_aspect: f32) -> O
         {
             return None;
         }
+        // Mark before the restore so the Stage Wall never treats this source as a
+        // live desktop window and restarts the cold capture in a loop.
+        let _cold = ColdCaptureMark::begin(hwnd_id);
         let mut guard = MinimizedPlacementGuard {
             hwnd,
             placement,

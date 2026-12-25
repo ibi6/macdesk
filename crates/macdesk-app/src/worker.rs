@@ -668,6 +668,9 @@ pub enum WorkerCommand {
     ReleaseIdleResources,
     LoadWallpapers,
     LoadAudioAndBrightness,
+    ScanWifi,
+    ConnectWifi { ssid: String, password: String },
+    DisconnectWifi,
     LoadLogs,
     RefreshOsEnv,
     RefreshNotifications,
@@ -806,6 +809,7 @@ pub enum WorkerEvent {
     OutputChanged(String, String),
     CoverReady(u64, Option<Vec<u8>>),
     AudioUpdated(Box<AudioState>),
+    WifiUpdated(macdesk_win32::wifi::WifiSnapshot),
     SeekCompleted((String, String, String), bool),
     MediaUpdated(Box<MediaState>),
     PrivacyUpdated { mic: bool, cam: bool },
@@ -1282,6 +1286,26 @@ impl BackgroundRuntime {
                                     if sent {
                                         notify();
                                     }
+                                }
+                                WorkerCommand::ScanWifi => {
+                                    let _ = ev_tx.send(WorkerEvent::WifiUpdated(macdesk_win32::wifi::refresh()));
+                                    notify();
+                                }
+                                WorkerCommand::ConnectWifi { ssid, password } => {
+                                    let pass = if password.is_empty() { None } else { Some(password.as_str()) };
+                                    if let Err(err) = macdesk_win32::wifi::connect(&ssid, pass) {
+                                        let mut snap = macdesk_win32::wifi::snapshot();
+                                        snap.error = err;
+                                        let _ = ev_tx.send(WorkerEvent::WifiUpdated(snap));
+                                    } else {
+                                        let _ = ev_tx.send(WorkerEvent::WifiUpdated(macdesk_win32::wifi::refresh()));
+                                    }
+                                    notify();
+                                }
+                                WorkerCommand::DisconnectWifi => {
+                                    let _ = macdesk_win32::wifi::disconnect();
+                                    let _ = ev_tx.send(WorkerEvent::WifiUpdated(macdesk_win32::wifi::refresh()));
+                                    notify();
                                 }
                                 WorkerCommand::LoadAudioAndBrightness => {
                                     let st = audio::query_audio_state();

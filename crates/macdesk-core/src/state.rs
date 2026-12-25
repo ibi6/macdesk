@@ -349,6 +349,23 @@ pub struct WeatherSnapshot {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal: u8,
+    pub secured: bool,
+    pub connected: bool,
+    pub saved: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WifiSnapshot {
+    pub available: bool,
+    pub radio_on: bool,
+    pub networks: Vec<WifiNetwork>,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct AppSnapshot {
     pub active_hwnd: isize,
     pub active_exe_path: String,
@@ -372,6 +389,7 @@ pub struct AppSnapshot {
     pub weather_by_city: HashMap<String, WeatherSnapshot>,
     pub proxy: ProxyStatus,
     pub update: UpdateStatus,
+    pub wifi: WifiSnapshot,
     pub recent_logs: Vec<String>,
     pub log_file_path: String,
     pub log_file_size_kb: u64,

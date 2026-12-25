@@ -158,6 +158,8 @@ pub struct PopoverHost {
     vol_slider: Option<RectF>,
     bri_slider: Option<RectF>,
     app_sliders: Vec<(RectF, String)>,
+    wifi_prompt: Option<String>,
+    wifi_password: String,
     dragging: Option<DragSlider>,
     last_drag_val: Option<u8>,
     hover_pos: Option<(f32, f32)>,
@@ -205,6 +207,8 @@ impl PopoverHost {
             vol_slider: None,
             bri_slider: None,
             app_sliders: Vec::new(),
+            wifi_prompt: None,
+            wifi_password: String::new(),
             dragging: None,
             last_drag_val: None,
             hover_pos: None,
@@ -531,8 +535,35 @@ impl PopoverHost {
                     self.dragging = None;
                     self.last_drag_val = None;
                 }
+                WindowEvent::Char { ch } => {
+                    if self.wifi_prompt.is_some() && !ch.is_control() && self.wifi_password.chars().count() < 63 {
+                        self.wifi_password.push(ch);
+                        self.dirty = true;
+                    }
+                }
+                WindowEvent::ImeCommit(text) => {
+                    if self.wifi_prompt.is_some() {
+                        for ch in text.chars().filter(|c| !c.is_control()) {
+                            if self.wifi_password.chars().count() < 63 {
+                                self.wifi_password.push(ch);
+                            }
+                        }
+                        self.dirty = true;
+                    }
+                }
                 WindowEvent::KeyDown { vk } => {
-                    if vk == 0x1B {
+                    if self.wifi_prompt.is_some() && vk == 0x08 {
+                        self.wifi_password.pop();
+                        self.dirty = true;
+                    } else if self.wifi_prompt.is_some() && vk == 0x0D {
+                        if let Some(ssid) = self.wifi_prompt.take() {
+                            actions.push(AppAction::ConnectWifi {
+                                ssid,
+                                password: std::mem::take(&mut self.wifi_password),
+                            });
+                            self.dirty = true;
+                        }
+                    } else if vk == 0x1B {
                         if matches!(self.active, ActivePopover::Onboarding) {
                             actions.push(AppAction::CompleteOnboarding);
                         }
@@ -798,6 +829,18 @@ impl PopoverHost {
                     }
 
                     if let Some(hit) = self.hits.iter().find(|h| h.rect.contains(x, y)) {
+                        if let AppAction::ConnectWifi { ssid, password } = &hit.action {
+                            if password.is_empty() {
+                                if let Some(net) = snap.wifi.networks.iter().find(|n| n.ssid == *ssid) {
+                                    if net.secured && !net.saved {
+                                        self.wifi_prompt = Some(ssid.clone());
+                                        self.wifi_password.clear();
+                                        self.dirty = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         let act = hit.action.clone();
                         let should_close = action_closes_popover(&act);
                         let is_popover_switch = matches!(
@@ -878,6 +921,23 @@ impl PopoverHost {
                         format!("{} · {} 个窗口", e.name, e.windows.len())
                     };
                     rows.push(CtxRow::Header(hdr));
+
+                    if !e.exe_path.is_empty() {
+                        let aumid = e.windows.first().map(|w| w.app_user_model_id.as_str()).unwrap_or("");
+                        let jumps = macdesk_win32::jump_list::items_for_app(&e.exe_path, aumid, 5);
+                        if !jumps.is_empty() {
+                            rows.push(CtxRow::Header("最近项目".into()));
+                            for jump in jumps {
+                                rows.push(CtxRow::Item {
+                                    label: jump.title,
+                                    danger: false,
+                                    active_dot: false,
+                                    action: AppAction::LaunchJump { target: jump.target, args: jump.args },
+                                });
+                            }
+                            rows.push(CtxRow::Divider);
+                        }
+                    }
 
                     if !e.windows.is_empty() {
                         for w in e.windows.iter().take(4) {
@@ -1295,7 +1355,9 @@ impl PopoverHost {
                 let dev_extra = (dev_rows - 1) * 33;
                 let sess_count = snap.audio.sessions.len().min(4) as i32;
                 let mixer_extra = if sess_count > 0 { 47 + sess_count * 28 } else { 0 };
-                let h = 436 + dev_extra + mixer_extra;
+                let wifi_rows = snap.wifi.networks.len().min(4) as i32;
+                let wifi_extra = 54 + wifi_rows * 26;
+                let h = 436 + dev_extra + mixer_extra + wifi_extra;
                 let w = 356;
                 (w, h, anchor_px(*anchor_x, w), top_y)
             }
@@ -1809,6 +1871,65 @@ impl PopoverHost {
                                 true,
                             );
                         }
+                    }
+
+                    let mix_bottom = if snap.audio.sessions.is_empty() {
+                        out_y + out_h
+                    } else {
+                        out_y + out_h + 9.0 + 38.0 + snap.audio.sessions.len().min(4) as f32 * 28.0
+                    };
+                    let wifi_y = mix_bottom + 9.0;
+                    let wifi_rows = snap.wifi.networks.len().min(4);
+                    let wifi_h = 46.0 + wifi_rows as f32 * 26.0 + if self.wifi_prompt.is_some() { 28.0 } else { 0.0 };
+                    let wifi_card = RectF::new(inner.x, wifi_y, inner.w, wifi_h);
+                    draw_cc_module(c, wifi_card);
+                    let wifi_title = if !snap.wifi.error.is_empty() {
+                        snap.wifi.error.clone()
+                    } else if snap.wifi.networks.iter().any(|n| n.connected) {
+                        format!("无线网络 · {}", snap.wifi.networks.iter().find(|n| n.connected).map(|n| n.ssid.as_str()).unwrap_or(""))
+                    } else if snap.wifi.available {
+                        "无线网络".into()
+                    } else {
+                        "无线网络 · 未检测到网卡".into()
+                    };
+                    c.draw_text_ex(
+                        &wifi_title,
+                        RectF::new(wifi_card.x + 12.0, wifi_y + 8.0, cw - 70.0, 18.0),
+                        11.5,
+                        TextWeight::SemiBold,
+                        theme.text,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    let scan_r = RectF::new(wifi_card.right() - 62.0, wifi_y + 7.0, 50.0, 20.0);
+                    draw_pill_button(c, scan_r, "刷新", false, hover_pos.is_some_and(|(x, y)| scan_r.contains(x, y)), theme);
+                    hits.push(Hit { rect: scan_r, action: AppAction::ScanWifi });
+                    for (idx, net) in snap.wifi.networks.iter().take(4).enumerate() {
+                        let r = RectF::new(wifi_card.x + 10.0, wifi_y + 30.0 + idx as f32 * 26.0, cw + 4.0, 24.0);
+                        let label = format!("{}  {}{}", net.ssid, "▂▄▆█".chars().take(net.signal as usize).collect::<String>(), if net.connected { "  已连接" } else { "" });
+                        draw_pill_button(c, r, &label, net.connected, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
+                        hits.push(Hit {
+                            rect: r,
+                            action: if net.connected {
+                                AppAction::DisconnectWifi
+                            } else {
+                                AppAction::ConnectWifi { ssid: net.ssid.clone(), password: String::new() }
+                            },
+                        });
+                    }
+                    if let Some(ssid) = &self.wifi_prompt {
+                        let prompt = format!("输入 {ssid} 的密码后按 Enter");
+                        c.draw_text_ex(
+                            &prompt,
+                            RectF::new(wifi_card.x + 12.0, wifi_card.bottom() - 24.0, cw, 18.0),
+                            11.0,
+                            TextWeight::Medium,
+                            theme.text_muted,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
                     }
                 }
                 ActivePopover::Calendar { .. } => {

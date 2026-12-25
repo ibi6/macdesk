@@ -4226,6 +4226,15 @@ pub fn get_gamma_brightness() -> u8 {
         .2
 }
 
+pub fn find_desktop_list_view() -> Option<HWND> {
+    unsafe {
+        let defview = find_desktop_defview()?;
+        let lv_cls = to_wide("SysListView32");
+        let lv = FindWindowExW(Some(defview), None, PCWSTR(lv_cls.as_ptr()), PCWSTR::null()).ok()?;
+        (!lv.0.is_null()).then_some(lv)
+    }
+}
+
 fn find_desktop_defview() -> Option<HWND> {
     unsafe {
         let progman_cls = to_wide("Progman");
