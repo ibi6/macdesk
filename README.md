@@ -189,6 +189,12 @@ macdesk/
 
 ---
 
+## 友情链接
+
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-FF8C00?style=flat-square)](https://linux.do/)
+
+---
+
 ## License
 
 [MIT](LICENSE)
