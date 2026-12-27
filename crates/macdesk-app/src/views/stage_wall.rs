@@ -1,5 +1,5 @@
 use crate::actions::{AppAction, StageCapture};
-use chrono::Local;
+use chrono::{Local, Timelike};
 use macdesk_core::config::MacDeskConfig;
 use macdesk_core::dock_metrics::ScreenRect;
 use macdesk_core::stage_model::{classify_stage_window, extract_unread_badge, StageCategory};
@@ -1396,6 +1396,9 @@ pub struct StageWallView {
     pending_diag: Vec<String>,
     last_diag_sig: u64,
     last_diag_at: Instant,
+    /// Cached HUD wall-clock `(hour, minute, "HH:MM")` so idle frames reuse the String
+    /// instead of formatting and allocating a new one every render.
+    clock_cache: (u32, u32, String),
     scroll_offset: usize,
     pub dirty: bool,
     /// Per-frame timing split of the last `render` (microseconds). The host adds the
@@ -1717,6 +1720,10 @@ impl StageWallView {
             pending_diag: Vec::new(),
             last_diag_sig: 0,
             last_diag_at: Instant::now() - Duration::from_secs(1),
+            clock_cache: {
+                let now = Local::now();
+                (now.hour(), now.minute(), now.format("%H:%M").to_string())
+            },
             scroll_offset: 0,
             dirty: false,
             last_render_timing: StageRenderTiming::default(),
@@ -4404,16 +4411,21 @@ impl StageWallView {
             self.focus_template = None;
         }
         let now = Local::now();
-        let clock_txt = now.format("%H:%M").to_string();
+        let (now_hour, now_minute) = (now.hour(), now.minute());
+        if self.clock_cache.0 != now_hour || self.clock_cache.1 != now_minute {
+            self.clock_cache = (now_hour, now_minute, now.format("%H:%M").to_string());
+        }
+        // Move the cached clock String out for this frame so the draw closure can use it
+        // without keeping `self.clock_cache` borrowed across the `&mut self` prep steps.
+        let clock_txt = std::mem::take(&mut self.clock_cache.2);
 
         self.refresh_background_chat_apps(snap, false);
         self.refresh_handoffs(snap);
-        let known_before: HashSet<isize> = self.session_order.iter().copied().collect();
-        let had_known_windows = !known_before.is_empty();
+        let had_known_windows = !self.session_order.is_empty();
         let all_windows = self.combined_windows(snap);
         let new_hwnds: HashSet<isize> = all_windows
             .iter()
-            .filter(|win| !known_before.contains(&win.hwnd))
+            .filter(|win| !self.session_order.contains(&win.hwnd))
             .map(|win| win.hwnd)
             .collect();
         self.sync_session_order(&all_windows);
@@ -4423,16 +4435,18 @@ impl StageWallView {
         for win in &all_windows {
             if !win.exe_path.is_empty()
                 && gpu.get_cached_bitmap(&win.exe_path).is_none()
-                && self.requested_icons.insert(win.exe_path.clone())
+                && !self.requested_icons.contains(&win.exe_path)
             {
+                self.requested_icons.insert(win.exe_path.clone());
                 missing_icons.push(win.exe_path.clone());
             }
         }
         for app in &self.background_chat_apps {
             if !app.exe_path.is_empty()
                 && gpu.get_cached_bitmap(&app.exe_path).is_none()
-                && self.requested_icons.insert(app.exe_path.clone())
+                && !self.requested_icons.contains(&app.exe_path)
             {
+                self.requested_icons.insert(app.exe_path.clone());
                 missing_icons.push(app.exe_path.clone());
             }
         }
@@ -4872,7 +4886,12 @@ impl StageWallView {
         let canvas_started = Instant::now();
         let prep_us = canvas_started.duration_since(render_started).as_micros() as u64;
         let mut canvas_draw_us = 0u64;
-        let mut card_diag: Vec<String> = Vec::with_capacity(12);
+        let diag_due = self.last_diag_at.elapsed() >= Duration::from_millis(250);
+        let mut card_diag: Vec<String> = if diag_due {
+            Vec::with_capacity(12)
+        } else {
+            Vec::new()
+        };
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             let draw_started = Instant::now();
             // 1. Direct zero-extra-bitmap Cosmic Sky Canvas (saves 8-16 MB RAM vs full-screen offscreen bake!)
@@ -5948,7 +5967,7 @@ impl StageWallView {
                     );
                     card_viewports.push((vp, win.hwnd));
                     hits.push((vp, CockpitHit::CardSelectViewport(win.hwnd)));
-                    if is_real {
+                    if is_real && diag_due {
                         card_diag.push(format!(
                             "{:x}:Real vp={:.0},{:.0},{:.0}x{:.0}",
                             win.hwnd, vp.x, vp.y, vp.w, vp.h
@@ -6025,10 +6044,12 @@ impl StageWallView {
                                 || self.auto_attempted.contains(&(win.hwnd, win.pid)));
                         if hidden_live {
                             hidden_live_wanted.insert(win.hwnd, win.pid);
-                            card_diag.push(format!(
-                                "{:x}:HiddenLive vp={:.0},{:.0},{:.0}x{:.0}",
-                                win.hwnd, vp.x, vp.y, vp.w, vp.h
-                            ));
+                            if diag_due {
+                                card_diag.push(format!(
+                                    "{:x}:HiddenLive vp={:.0},{:.0},{:.0}x{:.0}",
+                                    win.hwnd, vp.x, vp.y, vp.w, vp.h
+                                ));
+                            }
                             if let Some(bmp) = hidden_live_frames.get(&win.hwnd) {
                                 let sz = unsafe { bmp.GetSize() };
                                 if let Some(dst) = fit_stage_preview_rect(vp, sz.width, sz.height) {
@@ -6070,10 +6091,12 @@ impl StageWallView {
                                 source_iconic || (live_owned && !live_settled),
                             )
                         };
-                        card_diag.push(format!(
-                            "{:x}:{:?} vp={:.0},{:.0},{:.0}x{:.0}",
-                            win.hwnd, mode, vp.x, vp.y, vp.w, vp.h
-                        ));
+                        if diag_due {
+                            card_diag.push(format!(
+                                "{:x}:{:?} vp={:.0},{:.0},{:.0}x{:.0}",
+                                win.hwnd, mode, vp.x, vp.y, vp.w, vp.h
+                            ));
+                        }
                         match mode {
                             StageCardContentMode::NativeOpen => {
                                 c.draw_text(
@@ -6210,6 +6233,7 @@ impl StageWallView {
             }
             canvas_draw_us = draw_started.elapsed().as_micros() as u64;
         });
+        self.clock_cache.2 = clock_txt;
         let canvas_us = canvas_started.elapsed().as_micros() as u64;
 
         // The wanted set is rebuilt by every render from the visible card layout: cards that
@@ -6261,7 +6285,7 @@ impl StageWallView {
         }
         let dwm_sync_us = dwm_sync_started.elapsed().as_micros() as u64;
 
-        if self.last_diag_at.elapsed() >= Duration::from_millis(250) {
+        if diag_due {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             (self.layout_mode as u8).hash(&mut hasher);
