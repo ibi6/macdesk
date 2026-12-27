@@ -10,8 +10,11 @@ use windows::Media::MediaPlaybackType;
 use windows::Media::Control::{
     CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
-    PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
+    GlobalSystemMediaTransportControlsSessionPlaybackInfo,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    GlobalSystemMediaTransportControlsSessionTimelineProperties,
+    MediaPropertiesChangedEventArgs, PlaybackInfoChangedEventArgs, SessionsChangedEventArgs,
+    TimelinePropertiesChangedEventArgs,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::SetEvent;
@@ -201,12 +204,14 @@ impl Drop for MediaWatcher {
     }
 }
 
-fn is_playing(session: &GlobalSystemMediaTransportControlsSession) -> bool {
-    session
-        .GetPlaybackInfo()
-        .and_then(|p| p.PlaybackStatus())
+fn is_playing_info(info: Option<&GlobalSystemMediaTransportControlsSessionPlaybackInfo>) -> bool {
+    info.and_then(|p| p.PlaybackStatus().ok())
         .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false)
+}
+
+fn is_playing(session: &GlobalSystemMediaTransportControlsSession) -> bool {
+    is_playing_info(session.GetPlaybackInfo().ok().as_ref())
 }
 
 fn available_sessions(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> Vec<GlobalSystemMediaTransportControlsSession> {
@@ -238,30 +243,20 @@ fn read_media_metadata(session: &GlobalSystemMediaTransportControlsSession) -> O
 }
 
 fn read_session_state(session: &GlobalSystemMediaTransportControlsSession, metadata: &MediaMetadata) -> MediaState {
-    let playing = is_playing(session);
-    let (pos_sec, dur_sec) = session
-        .GetTimelineProperties()
-        .ok()
-        .map(|tl| {
-            let pos = tl.Position().map(|d| d.Duration as f64 / 10_000_000.0).unwrap_or(0.0);
-            let end = tl.EndTime().map(|d| d.Duration as f64 / 10_000_000.0).unwrap_or(0.0);
-            let elapsed = if playing && end > 0.0 {
-                tl.LastUpdatedTime().ok().map(|updated| {
-                    const UNIX_EPOCH_IN_WINDOWS_TICKS: i64 = 116_444_736_000_000_000;
-                    let now = UNIX_EPOCH_IN_WINDOWS_TICKS + chrono::Utc::now().timestamp_millis() * 10_000;
-                    let age = (now.saturating_sub(updated.UniversalTime)) as f64 / 10_000_000.0;
-                    if (0.0..=end).contains(&age) { age } else { 0.0 }
-                }).unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let position = if end > 0.0 { (pos + elapsed).clamp(0.0, end) } else { pos.max(0.0) };
-            (position, end.max(0.0))
-        })
+    // Each GetTimelineProperties() allocates a WinRT TimelineProperties object that Windows frees
+    // again; frequent alloc/free trips a MediaControl.dll heap-corruption bug (windows-rs #3734).
+    // Query playback info and the timeline once per read and share both between the position,
+    // playing, and seek-range calculations.
+    let playback = session.GetPlaybackInfo().ok();
+    let playing = is_playing_info(playback.as_ref());
+    let timeline = session.GetTimelineProperties().ok();
+    let (pos_sec, dur_sec) = timeline
+        .as_ref()
+        .map(|tl| timeline_seconds(tl, playing))
         .unwrap_or((0.0, 0.0));
 
     MediaState {
-        seekable: seek_bounds(session, dur_sec).is_some(),
+        seekable: seek_bounds(timeline.as_ref(), playback.as_ref(), dur_sec).is_some(),
         active: !metadata.title.is_empty() || playing,
         playing,
         kind: metadata.kind,
@@ -273,16 +268,64 @@ fn read_session_state(session: &GlobalSystemMediaTransportControlsSession, metad
     }
 }
 
-fn seek_bounds(session: &GlobalSystemMediaTransportControlsSession, duration: f64) -> Option<(i64, i64)> {
+fn timeline_seconds(timeline: &GlobalSystemMediaTransportControlsSessionTimelineProperties, playing: bool) -> (f64, f64) {
+    let position_ticks = timeline.Position().map(|d| d.Duration).unwrap_or(0);
+    let end_ticks = timeline.EndTime().map(|d| d.Duration).unwrap_or(0);
+    let updated_ticks = if playing && end_ticks > 0 {
+        timeline.LastUpdatedTime().ok().map(|updated| updated.UniversalTime)
+    } else {
+        None
+    };
+    let now_ticks = if updated_ticks.is_some() {
+        const UNIX_EPOCH_IN_WINDOWS_TICKS: i64 = 116_444_736_000_000_000;
+        UNIX_EPOCH_IN_WINDOWS_TICKS + chrono::Utc::now().timestamp_millis() * 10_000
+    } else {
+        0
+    };
+    timeline_seconds_at(position_ticks, end_ticks, updated_ticks, playing, now_ticks)
+}
+
+fn timeline_seconds_at(
+    position_ticks: i64,
+    end_ticks: i64,
+    last_updated_ticks: Option<i64>,
+    playing: bool,
+    now_ticks: i64,
+) -> (f64, f64) {
+    let pos = position_ticks as f64 / 10_000_000.0;
+    let end = end_ticks as f64 / 10_000_000.0;
+    let elapsed = if playing && end > 0.0 {
+        last_updated_ticks
+            .map(|updated| {
+                let age = now_ticks.saturating_sub(updated) as f64 / 10_000_000.0;
+                if (0.0..=end).contains(&age) { age } else { 0.0 }
+            })
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let position = if end > 0.0 { (pos + elapsed).clamp(0.0, end) } else { pos.max(0.0) };
+    (position, end.max(0.0))
+}
+
+fn seek_bounds(
+    timeline: Option<&GlobalSystemMediaTransportControlsSessionTimelineProperties>,
+    playback: Option<&GlobalSystemMediaTransportControlsSessionPlaybackInfo>,
+    duration: f64,
+) -> Option<(i64, i64)> {
     if !duration.is_finite() || duration <= 1.0
-        || !session.GetPlaybackInfo().ok()?.Controls().ok()?.IsPlaybackPositionEnabled().ok()? {
+        || !playback?.Controls().ok()?.IsPlaybackPositionEnabled().ok()? {
         return None;
     }
-    let timeline = session.GetTimelineProperties().ok()?;
+    let timeline = timeline?;
     let lo = timeline.MinSeekTime().ok()?.Duration;
     let hi = timeline.MaxSeekTime().ok()?.Duration;
     // Refuse live/sliding timelines rather than treating their current edge as a fixed end.
-    (lo == 0 && hi > 0 && timeline.EndTime().ok()?.Duration == hi).then_some((lo, hi))
+    seek_range(lo, hi, timeline.EndTime().ok()?.Duration)
+}
+
+fn seek_range(lo: i64, hi: i64, end: i64) -> Option<(i64, i64)> {
+    (lo == 0 && hi > 0 && end == hi).then_some((lo, hi))
 }
 
 pub fn seek_track(track: &(String, String, String), position: f64) -> Option<bool> {
@@ -293,8 +336,10 @@ pub fn seek_track(track: &(String, String, String), position: f64) -> Option<boo
     let meta = read_media_metadata(session)?;
     if (&meta.app_name, &meta.title, &meta.artist) != (&track.0, &track.1, &track.2)
         || meta.title.is_empty() { return None; }
-    let duration = session.GetTimelineProperties().ok()?.EndTime().ok()?.Duration as f64 / 10_000_000.0;
-    let (lo, hi) = seek_bounds(session, duration)?;
+    let timeline = session.GetTimelineProperties().ok()?;
+    let duration = timeline.EndTime().ok()?.Duration as f64 / 10_000_000.0;
+    let playback = session.GetPlaybackInfo().ok();
+    let (lo, hi) = seek_bounds(Some(&timeline), playback.as_ref(), duration)?;
     let target = (position * 10_000_000.0).round() as i64;
     session.TryChangePlaybackPositionAsync(target.clamp(lo, hi)).ok()?.join().ok()
 }
@@ -727,5 +772,61 @@ pub fn media_control(action: &str) {
     unsafe {
         keybd_event(vk, 0, KEYBD_EVENT_FLAGS(0), 0);
         keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    const SEC: i64 = 10_000_000;
+
+    #[test]
+    fn timeline_seconds_adds_elapsed_only_for_plausible_playing_updates() {
+        let now = 500 * SEC;
+        assert_eq!(
+            timeline_seconds_at(10 * SEC, 100 * SEC, Some(now - 5 * SEC), true, now),
+            (15.0, 100.0)
+        );
+        // Clamped to the end of the track.
+        assert_eq!(
+            timeline_seconds_at(95 * SEC, 100 * SEC, Some(now - 10 * SEC), true, now),
+            (100.0, 100.0)
+        );
+        // Paused: elapsed time is ignored.
+        assert_eq!(
+            timeline_seconds_at(10 * SEC, 100 * SEC, Some(now - 5 * SEC), false, now),
+            (10.0, 100.0)
+        );
+        // Timestamp in the future, stale beyond the end, or missing: no elapsed time.
+        assert_eq!(
+            timeline_seconds_at(10 * SEC, 100 * SEC, Some(now + SEC), true, now),
+            (10.0, 100.0)
+        );
+        assert_eq!(
+            timeline_seconds_at(10 * SEC, 100 * SEC, Some(now - 101 * SEC), true, now),
+            (10.0, 100.0)
+        );
+        assert_eq!(
+            timeline_seconds_at(10 * SEC, 100 * SEC, None, true, now),
+            (10.0, 100.0)
+        );
+    }
+
+    #[test]
+    fn timeline_seconds_handles_unknown_or_negative_bounds() {
+        let now = 100 * SEC;
+        assert_eq!(timeline_seconds_at(-3 * SEC, 0, Some(now), true, now), (0.0, 0.0));
+        assert_eq!(timeline_seconds_at(12 * SEC, 0, Some(now), true, now), (12.0, 0.0));
+        assert_eq!(timeline_seconds_at(12 * SEC, -5 * SEC, Some(now), true, now), (12.0, 0.0));
+    }
+
+    #[test]
+    fn seek_range_requires_a_fixed_timeline() {
+        assert_eq!(seek_range(0, 100 * SEC, 100 * SEC), Some((0, 100 * SEC)));
+        assert_eq!(seek_range(0, 0, 0), None);
+        assert_eq!(seek_range(5, 100 * SEC, 100 * SEC), None);
+        assert_eq!(seek_range(0, 100 * SEC, 90 * SEC), None);
+        assert_eq!(seek_range(0, -1, -1), None);
     }
 }
