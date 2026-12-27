@@ -15,6 +15,41 @@ use macdesk_win32::keyhook::{current_modifier_state, current_modifier_state_with
 use macdesk_win32::updater::{GITHUB_ISSUES_URL, GITHUB_RELEASES_URL, GITHUB_REPO, GITHUB_URL};
 use std::path::Path;
 
+/// Shared font sizes (logical px) for the settings form. Values match the
+/// previously scattered literals; merging them changes no layout or glyph size.
+const FS_SECTION: f32 = 16.0;
+const FS_TITLE: f32 = 13.5;
+const FS_TITLE_MD: f32 = 12.8;
+const FS_TITLE_SM: f32 = 12.6;
+const FS_LABEL: f32 = 12.5;
+const FS_ROW: f32 = 12.2;
+const FS_ROW_SM: f32 = 12.0;
+const FS_VALUE: f32 = 11.8;
+const FS_LABEL_SM: f32 = 11.6;
+const FS_DESC: f32 = 11.0;
+const FS_DESC_SM: f32 = 10.8;
+
+/// Shared card heights and row steps (logical px) for the scrollable form.
+const ROW_TOGGLE_H: f32 = 54.0;
+const ROW_TOGGLE_STEP: f32 = 62.0;
+const ROW_CHOICE_H: f32 = 58.0;
+const ROW_CHOICE_STEP: f32 = 66.0;
+const ROW_COMPACT_H: f32 = 42.0;
+const ROW_COMPACT_STEP: f32 = 48.0;
+const ROW_NOTE_H: f32 = 36.0;
+const ROW_NOTE_STEP: f32 = 42.0;
+const ROW_MONITOR_H: f32 = 66.0;
+const ROW_MONITOR_STEP: f32 = 72.0;
+const ROW_CARD_H: f32 = 46.0;
+const ROW_CARD_STEP: f32 = 53.0;
+const ROW_SLIM_H: f32 = 48.0;
+const ROW_SLIM_STEP: f32 = 54.0;
+const ROW_MEDIUM_H: f32 = 52.0;
+const ROW_MEDIUM_STEP: f32 = 58.0;
+
+/// Trailing breathing room kept below the last card of a scrollable page.
+const FORM_BOTTOM_GAP: f32 = 8.0;
+
 #[derive(Clone)]
 #[allow(dead_code)]
 enum SettingHit {
@@ -94,7 +129,6 @@ pub struct SettingsView {
     wall_max_scroll: f32,
     log_scroll: f32,
     log_max_scroll: f32,
-    ai_scroll: usize,
     hits: Vec<(RectF, SettingHit)>,
     sliders: Vec<SliderHit>,
     dragging_window: bool,
@@ -139,11 +173,23 @@ impl SettingsView {
     }
 
     /// Additional searchable control names that do not appear in the tab title/subtitle.
+    /// Keep new words free of "ai" (except tabs 6/11), "诊断" (except tab 9) and
+    /// "连锁启动"/"自定义规则"/"联动" (except tab 6) so the exact-match search tests hold.
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
-            "帧率 帧率上限 动画帧率 刷新率 FPS 限帧 省电 后台 多屏 多显示器 跟随屏幕 每屏 分别设置", "", "窗口预览 静态截图 动态预览 动态预览帧率 截屏帧率 临时还原 实时预览 预览大小 最小化 预览窗口大小 卡片宽度 卡片高度 窗口高度 悬停", "", "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 来源白名单 白名单 未知应用 隐私 字幕接口 外部字幕 字幕 API HTTP 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果", "",
+            "帧率 帧率上限 动画帧率 刷新率 FPS 限帧 省电 后台 多屏 多显示器 跟随屏幕 每屏 分别设置",
+            "壁纸 壁纸目录 本地图片 还原原壁纸 动态壁纸 本地视频 GIF 在线精选 桌面图标 停止播放",
+            "窗口预览 静态截图 动态预览 动态预览帧率 截屏帧率 临时还原 实时预览 预览大小 最小化 预览窗口大小 卡片宽度 卡片高度 窗口高度 悬停",
+            "菜单栏 顶栏 状态栏 隐藏模式 常驻显示 自动隐藏 最大化避让 徽标 预留顶部工作区 日期 星期 时钟 秒数 网速 CPU 内存 外设电量 低电量提醒 托盘 常驻托盘",
+            "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 来源白名单 白名单 未知应用 隐私 字幕接口 外部字幕 字幕 API HTTP 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果",
+            "小组件 桌面组件 组件 小组件库 一键整齐重排 重排 锁定位置 切尺寸 换色 编辑 删除 宽幅 大号 小号",
             "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 动态监控 多窗口实时预览 实时预览 动态预览 实验性",
-            "", "", "", "", "", "",
+            "快捷键 全局快捷键 热键 键位 录制 触发角 屏幕触发角 控制中心 Win 键 窗口管理 贴合 居中 置顶 恢复默认",
+            "更新 自动更新 检查更新 下载线路 加速 镜像 安装包 升级 重启 GitHub 仓库 版本 关于 退出 恢复原始状态",
+            "日志 Debug 调试 诊断报告 错误 警告 配置安全 恢复上一版 备份 清空日志 日志目录 配置目录",
+            "兼容 兼容模式 原生兼容 广联达 Glodon 原生托盘 恢复常规 应用兼容 窗口策略 手动添加应用",
+            "AI 额度 来源 排序 顺序 显示内容 隐藏 主来源 百分比 口径 上移 下移 恢复默认显示 完整状态 名称与额度 仅名称",
+            "主屏 副屏 程序坞 副屏程序坞 主屏程序坞 任务栏 主屏任务栏 副屏任务栏 图标大小 底部间距 运行区 同步 副屏顶栏 顶栏显示方式 电池与外设 桌面小组件 主副屏 副屏显示",
         ]
     }
 
@@ -202,7 +248,6 @@ impl SettingsView {
             wall_max_scroll: 0.0,
             log_scroll: 0.0,
             log_max_scroll: 0.0,
-            ai_scroll: 0,
             hits: Vec::new(),
             sliders: Vec::new(),
             dragging_window: false,
@@ -348,9 +393,10 @@ impl SettingsView {
         (unscrolled_bottom - workspace_bottom + 6.0).max(0.0)
     }
 
-    /// Tabs whose form is taller than the workspace reuse the scrollable-form machinery.
+    /// Tabs whose form reuses the shared scrollable-form machinery. Only the
+    /// wallpaper gallery (1) and the log console (9) keep their own scroll state.
     fn form_scroll_tab(tab: usize) -> bool {
-        matches!(tab, 0 | 4 | 6)
+        !matches!(tab, 1 | 9)
     }
 
     /// The experimental Dock live-preview frame-rate row only belongs to
@@ -540,10 +586,6 @@ impl SettingsView {
                     self.quick_scroll_drag = None;
                 }
                 WindowEvent::Wheel { delta, .. } => {
-                    if self.active_tab == 11 {
-                        self.ai_scroll = if delta > 0 { self.ai_scroll.saturating_sub(1) } else { self.ai_scroll.saturating_add(1) };
-                        self.dirty = true;
-                    }
                     let step = -(delta as f32 / 120.0) * 56.0;
                     if Self::form_scroll_tab(self.active_tab) && self.quick_max_scroll > 0.0 {
                         self.quick_scroll = (self.quick_scroll + step).clamp(0.0, self.quick_max_scroll);
@@ -851,10 +893,16 @@ impl SettingsView {
                             }
                             SettingHit::DisplayBarTab(enabled) => {
                                 self.display_bar_tab = enabled;
+                                self.quick_scroll = 0.0;
+                                self.quick_scroll_drag = None;
+                                self.last_hover_sig = None;
                                 self.dirty = true;
                             }
                             SettingHit::DockMetersTab(open) => {
                                 self.dock_meters_tab = open;
+                                self.quick_scroll = 0.0;
+                                self.quick_scroll_drag = None;
+                                self.last_hover_sig = None;
                                 self.dirty = true;
                             }
                             SettingHit::Close => self.close(),
@@ -1241,14 +1289,14 @@ impl SettingsView {
         let display_bar_tab = self.display_bar_tab;
         let dock_meters_tab = self.dock_meters_tab;
         let mut ime_anchor = None;
-        let ai_scroll = self.ai_scroll.min(snap.ai_quota.all_providers.len().saturating_sub(Self::AI_PROVIDER_ROWS));
-        self.ai_scroll = ai_scroll;
         let hover_pos = self.hover_pos;
         let quick_scroll = self.quick_scroll;
         let mut quick_max_scroll = 0.0f32;
         let mut quick_hit_start = 0usize;
         let mut quick_hit_end = 0usize;
         let mut quick_scrollbar: Option<(f32, f32, f32)> = None;
+        // Unscrolled bottom edge of the active page's form content (set per tab).
+        let mut form_unscrolled_bottom = 0.0f32;
         let wall_scroll = self.wall_scroll;
         let log_scroll = self.log_scroll;
         let recording_hotkey = self.recording_hotkey;
@@ -1705,7 +1753,7 @@ impl SettingsView {
             }
             impl<'a, 'b> FormBuilder<'a, 'b> {
                 fn add_toggle(&mut self, title: &str, desc: &str, on: bool, key: &'static str) {
-                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 54.0);
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, ROW_TOGGLE_H);
                     draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
                     if on {
                         self.c.fill_rounded_rect(
@@ -1714,21 +1762,21 @@ impl SettingsView {
                             self.theme.accent,
                         );
                     }
-                    self.c.draw_text(title, RectF::new(card.x + 16.0, card.y + 8.0, card.w - 86.0, 20.0), 13.5, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
-                    self.c.draw_text(desc, RectF::new(card.x + 16.0, card.y + 29.0, card.w - 86.0, 16.0), 11.0, TextWeight::Normal, self.theme.text_muted, TextAlign::Left);
+                    self.c.draw_text(title, RectF::new(card.x + 16.0, card.y + 8.0, card.w - 86.0, 20.0), FS_TITLE, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
+                    self.c.draw_text(desc, RectF::new(card.x + 16.0, card.y + 29.0, card.w - 86.0, 16.0), FS_DESC, TextWeight::Normal, self.theme.text_muted, TextAlign::Left);
                     let sw = RectF::new(card.right() - 56.0, card.cy() - 12.0, 42.0, 24.0);
                     draw_mac_switch(self.c, sw, on, self.theme);
                     self.hits.push((sw.inset(-8.0, -8.0), SettingHit::Toggle(key)));
-                    self.row_y += 62.0;
+                    self.row_y += ROW_TOGGLE_STEP;
                 }
 
                 fn add_action(&mut self, title: &str, desc: &str, btn_label: &str, action: AppAction) {
-                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 54.0);
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, ROW_TOGGLE_H);
                     draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
                     self.c.draw_text(
                         title,
                         RectF::new(card.x + 16.0, card.y + 8.0, card.w - 132.0, 20.0),
-                        13.5,
+                        FS_TITLE,
                         TextWeight::SemiBold,
                         self.theme.text,
                         TextAlign::Left,
@@ -1736,7 +1784,7 @@ impl SettingsView {
                     self.c.draw_text_ex(
                         desc,
                         RectF::new(card.x + 16.0, card.y + 29.0, card.w - 132.0, 16.0),
-                        11.0,
+                        FS_DESC,
                         TextWeight::Normal,
                         self.theme.text_muted,
                         TextAlign::Left,
@@ -1753,7 +1801,7 @@ impl SettingsView {
                         self.theme,
                     );
                     self.hits.push((btn, SettingHit::Action(action)));
-                    self.row_y += 62.0;
+                    self.row_y += ROW_TOGGLE_STEP;
                 }
 
                 fn add_note(&mut self, text: &str) {
@@ -1761,19 +1809,19 @@ impl SettingsView {
                         self.content.x + 6.0,
                         self.row_y,
                         self.content.w - 12.0,
-                        36.0,
+                        ROW_NOTE_H,
                     );
                     self.c.draw_text_ex(
                         text,
                         rect,
-                        10.8,
+                        FS_DESC_SM,
                         TextWeight::Normal,
                         self.theme.text_muted,
                         TextAlign::Left,
                         true,
                         true,
                     );
-                    self.row_y += 42.0;
+                    self.row_y += ROW_NOTE_STEP;
                 }
 
                 /// Per-source lyric permission list: each row can be forgotten so the
@@ -1788,7 +1836,7 @@ impl SettingsView {
                     self.c.draw_text(
                         &format!("{title}（{}）", apps.len()),
                         RectF::new(self.content.x + 4.0, self.row_y, self.content.w - 8.0, 20.0),
-                        12.0,
+                        FS_ROW_SM,
                         TextWeight::SemiBold,
                         self.theme.text,
                         TextAlign::Left,
@@ -1798,7 +1846,7 @@ impl SettingsView {
                         self.c.draw_text_ex(
                             empty_hint,
                             RectF::new(self.content.x + 10.0, self.row_y, self.content.w - 20.0, 18.0),
-                            11.0,
+                            FS_DESC,
                             TextWeight::Normal,
                             self.theme.text_muted,
                             TextAlign::Left,
@@ -1814,7 +1862,7 @@ impl SettingsView {
                         self.c.draw_text_ex(
                             app,
                             RectF::new(r.x + 14.0, r.y, r.w - 100.0, r.h),
-                            12.0,
+                            FS_ROW_SM,
                             TextWeight::Medium,
                             self.theme.text,
                             TextAlign::Left,
@@ -1857,7 +1905,7 @@ impl SettingsView {
                     self.c.draw_text(
                         title,
                         RectF::new(card.x + 16.0, card.y + 10.0, card.w - 32.0, 20.0),
-                        12.8,
+                        FS_TITLE_MD,
                         TextWeight::SemiBold,
                         self.theme.text,
                         TextAlign::Left,
@@ -1866,7 +1914,7 @@ impl SettingsView {
                         self.c.draw_text(
                             "当前没有其他已连接的显示屏可作为联动目标",
                             RectF::new(card.x + 16.0, card.y + 40.0, card.w - 32.0, 24.0),
-                            11.0,
+                            FS_DESC,
                             TextWeight::Normal,
                             self.theme.text_muted,
                             TextAlign::Left,
@@ -1896,9 +1944,9 @@ impl SettingsView {
                 }
 
                 fn add_choices(&mut self, title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]) {
-                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 58.0);
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, ROW_CHOICE_H);
                     draw_settings_card(self.c, card, 14.0, self.theme, 1.0);
-                    self.c.draw_text(title, RectF::new(card.x + 16.0, card.y, 170.0, card.h), 13.5, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
+                    self.c.draw_text(title, RectF::new(card.x + 16.0, card.y, 170.0, card.h), FS_TITLE, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
                     let n = opts.len() as f32;
                     let max_area = if opts.len() >= 4 { 384.0 } else { 340.0 };
                     let area_w = (card.w - 180.0).min(max_area);
@@ -1909,13 +1957,13 @@ impl SettingsView {
                         draw_pill_button(self.c, r, lbl, cur == *val, self.hover_pos.is_some_and(|(x, y)| r.contains(x, y)), self.theme);
                         self.hits.push((r, SettingHit::Choice(key, (*val).into())));
                     }
-                    self.row_y += 66.0;
+                    self.row_y += ROW_CHOICE_STEP;
                 }
 
                 fn add_compact_choices(&mut self, title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]) {
-                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 42.0);
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, ROW_COMPACT_H);
                     draw_settings_card(self.c, card, 12.0, self.theme, 1.0);
-                    self.c.draw_text(title, RectF::new(card.x + 14.0, card.y, 160.0, card.h), 12.6, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
+                    self.c.draw_text(title, RectF::new(card.x + 14.0, card.y, 160.0, card.h), FS_TITLE_SM, TextWeight::SemiBold, self.theme.text, TextAlign::Left);
                     let n = opts.len() as f32;
                     let max_area = if opts.len() >= 4 { 404.0 } else { 340.0 };
                     let area_w = (card.w - 174.0).min(max_area);
@@ -1936,12 +1984,12 @@ impl SettingsView {
                     cur: &str,
                     opts: &[(&str, &str)],
                 ) {
-                    let card = RectF::new(self.content.x, self.row_y, self.content.w, 66.0);
+                    let card = RectF::new(self.content.x, self.row_y, self.content.w, ROW_MONITOR_H);
                     draw_settings_card(self.c, card, 12.0, self.theme, 1.0);
                     self.c.draw_text(
                         title,
                         RectF::new(card.x + 14.0, card.y + 6.0, card.w - 28.0, 18.0),
-                        12.2,
+                        FS_ROW,
                         TextWeight::SemiBold,
                         self.theme.text,
                         TextAlign::Left,
@@ -1965,7 +2013,7 @@ impl SettingsView {
                             SettingHit::FrameRateChoice(device.to_string(), (*val).into()),
                         ));
                     }
-                    self.row_y += 72.0;
+                    self.row_y += ROW_MONITOR_STEP;
                 }
             }
 
@@ -1976,7 +2024,7 @@ impl SettingsView {
                 c,
                 content,
                 row_y: content.y + 92.0 - if Self::form_scroll_tab(active_tab) { quick_scroll } else { 0.0 },
-                compact_spacing: 48.0,
+                compact_spacing: ROW_COMPACT_STEP,
                 theme,
                 // Form controls already use the scrolled `row_y`, so the pointer must be
                 // compared in the same screen-space coordinates (no extra offset).
@@ -2019,7 +2067,7 @@ impl SettingsView {
                         c.draw_text(
                             "不用逐项研究，选好后会立即应用并自动保存",
                             RectF::new(hero.x + 58.0, hero.y + 36.0, hero.w - 72.0, 18.0),
-                            11.0,
+                            FS_DESC,
                             TextWeight::Normal,
                             theme.text_muted,
                             TextAlign::Left,
@@ -2045,7 +2093,7 @@ impl SettingsView {
                             ],
                         );
                         let section_title = RectF::new(content.x, fb.row_y, content.w, 18.0);
-                        c.draw_text("一键美化", section_title, 12.8, TextWeight::Bold, theme.text, TextAlign::Left);
+                        c.draw_text("一键美化", section_title, FS_TITLE_MD, TextWeight::Bold, theme.text, TextAlign::Left);
                         c.draw_text(
                             "开启后自动隐藏桌面图标和 Windows 底部栏，Dock 改为自动隐藏",
                             RectF::new(content.right() - 300.0, fb.row_y, 300.0, 18.0),
@@ -2088,7 +2136,7 @@ impl SettingsView {
                         .enumerate()
                         {
                             let x = quick.x + 14.0 + i as f32 * (half + 8.0);
-                            c.draw_text(label, RectF::new(x, quick.y, half - 52.0, quick.h), 12.2, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                            c.draw_text(label, RectF::new(x, quick.y, half - 52.0, quick.h), FS_ROW, TextWeight::SemiBold, theme.text, TextAlign::Left);
                             let sw = RectF::new(x + half - 44.0, quick.cy() - 11.0, 38.0, 22.0);
                             draw_mac_switch(c, sw, *on, theme);
                             fb.hits.push((sw.inset(-7.0, -7.0), SettingHit::Toggle(key)));
@@ -2098,7 +2146,7 @@ impl SettingsView {
                         c.draw_text(
                             "还想继续调整？从左侧进入壁纸、程序坞、快捷键等常用页面。",
                             hint,
-                            11.0,
+                            FS_DESC,
                             TextWeight::Normal,
                             theme.text_muted,
                             TextAlign::Left,
@@ -2126,12 +2174,12 @@ impl SettingsView {
                     );
 
                     // Side-by-side live Glass Blur & Glass Opacity Sliders
-                    let g_card = RectF::new(content.x, fb.row_y, content.w, 52.0);
+                    let g_card = RectF::new(content.x, fb.row_y, content.w, ROW_MEDIUM_H);
                     draw_settings_card(c, g_card, 12.0, theme, 1.0);
                     let half = (g_card.w - 36.0) * 0.5;
                     let draw_glass_slider = |x: f32, lbl: &str, val: f32, min: f32, max: f32, key: &'static str, sliders: &mut Vec<SliderHit>| {
-                        c.draw_text(lbl, RectF::new(x, g_card.y + 5.0, half - 46.0, 17.0), 11.6, TextWeight::SemiBold, theme.text, TextAlign::Left);
-                        c.draw_text(&format!("{}%", val.round() as i32), RectF::new(x + half - 46.0, g_card.y + 5.0, 46.0, 17.0), 11.6, TextWeight::Bold, theme.accent, TextAlign::Right);
+                        c.draw_text(lbl, RectF::new(x, g_card.y + 5.0, half - 46.0, 17.0), FS_LABEL_SM, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        c.draw_text(&format!("{}%", val.round() as i32), RectF::new(x + half - 46.0, g_card.y + 5.0, 46.0, 17.0), FS_LABEL_SM, TextWeight::Bold, theme.accent, TextAlign::Right);
                         let tr = RectF::new(x, g_card.y + 30.0, half, 12.0);
                         let pct = (((val - min) / (max - min).max(0.001)).clamp(0.0, 1.0) * 100.0).round();
                         draw_mac_slider(c, tr, pct, theme.accent, theme);
@@ -2139,29 +2187,29 @@ impl SettingsView {
                     };
                     draw_glass_slider(g_card.x + 14.0, "面板模糊强度", cfg.glass_blur as f32, 0.0, 100.0, "glass.blur", fb.sliders);
                     draw_glass_slider(g_card.x + 22.0 + half, "面板不透明度", cfg.glass_opacity as f32, 20.0, 100.0, "glass.opacity", fb.sliders);
-                    fb.row_y += 58.0;
+                    fb.row_y += ROW_MEDIUM_STEP;
 
                     // Opaque Settings backdrop toggle (launch-at-login lives once in the quick card above).
-                    let sw_card = RectF::new(content.x, fb.row_y, content.w, 42.0);
+                    let sw_card = RectF::new(content.x, fb.row_y, content.w, ROW_COMPACT_H);
                     draw_settings_card(c, sw_card, 12.0, theme, 1.0);
                     let sw = RectF::new(sw_card.right() - 14.0 - 44.0, sw_card.cy() - 10.5, 38.0, 21.0);
-                    c.draw_text("设置窗保持实底 (防透字)", RectF::new(sw_card.x + 14.0, sw_card.y, sw_card.w - 80.0, sw_card.h), 12.2, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                    c.draw_text("设置窗保持实底 (防透字)", RectF::new(sw_card.x + 14.0, sw_card.y, sw_card.w - 80.0, sw_card.h), FS_ROW, TextWeight::SemiBold, theme.text, TextAlign::Left);
                     draw_mac_switch(c, sw, cfg.solid_settings, theme);
                     fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle("solidSettings")));
-                    fb.row_y += 48.0;
+                    fb.row_y += ROW_COMPACT_STEP;
 
                     // Night Shift warmth slider (the on/off switch lives once in the quick card above).
-                    let ns_card = RectF::new(content.x, fb.row_y, content.w, 48.0);
+                    let ns_card = RectF::new(content.x, fb.row_y, content.w, ROW_SLIM_H);
                     draw_settings_card(c, ns_card, 12.0, theme, 1.0);
                     let ns_rx = ns_card.x + 14.0;
                     let ns_rw = ns_card.w - 28.0;
-                    c.draw_text("护眼夜览 · 暖色强度", RectF::new(ns_rx, ns_card.y + 4.0, ns_rw - 42.0, 16.0), 11.6, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                    c.draw_text("护眼夜览 · 暖色强度", RectF::new(ns_rx, ns_card.y + 4.0, ns_rw - 42.0, 16.0), FS_LABEL_SM, TextWeight::SemiBold, theme.text, TextAlign::Left);
                     c.draw_text(&format!("{}%", cfg.night_shift.warmth), RectF::new(ns_rx + ns_rw - 42.0, ns_card.y + 4.0, 42.0, 16.0), 11.2, TextWeight::Bold, theme.accent, TextAlign::Right);
                     let ns_tr = RectF::new(ns_rx, ns_card.y + 27.0, ns_rw, 12.0);
                     let ns_pct = ((cfg.night_shift.warmth as f32 - 10.0) / 80.0 * 100.0).clamp(0.0, 100.0);
                     draw_mac_slider(c, ns_tr, ns_pct, theme.accent, theme);
                     fb.sliders.push(SliderHit { rect: ns_tr, key: "nightShift.warmth", min: 10.0, max: 90.0 });
-                    fb.row_y += 54.0;
+                    fb.row_y += ROW_SLIM_STEP;
 
                     fb.add_compact_choices("图形渲染（重启生效）", &cfg.renderer, "renderer", &[
                         ("低内存", "low-memory"), ("软件 WARP", "warp"), ("硬件 GPU", "hw"),
@@ -2208,7 +2256,7 @@ impl SettingsView {
                         }
                     }
 
-                    let admin_row = RectF::new(content.x, fb.row_y, content.w, 48.0);
+                    let admin_row = RectF::new(content.x, fb.row_y, content.w, ROW_SLIM_H);
                     draw_settings_card(c, admin_row, 12.0, theme, 1.0);
                     c.draw_text("启动时请求管理员权限", RectF::new(admin_row.x + 14.0, admin_row.y,
                         admin_row.w - 84.0, admin_row.h), 14.0, TextWeight::SemiBold, theme.text, TextAlign::Left);
@@ -2223,7 +2271,7 @@ impl SettingsView {
                         content.x,
                         fb.row_y,
                         content.w,
-                        if is_admin { 70.0 } else { 48.0 },
+                        if is_admin { 70.0 } else { ROW_SLIM_H },
                     );
                     draw_settings_card(c, elev_card, 12.0, theme, 1.0);
                     c.draw_text(
@@ -2275,22 +2323,8 @@ impl SettingsView {
                     // `fb.row_y` already had `quick_scroll` subtracted, so add it back here:
                     // the maximum offset must be derived from the unscrolled content, otherwise
                     // it shrinks every frame and the page rebounds toward the top.
-                    let content_bottom = fb.row_y + quick_scroll + if is_admin { 78.0 } else { 56.0 };
-                    quick_max_scroll = Self::quick_scroll_limit(content_bottom, workspace.bottom());
-                    if quick_max_scroll > 0.5 {
-                        let track = RectF::new(workspace.right() - 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
-                        c.fill_rounded_rect(track, 2.0, theme.text_muted.with_alpha(0.18));
-                        let thumb_h = (track.h * (workspace.h / content_bottom).clamp(0.15, 1.0)).max(24.0).min(track.h);
-                        let ty = track.y + (track.h - thumb_h) * (quick_scroll / quick_max_scroll).clamp(0.0, 1.0);
-                        let dragging = self.quick_scroll_drag.is_some();
-                        c.fill_rounded_rect(
-                            RectF::new(track.x, ty, track.w, thumb_h),
-                            2.0,
-                            theme.accent.with_alpha(if dragging { 0.95 } else { 0.75 }),
-                        );
-                        quick_scrollbar = Some((track.y, track.h, thumb_h));
-                    }
-                    quick_hit_end = fb.hits.len();
+                    form_unscrolled_bottom =
+                        fb.row_y + quick_scroll + if is_admin { 78.0 } else { 56.0 };
                 }
                 1 => {
                     // ---- Wallpaper & Desktop Studio ----
@@ -2521,10 +2555,11 @@ impl SettingsView {
                         &[("仅主屏", "primary"), ("仅副屏", "secondary"), ("主屏与副屏", "both")]);
                     c.draw_text("点击仪表打开任务管理器，右键返回本页。",
                         RectF::new(content.x + 3.0, fb.row_y + 1.0, content.w - 6.0, 18.0),
-                        11.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                        FS_DESC, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                    form_unscrolled_bottom = fb.row_y + 19.0 + quick_scroll;
                 }
                 2 => {
-                    let top_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    let top_card = RectF::new(content.x, fb.row_y, content.w, ROW_CARD_H);
                     draw_settings_card(c, top_card, 13.0, theme, 1.0);
                     let core_toggles = [
                         ("主屏程序坞", cfg.dock.enabled, "dock.enabled"),
@@ -2537,7 +2572,7 @@ impl SettingsView {
                         c.draw_text(
                             lbl,
                             RectF::new(sx, top_card.y, seg_w - 50.0, top_card.h),
-                            12.5,
+                            FS_LABEL,
                             TextWeight::SemiBold,
                             theme.text,
                             TextAlign::Left,
@@ -2546,13 +2581,13 @@ impl SettingsView {
                         draw_mac_switch(c, sw, *on, theme);
                         fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle(key)));
                     }
-                    fb.row_y += 53.0;
-                    let mp_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    fb.row_y += ROW_CARD_STEP;
+                    let mp_card = RectF::new(content.x, fb.row_y, content.w, ROW_CARD_H);
                     draw_settings_card(c, mp_card, 13.0, theme, 1.0);
                     c.draw_text(
                         "最小化窗口截图预览",
                         RectF::new(mp_card.x + 14.0, mp_card.y, mp_card.w - 80.0, 24.0),
-                        12.8,
+                        FS_TITLE_MD,
                         TextWeight::SemiBold,
                         theme.text,
                         TextAlign::Left,
@@ -2560,7 +2595,7 @@ impl SettingsView {
                     c.draw_text(
                         "悬停程序坞时显示最小化前最后一帧；与动态预览二选一，开启本项会关闭动态预览",
                         RectF::new(mp_card.x + 14.0, mp_card.y + 24.0, mp_card.w - 80.0, 18.0),
-                        11.0,
+                        FS_DESC,
                         TextWeight::Normal,
                         theme.text_muted,
                         TextAlign::Left,
@@ -2568,13 +2603,13 @@ impl SettingsView {
                     let mp_sw = RectF::new(mp_card.right() - 52.0, mp_card.cy() - 10.5, 38.0, 21.0);
                     draw_mac_switch(c, mp_sw, cfg.dock.minimized_preview, theme);
                     fb.hits.push((mp_sw.inset(-8.0, -8.0), SettingHit::Toggle("dock.minimizedPreview")));
-                    fb.row_y += 53.0;
-                    let live_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    fb.row_y += ROW_CARD_STEP;
+                    let live_card = RectF::new(content.x, fb.row_y, content.w, ROW_CARD_H);
                     draw_settings_card(c, live_card, 13.0, theme, 1.0);
                     c.draw_text(
                         "最小化窗口动态预览（实验性）",
                         RectF::new(live_card.x + 14.0, live_card.y, live_card.w - 80.0, 24.0),
-                        12.8,
+                        FS_TITLE_MD,
                         TextWeight::SemiBold,
                         theme.text,
                         TextAlign::Left,
@@ -2582,7 +2617,7 @@ impl SettingsView {
                     c.draw_text(
                         "悬停时临时还原该应用窗口播放实时画面；与截图预览二选一，开启本项会关闭截图预览；默认关闭",
                         RectF::new(live_card.x + 14.0, live_card.y + 24.0, live_card.w - 80.0, 18.0),
-                        11.0,
+                        FS_DESC,
                         TextWeight::Normal,
                         theme.text_muted,
                         TextAlign::Left,
@@ -2593,13 +2628,13 @@ impl SettingsView {
                         live_sw.inset(-8.0, -8.0),
                         SettingHit::Toggle("dock.experimentalLiveMinimized"),
                     ));
-                    fb.row_y += 53.0;
+                    fb.row_y += ROW_CARD_STEP;
 
                     // 2. Compact Choice Cards: Hover Effect / Hide Mode / Reveal Sensitivity
                     let mut draw_compact_choices = |title: &str, cur: &str, key: &'static str, opts: &[(&str, &str)]| {
                         let card = RectF::new(content.x, fb.row_y, content.w, 44.0);
                         draw_settings_card(c, card, 12.0, theme, 1.0);
-                        c.draw_text(title, RectF::new(card.x + 14.0, card.y, 160.0, card.h), 12.8, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        c.draw_text(title, RectF::new(card.x + 14.0, card.y, 160.0, card.h), FS_TITLE_MD, TextWeight::SemiBold, theme.text, TextAlign::Left);
                         let n = opts.len() as f32;
                         let area_w = (card.w - 190.0).min(340.0);
                         let bw = (area_w - (n - 1.0) * 6.0) / n;
@@ -2623,13 +2658,13 @@ impl SettingsView {
                     draw_compact_choices("悬停放大效果", &cfg.dock.hover_style, "dock.hoverStyle", &[("高斯波浪", "wave"), ("轻弹", "pop"), ("微抬", "lift"), ("关闭", "none")]);
                     draw_compact_choices("自动隐藏模式", &cfg.dock.hide_mode, "dock.hideMode", &[("常驻显示", "never"), ("智能避让", "dodge"), ("始终隐藏", "always")]);
                     draw_compact_choices("隐藏呼出灵敏度", &cfg.dock.reveal_sensitivity, "dock.revealSensitivity", &[("灵敏", "sensitive"), ("均衡", "balanced"), ("防误触", "strict")]);
-                    let size_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
+                    let size_card = RectF::new(content.x, fb.row_y, content.w, ROW_TOGGLE_H);
                     draw_settings_card(c, size_card, 12.0, theme, 1.0);
                     let preview_w = cfg.dock.minimized_preview_width.clamp(160.0, 300.0);
                     c.draw_text(
                         "最小化预览窗口大小（卡片宽度）",
                         RectF::new(size_card.x + 14.0, size_card.y + 6.0, size_card.w - 120.0, 18.0),
-                        11.8,
+                        FS_VALUE,
                         TextWeight::SemiBold,
                         theme.text,
                         TextAlign::Left,
@@ -2637,7 +2672,7 @@ impl SettingsView {
                     c.draw_text(
                         &format!("{}px", preview_w.round() as i32),
                         RectF::new(size_card.right() - 90.0, size_card.y + 6.0, 76.0, 18.0),
-                        11.8,
+                        FS_VALUE,
                         TextWeight::Bold,
                         theme.accent,
                         TextAlign::Right,
@@ -2657,13 +2692,13 @@ impl SettingsView {
                         max: 300.0,
                     });
                     fb.row_y += 60.0;
-                    let height_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
+                    let height_card = RectF::new(content.x, fb.row_y, content.w, ROW_TOGGLE_H);
                     draw_settings_card(c, height_card, 12.0, theme, 1.0);
                     let preview_h = cfg.dock.minimized_preview_height.clamp(100.0, 260.0);
                     c.draw_text(
                         "最小化预览窗口高度（卡片高度）",
                         RectF::new(height_card.x + 14.0, height_card.y + 6.0, height_card.w - 120.0, 18.0),
-                        11.8,
+                        FS_VALUE,
                         TextWeight::SemiBold,
                         theme.text,
                         TextAlign::Left,
@@ -2671,7 +2706,7 @@ impl SettingsView {
                     c.draw_text(
                         &format!("{}px", preview_h.round() as i32),
                         RectF::new(height_card.right() - 90.0, height_card.y + 6.0, 76.0, 18.0),
-                        11.8,
+                        FS_VALUE,
                         TextWeight::Bold,
                         theme.accent,
                         TextAlign::Right,
@@ -2695,12 +2730,12 @@ impl SettingsView {
                     fb.row_y += 60.0;
 
                     // 3. Side-by-side Icon Size & Magnify Size Sliders
-                    let sl_card = RectF::new(content.x, fb.row_y, content.w, 54.0);
+                    let sl_card = RectF::new(content.x, fb.row_y, content.w, ROW_TOGGLE_H);
                     draw_settings_card(c, sl_card, 12.0, theme, 1.0);
                     let half = (sl_card.w - 36.0) * 0.5;
                     let draw_half_slider = |x: f32, lbl: &str, val: f32, min: f32, max: f32, key: &'static str, sliders: &mut Vec<SliderHit>| {
-                        c.draw_text(lbl, RectF::new(x, sl_card.y + 6.0, half - 54.0, 18.0), 11.8, TextWeight::SemiBold, theme.text, TextAlign::Left);
-                        c.draw_text(&format!("{}px", val.round() as i32), RectF::new(x + half - 54.0, sl_card.y + 6.0, 54.0, 18.0), 11.8, TextWeight::Bold, theme.accent, TextAlign::Right);
+                        c.draw_text(lbl, RectF::new(x, sl_card.y + 6.0, half - 54.0, 18.0), FS_VALUE, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        c.draw_text(&format!("{}px", val.round() as i32), RectF::new(x + half - 54.0, sl_card.y + 6.0, 54.0, 18.0), FS_VALUE, TextWeight::Bold, theme.accent, TextAlign::Right);
                         let tr = RectF::new(x, sl_card.y + 32.0, half, 12.0);
                         let pct = (((val - min) / (max - min).max(0.001)).clamp(0.0, 1.0) * 100.0).round();
                         draw_mac_slider(c, tr, pct, theme.accent, theme);
@@ -2711,9 +2746,9 @@ impl SettingsView {
                     fb.row_y += 60.0;
 
                     // 4. Customizable Left & Right System Icons Bar
-                    let sys_card = RectF::new(content.x, fb.row_y, content.w, 46.0);
+                    let sys_card = RectF::new(content.x, fb.row_y, content.w, ROW_CARD_H);
                     draw_settings_card(c, sys_card, 12.0, theme, 1.0);
-                    c.draw_text("首尾系统图标", RectF::new(sys_card.x + 14.0, sys_card.y, 112.0, sys_card.h), 12.5, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                    c.draw_text("首尾系统图标", RectF::new(sys_card.x + 14.0, sys_card.y, 112.0, sys_card.h), FS_LABEL, TextWeight::SemiBold, theme.text, TextAlign::Left);
                     let sys_chips: [(&str, bool, &'static str); 5] = [
                         ("访达", cfg.dock.show_finder, "dock.showFinder"),
                         ("启动台", cfg.dock.show_launchpad, "dock.showLaunchpad"),
@@ -2748,6 +2783,10 @@ impl SettingsView {
                     );
                     let mut cx = content.x;
                     let mut cy = py + 34.0;
+                    // Pinned and hidden chips are laid out in unscrolled content
+                    // coordinates; the workspace clip and the shared scroll viewport
+                    // handle what is visible, so every chip keeps its hit target.
+                    let mut chips_bottom = py + 28.0;
                     for pin in cfg.pins.iter().take(12) {
                         let lbl = format!("{}  ×", pin.name);
                         let cw = (lbl.chars().count() as f32 * 9.5 + 22.0).clamp(64.0, 152.0);
@@ -2755,16 +2794,14 @@ impl SettingsView {
                             cx = content.x;
                             cy += 27.0;
                         }
-                        if cy + 23.0 > content.bottom() {
-                            break;
-                        }
                         let r = RectF::new(cx, cy, cw, 23.0);
                         draw_pill_button(c, r, &lbl, false, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
                         fb.hits.push((r, SettingHit::Action(AppAction::UnpinDockItem(pin.id.clone()))));
+                        chips_bottom = chips_bottom.max(cy + 23.0);
                         cx += cw + 6.0;
                     }
                     // 7. Hidden / Ignored Dock Apps (e.g. GamePP / HUD overlays hidden via right-click)
-                    if !cfg.dock.hidden_apps.is_empty() && cy + 54.0 <= content.bottom() {
+                    if !cfg.dock.hidden_apps.is_empty() {
                         let hy = cy + 30.0;
                         c.draw_text(
                             &format!("已屏蔽不在程序坞显示的应用（{} 个，点 × 恢复显示）", cfg.dock.hidden_apps.len()),
@@ -2785,9 +2822,11 @@ impl SettingsView {
                             let r = RectF::new(hx, hcy, cw, 22.0);
                             draw_pill_button(c, r, &lbl, false, hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
                             fb.hits.push((r, SettingHit::Action(AppAction::UnhideAppFromDock(app.clone()))));
+                            chips_bottom = chips_bottom.max(hcy + 22.0);
                             hx += cw + 6.0;
                         }
                     }
+                    form_unscrolled_bottom = chips_bottom + quick_scroll;
                 }
                 12 if display_bar_tab => {
                     let bar = &cfg.menubar.secondary;
@@ -2801,10 +2840,11 @@ impl SettingsView {
                     fb.add_toggle("AI 额度", "显示当前 AI 来源与额度", bar.show_ai, "menubar.secondary.showAi");
                     fb.add_compact_choices("桌面小组件", if cfg.widgets.on_secondary_display { "secondary" } else { "primary" },
                         "widgets.display", &[("主屏", "primary"), ("副屏优先", "secondary")]);
+                    form_unscrolled_bottom = fb.row_y - 6.0 + quick_scroll + FORM_BOTTOM_GAP;
                 }
                 12 => {
                     fb.compact_spacing = 45.0;
-                    let toggle_card = RectF::new(content.x, fb.row_y, content.w, 48.0);
+                    let toggle_card = RectF::new(content.x, fb.row_y, content.w, ROW_SLIM_H);
                     draw_settings_card(c, toggle_card, 12.0, theme, 1.0);
                     let half = (toggle_card.w - 28.0) / 2.0;
                     for (i, (label, on, key)) in [
@@ -2813,12 +2853,12 @@ impl SettingsView {
                     ].into_iter().enumerate() {
                         let x = toggle_card.x + 14.0 + half * i as f32;
                         c.draw_text(label, RectF::new(x, toggle_card.y, half - 60.0, toggle_card.h),
-                            12.6, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                            FS_TITLE_SM, TextWeight::SemiBold, theme.text, TextAlign::Left);
                         let sw = RectF::new(x + half - 54.0, toggle_card.cy() - 12.0, 42.0, 24.0);
                         draw_mac_switch(c, sw, on, theme);
                         fb.hits.push((sw.inset(-8.0, -6.0), SettingHit::Toggle(key)));
                     }
-                    fb.row_y += 54.0;
+                    fb.row_y += ROW_SLIM_STEP;
 
                     let secondary = &cfg.dock.secondary;
                     let settings_card = RectF::new(content.x, fb.row_y, content.w, 112.0);
@@ -2832,7 +2872,7 @@ impl SettingsView {
                     ].into_iter().enumerate() {
                         let x = settings_card.x + 14.0 + column as f32 * (slider_column + 14.0);
                         c.draw_text(title, RectF::new(x, settings_card.y + 6.0, slider_column - 88.0, 20.0),
-                            12.6, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                            FS_TITLE_SM, TextWeight::SemiBold, theme.text, TextAlign::Left);
                         if column == 1 {
                             let r = RectF::new(x + slider_column - 83.0, settings_card.y + 6.0, 83.0, 20.0);
                             let inherits = secondary.icon_size.is_none() && secondary.bottom_offset.is_none();
@@ -2884,6 +2924,7 @@ impl SettingsView {
                     c.draw_text("Dock 接管会在副屏 Dock 启用时隐藏原生任务栏。",
                         RectF::new(content.x + 2.0, fb.row_y - 1.0, content.w - 4.0, 19.0),
                         10.7, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                    form_unscrolled_bottom = fb.row_y + 18.0 + quick_scroll;
                 }
                 3 => {
                     fb.add_toggle("启用顶部菜单栏", "分翼悬浮玻璃顶栏，最大化窗口时智能融合", cfg.menubar.enabled, "menubar.enabled");
@@ -2903,7 +2944,7 @@ impl SettingsView {
                         let seg_w = (sw_card.w - 28.0) * 0.5;
                         for (i, (lbl, on, key)) in [(l1, on1, k1), (l2, on2, k2)].iter().enumerate() {
                             let sx = sw_card.x + 14.0 + i as f32 * (seg_w + 8.0);
-                            c.draw_text(lbl, RectF::new(sx, sw_card.y, seg_w - 50.0, sw_card.h), 12.2, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                            c.draw_text(lbl, RectF::new(sx, sw_card.y, seg_w - 50.0, sw_card.h), FS_ROW, TextWeight::SemiBold, theme.text, TextAlign::Left);
                             let sw = RectF::new(sx + seg_w - 46.0, sw_card.cy() - 10.5, 38.0, 21.0);
                             draw_mac_switch(c, sw, *on, theme);
                             fb.hits.push((sw.inset(-6.0, -6.0), SettingHit::Toggle(key)));
@@ -2913,12 +2954,12 @@ impl SettingsView {
 
                     // Pinned Tray Icons summary card (Issue #12)
                     let pin_cnt = cfg.tray.pinned_apps.len();
-                    let pin_card = RectF::new(content.x, fb.row_y, content.w, 52.0);
+                    let pin_card = RectF::new(content.x, fb.row_y, content.w, ROW_MEDIUM_H);
                     draw_settings_card(c, pin_card, 12.0, theme, 1.0);
                     c.draw_text(
                         &format!("顶栏右侧常驻托盘（已固定 {pin_cnt} 个）"),
                         RectF::new(pin_card.x + 14.0, pin_card.y + 7.0, pin_card.w - 170.0, 18.0),
-                        12.5,
+                        FS_LABEL,
                         TextWeight::SemiBold,
                         theme.text,
                         TextAlign::Left,
@@ -2975,9 +3016,10 @@ impl SettingsView {
                         cfg.tray.hook_enabled,
                         "tray.hookEnabled",
                     );
+                    form_unscrolled_bottom = fb.row_y + quick_scroll;
                 }
                 4 => {
-                    c.draw_text("常用", RectF::new(content.x, fb.row_y, content.w, 32.0), 16.0, TextWeight::Bold, theme.text, TextAlign::Left);
+                    c.draw_text("常用", RectF::new(content.x, fb.row_y, content.w, 32.0), FS_SECTION, TextWeight::Bold, theme.text, TextAlign::Left);
                     fb.row_y += 36.0;
                     fb.add_toggle("启用灵动岛", "顶部弹簧形变胶囊：媒体、专注钟、暂存架、隐私与快捷面板", cfg.island.enabled, "island.enabled");
                     fb.add_choices("灵动岛形态", &cfg.island.placement, "island.placement", &[("分翼悬浮", "split"), ("顶栏下方", "below"), ("顶部刘海", "notch")]);
@@ -3011,7 +3053,7 @@ impl SettingsView {
                                     c.draw_text_ex(
                                         &format!("当前播放来源：{app}"),
                                         RectF::new(card.x + 14.0, card.y + 6.0, card.w - 170.0, 18.0),
-                                        12.5,
+                                        FS_LABEL,
                                         TextWeight::SemiBold,
                                         theme.text,
                                         TextAlign::Left,
@@ -3021,7 +3063,7 @@ impl SettingsView {
                                     c.draw_text_ex(
                                         status,
                                         RectF::new(card.x + 14.0, card.y + 25.0, card.w - 170.0, 16.0),
-                                        10.8,
+                                        FS_DESC_SM,
                                         TextWeight::Normal,
                                         theme.text_muted,
                                         TextAlign::Left,
@@ -3060,7 +3102,7 @@ impl SettingsView {
                             );
                         }
                     }
-                    c.draw_text("高级外观预览", RectF::new(content.x, fb.row_y, content.w, 36.0), 16.0, TextWeight::Bold, theme.text, TextAlign::Left);
+                    c.draw_text("高级外观预览", RectF::new(content.x, fb.row_y, content.w, 36.0), FS_SECTION, TextWeight::Bold, theme.text, TextAlign::Left);
                     fb.row_y += 40.0;
                     fb.add_choices("媒体宽度", &appearance.width.to_string(), "preview.width", &[("紧凑","252"),("标准","284"),("宽","320")]);
                     fb.add_choices("展开圆角", &appearance.radius.to_string(), "preview.radius", &[("小","14"),("标准","24"),("大","34")]);
@@ -3080,22 +3122,7 @@ impl SettingsView {
                         fb.hits.push((r,SettingHit::Choice(key,String::new())));
                     }
                     fb.row_y += 44.0;
-                    let content_bottom = fb.row_y + quick_scroll + 56.0;
-                    quick_max_scroll = Self::quick_scroll_limit(content_bottom, workspace.bottom());
-                    if quick_max_scroll > 0.5 {
-                        let track = RectF::new(workspace.right() - 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
-                        c.fill_rounded_rect(track, 2.0, theme.text_muted.with_alpha(0.18));
-                        let thumb_h = (track.h * (workspace.h / content_bottom).clamp(0.15, 1.0)).max(24.0).min(track.h);
-                        let ty = track.y + (track.h - thumb_h) * (quick_scroll / quick_max_scroll).clamp(0.0, 1.0);
-                        let dragging = self.quick_scroll_drag.is_some();
-                        c.fill_rounded_rect(
-                            RectF::new(track.x, ty, track.w, thumb_h),
-                            2.0,
-                            theme.accent.with_alpha(if dragging { 0.95 } else { 0.75 }),
-                        );
-                        quick_scrollbar = Some((track.y, track.h, thumb_h));
-                    }
-                    quick_hit_end = fb.hits.len();
+                    form_unscrolled_bottom = fb.row_y + quick_scroll;
                 }
                 5 => {
                     fb.add_toggle("启用桌面独立小组件", "纯玻璃卡片无遮挡：右键任意小组件可改尺寸、换配色、编辑与锁定，拖动自动磁吸对齐", cfg.widgets.enabled, "widgets.enabled");
@@ -3126,6 +3153,7 @@ impl SettingsView {
                         TextAlign::Left,
                     );
                     ly += 24.0;
+                    let mut list_bottom = fb.row_y + 66.0;
                     for item in cfg.widgets.items.iter().take(7) {
                         let r = RectF::new(content.x, ly, content.w, 38.0);
                         draw_settings_card(c, r, 11.0, theme, 1.0);
@@ -3165,8 +3193,10 @@ impl SettingsView {
                         fb.hits.push((b_col, SettingHit::Action(AppAction::WidgetCycleAccent(item.id.clone()))));
                         fb.hits.push((b_up, SettingHit::Action(AppAction::WidgetMove { id: item.id.clone(), delta: -1 })));
                         fb.hits.push((b_rm, SettingHit::Action(AppAction::WidgetRemove(item.id.clone()))));
+                        list_bottom = ly + 38.0;
                         ly += 44.0;
                     }
+                    form_unscrolled_bottom = list_bottom.max(fb.row_y + 36.0) + quick_scroll;
                 }
                 6 => {
                     let stage_screens = super::stage_wall::stage_display_slots();
@@ -3343,7 +3373,7 @@ impl SettingsView {
                     c.draw_text(
                         &format!("API 中转站 / 官方面板余额监控（{} 个 | 兼容 New-API / One-API / DeepSeek / 硅基流动 / OpenRouter / Kimi）", cfg.ai_quota.relays.len()),
                         RectF::new(content.x, hdr_y, content.w, 18.0),
-                        11.0,
+                        FS_DESC,
                         TextWeight::SemiBold,
                         theme.text_muted,
                         TextAlign::Left,
@@ -3363,6 +3393,7 @@ impl SettingsView {
                     fb.hits.push((b_stage, SettingHit::Action(AppAction::ToggleStageWallOn { monitor: primary_monitor })));
 
                     let mut ry = btn_y + 38.0;
+                    let mut relay_bottom = ry + 46.0;
                     if cfg.ai_quota.relays.is_empty() {
                         let empty_card = RectF::new(content.x, ry, content.w, 46.0);
                         draw_settings_card(c, empty_card, 12.0, theme, 0.9);
@@ -3383,7 +3414,7 @@ impl SettingsView {
                             c.draw_text_ex(
                                 &title,
                                 RectF::new(row.x + 14.0, row.y, row.w - 194.0, row.h),
-                                12.0,
+                                FS_ROW_SM,
                                 TextWeight::SemiBold,
                                 if r.enabled { theme.text } else { theme.text_muted },
                                 TextAlign::Left,
@@ -3400,25 +3431,11 @@ impl SettingsView {
                             fb.hits.push((b_en, SettingHit::Action(AppAction::ToggleRelayEnabled(r.id.clone()))));
                             fb.hits.push((b_ed, SettingHit::Action(AppAction::OpenRelayEditor(Some(r.id.clone())))));
                             fb.hits.push((b_rm, SettingHit::Action(AppAction::DeleteRelayConfig(r.id.clone()))));
+                            relay_bottom = ry + 38.0;
                             ry += 44.0;
                         }
                     }
-                    let content_bottom = fb.row_y + quick_scroll + 56.0;
-                    quick_max_scroll = Self::quick_scroll_limit(content_bottom, workspace.bottom());
-                    if quick_max_scroll > 0.5 {
-                        let track = RectF::new(workspace.right() - 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
-                        c.fill_rounded_rect(track, 2.0, theme.text_muted.with_alpha(0.18));
-                        let thumb_h = (track.h * (workspace.h / content_bottom).clamp(0.15, 1.0)).max(24.0).min(track.h);
-                        let ty = track.y + (track.h - thumb_h) * (quick_scroll / quick_max_scroll).clamp(0.0, 1.0);
-                        let dragging = self.quick_scroll_drag.is_some();
-                        c.fill_rounded_rect(
-                            RectF::new(track.x, ty, track.w, thumb_h),
-                            2.0,
-                            theme.accent.with_alpha(if dragging { 0.95 } else { 0.75 }),
-                        );
-                        quick_scrollbar = Some((track.y, track.h, thumb_h));
-                    }
-                    quick_hit_end = fb.hits.len();
+                    form_unscrolled_bottom = relay_bottom.max(btn_y + 30.0) + quick_scroll;
                 }
                 7 => {
                     fb.add_choices("单按 Win 键行为", &cfg.keys.win_key_action, "keys.winKeyAction", &[("快捷电源菜单", "powermenu"), ("原生开始", "none"), ("启动台", "launchpad")]);
@@ -3430,7 +3447,7 @@ impl SettingsView {
                     c.draw_text(
                         if cfg.keys.global_enabled { "全局快捷键" } else { "全局快捷键已暂停，仍可编辑快捷键" },
                         RectF::new(hdr.x + 2.0, hdr.y, hdr.w - 150.0, hdr.h),
-                        11.0,
+                        FS_DESC,
                         TextWeight::SemiBold,
                         theme.text_muted,
                         TextAlign::Left,
@@ -3552,6 +3569,7 @@ impl SettingsView {
                     let snap_sw = RectF::new(snap_r.right() - 48.0, snap_r.cy() - 10.0, 38.0, 20.0);
                     draw_mac_switch(c, snap_sw, cfg.keys.window_snap_enabled, theme);
                     fb.hits.push((snap_sw.inset(-4.0, -4.0), SettingHit::EditHotkey(HotkeyEdit::ToggleSnap)));
+                    form_unscrolled_bottom = sy + 33.0 + quick_scroll;
                 }
                 8 => {
                     // ---- Tab 8: GitHub 开源地址 + 自动更新中心 + 实时引擎遥测 ----
@@ -3664,7 +3682,7 @@ impl SettingsView {
                     c.draw_text_ex(
                         &msg_line,
                         RectF::new(up_card.x + 16.0, up_card.y + 36.0, up_card.w - 32.0, 18.0),
-                        11.8,
+                        FS_VALUE,
                         TextWeight::Medium,
                         theme.text_muted,
                         TextAlign::Left,
@@ -3690,7 +3708,7 @@ impl SettingsView {
                     c.draw_text_ex(
                         &sub_line,
                         RectF::new(up_card.x + 16.0, up_card.y + 56.0, up_card.w - 32.0, 16.0),
-                        10.8,
+                        FS_DESC_SM,
                         TextWeight::Normal,
                         theme.text_tertiary,
                         TextAlign::Left,
@@ -3744,6 +3762,7 @@ impl SettingsView {
                     c.draw_text("安全退出 MacDesk", quit_btn, 12.0, TextWeight::SemiBold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
                     fb.hits.push((restore_btn, SettingHit::Action(AppAction::RestoreWindowsDefaults)));
                     fb.hits.push((quit_btn, SettingHit::Action(AppAction::Quit)));
+                    form_unscrolled_bottom = fb.row_y + 170.0 + quick_scroll;
                 }
                 11 => {
                     fb.add_choices("顶栏显示内容", &cfg.ai_quota.compact_mode, "aiQuota.compactMode",
@@ -3754,30 +3773,38 @@ impl SettingsView {
                     draw_pill_button(c, reset, "恢复默认显示", false, hover_pos.is_some_and(|(x,y)| reset.contains(x,y)), theme);
                     fb.hits.push((reset, SettingHit::Action(AppAction::AiProviderDisplay { id: String::new(), command: "reset" })));
                     c.draw_text(&format!("顶栏预览：{}", snap.ai_quota.compact_text), RectF::new(content.x + 4.0, fb.row_y, content.w - 108.0, 22.0), 12.0, TextWeight::Medium, theme.text, TextAlign::Left);
-                    c.draw_text("显隐与顺序同步到额度面板和小组件", RectF::new(content.x + 4.0, fb.row_y + 23.0, content.w, 16.0), 11.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                    c.draw_text("显隐与顺序同步到额度面板和小组件", RectF::new(content.x + 4.0, fb.row_y + 23.0, content.w, 16.0), FS_DESC, TextWeight::Normal, theme.text_muted, TextAlign::Left);
                     let mut y = fb.row_y + 46.0;
+                    let mut list_bottom;
                     if snap.ai_quota.all_providers.is_empty() {
                         c.draw_text("尚未发现额度来源，登录对应应用或添加中转站后即可在此设置。", RectF::new(content.x, y, content.w, 64.0), 12.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
-                    }
-                    for provider in snap.ai_quota.all_providers.iter().skip(ai_scroll).take(Self::AI_PROVIDER_ROWS) {
-                        let row = RectF::new(content.x, y, content.w, 42.0);
-                        let shown = !cfg.ai_quota.hidden_providers.contains(&provider.id);
-                        draw_settings_card(c, row, 10.0, theme, if shown { 1.0 } else { 0.55 });
-                        c.draw_text_ex(&provider.label, RectF::new(row.x + 12.0, y, row.w - 238.0, row.h), 12.5, TextWeight::Medium, theme.text, TextAlign::Left, false, true);
-                        for (offset, width, label, command, selected) in [
-                            (220.0, 54.0, if shown { "显示" } else { "隐藏" }, "visible", shown),
-                            (158.0, 70.0, if cfg.ai_quota.primary_provider == provider.id { "主来源 ✓" } else { "设为主源" }, "primary", cfg.ai_quota.primary_provider == provider.id),
-                            (80.0, 30.0, "↑", "up", false), (42.0, 30.0, "↓", "down", false),
-                        ] {
-                            let button = RectF::new(row.right() - offset, y + 9.0, width, 24.0);
-                            draw_pill_button(c, button, label, selected, hover_pos.is_some_and(|(x,y)| button.contains(x,y)), theme);
-                            fb.hits.push((button, SettingHit::Action(AppAction::AiProviderDisplay { id: provider.id.clone(), command })));
+                        list_bottom = y + 64.0;
+                    } else {
+                        // The provider list shares the form's pixel scroll (quick_scroll);
+                        // every provider row is pushed so the viewport clip only hides it.
+                        for provider in snap.ai_quota.all_providers.iter() {
+                            let row = RectF::new(content.x, y, content.w, 42.0);
+                            let shown = !cfg.ai_quota.hidden_providers.contains(&provider.id);
+                            draw_settings_card(c, row, 10.0, theme, if shown { 1.0 } else { 0.55 });
+                            c.draw_text_ex(&provider.label, RectF::new(row.x + 12.0, y, row.w - 238.0, row.h), FS_LABEL, TextWeight::Medium, theme.text, TextAlign::Left, false, true);
+                            for (offset, width, label, command, selected) in [
+                                (220.0, 54.0, if shown { "显示" } else { "隐藏" }, "visible", shown),
+                                (158.0, 70.0, if cfg.ai_quota.primary_provider == provider.id { "主来源 ✓" } else { "设为主源" }, "primary", cfg.ai_quota.primary_provider == provider.id),
+                                (80.0, 30.0, "↑", "up", false), (42.0, 30.0, "↓", "down", false),
+                            ] {
+                                let button = RectF::new(row.right() - offset, y + 9.0, width, 24.0);
+                                draw_pill_button(c, button, label, selected, hover_pos.is_some_and(|(x,y)| button.contains(x,y)), theme);
+                                fb.hits.push((button, SettingHit::Action(AppAction::AiProviderDisplay { id: provider.id.clone(), command })));
+                            }
+                            y += 48.0;
                         }
-                        y += 48.0;
+                        list_bottom = y - 6.0;
                     }
                     if snap.ai_quota.all_providers.len() > Self::AI_PROVIDER_ROWS {
-                        c.draw_text("滚轮查看更多来源；隐藏后仍可在此恢复", RectF::new(content.x, y + 2.0, content.w, 20.0), 11.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                        c.draw_text("滚轮查看更多来源；隐藏后仍可在此恢复", RectF::new(content.x, y + 2.0, content.w, 20.0), FS_DESC, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+                        list_bottom = list_bottom.max(y + 22.0);
                     }
+                    form_unscrolled_bottom = list_bottom + quick_scroll;
                 }
                 10 => {
                     fb.add_toggle(
@@ -3818,7 +3845,7 @@ impl SettingsView {
                             "会临时显示被替换的任务栏；关闭托盘后自动恢复"
                         },
                         RectF::new(tray_button.right() + 10.0, hint.bottom() + 12.0, content.w - 196.0, 20.0),
-                        11.0,
+                        FS_DESC,
                         TextWeight::Normal,
                         theme.text_muted,
                         TextAlign::Left,
@@ -3826,6 +3853,7 @@ impl SettingsView {
                         true,
                     );
                     let mut row_y = tray_button.bottom() + 12.0;
+                    let mut apps_bottom = row_y + 28.0;
                     for path in cfg.compatibility.native_apps.iter().take(5) {
                         let row = RectF::new(content.x, row_y, content.w, 44.0);
                         draw_settings_card(c, row, 12.0, theme, 1.0);
@@ -3833,7 +3861,7 @@ impl SettingsView {
                         c.draw_text_ex(
                             label,
                             RectF::new(row.x + 14.0, row.y, row.w - 100.0, row.h),
-                            12.0,
+                            FS_ROW_SM,
                             TextWeight::Medium,
                             theme.text,
                             TextAlign::Left,
@@ -3853,18 +3881,20 @@ impl SettingsView {
                             button,
                             SettingHit::Action(AppAction::ToggleAppCompatibility(path.clone())),
                         ));
+                        apps_bottom = row_y + 44.0;
                         row_y += 50.0;
                     }
                     if cfg.compatibility.native_apps.is_empty() {
                         c.draw_text(
                             "尚未手动添加应用",
                             RectF::new(content.x + 12.0, row_y, content.w - 24.0, 28.0),
-                            12.0,
+                            FS_ROW_SM,
                             TextWeight::Normal,
                             theme.text_muted,
                             TextAlign::Left,
                         );
                     }
+                    form_unscrolled_bottom = apps_bottom.max(tray_button.bottom()) + quick_scroll;
                 }
 
                 _ => {
@@ -4066,16 +4096,41 @@ impl SettingsView {
                     }
                 }
             }
+            // Every form-scrolling page shares the same scroll range and scrollbar,
+            // derived from its unscrolled content bottom. The hit range covers all
+            // form controls pushed by the page so viewport clipping only affects
+            // hit testing and never drops hits from `self.hits`.
+            if Self::form_scroll_tab(active_tab) {
+                if form_unscrolled_bottom <= 0.0 {
+                    form_unscrolled_bottom = fb.row_y + quick_scroll + FORM_BOTTOM_GAP;
+                }
+                let content_bottom = form_unscrolled_bottom;
+                quick_max_scroll = Self::quick_scroll_limit(content_bottom, workspace.bottom());
+                quick_hit_end = fb.hits.len();
+                if quick_max_scroll > 0.5 {
+                    let track = RectF::new(workspace.right() - 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
+                    c.fill_rounded_rect(track, 2.0, theme.text_muted.with_alpha(0.18));
+                    let thumb_h = (track.h * (workspace.h / content_bottom).clamp(0.15, 1.0)).max(24.0).min(track.h);
+                    let ty = track.y + (track.h - thumb_h) * (quick_scroll / quick_max_scroll).clamp(0.0, 1.0);
+                    let dragging = self.quick_scroll_drag.is_some();
+                    c.fill_rounded_rect(
+                        RectF::new(track.x, ty, track.w, thumb_h),
+                        2.0,
+                        theme.accent.with_alpha(if dragging { 0.95 } else { 0.75 }),
+                    );
+                    quick_scrollbar = Some((track.y, track.h, thumb_h));
+                }
+            }
             c.pop_clip();
 
             // Paint the search menu last so it floats above whichever page is active.
-            // The first pass registers its hit targets early. This pass is the visual
-            // layer that keeps the menu above cards and long-form page content.
+            // It is anchored directly below the search box and is painted outside the
+            // workspace clip, so it never covers the search field itself.
             let search_text = format!("{}{}", search_query, search_preedit);
             if !search_text.is_empty() {
                 let matches = Self::search_matches(&search_text);
                 let result_h = if matches.is_empty() { 58.0 } else { 34.0 + matches.len().min(6) as f32 * 30.0 };
-                let results = RectF::new(content.right() - 250.0, command_y + 32.0, 250.0, result_h);
+                let results = RectF::new(search_rect.x, search_rect.bottom() + 4.0, 250.0, result_h);
                 c.fill_rounded_rect(results, 14.0, if theme.dark { Color::rgb_u8(25, 31, 48, 0.99) } else { Color::rgb_u8(255, 255, 255, 0.99) });
                 c.stroke_rounded_rect(results.inset(0.5, 0.5), 14.0, if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.16) } else { Color::rgb_u8(218, 225, 236, 1.0) }, 0.9);
                 c.draw_text("跳转到设置页面", RectF::new(results.x + 12.0, results.y + 7.0, results.w - 24.0, 16.0), 10.0, TextWeight::SemiBold, theme.text_muted, TextAlign::Left);
