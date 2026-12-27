@@ -1437,21 +1437,7 @@ pub fn recover_persisted_previews() -> macdesk_preview_lease::persist::RecoveryS
 
 /// Chromium/Electron apps that keep rendering a composited surface while restored hidden.
 pub fn supports_live_minimized_preview(exe_path: &str) -> bool {
-    let exe = exe_path.trim().to_ascii_lowercase();
-    [
-        "chrome.exe",
-        "msedge.exe",
-        "brave.exe",
-        "opera.exe",
-        "vivaldi.exe",
-        "chromium.exe",
-        "discord.exe",
-        "discorddevelopment.exe",
-        "discordptb.exe",
-        "discordcanary.exe",
-    ]
-    .iter()
-    .any(|name| exe.ends_with(name))
+    macdesk_core::app_kinds::supports_live_minimized_preview(exe_path)
 }
 
 /// Restores one minimized Chromium/Electron window in place with zero layered opacity so WGC

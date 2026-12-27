@@ -23,17 +23,7 @@ use std::time::{Duration, Instant};
 /// the window is minimized, so a minimized Chrome/Edge window with no captured frame can still
 /// show its real content instead of a titlebar-only PrintWindow stub.
 fn supports_minimized_dwm_thumbnail(window: &macdesk_core::state::WindowInfo) -> bool {
-    let exe = window.exe_path.trim().to_ascii_lowercase();
-    [
-        "chrome.exe",
-        "msedge.exe",
-        "brave.exe",
-        "opera.exe",
-        "vivaldi.exe",
-        "chromium.exe",
-    ]
-    .iter()
-    .any(|name| exe.ends_with(name))
+    macdesk_core::app_kinds::supports_dwm_thumbnail(&window.exe_path)
 }
 
 /// What a Dock hover-preview card should draw.

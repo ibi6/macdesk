@@ -1,4 +1,5 @@
 pub mod ai_quota;
+pub mod app_kinds;
 pub mod config;
 pub mod compatibility;
 pub mod dock_metrics;

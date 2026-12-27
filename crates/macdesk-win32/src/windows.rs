@@ -1437,26 +1437,7 @@ pub fn is_known_main_app_class(cls: &str) -> bool {
 /// Maps known tray-resident IM / chat executable stems to a canonical app group key so a tray-icon
 /// click can wake the app's existing process instead of launching a duplicate instance.
 pub fn tray_chat_group_for_exe_path(exe_path: &str) -> Option<&'static str> {
-    let stem = std::path::Path::new(exe_path)
-        .file_stem()
-        .and_then(|s| s.to_str())?
-        .trim()
-        .to_ascii_lowercase();
-    match stem.as_str() {
-        "weixin" | "wechat" => Some("wechat"),
-        "qq" | "qqnt" => Some("qq"),
-        "tim" => Some("tim"),
-        "dingtalk" => Some("dingtalk"),
-        "feishu" | "lark" => Some("feishu"),
-        "wxwork" => Some("wxwork"),
-        "telegram" => Some("telegram"),
-        "discord" => Some("discord"),
-        "discorddevelopment" => Some("discorddevelopment"),
-        "discordptb" => Some("discordptb"),
-        "discordcanary" => Some("discordcanary"),
-        "slack" => Some("slack"),
-        _ => None,
-    }
+    macdesk_core::app_kinds::tray_chat_group_for_exe_path(exe_path)
 }
 
 /// A background-resident chat entry offered as a one-click wake icon in Stage Wall's top HUD.
@@ -1472,40 +1453,12 @@ pub struct BackgroundChatApp {
 /// Ordinary tray-resident utilities (Steam, FanControl, Everything, ...) stay exclusively
 /// in the system tray.
 pub fn stage_tray_wake_chat(exe_path: &str) -> Option<(&'static str, &'static str)> {
-    match tray_chat_group_for_exe_path(exe_path)? {
-        "wechat" => Some(("wechat", "微信")),
-        "qq" => Some(("qq", "QQ")),
-        "tim" => Some(("tim", "TIM")),
-        "dingtalk" => Some(("dingtalk", "钉钉")),
-        "feishu" => Some(("feishu", "飞书")),
-        "wxwork" => Some(("wxwork", "企业微信")),
-        "telegram" => Some(("telegram", "Telegram")),
-        "discord" => Some(("discord", "Discord")),
-        "discorddevelopment" => Some(("discorddevelopment", "Discord Development")),
-        "discordptb" => Some(("discordptb", "Discord PTB")),
-        "discordcanary" => Some(("discordcanary", "Discord Canary")),
-        "slack" => Some(("slack", "Slack")),
-        _ => None,
-    }
+    macdesk_core::app_kinds::stage_tray_wake_chat(exe_path)
 }
 
 /// Display order of Stage Wall's top-bar background chat icons (matches v1.7.2's chat scope).
 pub fn stage_tray_wake_rank(group: &str) -> u8 {
-    match group {
-        "wechat" => 0,
-        "qq" => 1,
-        "tim" => 2,
-        "dingtalk" => 3,
-        "feishu" => 4,
-        "wxwork" => 5,
-        "telegram" => 6,
-        "discord" => 7,
-        "discorddevelopment" => 7,
-        "discordptb" => 7,
-        "discordcanary" => 7,
-        "slack" => 8,
-        _ => u8::MAX,
-    }
+    macdesk_core::app_kinds::stage_tray_wake_rank(group)
 }
 
 /// Whether the top-bar wake icon must remain available while a chat app already has a
@@ -2367,17 +2320,7 @@ pub(crate) fn focus_live_app_window(
 }
 
 fn browser_exe_path(path: &str) -> bool {
-    let exe = path.trim().to_ascii_lowercase();
-    [
-        "chrome.exe",
-        "msedge.exe",
-        "brave.exe",
-        "chromium.exe",
-        "opera.exe",
-        "vivaldi.exe",
-    ]
-    .iter()
-    .any(|name| exe.ends_with(name))
+    macdesk_core::app_kinds::supports_browser_repair(path)
 }
 
 // Browser-window repair thresholds and targets are DPI-independent logical pixels (DIP,

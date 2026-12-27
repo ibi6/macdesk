@@ -132,41 +132,11 @@ pub fn classify_stage_window(exe_path: &str, title: &str) -> StageCategory {
         return StageCategory::Dev;
     }
 
-    const CHAT_EXES: &[&str] = &[
-        "wechat.exe",
-        "weixin.exe",
-        "qq.exe",
-        "qqnt.exe",
-        "tim.exe",
-        "dingtalk.exe",
-        "feishu.exe",
-        "lark.exe",
-        "telegram.exe",
-        "discord.exe",
-        "discorddevelopment.exe",
-        "discordptb.exe",
-        "discordcanary.exe",
-        "slack.exe",
-        "teams.exe",
-        "ms-teams.exe",
-        "outlook.exe",
-        "wxwork.exe",
-    ];
-    if CHAT_EXES.contains(&base.as_str()) {
+    if crate::app_kinds::is_stage_chat_exe(exe_path) {
         return StageCategory::Chat;
     }
 
-    const BROWSER_EXES: &[&str] = &[
-        "chrome.exe",
-        "msedge.exe",
-        "firefox.exe",
-        "brave.exe",
-        "arc.exe",
-        "opera.exe",
-        "vivaldi.exe",
-        "qqbrowser.exe",
-    ];
-    if BROWSER_EXES.contains(&base.as_str()) {
+    if crate::app_kinds::is_stage_browser_exe(exe_path) {
         return StageCategory::Browser;
     }
 

@@ -87,45 +87,27 @@ pub fn friendly_app_name(exe_path: &str, title: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let low = stem.to_ascii_lowercase();
-    match low.as_str() {
-        "applicationframehost" | "wwahost" | "shellexperiencehost" => {
+    if let Some(entry) = macdesk_core::app_kinds::friendly_entry_for_stem(&low) {
+        if entry.friendly_uses_title {
             let cleaned = title.trim();
-            if !cleaned.is_empty() {
-                cleaned.to_string()
+            return if cleaned.is_empty() {
+                entry.friendly_name.unwrap_or("系统应用").to_string()
             } else {
-                "系统应用".into()
-            }
+                cleaned.to_string()
+            };
         }
-        "explorer" => "文件资源管理器".into(),
-        "msedge" => "Microsoft Edge".into(),
-        "chrome" => "Google Chrome".into(),
-        "firefox" => "Firefox".into(),
-        "code" => "VS Code".into(),
-        "wechat" | "weixin" => "微信".into(),
-        "qq" | "qqnt" => "QQ".into(),
-        "windowsterminal" | "wt" => "终端".into(),
-        "powershell" | "pwsh" => "PowerShell".into(),
-        "notepad" => "记事本".into(),
-        "cloudmusic" => "网易云音乐".into(),
-        "qqmusic" => "QQ 音乐".into(),
-        "feishu" | "lark" => "飞书".into(),
-        "dingtalk" => "钉钉".into(),
-        "discord" => "Discord".into(),
-        "discorddevelopment" => "Discord Development".into(),
-        "discordptb" => "Discord PTB".into(),
-        "discordcanary" => "Discord Canary".into(),
-        "steam" => "Steam".into(),
-        "taskmgr" => "任务管理器".into(),
-        "systemsettings" => "系统设置".into(),
-        _ if !stem.is_empty() => {
-            let mut chars = stem.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                None => title.to_string(),
-            }
+        if let Some(name) = entry.friendly_name {
+            return name.to_string();
         }
-        _ => title.to_string(),
     }
+    if !stem.is_empty() {
+        let mut chars = stem.chars();
+        return match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => title.to_string(),
+        };
+    }
+    title.to_string()
 }
 
 pub fn is_os_dark_mode() -> bool {
