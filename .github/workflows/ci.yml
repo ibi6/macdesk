@@ -1,0 +1,55 @@
+name: CI (Windows)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows-ci:
+    name: Windows x64 tests & build check (Rust)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust workspace tests (locked)
+        run: cargo test --workspace --locked
+
+      - name: Build Rust workspace (locked)
+        run: cargo build --workspace --locked
+
+      # Mirrors the optional DLL build in release.yml. This crate is excluded
+      # from the workspace and has no committed Cargo.lock, so it is built
+      # standalone without --locked.
+      - name: Build standalone tray hook DLL
+        run: cargo build --release --manifest-path crates/macdesk-trayhook/Cargo.toml
+
+      - name: Verify tray hook DLL artifact
+        shell: pwsh
+        run: |
+          $dll = "crates/macdesk-trayhook/target/release/macdesk_trayhook.dll"
+          if (-not (Test-Path -LiteralPath $dll)) {
+            throw "Missing tray hook DLL: $dll"
+          }
+          Get-Item -LiteralPath $dll | Select-Object FullName, Length
