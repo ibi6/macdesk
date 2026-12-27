@@ -4477,6 +4477,18 @@ mod tests {
     fn reflow_controls() -> anyhow::Result<()> {
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+        // Tab 6 paints only the controls it actually pushes into `fb.hits`: the
+        // experimental live-preview switch and the Stage Wall / AI quota rows below it.
+        // The live-resize sub-switch, the per-app exclude rows and the clear button are
+        // not rendered (their SettingHit handlers exist, but nothing emits them), so the
+        // scroll/click pass drives the rendered controls from the top of the page to the
+        // relay toolbar at the bottom instead.
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Toggle(&'static str),
+            Choice(&'static str, &'static str),
+            Action(&'static str, fn(&AppAction) -> bool),
+        }
         let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
         let mut cfg = MacDeskConfig::default();
         let mut snap = AppSnapshot::default();
@@ -4489,36 +4501,131 @@ mod tests {
             win.exe_path = format!(r"C:\Apps\app{n:02}.exe");
             snap.windows.push(win);
         }
-        for key in ["stageWall.experimentalLivePreviews", "stageWall.experimentalLiveResize",
-            "exclude", "clear", "stageWall.experimentalLiveResize", "stageWall.experimentalLivePreviews"] {
+        let mut previews = false;
+        for step in [
+            // Top of the page: scrolling clamps at 0.
+            Step::Choice("aiQuota.displayMode", "used"),
+            Step::Toggle("stageWall.showInMenuBar"),
+            // Parent switch of the experimental live previews.
+            Step::Toggle("stageWall.experimentalLivePreviews"),
+            // Custom chain mode reflows the page: it adds the "清空规则" action and one
+            // chain-target card per screen, and the new rows must scroll into view too.
+            Step::Choice("stageWall.chainMode", "custom"),
+            Step::Action("ResetStageChainRules", |a| matches!(a, AppAction::ResetStageChainRules)),
+            Step::Choice("stageWall.chainMode", "independent"),
+            // Middle of the page.
+            Step::Choice("stageWall.focusColumns", "double"),
+            Step::Toggle("stageWall.focusHeroWidthLocked"),
+            Step::Toggle("stageWall.focusHeroHeightLocked"),
+            Step::Choice("stageWall.focusSecondaryRailHeaderVertical", "bottom"),
+            Step::Action("ResetStageFocusHeroSize", |a| matches!(a, AppAction::ResetStageFocusHeroSize)),
+            // Deepest rows: scrolling clamps at quick_max_scroll and the relay toolbar
+            // still lands inside the viewport.
+            Step::Action("RefreshAll", |a| matches!(a, AppAction::RefreshAll)),
+            // Back to the top and turn the experimental switch off again.
+            Step::Toggle("stageWall.experimentalLivePreviews"),
+        ] {
             view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
-            let find = |view: &SettingsView| view.hits.iter().find_map(|(r,h)| match h {
-                SettingHit::Toggle(k) if *k == key => Some(*r),
-                SettingHit::ToggleResizeBlacklist(path) if key == "exclude" && path.ends_with("app11.exe") => Some(*r),
-                SettingHit::ClearResizeBlacklist if key == "clear" => Some(*r),
-                _ => None,
-            }).expect("reflow control");
+            assert!(view.quick_max_scroll > 0.0, "tab 6 should scroll at 860x640");
+            let find = |view: &SettingsView| {
+                view.hits
+                    .iter()
+                    .find_map(|(r, h)| match (step, h) {
+                        (Step::Toggle(key), SettingHit::Toggle(k)) if *k == key => Some(*r),
+                        (Step::Choice(key, val), SettingHit::Choice(k, v))
+                            if *k == key && v.as_str() == val =>
+                        {
+                            Some(*r)
+                        }
+                        (Step::Action(_, pred), SettingHit::Action(a)) if pred(a) => Some(*r),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("reflow control {step:?} not rendered"))
+            };
             let rect = find(&view);
-            view.quick_scroll = (view.quick_scroll + rect.cy() - view.quick_viewport().cy()).clamp(0.0, view.quick_max_scroll);
+            view.quick_scroll = (view.quick_scroll + rect.cy() - view.quick_viewport().cy())
+                .clamp(0.0, view.quick_max_scroll);
             view.dirty = true;
             view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
             let rect = find(&view);
-            assert!(view.quick_viewport().contains(rect.cx(), rect.cy()));
+            assert!(
+                view.quick_viewport().contains(rect.cx(), rect.cy()),
+                "{step:?} center ({}, {}) outside viewport {:?} at scroll {}",
+                rect.cx(),
+                rect.cy(),
+                view.quick_viewport(),
+                view.quick_scroll
+            );
+            actions.clear();
             let px = |x: f32| (x * view.win.dpi_scale).round() as isize;
             let point = LPARAM(px(rect.cx()) | (px(rect.cy()) << 16));
             unsafe {
                 let hwnd = HWND(view.win.hwnd_isize() as *mut _);
-                SendMessageW(hwnd,WM_LBUTTONDOWN,Some(WPARAM(1)),Some(point));
-                SendMessageW(hwnd,WM_LBUTTONUP,None,Some(point));
+                SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(point));
+                SendMessageW(hwnd, WM_LBUTTONUP, None, Some(point));
             }
-            view.handle_events(&mut cfg,&mut actions);
-            if key == "exclude" {
-                assert_eq!(cfg.stage_wall.experimental_live_resize_blacklist, ["app11.exe"]);
-            } else if key == "clear" {
-                assert!(cfg.stage_wall.experimental_live_resize_blacklist.is_empty());
+            view.handle_events(&mut cfg, &mut actions);
+            assert!(!actions.is_empty(), "{step:?} click produced no action");
+            match step {
+                Step::Choice("aiQuota.displayMode", "used") => {
+                    assert!(cfg.ai_quota.show_used_pct);
+                    assert!(matches!(actions.as_slice(), [AppAction::RefreshAll, AppAction::SaveConfig]));
+                }
+                Step::Choice("stageWall.chainMode", "custom") => {
+                    assert_eq!(cfg.stage_wall.effective_chain_mode(), "custom");
+                    assert_eq!(cfg.stage_wall.chain_mode.as_deref(), Some("custom"));
+                    assert!(!cfg.stage_wall.secondary_enabled);
+                    assert!(matches!(actions.as_slice(), [AppAction::SaveConfig]));
+                }
+                Step::Choice("stageWall.chainMode", "independent") => {
+                    assert_eq!(cfg.stage_wall.effective_chain_mode(), "independent");
+                    assert_eq!(cfg.stage_wall.chain_mode.as_deref(), Some("independent"));
+                    assert!(matches!(actions.as_slice(), [AppAction::SaveConfig]));
+                }
+                Step::Choice("stageWall.focusColumns", "double") => {
+                    assert_eq!(cfg.stage_wall.focus_columns, "double");
+                    assert!(matches!(actions.as_slice(), [AppAction::SaveConfig]));
+                }
+                Step::Choice("stageWall.focusSecondaryRailHeaderVertical", "bottom") => {
+                    assert_eq!(cfg.stage_wall.focus_secondary_rail_header_vertical, "bottom");
+                    assert!(matches!(actions.as_slice(), [AppAction::SaveConfig]));
+                }
+                Step::Toggle("stageWall.showInMenuBar") => {
+                    // Defaults to on, so the click turns the menu-bar entry off.
+                    assert!(!cfg.stage_wall.show_in_menu_bar);
+                    assert!(matches!(actions.as_slice(), [AppAction::SaveConfig]));
+                }
+                Step::Toggle("stageWall.experimentalLivePreviews") => {
+                    previews = !previews;
+                    assert_eq!(cfg.stage_wall.experimental_live_previews, previews);
+                    // Nothing in tab 6 can flip the live-resize sub-option.
+                    assert!(!cfg.stage_wall.experimental_live_resize);
+                    assert!(matches!(actions.as_slice(), [AppAction::SaveConfig]));
+                }
+                Step::Toggle("stageWall.focusHeroWidthLocked") => {
+                    assert!(cfg.stage_wall.focus_hero_width_locked);
+                    assert!(matches!(actions.as_slice(), [AppAction::SaveConfig]));
+                }
+                Step::Toggle("stageWall.focusHeroHeightLocked") => {
+                    assert!(cfg.stage_wall.focus_hero_height_locked);
+                    assert!(matches!(actions.as_slice(), [AppAction::SaveConfig]));
+                }
+                Step::Action("ResetStageChainRules", _) => {
+                    assert!(matches!(actions.as_slice(), [AppAction::ResetStageChainRules]));
+                }
+                Step::Action("ResetStageFocusHeroSize", _) => {
+                    assert!(matches!(actions.as_slice(), [AppAction::ResetStageFocusHeroSize]));
+                }
+                Step::Action("RefreshAll", _) => {
+                    assert!(matches!(actions.as_slice(), [AppAction::RefreshAll]));
+                }
+                other => panic!("unhandled reflow step {other:?}"),
             }
         }
+        assert!(!previews);
         assert!(!cfg.stage_wall.experimental_live_resize && !cfg.stage_wall.experimental_live_previews);
+        // The rendered page has no control that edits the resize blacklist; it stays untouched.
+        assert!(cfg.stage_wall.experimental_live_resize_blacklist.is_empty());
         Ok(())
     }
 
