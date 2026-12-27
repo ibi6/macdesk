@@ -169,6 +169,22 @@ cargo build --workspace --release
 .\target\release\macdesk.exe
 ```
 
+默认 `cargo test --workspace` 不跑 26 个 `#[ignore]` 用例（在线歌词/Wallhaven、隔离桌面、双屏、资源管理器、手动 harness）。用 `tools\run-ignored-tests.ps1` 按分类执行：
+
+```powershell
+# 只列出分类、测试名与数量（不执行）
+powershell -ExecutionPolicy Bypass -File tools\run-ignored-tests.ps1
+
+# 运行某一组（network / isolated-desktop / dual-monitor / explorer / harness / all）
+powershell -ExecutionPolicy Bypass -File tools\run-ignored-tests.ps1 -Group network
+
+# network 组：透传 HTTP_PROXY / HTTPS_PROXY；Wallhaven 用例仅在 MACDESK_LIVE_NETWORK=1 时真正请求（见 BUGS.md #55）
+$env:HTTP_PROXY='http://127.0.0.1:7890'; $env:HTTPS_PROXY=$env:HTTP_PROXY; $env:MACDESK_LIVE_NETWORK='1'
+powershell -ExecutionPolicy Bypass -File tools\run-ignored-tests.ps1 -Group network
+```
+
+`isolated-desktop` 组会自动加 `--test-threads=1`，只应在隔离桌面运行；`harness` 组需要 `HARNESS_*` 环境变量。
+
 ---
 
 ## 项目结构

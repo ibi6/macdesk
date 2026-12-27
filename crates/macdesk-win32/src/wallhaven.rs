@@ -113,8 +113,14 @@ mod tests {
     };
 
     #[test]
-    #[ignore = "uses the live Wallhaven API"]
+    #[ignore = "needs a working system/environment proxy (BUGS.md #55); set MACDESK_LIVE_NETWORK=1 to hit the live Wallhaven API"]
     fn live_catalog_returns_sfw_high_resolution_items() {
+        if std::env::var("MACDESK_LIVE_NETWORK").as_deref() != Ok("1") {
+            eprintln!(
+                "skipping live_catalog_returns_sfw_high_resolution_items: live Wallhaven request requires a working system/environment proxy (BUGS.md #55); set MACDESK_LIVE_NETWORK=1 to run"
+            );
+            return;
+        }
         let items = fetch_featured_wallpapers().expect("Wallhaven catalog");
         assert!(!items.is_empty());
         assert!(items.iter().all(|item| item.remote && item.download_url.starts_with("https://w.wallhaven.cc/")));
