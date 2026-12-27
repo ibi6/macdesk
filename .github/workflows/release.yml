@@ -60,6 +60,23 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+      - name: Verify commit matches tag
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $head = (git rev-parse HEAD).Trim()
+          $tagCommit = (git rev-parse --verify --quiet "refs/tags/$tag^{commit}")
+          if ($LASTEXITCODE -ne 0 -or -not "$tagCommit".Trim()) {
+            Write-Error "Tag '$tag' does not exist in the repository; refusing to build a release from another commit."
+            exit 1
+          }
+          $tagCommit = "$tagCommit".Trim()
+          if ($head -ne $tagCommit) {
+            Write-Error "Checked-out commit $head is not the commit tagged '$tag' ($tagCommit). Release builds must come from the tagged commit itself."
+            exit 1
+          }
+          Write-Host "Commit $head matches tag '$tag'."
+
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
