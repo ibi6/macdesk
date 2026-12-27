@@ -10,19 +10,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsWindowVisible,
 };
 
-const BROWSER_EXES: &[&str] = &[
-    "msedge.exe",
-    "chrome.exe",
-    "firefox.exe",
-    "brave.exe",
-    "vivaldi.exe",
-    "opera.exe",
-    "opera_gx.exe",
-    "chromium.exe",
-    "arc.exe",
-    "zen.exe",
-];
-
 const BROWSER_WINDOW_SUFFIXES: &[&str] = &[
     "Microsoft Edge",
     "Google Chrome",
@@ -50,10 +37,7 @@ fn exe_stem_from_path(exe_path: &str) -> &str {
 }
 
 pub fn is_browser_exe_path(exe_path: &str) -> bool {
-    let stem = exe_stem_from_path(exe_path);
-    BROWSER_EXES
-        .iter()
-        .any(|browser| stem.eq_ignore_ascii_case(browser))
+    macdesk_core::app_kinds::is_browser_media_exe_path(exe_path)
 }
 
 fn strip_invisible_chars(title: &str) -> String {
