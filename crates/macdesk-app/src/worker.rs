@@ -91,6 +91,37 @@ pub fn last_preview_capture_ms() -> u64 {
     LAST_CAPTURE_MS.load(Ordering::Relaxed)
 }
 
+/// Monotonic millisecond offset (since the first worker clock use) of the last observed
+/// activity on the `macdesk-cmd-worker` thread. 0 means "no activity recorded yet".
+static WORKER_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+static WORKER_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Milliseconds since the worker activity epoch. Starts at 1 so a recorded timestamp is
+/// never confused with the 0 sentinel.
+fn worker_clock_ms() -> u64 {
+    WORKER_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn mark_worker_activity() {
+    WORKER_ACTIVITY_MS.store(worker_clock_ms(), Ordering::Relaxed);
+}
+
+/// Pure age calculation: 0 when no activity has been recorded yet, otherwise the
+/// saturating difference between the current clock and the last recorded activity.
+fn worker_activity_age_ms(now_ms: u64, last_ms: u64) -> u64 {
+    if last_ms == 0 {
+        0
+    } else {
+        now_ms.saturating_sub(last_ms)
+    }
+}
+
+/// How long the command worker has been idle (blocked in `recv()` or between commands).
+/// 0 before the worker has recorded any activity.
+pub fn last_worker_activity_age_ms() -> u64 {
+    worker_activity_age_ms(worker_clock_ms(), WORKER_ACTIVITY_MS.load(Ordering::Relaxed))
+}
+
 pub fn smoke_counters() -> String {
     format!("scans={} scan_us={} changed={} captures={} capture_us={} conversion_us={} peripheral_queries={} peripheral_us={} fallback_calls={} fallback_us={} cache_hits={}",
         SCANS.load(Ordering::Relaxed), SCAN_US.load(Ordering::Relaxed),
@@ -731,6 +762,114 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
+/// Commands slower than this log one DEBUG line with their name and duration.
+const SLOW_WORKER_COMMAND_MS: u64 = 100;
+
+/// Cheap discriminant name for diagnostics (never formats payloads such as configs).
+fn worker_command_name(cmd: &WorkerCommand) -> &'static str {
+    use WorkerCommand::*;
+    match cmd {
+        RefreshNow => "RefreshNow",
+        LoadTray => "LoadTray",
+        OpenNativeTray => "OpenNativeTray",
+        LoadDownloads => "LoadDownloads",
+        LoadCatalog => "LoadCatalog",
+        PreloadLaunchpadIcons(_) => "PreloadLaunchpadIcons",
+        ReleaseIdleResources => "ReleaseIdleResources",
+        LoadWallpapers => "LoadWallpapers",
+        LoadAudioAndBrightness => "LoadAudioAndBrightness",
+        ScanWifi => "ScanWifi",
+        ConnectWifi { .. } => "ConnectWifi",
+        DisconnectWifi => "DisconnectWifi",
+        LoadLogs => "LoadLogs",
+        RefreshOsEnv => "RefreshOsEnv",
+        RefreshNotifications => "RefreshNotifications",
+        ExtractIcon(_) => "ExtractIcon",
+        ExtractIconsBatch(_) => "ExtractIconsBatch",
+        ExtractWin11Icons(_) => "ExtractWin11Icons",
+        InvalidateIcons(_) => "InvalidateIcons",
+        DiscoverRecommendedPins => "DiscoverRecommendedPins",
+        AutoDiscoverRelays => "AutoDiscoverRelays",
+        ToggleDesktopIcons => "ToggleDesktopIcons",
+        ClearDdcCache => "ClearDdcCache",
+        ApplyWallpaper(_) => "ApplyWallpaper",
+        DownloadWallpaper { .. } => "DownloadWallpaper",
+        PickLocalWallpaper => "PickLocalWallpaper",
+        PickLiveWallpaper => "PickLiveWallpaper",
+        PickCustomApp { .. } => "PickCustomApp",
+        PickMediaLyrics(_) => "PickMediaLyrics",
+        LookupMediaLyrics(_) => "LookupMediaLyrics",
+        LoadCover(..) => "LoadCover",
+        SetVolume(_) => "SetVolume",
+        StepVolume(_) => "StepVolume",
+        ToggleMute => "ToggleMute",
+        SetAudioDevice(_) => "SetAudioDevice",
+        SetAppVolume(..) => "SetAppVolume",
+        SetAppMute(..) => "SetAppMute",
+        SetBrightness(_) => "SetBrightness",
+        SeekMedia(..) => "SeekMedia",
+        MediaCmd(_) => "MediaCmd",
+        LaunchApp { .. } => "LaunchApp",
+        EmptyRecycleBin => "EmptyRecycleBin",
+        SuppressOsd(_) => "SuppressOsd",
+        DismissNotif(_) => "DismissNotif",
+        ClearAllNotifs(_) => "ClearAllNotifs",
+        ClickTrayItem { .. } => "ClickTrayItem",
+        HoverTrayItem { .. } => "HoverTrayItem",
+        PulseTrayHover { .. } => "PulseTrayHover",
+        RequestWindowPreview(_) => "RequestWindowPreview",
+        StartDockLivePreview { .. } => "StartDockLivePreview",
+        StopDockLivePreview(_) => "StopDockLivePreview",
+        StartStageHiddenLive { .. } => "StartStageHiddenLive",
+        StopStageHiddenLive(_) => "StopStageHiddenLive",
+        RequestStagePreview(..) => "RequestStagePreview",
+        CheckUpdate { .. } => "CheckUpdate",
+        DownloadUpdate { .. } => "DownloadUpdate",
+        InstallUpdate(_) => "InstallUpdate",
+        SaveConfigDisk { .. } => "SaveConfigDisk",
+        UpdateConfig(_) => "UpdateConfig",
+        RebuildBackdrop(_) => "RebuildBackdrop",
+        FetchWeather { .. } => "FetchWeather",
+        RefreshRelays => "RefreshRelays",
+        RefreshPeripherals => "RefreshPeripherals",
+        Shutdown => "Shutdown",
+    }
+}
+
+/// Marks the command worker active on entry and again on exit (including early
+/// `continue`/`return` inside the command match) and reports commands slower than
+/// `SLOW_WORKER_COMMAND_MS` once each as a DEBUG line.
+struct WorkerCommandActivity<'a> {
+    name: &'static str,
+    started: Instant,
+    logger: &'a Logger,
+}
+
+impl<'a> WorkerCommandActivity<'a> {
+    fn start(cmd: &WorkerCommand, logger: &'a Logger) -> Self {
+        let started = Instant::now();
+        mark_worker_activity();
+        Self {
+            name: worker_command_name(cmd),
+            started,
+            logger,
+        }
+    }
+}
+
+impl Drop for WorkerCommandActivity<'_> {
+    fn drop(&mut self) {
+        mark_worker_activity();
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        if elapsed_ms >= SLOW_WORKER_COMMAND_MS {
+            self.logger.debug(
+                "worker",
+                format!("慢命令 {} 耗时 {}ms", self.name, elapsed_ms),
+            );
+        }
+    }
+}
+
 /// True when a decoded tray icon snapshot carries essentially no color information
 /// (e.g. QQ's grayscale "generic" snapshot). Such snapshots look wrong in the menubar,
 /// so callers fall through to the executable's own colored icon instead.
@@ -1024,8 +1163,12 @@ impl BackgroundRuntime {
 
                     // Pure blocking recv() — literally 0.000% idle CPU and 0 wakeups/sec!
                     while let Ok(first_cmd) = cmd_rx.recv() {
+                        mark_worker_activity();
                         let commands = std::iter::once(first_cmd).chain(cmd_rx.try_iter());
                         for cmd in command_batch(commands) {
+                            // RAII guard: marks activity on entry and again on exit, including
+                            // early `continue`/`return` paths inside the match below.
+                            let _activity = WorkerCommandActivity::start(&cmd, &log_c);
                             match cmd {
                                 WorkerCommand::Shutdown => {
                                     for (_, mut handle) in dock_live.drain() {
@@ -2318,6 +2461,7 @@ impl BackgroundRuntime {
                                 }
                             }
                         }
+                        mark_worker_activity();
                     }
                 })
             {
@@ -3894,5 +4038,34 @@ mod foreground_probe_tests {
         assert_eq!(dock_live_frame_interval(5).as_millis(), 200);
         assert_eq!(dock_live_frame_interval(0).as_millis(), 500);
         assert_eq!(dock_live_frame_interval(99).as_millis(), 33);
+    }
+
+    #[test]
+    fn worker_activity_age_handles_sentinel_and_clock_skew() {
+        // No activity recorded yet: report 0 rather than a huge age.
+        assert_eq!(worker_activity_age_ms(123_456, 0), 0);
+        // Normal elapsed time.
+        assert_eq!(worker_activity_age_ms(1_500, 1_000), 500);
+        // Same millisecond.
+        assert_eq!(worker_activity_age_ms(1_000, 1_000), 0);
+        // Clock never runs backwards, but stay saturating if it somehow does.
+        assert_eq!(worker_activity_age_ms(900, 1_000), 0);
+    }
+
+    #[test]
+    fn worker_command_names_cover_representative_variants() {
+        assert_eq!(worker_command_name(&WorkerCommand::Shutdown), "Shutdown");
+        assert_eq!(worker_command_name(&WorkerCommand::LoadTray), "LoadTray");
+        assert_eq!(
+            worker_command_name(&WorkerCommand::SaveConfigDisk {
+                dir: PathBuf::from("x"),
+                cfg: Box::new(MacDeskConfig::default()),
+            }),
+            "SaveConfigDisk"
+        );
+        assert_eq!(
+            worker_command_name(&WorkerCommand::SetVolume(42)),
+            "SetVolume"
+        );
     }
 }
