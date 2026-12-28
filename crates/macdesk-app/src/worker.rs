@@ -1,6 +1,6 @@
 use crate::actions::StageCapture;
 use crate::updater_flow::{AssetIdentity, InstallFailure, InstallRequest, UpdateEvent};
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use macdesk_core::dock_metrics::ScreenRect;
 use macdesk_core::ai_quota::{collect_local_ai_quota, AiProviderQuota, AiQuotaCollector, AiQuotaSnapshot};
 use macdesk_core::config::{
@@ -532,6 +532,353 @@ fn preview_interval_after_capture(base: Duration, capture_ms: u64) -> Duration {
     }
 }
 
+/// Messages for the resident `macdesk-preview-roll` thread. The event hub forwards shell
+/// events instead of running the rolling BitBlt inline, so a slow capture (seconds on some
+/// windows) can never stall window scanning, config wakes or command processing.
+enum RollingPreviewMsg {
+    Events(Vec<(u32, isize)>),
+    Wake,
+    Shutdown,
+}
+
+/// Scheduling state for the rolling last-visible-frame capture. It is the exact state the
+/// event hub used to keep inline: the cadence, backoff, debounce delays and reset rules are
+/// unchanged, only the thread that performs the captures is different.
+struct RollingPreviewDriver {
+    pending: HashMap<isize, Instant>,
+    next_capture: Option<Instant>,
+    unchanged_frames: u8,
+    idle: bool,
+    fg: isize,
+}
+
+impl RollingPreviewDriver {
+    fn new() -> Self {
+        Self {
+            pending: HashMap::new(),
+            next_capture: None,
+            unchanged_frames: 0,
+            idle: false,
+            fg: 0,
+        }
+    }
+
+    /// Preview disabled, session locked or fullscreen: forget pending snapshots and cadence.
+    fn reset(&mut self) {
+        self.unchanged_frames = 0;
+        self.pending.clear();
+        self.next_capture = None;
+        self.idle = false;
+    }
+
+    /// Wait budget before the next rolling tick / debounced snapshot. `None` means previews
+    /// are disabled and the thread may block until a wake message arrives.
+    fn wait_timeout(&mut self, now: Instant, enabled: bool) -> Option<Duration> {
+        if !enabled {
+            return None;
+        }
+        let mut timeout = Duration::from_millis(1000);
+        for due in self.pending.values() {
+            let rem = due.saturating_duration_since(now);
+            timeout = timeout.min(rem.clamp(Duration::from_millis(1), Duration::from_millis(1000)));
+        }
+        let at = *self.next_capture.get_or_insert(now);
+        let rem = at.saturating_duration_since(now);
+        let cap = if self.idle {
+            PREVIEW_ROLL_INTERVAL
+        } else {
+            Duration::from_millis(1000)
+        };
+        timeout = timeout.min(rem.clamp(Duration::from_millis(1), cap));
+        Some(timeout)
+    }
+
+    /// Rolling foreground capture tick: captures the foreground window when due (or when
+    /// resumed from the idle cadence), then schedules the next tick with the same backoff
+    /// and slow-capture rules as before.
+    fn tick(
+        &mut self,
+        now: Instant,
+        mut capture: impl FnMut(isize) -> Option<bool>,
+        capture_ms: impl Fn() -> u64,
+        input_idle_ms: impl Fn() -> u32,
+        foreground: impl Fn() -> isize,
+        skip: impl Fn(isize) -> bool,
+    ) {
+        let due = self.next_capture.is_some_and(|at| now >= at);
+        let idle_ms = if due || self.idle { input_idle_ms() } else { 0 };
+        let resumed = self.idle && idle_ms < 5_000;
+        if due || resumed {
+            let fg = foreground();
+            if resumed || fg != self.fg {
+                self.fg = fg;
+                self.unchanged_frames = 0;
+            }
+            let mut unchanged = false;
+            if fg != 0 && !skip(fg) {
+                unchanged = capture(fg) == Some(false);
+            }
+            self.unchanged_frames = if unchanged { self.unchanged_frames.saturating_add(1) } else { 0 };
+            let interval = preview_interval_after_capture(
+                preview_interval(self.unchanged_frames, idle_ms),
+                capture_ms(),
+            );
+            self.idle = interval >= IDLE_PREVIEW_INTERVAL;
+            // Scheduled after the capture returns, so a slow BitBlt still gets the full
+            // slow-capture backoff instead of firing again immediately.
+            self.next_capture = Some(Instant::now() + interval);
+        }
+    }
+
+    /// Applies one shell window event: cadence reset, immediate foreground grab and the
+    /// 180/140/200 ms debounced snapshots.
+    fn on_window_event(
+        &mut self,
+        event: u32,
+        hwnd: isize,
+        now: Instant,
+        mut capture: impl FnMut(isize) -> Option<bool>,
+        skip: impl Fn(isize) -> bool,
+    ) {
+        if hwnd == 0 {
+            return;
+        }
+        if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND) {
+            self.unchanged_frames = 0;
+            self.idle = false;
+            self.next_capture = Some(now + PREVIEW_ROLL_INTERVAL);
+        }
+        match event {
+            EVENT_SYSTEM_FOREGROUND => {
+                // Grab the freshly focused window right away (non-blocking BitBlt), in case it
+                // is minimized again before the 350ms rolling tick or the 180ms debounce fires.
+                if !skip(hwnd) {
+                    let _ = capture(hwnd);
+                }
+                self.pending.insert(hwnd, now + Duration::from_millis(180));
+            }
+            EVENT_SYSTEM_MOVESIZEEND => {
+                self.pending.insert(hwnd, now + Duration::from_millis(140));
+            }
+            EVENT_SYSTEM_MINIMIZEEND => {
+                self.pending.insert(hwnd, now + Duration::from_millis(200));
+            }
+            EVENT_SYSTEM_MINIMIZESTART => {
+                self.pending.remove(&hwnd);
+            }
+            _ => {}
+        }
+    }
+
+    /// Captures debounced snapshots whose settle delay has elapsed.
+    fn run_due_pending(
+        &mut self,
+        now: Instant,
+        mut capture: impl FnMut(isize) -> Option<bool>,
+        skip: impl Fn(isize) -> bool,
+        enabled: impl Fn() -> bool,
+    ) {
+        let due: Vec<isize> = self
+            .pending
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(hwnd, _)| *hwnd)
+            .collect();
+        for hwnd in due {
+            self.pending.remove(&hwnd);
+            // A PR28 cold capture briefly restores the minimized window beneath the topmost
+            // cockpit; BitBlt here would cache the cockpit instead of the app.
+            if skip(hwnd) {
+                continue;
+            }
+            if !enabled() {
+                break;
+            }
+            let _ = capture(hwnd);
+        }
+        // Bound the pending set if events arrive for many short-lived windows.
+        if self.pending.len() > 64 {
+            self.pending.clear();
+        }
+    }
+}
+
+/// Resident thread that owns all rolling preview captures. Results only go into the RAM
+/// `WindowPreviewCache`; no WorkerEvent is emitted for rolling frames.
+fn spawn_rolling_preview(
+    rx: Receiver<RollingPreviewMsg>,
+    cfg: Arc<Mutex<Arc<MacDeskConfig>>>,
+    locked: Arc<AtomicBool>,
+    fullscreen: Arc<AtomicBool>,
+    own_hwnds: Arc<Mutex<HashSet<isize>>>,
+    jobs: Arc<Mutex<PreviewJobs>>,
+    cache: Arc<Mutex<WindowPreviewCache>>,
+    stopping: Arc<AtomicBool>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("macdesk-preview-roll".into())
+        .spawn(move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let mut driver = RollingPreviewDriver::new();
+            let preview_enabled = || {
+                !locked.load(Ordering::Relaxed)
+                    && !fullscreen.load(Ordering::Relaxed)
+                    && cfg.lock().dock.minimized_preview
+            };
+            loop {
+                if stopping.load(Ordering::Relaxed) {
+                    break;
+                }
+                let enabled = preview_enabled();
+                if !enabled {
+                    driver.reset();
+                }
+                let wait = driver.wait_timeout(Instant::now(), enabled);
+                let first = match wait {
+                    Some(timeout) => match rx.recv_timeout(timeout) {
+                        Ok(msg) => Some(msg),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    },
+                    None => match rx.recv() {
+                        Ok(msg) => Some(msg),
+                        Err(_) => break,
+                    },
+                };
+                let mut events: Vec<(u32, isize)> = Vec::new();
+                let mut shutdown = false;
+                let mut absorb = |msg: RollingPreviewMsg| match msg {
+                    RollingPreviewMsg::Events(list) => events.extend(list),
+                    RollingPreviewMsg::Wake => {}
+                    RollingPreviewMsg::Shutdown => shutdown = true,
+                };
+                if let Some(msg) = first {
+                    absorb(msg);
+                }
+                for msg in rx.try_iter() {
+                    absorb(msg);
+                }
+                if shutdown || stopping.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Config, lock or fullscreen may have changed while we waited.
+                if !preview_enabled() {
+                    driver.reset();
+                    continue;
+                }
+                let now = Instant::now();
+                driver.tick(
+                    now,
+                    |hwnd| update_visible_preview(&cache, hwnd),
+                    last_preview_capture_ms,
+                    session_input_idle_ms,
+                    foreground_window_hwnd,
+                    |hwnd| own_hwnds.lock().contains(&hwnd) || jobs.lock().active.contains(&hwnd),
+                );
+                for (event, hwnd) in events {
+                    driver.on_window_event(
+                        event,
+                        hwnd,
+                        now,
+                        |id| update_visible_preview(&cache, id),
+                        |id| own_hwnds.lock().contains(&id) || jobs.lock().active.contains(&id),
+                    );
+                }
+                driver.run_due_pending(
+                    now,
+                    |hwnd| update_visible_preview(&cache, hwnd),
+                    |hwnd| jobs.lock().active.contains(&hwnd),
+                    &preview_enabled,
+                );
+            }
+        })
+}
+
+/// One wallpaper thumbnail that still needs downloading (remote) and/or decoding.
+struct WallpaperThumbJob {
+    key: String,
+    path: String,
+    remote: bool,
+    thumbnail_url: String,
+    id: String,
+}
+
+/// Single-flight queue for wallpaper thumbnail extraction. Repeated LoadWallpapers commands
+/// enqueue new keys here; only one worker thread runs at a time so thumbnails and their
+/// `.cache/<id>.jpg` files are never written concurrently by two catalog refreshes.
+#[derive(Default)]
+struct WallpaperThumbQueue {
+    in_flight: bool,
+    pending: std::collections::VecDeque<WallpaperThumbJob>,
+}
+
+/// Drains the wallpaper thumbnail queue on a detached thread (downloads can take up to 15s
+/// each). Results are sent as `IconReady` events and the UI is woken once at the end.
+fn spawn_wallpaper_thumbs(
+    queue: Arc<Mutex<WallpaperThumbQueue>>,
+    ev: Sender<WorkerEvent>,
+    notify: impl Fn() + Send + 'static,
+) {
+    {
+        let mut q = queue.lock();
+        if q.in_flight || q.pending.is_empty() {
+            return;
+        }
+        q.in_flight = true;
+    }
+    let queue_thread = queue.clone();
+    let spawned = std::thread::Builder::new()
+        .name("macdesk-wallpaper-thumbs".into())
+        .spawn(move || {
+            let mut sent = false;
+            loop {
+                let job = {
+                    let mut q = queue_thread.lock();
+                    match q.pending.pop_front() {
+                        Some(job) => job,
+                        None => {
+                            q.in_flight = false;
+                            break;
+                        }
+                    }
+                };
+                let thumb_path = if job.remote && !Path::new(&job.path).exists() {
+                    let thumb = Path::new(&job.path)
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(".cache")
+                        .join(format!("{}.jpg", job.id));
+                    if !thumb.exists()
+                        && macdesk_win32::wallhaven::is_allowed_thumbnail_url(&job.thumbnail_url)
+                    {
+                        let _ = macdesk_win32::winhttp::http_download_to_file(
+                            &job.thumbnail_url,
+                            &thumb,
+                            concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
+                            15_000,
+                        );
+                    }
+                    thumb.to_string_lossy().to_string()
+                } else {
+                    job.path.clone()
+                };
+                if let Some(bmp) = extract_wallpaper_thumb_bgra(&thumb_path, 260, 146) {
+                    let _ = ev.send(WorkerEvent::IconReady(job.key, Arc::new(bmp)));
+                    sent = true;
+                }
+            }
+            if sent {
+                notify();
+            }
+        });
+    if spawned.is_err() {
+        // Nothing is running; leave the queue for the next LoadWallpapers to retry.
+        queue.lock().in_flight = false;
+    }
+}
+
 struct AppIconCacheEntry {
     bmp: Arc<IconBitmap>,
     last_used: u64,
@@ -1016,6 +1363,7 @@ pub struct BackgroundRuntime {
     fullscreen_active: Arc<AtomicBool>,
     window_previews: Arc<Mutex<WindowPreviewCache>>,
     preview_jobs: Arc<Mutex<PreviewJobs>>,
+    roll_tx: Sender<RollingPreviewMsg>,
     own_hwnds: Arc<Mutex<HashSet<isize>>>,
     shared_dpi: Arc<Mutex<f32>>,
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -1031,6 +1379,7 @@ impl BackgroundRuntime {
     ) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
         let (event_tx, event_rx) = unbounded::<WorkerEvent>();
+        let (roll_tx, roll_rx) = unbounded::<RollingPreviewMsg>();
         let stop = Arc::new(AtomicBool::new(false));
         let wake_pending = Arc::new(AtomicBool::new(false));
         let session_locked = Arc::new(AtomicBool::new(false));
@@ -1142,6 +1491,7 @@ impl BackgroundRuntime {
             let notify_preview = make_notify();
             let preview_capture_inflight = preview_jobs.clone();
             let preview_stop = stop.clone();
+            let roll_tx_c = roll_tx.clone();
 
             if let Ok(h) = std::thread::Builder::new()
                 .name("macdesk-cmd-worker".into())
@@ -1156,7 +1506,10 @@ impl BackgroundRuntime {
                         Arc::new(Mutex::new(crate::shell_batch::PackedIcons::default()));
                     let mut cached_catalog: Vec<AppCatalogItem> = Vec::new();
                     let mut wallpapers_loaded = false;
-                    let mut cached_wallpapers: Vec<WallpaperItem> = Vec::new();
+                    let cached_wallpapers: Arc<Mutex<Vec<WallpaperItem>>> =
+                        Arc::new(Mutex::new(Vec::new()));
+                    let wallpaper_thumbs: Arc<Mutex<WallpaperThumbQueue>> =
+                        Arc::new(Mutex::new(WallpaperThumbQueue::default()));
                     let cached_remote_wallpapers = Arc::new(Mutex::new(Vec::<WallpaperItem>::new()));
                     let mut dock_live: HashMap<isize, DockLiveHandle> = HashMap::new();
                     let mut stage_hidden_live: HashMap<isize, DockLiveHandle> = HashMap::new();
@@ -1287,13 +1640,14 @@ impl BackgroundRuntime {
                                 WorkerCommand::LoadWallpapers => {
                                     log_c.debug("wallpaper", "开始加载本地与在线壁纸目录");
                                     if !wallpapers_loaded {
-                                        cached_wallpapers = discover_wallpapers();
+                                        let discovered = discover_wallpapers();
+                                        *cached_wallpapers.lock() = discovered;
                                         wallpapers_loaded = true;
 
                                         // Keep the gallery responsive and the command worker free
                                         // while Wallhaven is unavailable or slow. Local wallpapers
                                         // are delivered immediately, followed by the optional feed.
-                                        let local = cached_wallpapers.clone();
+                                        let local = cached_wallpapers.lock().clone();
                                         let remote_cache = cached_remote_wallpapers.clone();
                                         let ev_tx_online = ev_tx.clone();
                                         let notify_online = notify_bg.clone();
@@ -1370,7 +1724,7 @@ impl BackgroundRuntime {
                                             });
                                     }
                                     let cur = current_wallpaper();
-                                    let mut visible = cached_wallpapers.clone();
+                                    let mut visible = cached_wallpapers.lock().clone();
                                     for wall in cached_remote_wallpapers.lock().iter().cloned() {
                                         if let Some(existing) = visible.iter_mut().find(|existing| {
                                             existing.path.eq_ignore_ascii_case(&wall.path)
@@ -1385,49 +1739,31 @@ impl BackgroundRuntime {
                                         current: cur,
                                     });
                                     notify();
-                                    let mut to_thumb = Vec::new();
+                                    // Thumbnail downloads (up to 15s each) and decoding run on a
+                                    // detached single-flight worker; the command loop only marks
+                                    // which keys still need a thumbnail.
+                                    let mut jobs = Vec::new();
                                     {
                                         let mut seen = seen_c.lock();
                                         for w in &visible {
                                             if seen.insert(w.thumb_key.clone()) {
-                                                let thumb_path = if w.remote && !Path::new(&w.path).exists() {
-                                                    let thumb = Path::new(&w.path)
-                                                        .parent()
-                                                        .unwrap_or_else(|| Path::new("."))
-                                                        .join(".cache")
-                                                        .join(format!("{}.jpg", w.id));
-                                                    if !thumb.exists()
-                                                        && macdesk_win32::wallhaven::is_allowed_thumbnail_url(
-                                                            &w.thumbnail_url,
-                                                        )
-                                                    {
-                                                        let _ = macdesk_win32::winhttp::http_download_to_file(
-                                                            &w.thumbnail_url,
-                                                            &thumb,
-                                                            concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
-                                                            15_000,
-                                                        );
-                                                    }
-                                                    thumb.to_string_lossy().to_string()
-                                                } else {
-                                                    w.path.clone()
-                                                };
-                                                to_thumb.push((w.thumb_key.clone(), thumb_path));
+                                                jobs.push(WallpaperThumbJob {
+                                                    key: w.thumb_key.clone(),
+                                                    path: w.path.clone(),
+                                                    remote: w.remote,
+                                                    thumbnail_url: w.thumbnail_url.clone(),
+                                                    id: w.id.clone(),
+                                                });
                                             }
                                         }
                                     }
-                                    let mut sent = false;
-                                    for (key, path) in to_thumb {
-                                        if let Some(bmp) =
-                                            extract_wallpaper_thumb_bgra(&path, 260, 146)
-                                        {
-                                            let _ = ev_tx
-                                                .send(WorkerEvent::IconReady(key, Arc::new(bmp)));
-                                            sent = true;
-                                        }
-                                    }
-                                    if sent {
-                                        notify();
+                                    if !jobs.is_empty() {
+                                        wallpaper_thumbs.lock().pending.extend(jobs);
+                                        spawn_wallpaper_thumbs(
+                                            wallpaper_thumbs.clone(),
+                                            ev_tx.clone(),
+                                            notify_bg.clone(),
+                                        );
                                     }
                                 }
                                 WorkerCommand::ScanWifi => {
@@ -1468,15 +1804,20 @@ impl BackgroundRuntime {
                                     notify();
                                 }
                                 WorkerCommand::LoadLogs => {
-                                    let lines = log_c.read_tail_lines(120);
-                                    let size_kb = log_c.file_size_kb();
-                                    let path = log_c.log_file().to_string_lossy().to_string();
-                                    let _ = ev_tx.send(WorkerEvent::LogsUpdated {
-                                        lines,
-                                        file_size_kb: size_kb,
-                                        log_file_path: path,
+                                    let ev_tx2 = ev_tx.clone();
+                                    let log2 = log_c.clone();
+                                    let notify2 = notify_bg.clone();
+                                    std::thread::spawn(move || {
+                                        let lines = log2.read_tail_lines(120);
+                                        let size_kb = log2.file_size_kb();
+                                        let path = log2.log_file().to_string_lossy().to_string();
+                                        let _ = ev_tx2.send(WorkerEvent::LogsUpdated {
+                                            lines,
+                                            file_size_kb: size_kb,
+                                            log_file_path: path,
+                                        });
+                                        notify2();
                                     });
-                                    notify();
                                 }
                                 WorkerCommand::RefreshOsEnv => {
                                     let wall = current_wallpaper();
@@ -2369,6 +2710,9 @@ impl BackgroundRuntime {
                                     let was_live = cfg_c.lock().dock.experimental_live_minimized;
                                     let was_stage_live = cfg_c.lock().stage_wall.experimental_live_previews;
                                     *cfg_c.lock() = Arc::new(*c);
+                                    // Let the rolling preview thread observe enable/lock/fullscreen
+                                    // transitions immediately instead of waiting for its tick.
+                                    let _ = roll_tx_c.send(RollingPreviewMsg::Wake);
                                     let now_enabled = cfg_c.lock().dock.minimized_preview;
                                     let now_live = cfg_c.lock().dock.experimental_live_minimized;
                                     let now_stage_live = cfg_c.lock().stage_wall.experimental_live_previews;
@@ -2484,7 +2828,7 @@ impl BackgroundRuntime {
             let seen_h = seen_icons.clone();
             let cfg_h = cfg_shared.clone();
             let preview_cache_h = window_previews.clone();
-            let preview_jobs_h = preview_jobs.clone();
+            let roll_tx_h = roll_tx.clone();
             let dpi_h = shared_dpi.clone();
             let bsig_h = backdrop_sig.clone();
             let locked_h = session_locked.clone();
@@ -2589,19 +2933,9 @@ impl BackgroundRuntime {
                     let mut last_fg_probe_at = Instant::now() - Duration::from_secs(1);
                     let mut win_dirty = true;
                     let mut win_dirty_since = Instant::now() - Duration::from_secs(1);
-                    // hwnd -> earliest time to snapshot its visible last frame (after the
-                    // foreground/minimize animation has settled).
-                    let mut pending_previews: HashMap<isize, Instant> = HashMap::new();
-                    // Rolling last-visible-frame capture. MINIMIZESTART fires after the window
-                    // is already iconic, so a good preview must be captured while it is visible.
-                    // Only the foreground window is refreshed periodically: it is guaranteed
-                    // visible and topmost (so a screen snapshot is accurate). Background windows
-                    // are captured when they come to the front; live non-minimized previews use
-                    // DWM thumbnails, so their cached last frame only matters once minimized.
-                    let mut next_preview_capture: Option<Instant> = None;
-                    let mut unchanged_frames = 0u8;
-                    let mut preview_idle = false;
-                    let mut preview_fg = 0isize;
+                    // Rolling last-visible-frame capture lives on the dedicated
+                    // `macdesk-preview-roll` thread; this hub only forwards shell events so a
+                    // slow BitBlt can never stall window scanning or config wakes.
                     let mut last_window_scan_at =
                         Instant::now() - WINDOW_SCAN_FALLBACK_INTERVAL;
                     let mut notif_dirty = false;
@@ -2617,10 +2951,6 @@ impl BackgroundRuntime {
                     while !stop_h.load(Ordering::Relaxed) {
                         let cfg = Arc::clone(&cfg_h.lock());
                         let is_locked = locked_h.load(Ordering::Relaxed);
-                        if !cfg.dock.minimized_preview || is_locked || fs_h.load(Ordering::Relaxed) {
-                            unchanged_frames = 0;
-                            pending_previews.clear();
-                        }
                         let is_fullscreen = fs_h.load(Ordering::Relaxed);
                         let need_live_stats = needs_live_stats(&cfg, is_locked);
                         let stats_interval_ms: u64 = if is_fullscreen { 5_000 } else { 1_500 };
@@ -2681,21 +3011,6 @@ impl BackgroundRuntime {
                                 .saturating_sub(last_fg_probe_at.elapsed());
                             timeout_ms = timeout_ms.min(remaining.as_millis().clamp(1, interval as u128) as u32);
                         }
-                        for due in pending_previews.values() {
-                            let rem = due.saturating_duration_since(Instant::now());
-                            timeout_ms = timeout_ms.min(rem.as_millis().clamp(1, 1000) as u32);
-                        }
-                        if !is_locked && !is_fullscreen && cfg.dock.minimized_preview {
-                            let at = *next_preview_capture
-                                .get_or_insert_with(|| Instant::now());
-                            let rem = at.saturating_duration_since(Instant::now());
-                            // Detect resumed input cheaply, without grabbing screen pixels.
-                            let cap = if preview_idle { PREVIEW_ROLL_INTERVAL.as_millis() } else { 1000 };
-                            timeout_ms = timeout_ms.min(rem.as_millis().clamp(1, cap) as u32);
-                        } else {
-                            next_preview_capture = None;
-                            preview_idle = false;
-                        }
                         if !is_locked {
                             if !stage2_done {
                                 let rem =
@@ -2743,99 +3058,8 @@ impl BackgroundRuntime {
                                 win_dirty_since = Instant::now() - Duration::from_millis(75);
                             }
                         }
-                        let preview_enabled = !locked_h.load(Ordering::Relaxed)
-                            && !fs_h.load(Ordering::Relaxed) && cfg_h.lock().dock.minimized_preview;
-                        if preview_enabled {
-                            let now = Instant::now();
-                            // Rolling capture of the foreground app while it is visible. This is
-                            // the frame later shown after that window is minimized.
-                            let due = next_preview_capture.is_some_and(|at| now >= at);
-                            let idle_ms = if due || preview_idle { session_input_idle_ms() } else { 0 };
-                            let resumed = preview_idle && idle_ms < 5_000;
-                            if due || resumed {
-                                let fg = foreground_window_hwnd();
-                                if resumed || fg != preview_fg {
-                                    preview_fg = fg;
-                                    unchanged_frames = 0;
-                                }
-                                let mut unchanged = false;
-                                if fg != 0
-                                    && !hwnds_h.lock().contains(&fg)
-                                    && !preview_jobs_h.lock().active.contains(&fg)
-                                {
-                                    unchanged = update_visible_preview(&preview_cache_h, fg) == Some(false);
-                                }
-                                unchanged_frames = if unchanged { unchanged_frames.saturating_add(1) } else { 0 };
-                                let interval = preview_interval_after_capture(
-                                    preview_interval(unchanged_frames, idle_ms),
-                                    last_preview_capture_ms(),
-                                );
-                                preview_idle = interval >= IDLE_PREVIEW_INTERVAL;
-                                next_preview_capture = Some(Instant::now() + interval);
-                            }
-                            for (event, hwnd) in window_events {
-                                if hwnd == 0 {
-                                    continue;
-                                }
-                                if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND) {
-                                    unchanged_frames = 0;
-                                    preview_idle = false;
-                                    next_preview_capture = Some(now + PREVIEW_ROLL_INTERVAL);
-                                }
-                                match event {
-                                    EVENT_SYSTEM_FOREGROUND => {
-                                        // Grab the freshly focused window right away (non-blocking
-                                        // BitBlt), in case it is minimized again before the 350ms
-                                        // rolling tick or the 180ms debounce fires.
-                                        if !hwnds_h.lock().contains(&hwnd)
-                                            && !preview_jobs_h.lock().active.contains(&hwnd)
-                                        {
-                                            let _ = update_visible_preview(&preview_cache_h, hwnd);
-                                        }
-                                        pending_previews
-                                            .insert(hwnd, now + Duration::from_millis(180));
-                                    }
-                                    EVENT_SYSTEM_MOVESIZEEND => {
-                                        pending_previews
-                                            .insert(hwnd, now + Duration::from_millis(140));
-                                    }
-                                    EVENT_SYSTEM_MINIMIZEEND => {
-                                        pending_previews
-                                            .insert(hwnd, now + Duration::from_millis(200));
-                                    }
-                                    EVENT_SYSTEM_MINIMIZESTART => {
-                                        pending_previews.remove(&hwnd);
-                                        // The OS already made the window iconic before this event
-                                        // arrives, so a capture here would only yield the title
-                                        // strip. The rolling visible-frame capture above (or the
-                                        // foreground/move-end snapshot) already holds the last good
-                                        // frame in the cache.
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            let due: Vec<isize> = pending_previews
-                                .iter()
-                                .filter(|(_, at)| **at <= now)
-                                .map(|(hwnd, _)| *hwnd)
-                                .collect();
-                            for hwnd in due {
-                                pending_previews.remove(&hwnd);
-                                // A PR28 cold capture briefly restores the minimized window
-                                // beneath the topmost cockpit; BitBlt here would cache the
-                                // cockpit instead of the app.
-                                if preview_jobs_h.lock().active.contains(&hwnd) {
-                                    continue;
-                                }
-                                if !Arc::clone(&cfg_h.lock()).dock.minimized_preview {
-                                    break;
-                                }
-                                let _ = update_visible_preview(&preview_cache_h, hwnd);
-                            }
-                            // Bound the pending set if events arrive for many short-lived windows.
-                            if pending_previews.len() > 64 {
-                                pending_previews.clear();
-                            }
+                        if !window_events.is_empty() {
+                            let _ = roll_tx_h.send(RollingPreviewMsg::Events(window_events));
                         }
                         if !is_locked
                             && last_window_scan_at.elapsed() >= fallback
@@ -3355,6 +3579,23 @@ impl BackgroundRuntime {
             }
         }
 
+        // Thread 3: Resident rolling-preview capturer. Receives forwarded shell events and
+        // performs the rolling BitBlt / debounced snapshots off the command loop and hub.
+        {
+            if let Ok(h) = spawn_rolling_preview(
+                roll_rx,
+                cfg_shared.clone(),
+                session_locked.clone(),
+                fullscreen_active.clone(),
+                own_hwnds.clone(),
+                preview_jobs.clone(),
+                window_previews.clone(),
+                stop.clone(),
+            ) {
+                threads.push(h);
+            }
+        }
+
         Self {
             cmd_tx,
             event_rx,
@@ -3366,6 +3607,7 @@ impl BackgroundRuntime {
             fullscreen_active,
             window_previews,
             preview_jobs,
+            roll_tx,
             own_hwnds,
             shared_dpi,
             threads,
@@ -3391,6 +3633,7 @@ impl BackgroundRuntime {
         if locked {
             self.window_previews.lock().clear();
         }
+        let _ = self.roll_tx.send(RollingPreviewMsg::Wake);
         if prev && !locked && self.hub_wake_raw != 0 {
             unsafe {
                 let _ = SetEvent(HANDLE(self.hub_wake_raw as *mut _));
@@ -3400,6 +3643,7 @@ impl BackgroundRuntime {
 
     pub fn set_fullscreen_active(&self, active: bool) {
         let prev = self.fullscreen_active.swap(active, Ordering::SeqCst);
+        let _ = self.roll_tx.send(RollingPreviewMsg::Wake);
         if prev && !active && self.hub_wake_raw != 0 {
             unsafe {
                 let _ = SetEvent(HANDLE(self.hub_wake_raw as *mut _));
@@ -3428,6 +3672,7 @@ impl Drop for BackgroundRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+        let _ = self.roll_tx.send(RollingPreviewMsg::Shutdown);
         stop_desktop_window_event_hook();
         if self.stop_event_raw != 0 {
             unsafe {
@@ -3982,6 +4227,205 @@ mod window_preview_tests {
         assert!(cache.get(1).is_some());
         assert!(cache.get(2).is_none());
         assert_eq!(cache.entries.len(), WindowPreviewCache::MAX_ENTRIES);
+    }
+
+    #[test]
+    fn rolling_preview_driver_keeps_cadence_backoff_and_slow_capture_rules() {
+        let mut d = RollingPreviewDriver::new();
+        let t0 = Instant::now();
+        // First enabled wait sets the deadline to "now", so the first tick captures at once.
+        assert_eq!(d.wait_timeout(t0, true), Some(Duration::from_millis(1)));
+        assert_eq!(d.next_capture, Some(t0));
+
+        let mut captured = Vec::new();
+        let before = Instant::now();
+        d.tick(t0, |h| { captured.push(h); Some(false) }, || 12, || 0, || 42, |_| false);
+        assert_eq!(captured, vec![42]);
+        assert_eq!(d.unchanged_frames, 1);
+        assert!(!d.idle);
+        let next = d.next_capture.unwrap();
+        assert!(next >= before + Duration::from_millis(350));
+        assert!(next <= Instant::now() + Duration::from_millis(350));
+
+        // Not due yet: nothing captured.
+        captured.clear();
+        d.tick(t0 + Duration::from_millis(100), |h| { captured.push(h); Some(false) }, || 12, || 0, || 42, |_| false);
+        assert!(captured.is_empty());
+
+        // Repeated identical frames: unchanged 1..=2 -> 350ms, 3..=5 -> 1050ms, 6+ -> 2100ms.
+        let interval_for = |d: &mut RollingPreviewDriver, expected: Duration| {
+            let at = d.next_capture.unwrap();
+            let before = Instant::now();
+            d.tick(at, |_| Some(false), || 12, || 0, || 42, |_| false);
+            let next = d.next_capture.unwrap();
+            assert!(next >= before + expected, "expected >= {expected:?}, got {:?}", next - before);
+            assert!(next <= Instant::now() + expected);
+        };
+        interval_for(&mut d, Duration::from_millis(350)); // unchanged = 2
+        assert_eq!(d.unchanged_frames, 2);
+        interval_for(&mut d, Duration::from_millis(1050)); // unchanged = 3
+        assert_eq!(d.unchanged_frames, 3);
+        interval_for(&mut d, Duration::from_millis(1050)); // unchanged = 4
+        interval_for(&mut d, Duration::from_millis(1050)); // unchanged = 5
+        interval_for(&mut d, Duration::from_millis(2100)); // unchanged = 6
+        assert_eq!(d.unchanged_frames, 6);
+
+        // A changed frame resets the counter and returns to the fast cadence.
+        let at = d.next_capture.unwrap();
+        let before = Instant::now();
+        d.tick(at, |_| Some(true), || 12, || 0, || 42, |_| false);
+        assert_eq!(d.unchanged_frames, 0);
+        let next = d.next_capture.unwrap();
+        assert!(next >= before + Duration::from_millis(350) && next <= Instant::now() + Duration::from_millis(350));
+
+        // A failed capture or a generation reset (None) also counts as not-unchanged.
+        d.unchanged_frames = 4;
+        let at = d.next_capture.unwrap();
+        d.tick(at, |_| None, || 12, || 0, || 42, |_| false);
+        assert_eq!(d.unchanged_frames, 0);
+
+        // A foreground window that is our own / busy is skipped but still resets the counter.
+        d.unchanged_frames = 3;
+        let at = d.next_capture.unwrap();
+        let mut called = false;
+        d.tick(at, |_| { called = true; Some(false) }, || 12, || 0, || 42, |_| true);
+        assert!(!called);
+        assert_eq!(d.unchanged_frames, 0);
+
+        // Slow capture (>= 200ms) backs off to 3s and enters the idle cadence.
+        let at = d.next_capture.unwrap();
+        d.tick(at, |_| Some(true), || 250, || 0, || 42, |_| false);
+        assert!(d.idle);
+        let next = d.next_capture.unwrap();
+        assert!(next >= Instant::now() + Duration::from_secs(3) - Duration::from_millis(5));
+
+        // While idle, the wait cap is 350ms so resumed input is noticed promptly.
+        assert_eq!(d.wait_timeout(Instant::now(), true), Some(PREVIEW_ROLL_INTERVAL));
+        // Resumed input (idle < 5s) captures immediately even before the 3s deadline.
+        let mut captured = Vec::new();
+        d.tick(Instant::now(), |h| { captured.push(h); Some(true) }, || 12, || 0, || 42, |_| false);
+        assert_eq!(captured, vec![42]);
+        assert!(!d.idle);
+        // Still idle and no input: not due, nothing captured.
+        d.idle = true;
+        d.next_capture = Some(Instant::now() + Duration::from_secs(3));
+        captured.clear();
+        d.tick(Instant::now(), |h| { captured.push(h); Some(true) }, || 12, || 4999, || 42, |_| false);
+        assert_eq!(captured, vec![42]);
+        d.idle = true;
+        d.next_capture = Some(Instant::now() + Duration::from_secs(3));
+        captured.clear();
+        d.tick(Instant::now(), |h| { captured.push(h); Some(true) }, || 12, || 5000, || 42, |_| false);
+        assert!(captured.is_empty());
+
+        // Changing foreground window resets the unchanged counter.
+        d.unchanged_frames = 5;
+        d.next_capture = Some(Instant::now());
+        d.tick(Instant::now(), |_| Some(false), || 12, || 0, || 43, |_| false);
+        assert_eq!(d.fg, 43);
+        assert_eq!(d.unchanged_frames, 1);
+    }
+
+    #[test]
+    fn rolling_preview_driver_events_match_legacy_debounce() {
+        let mut d = RollingPreviewDriver::new();
+        let now = Instant::now();
+        let mut captured = Vec::new();
+        d.on_window_event(EVENT_SYSTEM_FOREGROUND, 7, now, |h| { captured.push(h); Some(true) }, |_| false);
+        assert_eq!(captured, vec![7]);
+        assert_eq!(d.pending.get(&7), Some(&(now + Duration::from_millis(180))));
+        assert_eq!(d.next_capture, Some(now + PREVIEW_ROLL_INTERVAL));
+        assert_eq!(d.unchanged_frames, 0);
+        assert!(!d.idle);
+
+        // Own or busy windows are not captured immediately, but still debounced.
+        captured.clear();
+        d.on_window_event(EVENT_SYSTEM_FOREGROUND, 8, now, |h| { captured.push(h); Some(true) }, |h| h == 8);
+        assert!(captured.is_empty());
+        assert_eq!(d.pending.get(&8), Some(&(now + Duration::from_millis(180))));
+
+        d.on_window_event(EVENT_SYSTEM_MOVESIZEEND, 9, now, |_| None, |_| false);
+        d.on_window_event(EVENT_SYSTEM_MINIMIZEEND, 10, now, |_| None, |_| false);
+        d.on_window_event(EVENT_SYSTEM_MINIMIZESTART, 8, now, |_| None, |_| false);
+        assert_eq!(d.pending.get(&9), Some(&(now + Duration::from_millis(140))));
+        assert_eq!(d.pending.get(&10), Some(&(now + Duration::from_millis(200))));
+        assert!(!d.pending.contains_key(&8));
+        d.on_window_event(EVENT_SYSTEM_FOREGROUND, 0, now, |h| { captured.push(h); None }, |_| false);
+        assert!(captured.is_empty());
+
+        // Debounced snapshots run only once due; active jobs are skipped.
+        let mut due_calls = Vec::new();
+        d.run_due_pending(now + Duration::from_millis(139), |h| { due_calls.push(h); None }, |_| false, || true);
+        assert!(due_calls.is_empty());
+        d.run_due_pending(now + Duration::from_millis(200), |h| { due_calls.push(h); None }, |h| h == 10, || true);
+        due_calls.sort_unstable();
+        assert_eq!(due_calls, vec![7, 9]);
+        assert!(d.pending.is_empty());
+
+        // Pending deadlines bound the wait; disabled previews wait for a wake message.
+        let mut d = RollingPreviewDriver::new();
+        d.next_capture = Some(now + Duration::from_secs(5));
+        d.pending.insert(1, now + Duration::from_millis(40));
+        assert_eq!(d.wait_timeout(now, true), Some(Duration::from_millis(40)));
+        assert_eq!(d.wait_timeout(now, false), None);
+        assert_eq!(RollingPreviewDriver::new().wait_timeout(now, false), None);
+
+        // Disabled reset drops pending snapshots and cadence.
+        d.reset();
+        assert!(d.pending.is_empty());
+        assert_eq!(d.next_capture, None);
+        assert_eq!(d.unchanged_frames, 0);
+        assert!(!d.idle);
+
+        // The pending set is bounded if events arrive for many short-lived windows.
+        let mut d = RollingPreviewDriver::new();
+        for hwnd in 1..=70isize {
+            d.pending.insert(hwnd, now + Duration::from_secs(10));
+        }
+        d.run_due_pending(now, |_| None, |_| false, || true);
+        assert!(d.pending.is_empty());
+    }
+
+    #[test]
+    fn wallpaper_thumb_worker_drains_single_flight_queue() {
+        let queue = Arc::new(Mutex::new(WallpaperThumbQueue::default()));
+        let (tx, rx) = unbounded::<WorkerEvent>();
+        let missing = std::env::temp_dir()
+            .join("macdesk-no-such-wallpaper-file.jpg")
+            .to_string_lossy()
+            .to_string();
+        for i in 0..3 {
+            queue.lock().pending.push_back(WallpaperThumbJob {
+                key: format!("k{i}"),
+                path: missing.clone(),
+                remote: false,
+                thumbnail_url: String::new(),
+                id: format!("id{i}"),
+            });
+        }
+        spawn_wallpaper_thumbs(queue.clone(), tx.clone(), || {});
+        // A second trigger while the worker is busy must not start a concurrent worker.
+        queue.lock().pending.push_back(WallpaperThumbJob {
+            key: "k3".into(),
+            path: missing.clone(),
+            remote: false,
+            thumbnail_url: String::new(),
+            id: "id3".into(),
+        });
+        spawn_wallpaper_thumbs(queue.clone(), tx.clone(), || {});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (in_flight, pending) = {
+                let q = queue.lock();
+                (q.in_flight, q.pending.len())
+            };
+            if !in_flight && pending == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rx.try_recv().is_err());
     }
 }
 
