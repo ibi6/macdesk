@@ -3262,6 +3262,7 @@ fn run() -> anyhow::Result<()> {
                 qa_dock_preview_done = true;
             }
         }
+        let t_actions_start = Instant::now();
         let queued_actions = std::mem::take(&mut actions);
         for act in queued_actions {
             let (act, dock_monitor) = match act {
@@ -5608,6 +5609,7 @@ fn run() -> anyhow::Result<()> {
                 AppAction::Quit => break 'main,
             }
         }
+        let t_actions_end = Instant::now();
 
         if previous_dock_config != cfg_store.data.dock {
             previous_dock_config.clone_from(&cfg_store.data.dock);
@@ -5796,6 +5798,7 @@ fn run() -> anyhow::Result<()> {
 
         // Advance spring animations. Never inject a huge wall-clock dt on the first frame
         // after event-driven sleep; use the configured cadence as that first step.
+        let t_views_start = Instant::now();
         let now = Instant::now();
         if launchpad_prewarm_at.is_some_and(|at| now >= at) {
             launchpad_prewarm_at = None;
@@ -6149,6 +6152,18 @@ fn run() -> anyhow::Result<()> {
         prev_any_animating = any_animating;
         // 阶段计时：所有视图 tick（窗口枚举、悬停缩略图、启动动画判定都在这里）
         let t_tick_ms = iter_t0.elapsed().as_secs_f32() * 1000.0;
+        // tick 段内细分（仅 3 次额外 Instant::now()，不进每帧热路径）：
+        // 事件 = 消息泵之后到动作执行前（后台事件排空/热键/原始输入/窗口事件）
+        // 动作 = queued_actions 执行；同步 = 动作后到动画推进前（配置/副屏同步）
+        // 视图 = 动画推进到所有视图 tick 结束。
+        let t_events_ms = (t_actions_start.duration_since(iter_t0).as_secs_f32() * 1000.0
+            - t_pump_ms)
+            .max(0.0);
+        let t_actions_ms = t_actions_end.duration_since(t_actions_start).as_secs_f32() * 1000.0;
+        let t_sync_ms = t_views_start.duration_since(t_actions_end).as_secs_f32() * 1000.0;
+        let t_views_ms = (t_tick_ms
+            - t_views_start.duration_since(iter_t0).as_secs_f32() * 1000.0)
+            .max(0.0);
 
         // Compute effective theme & glass material (Classic Frosted Matte vs Liquid Glass)
         let dark_effective = match cfg_store.data.theme.as_str() {
@@ -6708,13 +6723,21 @@ fn run() -> anyhow::Result<()> {
                 watchdog_max_ms = work_ms;
             }
             if work_ms > 200.0 {
+                let segments = format_tick_breakdown(
+                    t_pump_ms,
+                    t_events_ms,
+                    t_actions_ms,
+                    t_sync_ms,
+                    t_views_ms,
+                    t_render_ms - t_tick_ms,
+                );
                 logger.warn(
                     "perf",
                     format!(
-                        "帧看门狗: 本轮耗时 {work_ms:.0}ms（消息泵 {t_pump_ms:.0} | tick {:.0} | 渲染/提交 {:.0} | 预览截屏 {}ms）animating={} menubar={anim_menubar} dock={anim_dock} island={anim_island} overlays={anim_overlays} stage={} settings={} gallery={} popover={} windows={}）",
-                        t_tick_ms - t_pump_ms,
-                        t_render_ms - t_tick_ms,
+                        "帧看门狗[{}]: 本轮耗时 {work_ms:.0}ms（{segments} | 上次截屏 {}ms | worker空闲 {}ms）animating={} menubar={anim_menubar} dock={anim_dock} island={anim_island} overlays={anim_overlays} stage={} settings={} gallery={} popover={} windows={}）",
+                        chrono::Local::now().format("%H:%M:%S%.3f"),
                         worker::last_preview_capture_ms(),
+                        worker::last_worker_activity_age_ms(),
                         anim_menubar || anim_dock || anim_island || anim_overlays,
                         stage_wall.open,
                         settings.win.visible,
@@ -6834,7 +6857,7 @@ fn run() -> anyhow::Result<()> {
                 if flush_ms > 200.0 {
                     logger.warn(
                         "perf",
-                        format!("DwmFlush 耗时 {flush_ms:.0}ms（预览截屏 {}ms）", worker::last_preview_capture_ms()),
+                        format!("DwmFlush 耗时 {flush_ms:.0}ms（上次截屏 {}ms）", worker::last_preview_capture_ms()),
                     );
                 }
                 woke_from_sleep = false;
@@ -7087,9 +7110,34 @@ fn detect_hot_corner_action<'a>(
     }
 }
 
+/// 帧看门狗 WARN 行里的分段耗时文本：消息泵 | 事件 | 动作 | 同步 | 视图 | 渲染/提交。
+/// 纯函数，便于单测锁定格式；所有数值四舍五入到整数毫秒。
+fn format_tick_breakdown(
+    pump_ms: f32,
+    events_ms: f32,
+    actions_ms: f32,
+    sync_ms: f32,
+    views_ms: f32,
+    render_ms: f32,
+) -> String {
+    format!(
+        "消息泵 {pump_ms:.0} | 事件 {events_ms:.0} | 动作 {actions_ms:.0} | 同步 {sync_ms:.0} | 视图 {views_ms:.0} | 渲染/提交 {render_ms:.0}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tick_breakdown_lists_every_segment_in_order() {
+        // 注意 Rust 的 `{:.0}` 是银行家舍入（130.5 -> 130），这里用非中点值锁定四舍五入。
+        let line = format_tick_breakdown(12.4, 3.6, 51.2, 0.4, 8.9, 130.6);
+        assert_eq!(
+            line,
+            "消息泵 12 | 事件 4 | 动作 51 | 同步 0 | 视图 9 | 渲染/提交 131"
+        );
+    }
 
     #[test]
     fn secondary_stage_can_always_transfer_back_to_the_primary_monitor() -> anyhow::Result<()> {
