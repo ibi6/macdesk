@@ -1682,7 +1682,10 @@ impl DynamicIslandView {
                     let external_band_h = subtitle_layout
                         .map_or(ISLAND_MEDIA_BAND_BASE_H, |layout| layout.band_h);
                     let extra = (external_band_h - ISLAND_MEDIA_BAND_BASE_H).max(0.0);
-                    let band_reveal_at = 148.0 + extra;
+                    // Band hits (import / lyrics consent) end at pill.y + 175; alpha
+                    // reaches the 0.95 push threshold at ph >= start + 20.9, so 160
+                    // keeps every pushed hit inside the pill during the spring.
+                    let band_reveal_at = 160.0 + extra;
                     if ph < band_reveal_at { return; }
                     let band = RectF::new(body.x, body.y + 92.0, body.w, external_band_h);
                     let lyric_alpha = reveal(band_reveal_at, 22.0);
@@ -1829,8 +1832,10 @@ impl DynamicIslandView {
                                     18.0, TextWeight::Medium, muted, TextAlign::Left, false, true);
                             }
                             if let Some(t) = translation {
-                                lyric(c, line, RectF::new(row.x, row.y + dy + 1.0, row.w, 27.0), 19.0);
-                                c.draw_text_ex(t, RectF::new(row.x, row.y + dy + 29.0, row.w, 18.0), 13.0,
+                                // Two lines inside the 42 DIP row: 17 DIP main at
+                                // +1..+25, 12 DIP translation at +25..+41.
+                                lyric(c, line, RectF::new(row.x, row.y + dy + 1.0, row.w, 24.0), 17.0);
+                                c.draw_text_ex(t, RectF::new(row.x, row.y + dy + 25.0, row.w, 16.0), 12.0,
                                     TextWeight::Normal, white.with_alpha(0.5), TextAlign::Left, false, true);
                             } else {
                                 lyric(c, line, RectF::new(row.x, row.y + dy + 8.0, row.w, row.h - 16.0), 19.0);
@@ -1905,8 +1910,11 @@ impl DynamicIslandView {
                             c.fill_circle(line.x+line.w*ratio,line.cy(),if self.seeking.is_some(){5.5}else{4.0},white);
                         }
                     }
-                    if ph < 206.0 + extra { return; }
-                    let control_alpha = reveal(206.0 + extra, 16.0);
+                    // Transport hit rects are 40 DIP tall around y = band.bottom() + 42
+                    // (bottom = pill.y + 244); alpha hits 0.95 at ph >= 236 + 15.2 = 251.2,
+                    // so the controls are only pushed once the pill can contain them.
+                    if ph < 236.0 + extra { return; }
+                    let control_alpha = reveal(236.0 + extra, 16.0);
                     let y = band.bottom() + 42.0 - (1.0-control_alpha)*11.0;
                     let white = white.with_alpha(0.96 * control_alpha);
                     if st.media.dur_sec>1.0 {
