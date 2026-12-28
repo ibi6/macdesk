@@ -173,7 +173,59 @@ pub fn scan_app_catalog() -> Vec<AppCatalogItem> {
         a.0.cmp(&b.0)
             .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
     });
-    ranked.into_iter().map(|(_, item)| item).collect()
+    let mut items: Vec<AppCatalogItem> = ranked.into_iter().map(|(_, item)| item).collect();
+    // MacDesk never ships a Start Menu shortcut of its own, and the shortcut
+    // blacklist drops any "MacDesk" entry on purpose. Append the running
+    // executable directly so Launchpad can always find and relaunch itself.
+    // Only inject for the real app binary: `cargo test` binaries are named
+    // `macdesk-<hash>.exe` (and `macdesk_win32-<hash>.exe`), so they never match.
+    if let Ok(exe) = std::env::current_exe() {
+        if is_self_app_exe(&exe) {
+            push_self_app(&mut items, &exe);
+        }
+    }
+    items
+}
+
+const SELF_APP_NAME: &str = "MacDesk";
+
+fn is_self_app_exe(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("macdesk.exe") || name.eq_ignore_ascii_case("macdesk")
+        })
+}
+
+/// Appends the running MacDesk executable as an uncategorized catalog entry.
+/// Deliberately bypasses `is_junk_shortcut_name` (which blocks "macdesk"), and
+/// skips the insert when the catalog already has the same path, the same
+/// `macdesk` file stem, or an entry already named "MacDesk".
+/// Returns `true` when an item was appended.
+pub fn push_self_app(items: &mut Vec<AppCatalogItem>, exe: &Path) -> bool {
+    if exe.as_os_str().is_empty() {
+        return false;
+    }
+    let path_str = exe.to_string_lossy().into_owned();
+    let duplicate = items.iter().any(|item| {
+        item.path.eq_ignore_ascii_case(&path_str)
+            || item.name.eq_ignore_ascii_case(SELF_APP_NAME)
+            || Path::new(&item.path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("macdesk"))
+    });
+    if duplicate {
+        return false;
+    }
+    items.push(AppCatalogItem {
+        name: SELF_APP_NAME.to_string(),
+        // Catalog entries whose icon comes from the executable itself reuse the
+        // exe path as the icon key (same convention as resolved .lnk targets).
+        icon_key: path_str.clone(),
+        path: path_str,
+    });
+    true
 }
 
 fn packaged_catalog() -> Vec<AppCatalogItem> {
@@ -528,4 +580,69 @@ pub fn discover_default_pins() -> Vec<macdesk_core::config::DockPin> {
     }
 
     discover_recommended_pins()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str, path: &str) -> AppCatalogItem {
+        AppCatalogItem {
+            name: name.to_string(),
+            path: path.to_string(),
+            icon_key: path.to_string(),
+        }
+    }
+
+    #[test]
+    fn push_self_app_appends_macdesk_entry() {
+        let mut items = vec![item("Chrome", "C:\\Apps\\chrome.exe")];
+        let exe = Path::new("D:\\Portable\\MacDesk\\macdesk.exe");
+        assert!(push_self_app(&mut items, exe));
+        assert_eq!(items.len(), 2);
+        let self_app = items.last().unwrap();
+        assert_eq!(self_app.name, "MacDesk");
+        assert_eq!(self_app.path, "D:\\Portable\\MacDesk\\macdesk.exe");
+        assert_eq!(self_app.icon_key, self_app.path);
+        assert_eq!(
+            Path::new(&self_app.path).file_stem().and_then(|s| s.to_str()),
+            Some("macdesk")
+        );
+    }
+
+    #[test]
+    fn push_self_app_deduplicates_same_path_stem_or_name() {
+        let exe = Path::new("C:\\Program Files\\MacDesk\\macdesk.exe");
+        // Same path, different casing.
+        let mut same_path = vec![item("MacDesk", "c:\\program files\\macdesk\\MACDESK.EXE")];
+        assert!(!push_self_app(&mut same_path, exe));
+        assert_eq!(same_path.len(), 1);
+        // Different path but same `macdesk` stem (e.g. stale install).
+        let mut same_stem = vec![item("Old MacDesk", "C:\\Old\\macdesk.exe")];
+        assert!(!push_self_app(&mut same_stem, exe));
+        assert_eq!(same_stem.len(), 1);
+        // Same display name pointing elsewhere.
+        let mut same_name = vec![item("MacDesk", "C:\\Elsewhere\\other.exe")];
+        assert!(!push_self_app(&mut same_name, exe));
+        assert_eq!(same_name.len(), 1);
+        // Empty exe path is ignored.
+        let mut empty = Vec::new();
+        assert!(!push_self_app(&mut empty, Path::new("")));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn self_app_exe_matches_only_the_real_binary() {
+        assert!(is_self_app_exe(Path::new("C:\\Apps\\macdesk.exe")));
+        assert!(is_self_app_exe(Path::new("C:\\Apps\\MacDesk.EXE")));
+        assert!(is_self_app_exe(Path::new("macdesk")));
+        // cargo test binaries carry a hash suffix and must not inject.
+        assert!(!is_self_app_exe(Path::new(
+            "C:\\repo\\target\\debug\\deps\\macdesk-1a2b3c4d5e6f.exe"
+        )));
+        assert!(!is_self_app_exe(Path::new(
+            "C:\\repo\\target\\debug\\deps\\macdesk_win32-1a2b3c4d5e6f.exe"
+        )));
+        assert!(!is_self_app_exe(Path::new("C:\\Apps\\other.exe")));
+    }
 }

@@ -338,6 +338,34 @@ mod tests {
     }
 
     #[test]
+    fn search_finds_macdesk_self_app_by_name_and_stem() {
+        let mut catalog = vec![
+            app("MacDesk Helper", "helper.exe"),
+            app("Chrome", "chrome.exe"),
+        ];
+        assert!(macdesk_win32::apps::push_self_app(
+            &mut catalog,
+            Path::new("C:\\Program Files\\MacDesk\\macdesk.exe"),
+        ));
+        let config = LaunchpadConfig::default();
+        for query in ["macdesk", "MACDESK"] {
+            let hits = search(&catalog, &config, None, query);
+            assert!(!hits.is_empty());
+            assert_eq!(hits[0].name, "MacDesk", "query {query:?}");
+            assert_eq!(hits[0].path, "C:\\Program Files\\MacDesk\\macdesk.exe");
+        }
+        assert!(search(&catalog, &config, None, "mac")
+            .iter()
+            .any(|app| app.name == "MacDesk"));
+        // Exact name match (rank 0) sorts ahead of the substring-only Helper (rank 3).
+        let hits = search(&catalog, &config, None, "macdesk");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1].name, "MacDesk Helper");
+        // Uncategorized by default, so it is visible in "全部".
+        assert_eq!(search(&catalog, &config, None, "").len(), 3);
+    }
+
+    #[test]
     fn enter_and_focus_ring_agree_after_page_changes_and_short_last_row() {
         let catalog: Vec<_> = (0..51).map(|i| app("app", &i.to_string())).collect();
         let items: Vec<_> = catalog.iter().collect();
