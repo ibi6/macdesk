@@ -378,3 +378,40 @@ cargo test --locked --workspace --lib --bins 共 281 通过、4 个在线测试�
     - **测试**：`macdesk-core` 新增 `minimized_preview_modes_are_mutually_exclusive_with_static_default`（默认值、旧配置归一化、来回切换、序列化、`ConfigStore::load_from` 两类旧配置读入）；更新 `dock_live_minimized_preview_is_opt_in_and_round_trips`（开动态→静态关；关动态→静态开；切静态→动态反向；legacy 读回断言；持久化断言改为静态 false）；更新 `dock_live_fps_row_is_gated_by_experimental_live_preview` 与真实桌面渲染测试 `settings_rows_follow_parent_toggles_in_rendered_ui`（先 apply_toggle 开动态再检查 fps 行存在，切回静态后 fps 行消失）。全仓 `cargo test --workspace --no-fail-fast` 0 失败（app 220 passed/15 ignored、core 44 passed、gfx 8、guard 1、win32 124 passed/8 ignored），渲染 ignore 测试单独跑过 1 passed；`cargo build --workspace --release` 成功 0 warning。
     - **包与验证**：新包 `dist\MacDesk-1.8.6-ui-gates-dock-modes`，`macdesk.exe` SHA-256 `F9F75B1B5031D5D9EE985201C89C1DB678735F47E881A2D2757D191DE55DEF03`（与 target\release 一致且晚于所有修改源码）；隔离 smoke `--smoke-test 8 --renderer=warp --test-data-dir target\probe\smoke-ui-gates-dock-modes` exit 0、`SMOKE_OK elapsed=8.00s`，读回配置 `minimizedPreview=True / experimentalLiveMinimized=False / showPreview=True`。切换脚本 TARGET 已改为新包（保留旧实例残留校验与启动后 boot 路径打印），未执行；用户实例 PID 47356 未重启，未 commit/push。
     - **未闭环/注意**：用户旧配置文件里仍是 `minimizedPreview=false / experimentalLiveMinimized=false`，新包启动时会在内存归一化为静态截图模式（文件在下一次保存时写回），需切换新包并重启后生效。互斥后，开启实验性动态预览会关闭静态截图，因此不支持动态预览的非 Chromium 最小化窗口在该模式下只能显示占位；若要两者都关只能关闭「悬停显示窗口预览」。
+
+## 2026-12-28 性能与稳定性复核
+
+以下记录检查时的七项问题，修复与复测见本节末尾。核对了本地 `4d8d02c` 和远端 `f7c2d6a`，行号以远端为准。隔离测试复用了相关 Rust 函数或分支，外部输入由测试提供。未接管桌面、替换安装包或访问在线壁纸服务。
+
+106. **更新重启会阻塞主线程，且检查不到新版初始化失败。** `main.rs:801–819, 949–976, 6088–6126`。旧进程持有单实例锁，在界面线程轮询子进程 12 秒。新版要先拿到同一把锁才能加载配置。使用独立命名锁和两个测试进程，旧进程等待 12025 毫秒后未发现失败，子进程等了 12050 毫秒才拿到锁，随后按测试设定退出，退出码为 7。
+    - 建议由独立进程负责交接和回滚。旧版完成桌面恢复后退出，新版完成初始化和首帧显示后报告就绪。验收要覆盖正常交接、取得锁后启动失败、超时和回滚失败，检查界面响应及实际运行版本。
+
+107. **快速重复悬停可能漏停 Dock 动态预览。** `main.rs:496–559, 2581–2587`，`worker.rs:192–204, 2519–2549`。启用实验性动态预览，模拟同一最小化窗口的两次进入和离开。第一轮结束事件若在第二轮启动后才到，界面按窗口句柄移除了第二轮记录。正常顺序产生两次启动、两次停止，迟到顺序产生两次启动、一次停止。实窗是否持续隐藏仍需验证。
+    - 每轮请求分配独立编号，启动、帧、结束和停止都核对编号。验收时打乱事件顺序，确认离开后无活动抓帧任务，窗口已恢复到原先的最小化状态。
+
+108. **慢截图的 3 秒退避可被正常输入提前取消。** `worker.rs:503–533, 576–630, 4295–4308`。模拟截图耗时为 200 或 250 毫秒、输入空闲时间持续低于 5 秒时，虽然下次计划时间为 3 秒后，调度器在 350 毫秒唤醒时就再次截图。原因是慢截图和用户空闲共用 `idle`。现有测试把慢截图后的提前采样当作恢复输入。
+    - 分开记录输入空闲状态和慢截图冷却期限。验收要分别覆盖持续输入、真实空闲后恢复输入、切换前台窗口三种情况，确保同一窗口在持续输入时仍遵守冷却期限。
+
+109. **停止动态预览会拖住共用命令线程。** `worker.rs:206–261, 2541–2549, 2574–2582`，`window_preview.rs:392–395, 827–839`。停止操作同步等待抓帧线程退出。模拟取帧等待 550 毫秒且无新帧，停止命令等待了 548 毫秒。真实路径还可能继续调用 `PrintWindow`，后续保存配置、托盘操作等命令需要排队。
+    - 让等待支持取消，在回退抓帧前复查停止信号，交由专用任务回收线程并确认窗口恢复。同一窗口的新任务要等旧任务释放租约。验收时在无新帧期间停止预览并立即发出其他命令，确认其无需等待抓帧结束。
+
+110. **动态预览逐帧排队，界面休眠时缺少主动唤醒。** `worker.rs:192–198, 243–252, 1380–1382, 1426–1438`，`main.rs:2566–2618, 6992–6998`。动态帧和结束事件直接进入无界队列，没有调用现成的界面唤醒函数。按每秒 20 帧、每帧 480 × 320 像素模拟，约一秒不消费时积压 20 帧，像素共 12288000 字节。这是模拟积压量，实际占用取决于画面尺寸与界面唤醒频率。
+    - 每个活动预览只保存最新帧，首次有待处理帧时合并唤醒界面。结束事件单独可靠投递。验收时保持鼠标不动并暂停消费一秒，确认恢复后立即显示最新帧，每路至多保留一帧待处理画面。
+
+111. **壁纸缩略图会重复下载，失败后重新打开页面也可能不重试。** `worker.rs:819–879, 1685–1767`，`winhttp.rs:124–140`。在线目录发布后，首张图仍在下载时重新进入壁纸页，目录线程和缩略图队列会请求同一个缓存路径，临时文件名也相同。模拟两路都失败后，已处理集合仍有一个键，再次进入时新增任务为零。
+    - 两条入口共用按缓存路径去重的队列，区分下载中、成功和失败。失败释放占位并设置重试间隔。验收时反复切换页面，每个路径同时只下载一次，模拟断网后恢复应能补图。
+
+112. **副屏单独开启悬停预览时，动态抓帧仍受主屏开关限制。** `config.rs:349–363`，`dock.rs:1040–1058`，`main.rs:505–517, 5972, 6182–6192`。复用 `for_secondary` 和 `reconcile_dock_live_previews`，在动态模式下测试主屏开关与副屏继承、关、开共六种组合。仅主屏关闭、副屏明确开启时不一致。副屏允许悬停，但动态抓帧只读主屏开关，未发出启动命令。未做双屏实测。
+    - 根据面板来源屏幕读取生效配置。验收时分别覆盖副屏继承、独立开启和独立关闭。静态缓存还供多窗口点击和台前使用，调整后台采样频率时需保留这两种用途。
+
+### 修复与复测
+
+- 106 联调时，`run` 改为返回可选交接任务后，Shell 批处理子进程仍直接返回空结果，导致编译失败。该分支应完成原任务后退出，无需启动更新交接。
+- 隔离验收中，`guard_clears_hidden_style_when_hidden_target_took_foreground` 获取前台窗口返回空句柄，未到达接管逻辑。该项需要单独在可获前台焦点的桌面验证。
+- 隔离验收中，`reflow_lifecycle` 在 `stage_wall.rs:8095` 仍期待预览会改变窗口尺寸。与第 94 项记录一致，当前程序禁用了自动改尺寸，须保留这项保护。
+  - 校正尺寸断言后，固定渲染四次的测试代码没有执行 `tick`，有时租约已创建而 DWM 尚未就绪。改用同组多窗口用例的有界等待流程，逐一验证原尺寸、实际最小化状态和活动预览。
+- 106 边界复核发现，首帧时标记文件若暂时被占用，单次确认无法生效。另一个场景是新版首次带入可选文件，上一版没有同名文件可覆盖，需防止回滚后留用新版的 DLL。
+- 108、109 边界复核发现，旧窗口的延迟最小化事件可能推迟新前台窗口的采样。若连续回退到 `PrintWindow`，每帧新建线程也会增加开销。
+- 验证结果（2026-12-28）：常规测试 `cargo test --locked --workspace --lib --bins --no-fail-fast` 472 通过、26 忽略、0 失败（app 238、core 50、gfx 8、guard 3、preview-lease 21、win32 152）；更新模块 19 项测试通过，其中两个独立进程用例覆盖正常交接、取得锁后失败、超时、回滚和重新启动。隔离桌面实窗测试通过：`rapid_hover_restores_minimized_window_before_next_capture`、`multi_live_preview_lifecycle`、`reflow_lifecycle`、`stage_preview_lifecycle`、`minimized_chrome_outside_the_cockpit_monitor_uses_hidden_live_frames`、`minimized_focus_aspect_reads_restore_placement_not_parked_rect`、`island_live_render_sequence`、`reflow_controls`、`isolated_appearance_editor`、`gallery_and_scaled_widget_frames`、`stage_reflow::maximized_reflow_and_user_takeover`，以及此前同批的 `hover_sweep_and_gap_hits`、`fullscreen_exit_restores_mouse_with_secondary_stage`、`settings_rows_follow_parent_toggles_in_rendered_ui`、`invalidate_re_measures_resized_source_geometry`、`released_hero_thumbnail_rebinds_to_the_restored_source_size`、`single_post_restore_sync_binds_restored_rcsource_without_retries`。`minimized_last_frames_end_to_end` 和 `wechat_shell_flash_fixture` 依赖外部夹具环境变量（`MACDESK_PREVIEW_FIXTURES` / `MACDESK_EXPECT_CHAT`），本轮未单独运行。`guard_clears_hidden_style_when_hidden_target_took_foreground` 已单独在可获前台焦点的桌面跑通。
+- 包与验证：`dist\MacDesk-1.8.8-x64-7fix-preview.zip` 内 4 个文件与构建产物逐字节一致（`macdesk.exe` SHA-256 `2af05e99d6e663dc9d77f84215829ca605326c7808169cbf4b8250d29db4d9c7`）。`portable_swap_check` 模拟升级验证了旧版备份、新版替换、待确认标记和本地 `config.json` 保留；隔离桌面启动最终包 `--smoke-test 5 --renderer=warp` exit 0、`SMOKE_OK`，测试模式不会确认真实更新（标记、备份和本地配置保持不变）。WARP 包启动与 Dock 基准通过。
+- 未闭环/注意：未做双屏实测、长时间运行和真实运行实例的端到端升级；日常安装目录和当前运行的 `macdesk.exe` 未替换、未重启。修改尚未提交。

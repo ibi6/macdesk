@@ -839,10 +839,8 @@ impl GpuDevice {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub fn commit_composition(&self) {
-        unsafe {
-            let _ = self.dcomp_device.Commit();
-        }
+    pub fn commit_composition(&self) -> bool {
+        unsafe { self.dcomp_device.Commit().is_ok() }
     }
 
     pub fn trim_gpu_memory(&self) {

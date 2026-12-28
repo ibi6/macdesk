@@ -825,8 +825,17 @@ impl WgcWindowCapture {
     }
 
     pub fn capture(&mut self, bounds: (u32, u32)) -> Option<IconBitmap> {
+        self.capture_while(bounds, || true)
+    }
+
+    /// Live previews must be stoppable while an idle source produces no new WGC frames.
+    pub fn capture_while(
+        &mut self,
+        bounds: (u32, u32),
+        active: impl Fn() -> bool,
+    ) -> Option<IconBitmap> {
         let deadline = std::time::Instant::now() + Duration::from_millis(550);
-        loop {
+        while active() {
             if let Ok(frame) = self.pool.TryGetNextFrame() {
                 if let Some(bitmap) = self.decode_frame(&frame, bounds) {
                     return Some(bitmap);
@@ -837,6 +846,7 @@ impl WgcWindowCapture {
             }
             std::thread::sleep(Duration::from_millis(8));
         }
+        None
     }
 
     fn decode_frame(
@@ -1446,6 +1456,12 @@ pub fn supports_live_minimized_preview(exe_path: &str) -> bool {
 /// Only ever called when `dock.experimental_live_minimized` is enabled and that app's Dock
 /// preview is actually open.
 pub fn begin_offscreen_preview(hwnd_id: isize, pid: u32) -> bool {
+    begin_offscreen_preview_if(hwnd_id, pid, || true)
+}
+
+/// Check cancellation under the same lock as restore. A queued, cancelled request
+/// must never hide a window after the UI has already restored it for activation.
+pub fn begin_offscreen_preview_if(hwnd_id: isize, pid: u32, active: impl FnOnce() -> bool) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
         GWL_EXSTYLE, LWA_ALPHA, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
@@ -1453,6 +1469,9 @@ pub fn begin_offscreen_preview(hwnd_id: isize, pid: u32) -> bool {
     };
     use windows::Win32::Foundation::COLORREF;
     let _op = lock_lease_op();
+    if !active() {
+        return false;
+    }
     // Fail closed: never restore a minimized window on-screen without a live crash guard
     // holding its lease in the shared table.
     if !crate::preview_lease::store_available() {

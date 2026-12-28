@@ -60,6 +60,7 @@ $Groups = [ordered]@{
             'reflow_controls'
             'isolated_appearance_editor'
             'multi_live_preview_lifecycle'
+            'rapid_hover_restores_minimized_window_before_next_capture'
             'minimized_chrome_outside_the_cockpit_monitor_uses_hidden_live_frames'
             'reflow_lifecycle'
             'stage_preview_lifecycle'

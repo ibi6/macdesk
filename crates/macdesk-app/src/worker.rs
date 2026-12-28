@@ -1,3 +1,7 @@
+mod live;
+mod wallpaper_thumbs;
+pub use live::{LiveKind, LiveRequest};
+
 use crate::actions::StageCapture;
 use crate::updater_flow::{AssetIdentity, InstallFailure, InstallRequest, UpdateEvent};
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
@@ -148,124 +152,8 @@ struct PreviewSlot {
     stage: Option<Arc<StageCapture>>,
 }
 
-struct DockLiveHandle {
-    stop: Arc<AtomicBool>,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
 fn dock_live_frame_interval(fps: u32) -> Duration {
     Duration::from_secs_f64(1.0 / fps.clamp(2, 30) as f64)
-}
-
-/// Steady interval for the Stage Wall's hidden live capture of minimized Chromium/Electron
-/// cards that its own topmost cockpit cannot safely cover (e.g. a Chrome window on another
-/// monitor while only the primary cockpit is open).
-const STAGE_HIDDEN_LIVE_FPS: u32 = 10;
-
-/// Spawn the hidden-in-place live capture thread shared by Dock hover previews and the Stage
-/// Wall's cross-monitor fallback. `stage_owned` selects which config/event family drives it;
-/// both use the same layered alpha-0 restore + WGC capture so the source never becomes visible.
-#[allow(clippy::too_many_arguments)]
-fn spawn_hidden_live(
-    stage_owned: bool,
-    hwnd: isize,
-    pid: u32,
-    ev: Sender<WorkerEvent>,
-    config: Arc<Mutex<Arc<MacDeskConfig>>>,
-    locked: Arc<AtomicBool>,
-    fullscreen: Arc<AtomicBool>,
-    stopping: Arc<AtomicBool>,
-    cache: Option<Arc<Mutex<WindowPreviewCache>>>,
-) -> Option<DockLiveHandle> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = stop.clone();
-    let join = std::thread::Builder::new()
-        .name(
-            if stage_owned {
-                "macdesk-stage-hidden-live"
-            } else {
-                "macdesk-dock-live"
-            }
-            .into(),
-        )
-        .spawn(move || {
-            let notify_ended = || {
-                let _ = if stage_owned {
-                    ev.send(WorkerEvent::StageHiddenLiveEnded { hwnd, pid })
-                } else {
-                    ev.send(WorkerEvent::DockLivePreviewEnded { hwnd })
-                };
-            };
-            if !macdesk_win32::window_preview::begin_offscreen_preview(hwnd, pid) {
-                // A failed begin may have left a retained lease after a partial rollback;
-                // settle it so it is never stranded without a capture thread.
-                let _ = macdesk_win32::window_preview::settle_offscreen_preview(hwnd);
-                notify_ended();
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(260));
-            let mut wgc = macdesk_win32::window_preview::WgcWindowCapture::new(hwnd);
-            while !stop_thread.load(Ordering::Relaxed)
-                && !stopping.load(Ordering::Relaxed)
-                && !locked.load(Ordering::Relaxed)
-                && !fullscreen.load(Ordering::Relaxed)
-            {
-                let (enabled, fps) = {
-                    let cfg = config.lock();
-                    if stage_owned {
-                        (cfg.stage_wall.experimental_live_previews, STAGE_HIDDEN_LIVE_FPS)
-                    } else {
-                        (
-                            cfg.dock.experimental_live_minimized,
-                            cfg.dock.experimental_live_fps.clamp(2, 30),
-                        )
-                    }
-                };
-                if !enabled {
-                    break;
-                }
-                // Keep capturing only while the lease is healthy. Anything else leaves the
-                // loop and is classified explicitly below (takeover => forget style only;
-                // owner stop / state drift / guard loss => restore original minimized state).
-                if macdesk_win32::window_preview::offscreen_preview_health(hwnd).action()
-                    != macdesk_win32::window_preview::LeaseAction::Keep
-                {
-                    break;
-                }
-                let interval = dock_live_frame_interval(fps);
-                let start = Instant::now();
-                let frame = wgc
-                    .as_mut()
-                    .and_then(|capture| capture.capture((480, 320)))
-                    .or_else(|| {
-                        macdesk_win32::window_preview::capture_window_print_fit(hwnd, (480, 320))
-                    });
-                if let Some(bmp) = frame {
-                    let bmp = Arc::new(bmp);
-                    if let Some(cache) = &cache {
-                        cache.lock().insert(hwnd, bmp.clone());
-                    }
-                    let _ = if stage_owned {
-                        ev.send(WorkerEvent::StageHiddenLiveFrame { hwnd, pid, bmp })
-                    } else {
-                        ev.send(WorkerEvent::DockLivePreviewFrame { hwnd, bmp })
-                    };
-                }
-                let elapsed = start.elapsed();
-                if elapsed < interval {
-                    std::thread::sleep(interval - elapsed);
-                }
-            }
-            // Bounded backoff retries; a persistent failure keeps the lease in both the
-            // local mirror and the guard's shared table for a later retry / guard drain.
-            let _ = macdesk_win32::window_preview::settle_offscreen_preview(hwnd);
-            notify_ended();
-        })
-        .ok()?;
-    Some(DockLiveHandle {
-        stop,
-        join: Some(join),
-    })
 }
 
 impl PreviewSlot {
@@ -541,11 +429,11 @@ enum RollingPreviewMsg {
     Shutdown,
 }
 
-/// Scheduling state for the rolling last-visible-frame capture. It is the exact state the
-/// event hub used to keep inline: the cadence, backoff, debounce delays and reset rules are
-/// unchanged, only the thread that performs the captures is different.
+/// Input inactivity can end immediately. A slow capture's cooldown, in contrast,
+/// must survive input, shell events and pending snapshots for that same window.
 struct RollingPreviewDriver {
     pending: HashMap<isize, Instant>,
+    slow_until: HashMap<isize, Instant>,
     next_capture: Option<Instant>,
     unchanged_frames: u8,
     idle: bool,
@@ -556,6 +444,7 @@ impl RollingPreviewDriver {
     fn new() -> Self {
         Self {
             pending: HashMap::new(),
+            slow_until: HashMap::new(),
             next_capture: None,
             unchanged_frames: 0,
             idle: false,
@@ -567,8 +456,31 @@ impl RollingPreviewDriver {
     fn reset(&mut self) {
         self.unchanged_frames = 0;
         self.pending.clear();
+        self.slow_until.clear();
         self.next_capture = None;
         self.idle = false;
+        self.fg = 0;
+    }
+
+    fn capture_once(
+        &mut self,
+        hwnd: isize,
+        now: Instant,
+        capture: impl FnOnce(isize) -> Option<bool>,
+        capture_ms: impl FnOnce() -> u64,
+    ) -> Option<bool> {
+        self.slow_until.retain(|_, until| *until > now);
+        if self.slow_until.contains_key(&hwnd) {
+            return None;
+        }
+        let changed = capture(hwnd);
+        let interval = preview_interval_after_capture(PREVIEW_ROLL_INTERVAL, capture_ms());
+        if interval > PREVIEW_ROLL_INTERVAL {
+            let until = Instant::now() + interval;
+            self.slow_until.insert(hwnd, until);
+            self.pending.remove(&hwnd);
+        }
+        changed
     }
 
     /// Wait budget before the next rolling tick / debounced snapshot. `None` means previews
@@ -599,7 +511,7 @@ impl RollingPreviewDriver {
     fn tick(
         &mut self,
         now: Instant,
-        mut capture: impl FnMut(isize) -> Option<bool>,
+        capture: impl FnMut(isize) -> Option<bool>,
         capture_ms: impl Fn() -> u64,
         input_idle_ms: impl Fn() -> u32,
         foreground: impl Fn() -> isize,
@@ -616,17 +528,12 @@ impl RollingPreviewDriver {
             }
             let mut unchanged = false;
             if fg != 0 && !skip(fg) {
-                unchanged = capture(fg) == Some(false);
+                unchanged = self.capture_once(fg, now, capture, capture_ms) == Some(false);
             }
             self.unchanged_frames = if unchanged { self.unchanged_frames.saturating_add(1) } else { 0 };
-            let interval = preview_interval_after_capture(
-                preview_interval(self.unchanged_frames, idle_ms),
-                capture_ms(),
-            );
-            self.idle = interval >= IDLE_PREVIEW_INTERVAL;
-            // Scheduled after the capture returns, so a slow BitBlt still gets the full
-            // slow-capture backoff instead of firing again immediately.
-            self.next_capture = Some(Instant::now() + interval);
+            self.idle = idle_ms >= 5_000;
+            let next = Instant::now() + preview_interval(self.unchanged_frames, idle_ms);
+            self.next_capture = Some(self.slow_until.get(&fg).copied().unwrap_or(next).max(next));
         }
     }
 
@@ -637,13 +544,16 @@ impl RollingPreviewDriver {
         event: u32,
         hwnd: isize,
         now: Instant,
-        mut capture: impl FnMut(isize) -> Option<bool>,
+        capture: impl FnMut(isize) -> Option<bool>,
         skip: impl Fn(isize) -> bool,
     ) {
         if hwnd == 0 {
             return;
         }
-        if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND) {
+        if event == EVENT_SYSTEM_FOREGROUND {
+            self.fg = hwnd;
+        }
+        if self.fg == hwnd && matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND) {
             self.unchanged_frames = 0;
             self.idle = false;
             self.next_capture = Some(now + PREVIEW_ROLL_INTERVAL);
@@ -653,7 +563,8 @@ impl RollingPreviewDriver {
                 // Grab the freshly focused window right away (non-blocking BitBlt), in case it
                 // is minimized again before the 350ms rolling tick or the 180ms debounce fires.
                 if !skip(hwnd) {
-                    let _ = capture(hwnd);
+                    let start = Instant::now();
+                    self.capture_once(hwnd, now, capture, || start.elapsed().as_millis() as u64);
                 }
                 self.pending.insert(hwnd, now + Duration::from_millis(180));
             }
@@ -667,6 +578,12 @@ impl RollingPreviewDriver {
                 self.pending.remove(&hwnd);
             }
             _ => {}
+        }
+        if let Some(&until) = self.slow_until.get(&hwnd).filter(|&&until| until > now) {
+            self.pending.remove(&hwnd);
+            if self.fg == hwnd {
+                self.next_capture = Some(until);
+            }
         }
     }
 
@@ -694,7 +611,8 @@ impl RollingPreviewDriver {
             if !enabled() {
                 break;
             }
-            let _ = capture(hwnd);
+            let start = Instant::now();
+            self.capture_once(hwnd, now, &mut capture, || start.elapsed().as_millis() as u64);
         }
         // Bound the pending set if events arrive for many short-lived windows.
         if self.pending.len() > 64 {
@@ -772,7 +690,7 @@ fn spawn_rolling_preview(
                 driver.tick(
                     now,
                     |hwnd| update_visible_preview(&cache, hwnd),
-                    last_preview_capture_ms,
+                    || now.elapsed().as_millis() as u64,
                     session_input_idle_ms,
                     foreground_window_hwnd,
                     |hwnd| own_hwnds.lock().contains(&hwnd) || jobs.lock().active.contains(&hwnd),
@@ -783,100 +701,17 @@ fn spawn_rolling_preview(
                         hwnd,
                         now,
                         |id| update_visible_preview(&cache, id),
-                        |id| own_hwnds.lock().contains(&id) || jobs.lock().active.contains(&id),
+                            |id| !preview_enabled() || own_hwnds.lock().contains(&id) || jobs.lock().active.contains(&id),
                     );
                 }
                 driver.run_due_pending(
                     now,
                     |hwnd| update_visible_preview(&cache, hwnd),
-                    |hwnd| jobs.lock().active.contains(&hwnd),
+                    |hwnd| own_hwnds.lock().contains(&hwnd) || jobs.lock().active.contains(&hwnd),
                     &preview_enabled,
                 );
             }
         })
-}
-
-/// One wallpaper thumbnail that still needs downloading (remote) and/or decoding.
-struct WallpaperThumbJob {
-    key: String,
-    path: String,
-    remote: bool,
-    thumbnail_url: String,
-    id: String,
-}
-
-/// Single-flight queue for wallpaper thumbnail extraction. Repeated LoadWallpapers commands
-/// enqueue new keys here; only one worker thread runs at a time so thumbnails and their
-/// `.cache/<id>.jpg` files are never written concurrently by two catalog refreshes.
-#[derive(Default)]
-struct WallpaperThumbQueue {
-    in_flight: bool,
-    pending: std::collections::VecDeque<WallpaperThumbJob>,
-}
-
-/// Drains the wallpaper thumbnail queue on a detached thread (downloads can take up to 15s
-/// each). Results are sent as `IconReady` events and the UI is woken once at the end.
-fn spawn_wallpaper_thumbs(
-    queue: Arc<Mutex<WallpaperThumbQueue>>,
-    ev: Sender<WorkerEvent>,
-    notify: impl Fn() + Send + 'static,
-) {
-    {
-        let mut q = queue.lock();
-        if q.in_flight || q.pending.is_empty() {
-            return;
-        }
-        q.in_flight = true;
-    }
-    let queue_thread = queue.clone();
-    let spawned = std::thread::Builder::new()
-        .name("macdesk-wallpaper-thumbs".into())
-        .spawn(move || {
-            let mut sent = false;
-            loop {
-                let job = {
-                    let mut q = queue_thread.lock();
-                    match q.pending.pop_front() {
-                        Some(job) => job,
-                        None => {
-                            q.in_flight = false;
-                            break;
-                        }
-                    }
-                };
-                let thumb_path = if job.remote && !Path::new(&job.path).exists() {
-                    let thumb = Path::new(&job.path)
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(".cache")
-                        .join(format!("{}.jpg", job.id));
-                    if !thumb.exists()
-                        && macdesk_win32::wallhaven::is_allowed_thumbnail_url(&job.thumbnail_url)
-                    {
-                        let _ = macdesk_win32::winhttp::http_download_to_file(
-                            &job.thumbnail_url,
-                            &thumb,
-                            concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
-                            15_000,
-                        );
-                    }
-                    thumb.to_string_lossy().to_string()
-                } else {
-                    job.path.clone()
-                };
-                if let Some(bmp) = extract_wallpaper_thumb_bgra(&thumb_path, 260, 146) {
-                    let _ = ev.send(WorkerEvent::IconReady(job.key, Arc::new(bmp)));
-                    sent = true;
-                }
-            }
-            if sent {
-                notify();
-            }
-        });
-    if spawned.is_err() {
-        // Nothing is running; leave the queue for the next LoadWallpapers to retry.
-        queue.lock().in_flight = false;
-    }
 }
 
 struct AppIconCacheEntry {
@@ -1045,6 +880,7 @@ pub enum WorkerCommand {
     PreloadLaunchpadIcons(Vec<String>),
     ReleaseIdleResources,
     LoadWallpapers,
+    OnlineWallpapers(u64, Result<Vec<WallpaperItem>, String>),
     LoadAudioAndBrightness,
     ScanWifi,
     ConnectWifi { ssid: String, password: String },
@@ -1089,13 +925,8 @@ pub enum WorkerCommand {
     PulseTrayHover { item: TrayAppItem },
     /// Provide a cached last frame (or an on-demand cold capture) for a minimized window.
     RequestWindowPreview(isize),
-    StartDockLivePreview { hwnd: isize, pid: u32 },
-    StopDockLivePreview(isize),
-    /// Hidden-in-place live capture for a Stage Wall card whose own cockpit cannot cover the
-    /// minimized source window's monitor (e.g. Chrome on a secondary display while only the
-    /// primary cockpit is open).
-    StartStageHiddenLive { hwnd: isize, pid: u32 },
-    StopStageHiddenLive(isize),
+    StartLive(LiveRequest),
+    LiveExited(LiveRequest),
     RequestStagePreview(isize, Arc<StageCapture>),
     CheckUpdate { current_version: String },
     DownloadUpdate { asset: AssetIdentity, mirror: String },
@@ -1124,6 +955,7 @@ fn worker_command_name(cmd: &WorkerCommand) -> &'static str {
         PreloadLaunchpadIcons(_) => "PreloadLaunchpadIcons",
         ReleaseIdleResources => "ReleaseIdleResources",
         LoadWallpapers => "LoadWallpapers",
+        OnlineWallpapers(..) => "OnlineWallpapers",
         LoadAudioAndBrightness => "LoadAudioAndBrightness",
         ScanWifi => "ScanWifi",
         ConnectWifi { .. } => "ConnectWifi",
@@ -1165,10 +997,8 @@ fn worker_command_name(cmd: &WorkerCommand) -> &'static str {
         HoverTrayItem { .. } => "HoverTrayItem",
         PulseTrayHover { .. } => "PulseTrayHover",
         RequestWindowPreview(_) => "RequestWindowPreview",
-        StartDockLivePreview { .. } => "StartDockLivePreview",
-        StopDockLivePreview(_) => "StopDockLivePreview",
-        StartStageHiddenLive { .. } => "StartStageHiddenLive",
-        StopStageHiddenLive(_) => "StopStageHiddenLive",
+        StartLive(_) => "StartLive",
+        LiveExited(_) => "LiveExited",
         RequestStagePreview(..) => "RequestStagePreview",
         CheckUpdate { .. } => "CheckUpdate",
         DownloadUpdate { .. } => "DownloadUpdate",
@@ -1319,10 +1149,8 @@ pub enum WorkerEvent {
     RecycleCountUpdated(u64),
     StageFrame { hwnd: isize, request: Arc<StageCapture>, bmp: Arc<IconBitmap> },
     WindowPreviewReady { hwnd: isize, bmp: Arc<IconBitmap> },
-    DockLivePreviewFrame { hwnd: isize, bmp: Arc<IconBitmap> },
-    DockLivePreviewEnded { hwnd: isize },
-    StageHiddenLiveFrame { hwnd: isize, pid: u32, bmp: Arc<IconBitmap> },
-    StageHiddenLiveEnded { hwnd: isize, pid: u32 },
+    LiveFrame(LiveRequest),
+    LiveEnded(LiveRequest),
     WindowPreviewsCleared,
     BackdropReady { blur: u8, bmp: Arc<IconBitmap> },
     PruneTrayIcons(HashSet<String>),
@@ -1427,12 +1255,15 @@ impl BackgroundRuntime {
             let wp = wake_pending.clone();
             move || unsafe {
                 if wake_hwnd != 0 && !wp.swap(true, Ordering::AcqRel) {
-                    let _ = PostMessageW(
+                    if PostMessageW(
                         Some(HWND(wake_hwnd as *mut _)),
                         wake_msg,
                         WPARAM(0),
                         LPARAM(0),
-                    );
+                    ).is_err() {
+                        // Allow the next frame or completion to retry the wake.
+                        wp.store(false, Ordering::Release);
+                    }
                 }
             }
         };
@@ -1492,6 +1323,16 @@ impl BackgroundRuntime {
             let preview_capture_inflight = preview_jobs.clone();
             let preview_stop = stop.clone();
             let roll_tx_c = roll_tx.clone();
+            let catalog_commands = cmd_tx.clone();
+            let live_context = live::Context {
+                events: ev_tx.clone(),
+                commands: cmd_tx.clone(),
+                config: cfg_c.clone(),
+                locked: locked_c.clone(),
+                fullscreen: fs_c.clone(),
+                stopping: preview_stop.clone(),
+                wake: Arc::new(make_notify()),
+            };
 
             if let Ok(h) = std::thread::Builder::new()
                 .name("macdesk-cmd-worker".into())
@@ -1506,13 +1347,11 @@ impl BackgroundRuntime {
                         Arc::new(Mutex::new(crate::shell_batch::PackedIcons::default()));
                     let mut cached_catalog: Vec<AppCatalogItem> = Vec::new();
                     let mut wallpapers_loaded = false;
-                    let cached_wallpapers: Arc<Mutex<Vec<WallpaperItem>>> =
-                        Arc::new(Mutex::new(Vec::new()));
-                    let wallpaper_thumbs: Arc<Mutex<WallpaperThumbQueue>> =
-                        Arc::new(Mutex::new(WallpaperThumbQueue::default()));
-                    let cached_remote_wallpapers = Arc::new(Mutex::new(Vec::<WallpaperItem>::new()));
-                    let mut dock_live: HashMap<isize, DockLiveHandle> = HashMap::new();
-                    let mut stage_hidden_live: HashMap<isize, DockLiveHandle> = HashMap::new();
+                    let mut wallpaper_generation = 0_u64;
+                    let mut cached_wallpapers = Vec::<WallpaperItem>::new();
+                    let mut cached_remote_wallpapers = Vec::<WallpaperItem>::new();
+                    let wallpaper_thumbs = Arc::new(wallpaper_thumbs::Queue::default());
+                    let mut live = live::Controller::new(live_context);
 
                     // Pure blocking recv() — literally 0.000% idle CPU and 0 wakeups/sec!
                     while let Ok(first_cmd) = cmd_rx.recv() {
@@ -1524,21 +1363,7 @@ impl BackgroundRuntime {
                             let _activity = WorkerCommandActivity::start(&cmd, &log_c);
                             match cmd {
                                 WorkerCommand::Shutdown => {
-                                    for (_, mut handle) in dock_live.drain() {
-                                        handle.stop.store(true, Ordering::Relaxed);
-                                        if let Some(join) = handle.join.take() {
-                                            let _ = join.join();
-                                        }
-                                    }
-                                    for (_, mut handle) in stage_hidden_live.drain() {
-                                        handle.stop.store(true, Ordering::Relaxed);
-                                        if let Some(join) = handle.join.take() {
-                                            let _ = join.join();
-                                        }
-                                    }
-                                    // Defense in depth: retry any lease whose worker-exit
-                                    // restore failed transiently before the process exits.
-                                    macdesk_win32::window_preview::restore_all_offscreen_previews();
+                                    drop(live);
                                     // A file swap must finish or roll back before this process exits.
                                     if let Some(task) = installer.take() {
                                         let _ = task.join();
@@ -1637,95 +1462,36 @@ impl BackgroundRuntime {
                                         .send(WorkerEvent::CatalogUpdated(cached_catalog.clone()));
                                     notify();
                                 }
-                                WorkerCommand::LoadWallpapers => {
-                                    log_c.debug("wallpaper", "开始加载本地与在线壁纸目录");
-                                    if !wallpapers_loaded {
-                                        let discovered = discover_wallpapers();
-                                        *cached_wallpapers.lock() = discovered;
-                                        wallpapers_loaded = true;
-
-                                        // Keep the gallery responsive and the command worker free
-                                        // while Wallhaven is unavailable or slow. Local wallpapers
-                                        // are delivered immediately, followed by the optional feed.
-                                        let local = cached_wallpapers.lock().clone();
-                                        let remote_cache = cached_remote_wallpapers.clone();
-                                        let ev_tx_online = ev_tx.clone();
-                                        let notify_online = notify_bg.clone();
-                                        let seen_online = seen_c.clone();
-                                        let log_online = log_c.clone();
-                                        let _ = std::thread::Builder::new()
+                                WorkerCommand::LoadWallpapers | WorkerCommand::OnlineWallpapers(..) => {
+                                    if let WorkerCommand::OnlineWallpapers(generation, result) = cmd {
+                                        if !wallpapers_loaded || generation != wallpaper_generation {
+                                            continue;
+                                        }
+                                        match result {
+                                            Ok(items) => cached_remote_wallpapers = items,
+                                            Err(err) => {
+                                                wallpapers_loaded = false;
+                                                log_c.warn("wallpaper", format!("在线壁纸目录暂时不可用: {err}"));
+                                                continue;
+                                            }
+                                        }
+                                    } else if !wallpapers_loaded {
+                                        cached_wallpapers = discover_wallpapers();
+                                        wallpaper_generation = wallpaper_generation.wrapping_add(1);
+                                        let generation = wallpaper_generation;
+                                        let commands = catalog_commands.clone();
+                                        // Publish the local catalog now. The network thread returns only
+                                        // metadata; all thumbnail I/O goes through the same queue below.
+                                        wallpapers_loaded = std::thread::Builder::new()
                                             .name("macdesk-wallhaven-catalog".into())
                                             .spawn(move || {
-                                                let online = match fetch_featured_wallpapers() {
-                                                    Ok(items) => items,
-                                                    Err(err) => {
-                                                        log_online.warn(
-                                                            "wallpaper",
-                                                            format!("在线壁纸目录暂时不可用: {err}"),
-                                                        );
-                                                        return;
-                                                    }
-                                                };
-                                                // Publish the catalog before downloading any media. A slow
-                                                // thumbnail host must not hide the remote cards or block the
-                                                // local gallery. Each thumbnail below invalidates the exact
-                                                // card as soon as its cache entry becomes available.
-                                                let mut list = local;
-                                                let mut remote = Vec::new();
-                                                for wall in &online {
-                                                    if let Some(existing) = list.iter_mut().find(|existing| {
-                                                        existing.path.eq_ignore_ascii_case(&wall.path)
-                                                    }) {
-                                                        *existing = wall.clone();
-                                                    } else {
-                                                        list.push(wall.clone());
-                                                    }
-                                                    remote.push(wall.clone());
-                                                }
-                                                *remote_cache.lock() = remote;
-                                                let _ = ev_tx_online.send(WorkerEvent::WallpapersUpdated {
-                                                    list,
-                                                    current: current_wallpaper(),
-                                                });
-                                                notify_online();
-
-                                                for wall in &online {
-                                                    let thumb_dir = Path::new(&wall.path)
-                                                        .parent()
-                                                        .unwrap_or_else(|| Path::new("."))
-                                                        .join(".cache");
-                                                    let thumb_path = thumb_dir
-                                                        .join(format!("{}.jpg", wall.id));
-                                                    if !thumb_path.exists()
-                                                        && macdesk_win32::wallhaven::is_allowed_thumbnail_url(
-                                                            &wall.thumbnail_url,
-                                                        )
-                                                    {
-                                                        let _ = macdesk_win32::winhttp::http_download_to_file(
-                                                            &wall.thumbnail_url,
-                                                            &thumb_path,
-                                                            concat!("User-Agent: MacDesk/", env!("CARGO_PKG_VERSION"), "\r\n"),
-                                                            8_000,
-                                                        );
-                                                    }
-                                                    if let Some(bmp) = extract_wallpaper_thumb_bgra(
-                                                        &thumb_path.to_string_lossy(),
-                                                        260,
-                                                        146,
-                                                    ) {
-                                                        seen_online.lock().insert(wall.thumb_key.clone());
-                                                        let _ = ev_tx_online.send(WorkerEvent::IconReady(
-                                                            wall.thumb_key.clone(),
-                                                            Arc::new(bmp),
-                                                        ));
-                                                        notify_online();
-                                                    }
-                                                }
-                                            });
+                                                let result = fetch_featured_wallpapers()
+                                                    .map_err(|err| err.to_string());
+                                                let _ = commands.send(WorkerCommand::OnlineWallpapers(generation, result));
+                                            }).is_ok();
                                     }
-                                    let cur = current_wallpaper();
-                                    let mut visible = cached_wallpapers.lock().clone();
-                                    for wall in cached_remote_wallpapers.lock().iter().cloned() {
+                                    let mut visible = cached_wallpapers.clone();
+                                    for wall in cached_remote_wallpapers.iter().cloned() {
                                         if let Some(existing) = visible.iter_mut().find(|existing| {
                                             existing.path.eq_ignore_ascii_case(&wall.path)
                                         }) {
@@ -1736,35 +1502,10 @@ impl BackgroundRuntime {
                                     }
                                     let _ = ev_tx.send(WorkerEvent::WallpapersUpdated {
                                         list: visible.clone(),
-                                        current: cur,
+                                        current: current_wallpaper(),
                                     });
                                     notify();
-                                    // Thumbnail downloads (up to 15s each) and decoding run on a
-                                    // detached single-flight worker; the command loop only marks
-                                    // which keys still need a thumbnail.
-                                    let mut jobs = Vec::new();
-                                    {
-                                        let mut seen = seen_c.lock();
-                                        for w in &visible {
-                                            if seen.insert(w.thumb_key.clone()) {
-                                                jobs.push(WallpaperThumbJob {
-                                                    key: w.thumb_key.clone(),
-                                                    path: w.path.clone(),
-                                                    remote: w.remote,
-                                                    thumbnail_url: w.thumbnail_url.clone(),
-                                                    id: w.id.clone(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                    if !jobs.is_empty() {
-                                        wallpaper_thumbs.lock().pending.extend(jobs);
-                                        spawn_wallpaper_thumbs(
-                                            wallpaper_thumbs.clone(),
-                                            ev_tx.clone(),
-                                            notify_bg.clone(),
-                                        );
-                                    }
+                                    wallpaper_thumbs.request(&visible, seen_c.clone(), ev_tx.clone(), notify_bg.clone());
                                 }
                                 WorkerCommand::ScanWifi => {
                                     let _ = ev_tx.send(WorkerEvent::WifiUpdated(macdesk_win32::wifi::refresh()));
@@ -2516,70 +2257,8 @@ impl BackgroundRuntime {
                                         log_c.warn("config", format!("保存配置失败: {err:#}"));
                                     }
                                 }
-                                WorkerCommand::StartDockLivePreview { hwnd, pid } => {
-                                    log_c.debug("preview", format!("启动 Dock 动态预览 hwnd={hwnd} pid={pid}"));
-                                    if let Some(mut old) = dock_live.remove(&hwnd) {
-                                        old.stop.store(true, Ordering::Relaxed);
-                                        if let Some(join) = old.join.take() {
-                                            let _ = join.join();
-                                        }
-                                    }
-                                    if let Some(handle) = spawn_hidden_live(
-                                        false,
-                                        hwnd,
-                                        pid,
-                                        ev_tx.clone(),
-                                        cfg_c.clone(),
-                                        locked_c.clone(),
-                                        fs_c.clone(),
-                                        preview_stop.clone(),
-                                        Some(preview_cache_c.clone()),
-                                    ) {
-                                        dock_live.insert(hwnd, handle);
-                                    }
-                                }
-                                WorkerCommand::StopDockLivePreview(hwnd) => {
-                                    if let Some(mut handle) = dock_live.remove(&hwnd) {
-                                        handle.stop.store(true, Ordering::Relaxed);
-                                        if let Some(join) = handle.join.take() {
-                                            let _ = join.join();
-                                        }
-                                    }
-                                    let _ = macdesk_win32::window_preview::settle_offscreen_preview(hwnd);
-                                }
-                                WorkerCommand::StartStageHiddenLive { hwnd, pid } => {
-                                    log_c.debug("preview", format!("启动台前隐藏动态抓帧 hwnd={hwnd} pid={pid}"));
-                                    if let Some(mut old) = stage_hidden_live.remove(&hwnd) {
-                                        old.stop.store(true, Ordering::Relaxed);
-                                        if let Some(join) = old.join.take() {
-                                            let _ = join.join();
-                                        }
-                                    }
-                                    if let Some(handle) = spawn_hidden_live(
-                                        true,
-                                        hwnd,
-                                        pid,
-                                        ev_tx.clone(),
-                                        cfg_c.clone(),
-                                        locked_c.clone(),
-                                        fs_c.clone(),
-                                        preview_stop.clone(),
-                                        None,
-                                    ) {
-                                        stage_hidden_live.insert(hwnd, handle);
-                                    } else {
-                                        let _ = ev_tx.send(WorkerEvent::StageHiddenLiveEnded { hwnd, pid });
-                                    }
-                                }
-                                WorkerCommand::StopStageHiddenLive(hwnd) => {
-                                    if let Some(mut handle) = stage_hidden_live.remove(&hwnd) {
-                                        handle.stop.store(true, Ordering::Relaxed);
-                                        if let Some(join) = handle.join.take() {
-                                            let _ = join.join();
-                                        }
-                                    }
-                                    let _ = macdesk_win32::window_preview::settle_offscreen_preview(hwnd);
-                                }
+                                WorkerCommand::StartLive(request) => live.start(request),
+                                WorkerCommand::LiveExited(request) => live.exited(&request),
                                 WorkerCommand::RequestWindowPreview(hwnd) | WorkerCommand::RequestStagePreview(hwnd, _) => {
                                     let stage = match cmd {
                                         WorkerCommand::RequestStagePreview(_, request) => Some(request),
@@ -2717,20 +2396,10 @@ impl BackgroundRuntime {
                                     let now_live = cfg_c.lock().dock.experimental_live_minimized;
                                     let now_stage_live = cfg_c.lock().stage_wall.experimental_live_previews;
                                     if was_live && !now_live {
-                                        for (_, mut handle) in dock_live.drain() {
-                                            handle.stop.store(true, Ordering::Relaxed);
-                                            if let Some(join) = handle.join.take() {
-                                                let _ = join.join();
-                                            }
-                                        }
+                                        live.cancel_kind(LiveKind::Dock);
                                     }
                                     if was_stage_live && !now_stage_live {
-                                        for (_, mut handle) in stage_hidden_live.drain() {
-                                            handle.stop.store(true, Ordering::Relaxed);
-                                            if let Some(join) = handle.join.take() {
-                                                let _ = join.join();
-                                            }
-                                        }
+                                        live.cancel_kind(LiveKind::Stage);
                                     }
                                     if was_enabled && !now_enabled {
                                         preview_capture_inflight.lock().pending.clear();
@@ -4292,19 +3961,27 @@ mod window_preview_tests {
         assert!(!called);
         assert_eq!(d.unchanged_frames, 0);
 
-        // Slow capture (>= 200ms) backs off to 3s and enters the idle cadence.
+        // A slow capture backs off even under continuous input.
         let at = d.next_capture.unwrap();
         d.tick(at, |_| Some(true), || 250, || 0, || 42, |_| false);
-        assert!(d.idle);
+        assert!(!d.idle);
         let next = d.next_capture.unwrap();
         assert!(next >= Instant::now() + Duration::from_secs(3) - Duration::from_millis(5));
 
-        // While idle, the wait cap is 350ms so resumed input is noticed promptly.
-        assert_eq!(d.wait_timeout(Instant::now(), true), Some(PREVIEW_ROLL_INTERVAL));
-        // Resumed input (idle < 5s) captures immediately even before the 3s deadline.
         let mut captured = Vec::new();
-        d.tick(Instant::now(), |h| { captured.push(h); Some(true) }, || 12, || 0, || 42, |_| false);
+        let early = next - Duration::from_secs(2);
+        d.tick(early, |h| { captured.push(h); Some(true) }, || 12, || 0, || 42, |_| false);
+        d.on_window_event(EVENT_SYSTEM_FOREGROUND, 42, early, |h| { captured.push(h); Some(true) }, |_| false);
+        d.run_due_pending(early + PREVIEW_ROLL_INTERVAL, |h| { captured.push(h); Some(true) }, |_| false, || true);
+        assert!(captured.is_empty());
+        assert_eq!(d.next_capture, Some(next));
+        d.tick(next, |h| { captured.push(h); Some(true) }, || 12, || 5000, || 42, |_| false);
         assert_eq!(captured, vec![42]);
+        assert!(d.idle);
+        assert_eq!(d.wait_timeout(Instant::now(), true), Some(PREVIEW_ROLL_INTERVAL));
+        // Real idle resumes promptly without being confused with a slow capture.
+        d.tick(Instant::now(), |h| { captured.push(h); Some(true) }, || 12, || 0, || 42, |_| false);
+        assert_eq!(captured, vec![42, 42]);
         assert!(!d.idle);
         // Still idle and no input: not due, nothing captured.
         d.idle = true;
@@ -4324,6 +4001,25 @@ mod window_preview_tests {
         d.tick(Instant::now(), |_| Some(false), || 12, || 0, || 43, |_| false);
         assert_eq!(d.fg, 43);
         assert_eq!(d.unchanged_frames, 1);
+    }
+
+    #[test]
+    fn slow_capture_is_scoped_to_the_window_and_survives_idle_resume() {
+        let mut d = RollingPreviewDriver::new();
+        let now = Instant::now();
+        d.wait_timeout(now, true);
+        d.tick(now, |_| Some(true), || 200, || 5000, || 7, |_| false);
+        let early = now + PREVIEW_ROLL_INTERVAL;
+        d.tick(early, |_| panic!("ignored cooldown"), || 0, || 0, || 7, |_| false);
+        let mut frames = Vec::new();
+        d.on_window_event(EVENT_SYSTEM_FOREGROUND, 8, early, |h| { frames.push(h); Some(true) }, |_| false);
+        assert_eq!(frames, [8]);
+        d.on_window_event(EVENT_SYSTEM_MINIMIZESTART, 7, early, |_| panic!(), |_| false);
+        assert_eq!(d.next_capture, Some(early + PREVIEW_ROLL_INTERVAL));
+        d.on_window_event(EVENT_SYSTEM_FOREGROUND, 7, early, |_| panic!("early return"), |_| false);
+        assert_eq!(d.next_capture, d.slow_until.get(&7).copied());
+        d.reset();
+        assert!(d.slow_until.is_empty());
     }
 
     #[test]
@@ -4388,44 +4084,20 @@ mod window_preview_tests {
 
     #[test]
     fn wallpaper_thumb_worker_drains_single_flight_queue() {
-        let queue = Arc::new(Mutex::new(WallpaperThumbQueue::default()));
+        let queue = Arc::new(wallpaper_thumbs::Queue::default());
         let (tx, rx) = unbounded::<WorkerEvent>();
-        let missing = std::env::temp_dir()
-            .join("macdesk-no-such-wallpaper-file.jpg")
-            .to_string_lossy()
-            .to_string();
-        for i in 0..3 {
-            queue.lock().pending.push_back(WallpaperThumbJob {
-                key: format!("k{i}"),
-                path: missing.clone(),
-                remote: false,
-                thumbnail_url: String::new(),
-                id: format!("id{i}"),
-            });
-        }
-        spawn_wallpaper_thumbs(queue.clone(), tx.clone(), || {});
-        // A second trigger while the worker is busy must not start a concurrent worker.
-        queue.lock().pending.push_back(WallpaperThumbJob {
-            key: "k3".into(),
-            path: missing.clone(),
-            remote: false,
-            thumbnail_url: String::new(),
-            id: "id3".into(),
-        });
-        spawn_wallpaper_thumbs(queue.clone(), tx.clone(), || {});
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let (in_flight, pending) = {
-                let q = queue.lock();
-                (q.in_flight, q.pending.len())
-            };
-            if !in_flight && pending == 0 {
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(rx.try_recv().is_err());
+        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let items: Vec<_> = (0..4).map(|i| WallpaperItem {
+            thumb_key: format!("k{i}"),
+            path: std::env::temp_dir().join(format!("macdesk-no-such-wallpaper-{i}.jpg"))
+                .to_string_lossy().into_owned(),
+            ..Default::default()
+        }).collect();
+        queue.request(&items[..3], seen.clone(), tx.clone(), || {});
+        queue.request(&items[3..], seen.clone(), tx, || {});
+        // The detached worker releases its last sender when all jobs finish.
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected)));
+        assert!(seen.lock().is_empty());
     }
 }
 

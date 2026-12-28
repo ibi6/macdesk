@@ -406,42 +406,61 @@ pub fn stage_portable_update(
     let _ = fs::remove_dir_all(&staging);
     result?;
     let _ = fs::remove_file(zip);
-    let _ = fs::write(install_dir.join(".macdesk-update-pending"), b"pending");
     Ok(install_dir.join("macdesk.exe"))
 }
 
+const PENDING: &str = ".macdesk-update-pending";
+
+pub fn awaiting_confirmation(install_dir: &Path) -> std::io::Result<bool> {
+    install_dir.join(PENDING).try_exists()
+}
+
 pub fn update_pending(install_dir: &Path) -> bool {
-    install_dir.join(".macdesk-update-pending").is_file()
+    install_dir.join(PENDING).is_file()
         && install_dir.join(".macdesk-backup").join("macdesk.exe").is_file()
 }
 
-pub fn confirm_portable_update(install_dir: &Path) {
-    let _ = fs::remove_file(install_dir.join(".macdesk-update-pending"));
+pub fn confirm_portable_update(install_dir: &Path) -> Result<()> {
+    match fs::remove_file(install_dir.join(PENDING)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.context("无法清除更新待确认标记"),
+    }
 }
 
 /// Put the previous portable files back after a newly installed build fails to start.
 pub fn rollback_portable_update(install_dir: &Path) -> Result<()> {
     let backup = install_dir.join(".macdesk-backup");
-    ensure!(backup.join("macdesk.exe").is_file(), "没有可恢复的上一版程序");
-    for name in ["macdesk.exe", "macdesk-guard.exe", "恢复Windows任务栏.bat", "readme.txt", "macdesk_trayhook.dll"] {
-        let from = backup.join(name);
-        if from.is_file() {
-            let to = install_dir.join(name);
-            let _ = fs::remove_file(&to);
-            fs::rename(&from, &to).with_context(|| format!("无法恢复 {name}"))?;
-        }
-    }
-    confirm_portable_update(install_dir);
-    let _ = fs::remove_dir_all(&backup);
+    ensure!(update_pending(install_dir), "没有可恢复的待确认更新");
+    // Use the same reversible swap in both directions. If the guard or hook is
+    // locked, keep both complete versions and the pending marker for recovery.
+    let displaced = install_dir.join(format!(".macdesk-rollback-{}", std::process::id()));
+    ensure!(!displaced.try_exists()?, "上次回滚目录仍在使用");
+    swap_portable_files(&backup, install_dir, &displaced, true)?;
+    let _ = fs::remove_dir(&backup);
+    let _ = fs::remove_dir_all(displaced);
     Ok(())
 }
 
 fn replace_portable_files(source: &Path, install: &Path) -> Result<()> {
+    swap_portable_files(source, install, &install.join(".macdesk-backup"), false)
+}
+
+fn swap_portable_files(source: &Path, install: &Path, backup: &Path, rollback: bool) -> Result<()> {
     // Only update files shipped by MacDesk. Leave local configuration alone.
+    let pending = if rollback {
+        fs::read_to_string(install.join(PENDING)).context("无法读取更新待确认标记")?
+    } else {
+        String::new()
+    };
     let mut names = vec!["macdesk.exe", "macdesk-guard.exe"];
+    let mut introduced = Vec::new();
     for name in ["恢复Windows任务栏.bat", "readme.txt", "macdesk_trayhook.dll"] {
         if source.join(name).try_exists()? {
             names.push(name);
+        } else if rollback && pending.lines().skip(1).any(|line| line == name) {
+            // Only undo additions explicitly recorded by our installer. Legacy
+            // markers contained just "pending" and never authorize removing a file.
+            introduced.push(name);
         }
     }
     for name in &names {
@@ -460,42 +479,60 @@ fn replace_portable_files(source: &Path, install: &Path) -> Result<()> {
         }
     }
 
-    let backup = install.join(".macdesk-backup");
     let previous = install.join(".macdesk-backup.previous");
     let had_backup = backup.try_exists()?;
     if had_backup {
-        ensure!(fs::symlink_metadata(&backup)?.is_dir(), "备份位置不是目录");
-        fs::rename(&backup, &previous).context("无法保留上一次备份，请先检查备份目录")?;
+        ensure!(!rollback && fs::symlink_metadata(backup)?.is_dir(), "备份位置不可用");
+        fs::rename(backup, &previous).context("无法保留上一次备份，请先检查备份目录")?;
     }
     let mut moved = Vec::new();
     let result = (|| -> Result<()> {
-        fs::create_dir(&backup).context("无法创建备份目录")?;
+        fs::create_dir(backup).context("无法创建备份目录")?;
         for name in names {
             let target = install.join(name);
             let existed = target.try_exists()?;
             if existed {
                 fs::rename(&target, backup.join(name))
                     .with_context(|| format!("无法备份 {name}"))?;
-                // A failed replacement must restore this very file as well.
-                moved.push((name, true));
             }
+            moved.push((name, existed, false));
             fs::rename(source.join(name), &target).with_context(|| format!("无法写入 {name}"))?;
-            if !existed {
-                moved.push((name, false));
+            moved.last_mut().unwrap().2 = true;
+        }
+        // Publishing the pending marker is part of the transaction. The old process
+        // must never mistake a failed marker write for a successful first frame.
+        if rollback {
+            for name in introduced {
+                let target = install.join(name);
+                if target.try_exists()? {
+                    ensure!(fs::symlink_metadata(&target)?.is_file(), "无法回滚 {name}");
+                    fs::rename(&target, backup.join(name))
+                        .with_context(|| format!("无法撤回新增的 {name}"))?;
+                    moved.push((name, true, false));
+                }
             }
+            confirm_portable_update(install)?;
+        } else {
+            let mut marker = String::from("pending");
+            for &(name, existed, _) in &moved {
+                if !existed {
+                    marker.push('\n');
+                    marker.push_str(name);
+                }
+            }
+            fs::write(install.join(PENDING), marker).context("无法写入更新待确认标记")?;
         }
         Ok(())
     })();
     if let Err(err) = result {
         let mut failures = Vec::new();
-        for (name, existed) in moved.into_iter().rev() {
+        for (name, existed, installed) in moved.into_iter().rev() {
             let target = install.join(name);
-            let restored = if existed {
-                fs::rename(backup.join(name), target)
-            } else {
-                fs::remove_file(target)
-            };
-            if let Err(e) = restored {
+            if installed && let Err(e) = fs::rename(&target, source.join(name)) {
+                failures.push(format!("{name}（{e}）"));
+                continue;
+            }
+            if existed && let Err(e) = fs::rename(backup.join(name), target) {
                 failures.push(format!("{name}（{e}）"));
             }
         }
@@ -506,9 +543,9 @@ fn replace_portable_files(source: &Path, install: &Path) -> Result<()> {
                 failures.join("、")
             );
         }
-        let _ = fs::remove_dir(&backup);
+        let _ = fs::remove_dir(backup);
         if had_backup {
-            fs::rename(&previous, &backup)
+            fs::rename(&previous, backup)
                 .with_context(|| format!("{err:#}。上一次备份保留在 {}", previous.display()))?;
         }
         return Err(err);
@@ -830,6 +867,82 @@ mod tests {
         assert_eq!(fs::read(backup.join("macdesk.exe")).unwrap(), b"previous");
         assert!(!install.join(".macdesk-backup.previous").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_rollback_keeps_both_versions_then_retries_without_touching_local_data() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("macdesk-retry-swap-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("new");
+        let backup = root.join(".macdesk-backup");
+        fs::create_dir(&source).unwrap();
+        let names = ["macdesk.exe", "macdesk-guard.exe", "macdesk_trayhook.dll"];
+        for name in names {
+            fs::write(root.join(name), b"v1").unwrap();
+            fs::write(source.join(name), b"v2").unwrap();
+        }
+        fs::write(root.join("config.json"), b"my data").unwrap();
+        replace_portable_files(&source, &root).unwrap();
+        assert!(update_pending(&root));
+        let held = fs::OpenOptions::new().read(true).share_mode(0)
+            .open(backup.join("macdesk-guard.exe")).unwrap();
+        assert!(rollback_portable_update(&root).is_err());
+        drop(held);
+        assert!(update_pending(&root));
+        for name in names {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"v2");
+            assert_eq!(fs::read(backup.join(name)).unwrap(), b"v1");
+        }
+        rollback_portable_update(&root).unwrap();
+        for name in names {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"v1");
+        }
+        assert!(!awaiting_confirmation(&root).unwrap());
+        assert!(rollback_portable_update(&root).is_err());
+        assert_eq!(fs::read(root.join("config.json")).unwrap(), b"my data");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rollback_removes_only_optional_files_introduced_by_the_update() {
+        let root = std::env::temp_dir().join(format!("macdesk-added-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("new");
+        fs::create_dir(&source).unwrap();
+        for name in ["macdesk.exe", "macdesk-guard.exe"] {
+            fs::write(root.join(name), b"old").unwrap();
+            fs::write(source.join(name), b"new").unwrap();
+        }
+        fs::write(root.join("readme.txt"), b"user notes").unwrap();
+        fs::write(source.join("macdesk_trayhook.dll"), b"new hook").unwrap();
+        replace_portable_files(&source, &root).unwrap();
+        assert!(root.join("macdesk_trayhook.dll").is_file());
+        rollback_portable_update(&root).unwrap();
+        assert!(!root.join("macdesk_trayhook.dll").exists());
+        assert_eq!(fs::read(root.join("readme.txt")).unwrap(), b"user notes");
+        assert_eq!(fs::read(root.join("macdesk.exe")).unwrap(), b"old");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unavailable_confirmation_marker_reverses_the_install() {
+        let dir = std::env::temp_dir().join(format!("macdesk-block-marker-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join(PENDING)).unwrap();
+        let source = dir.join("package");
+        fs::create_dir(&source).unwrap();
+        for name in ["macdesk.exe", "macdesk-guard.exe"] {
+            fs::write(dir.join(name), b"old").unwrap();
+            fs::write(source.join(name), b"new").unwrap();
+        }
+        assert!(replace_portable_files(&source, &dir).is_err());
+        for name in ["macdesk.exe", "macdesk-guard.exe"] {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"old");
+            assert_eq!(fs::read(source.join(name)).unwrap(), b"new");
+        }
+        assert!(!dir.join(".macdesk-backup").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

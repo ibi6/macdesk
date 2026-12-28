@@ -8062,37 +8062,25 @@ mod tests {
         let mut initial = AppSnapshot::default();
         initial.windows.clone_from(&snap.windows);
         let mut settle = |wall: &mut StageWallView, cfg: &MacDeskConfig| {
-            let mut max = StageRenderTiming::default();
-            for _ in 0..4 {
-                for win in &mut snap.windows { win.minimized = is_window_minimized(win.hwnd); }
-                wall.handle_events(&snap, &mut actions);
-                wall.render(&gpu, cfg, &snap, &Theme::LIGHT, &mut actions);
-                let timing = wall.last_render_timing();
-                max.total_us = max.total_us.max(timing.total_us);
-                max.prep_us = max.prep_us.max(timing.prep_us);
-                max.canvas_us = max.canvas_us.max(timing.canvas_us);
-                max.canvas_draw_us = max.canvas_draw_us.max(timing.canvas_draw_us);
-                max.dwm_sync_us = max.dwm_sync_us.max(timing.dwm_sync_us);
-                max.reconcile_us = max.reconcile_us.max(timing.reconcile_us);
-                pump_preview(160);
-            }
-            eprintln!("{:?} resize={} mounted={:?} leases={:?}", wall.layout_mode,
-                cfg.stage_wall.experimental_live_resize, wall.mounted_rects.keys(), wall.auto_live.keys());
-            eprintln!(
-                "reflow render timing max: total={:.1}ms prep={:.1} canvas={:.1} (draw={:.1}) dwm={:.1} reconcile={:.1}",
-                max.total_us as f32 / 1000.0,
-                max.prep_us as f32 / 1000.0,
-                max.canvas_us as f32 / 1000.0,
-                max.canvas_draw_us as f32 / 1000.0,
-                max.dwm_sync_us as f32 / 1000.0,
-                max.reconcile_us as f32 / 1000.0,
-            );
+            let want = if cfg.stage_wall.experimental_live_previews
+                && wall.layout_mode != CockpitLayoutMode::Strip
+            {
+                windows.len() - wall.auto_suppressed.len()
+            } else {
+                0
+            };
+            settle_live_previews(wall, &gpu, cfg, &mut snap, &mut actions, want);
         };
         wall.layout_mode = CockpitLayoutMode::Focus;
         settle(&mut wall, &cfg);
         assert_eq!(wall.auto_live.len(), 4);
-        assert_eq!(window_restore_rect(windows[1].0), windows[1].1);
-        assert_ne!(window_restore_rect(windows[2].0), windows[2].1);
+        // Old profiles may still set experimental_live_resize. Monitoring alone
+        // must leave every placement intact, even for an app outside the blacklist.
+        assert!(wall.mounted_rects.is_empty());
+        for &(id, original) in &windows {
+            assert!(wall.dwm_thumbs.is_live(id));
+            assert_eq!(window_restore_rect(id), original);
+        }
         let (hidden, normal) = windows[2];
         let mut clicks = Vec::new();
         wall.minimize_card(hidden, &initial, &mut clicks);
@@ -8118,13 +8106,16 @@ mod tests {
             wall.layout_mode = mode;
             settle(&mut wall, &cfg);
             assert_eq!(wall.card_viewports.len(), if mode == CockpitLayoutMode::Strip { 3 } else { 4 });
-            for &(id, _) in &windows {
-                let visible = wall.card_viewports.iter().any(|&(_, h)| h == id);
-                assert_eq!(wall.mounted_rects.contains_key(&id), visible && id != windows[1].0);
-                assert_eq!(is_window_minimized(id), !visible);
+            let monitoring = mode == CockpitLayoutMode::Spatial;
+            assert!(wall.mounted_rects.is_empty());
+            for &(id, original) in &windows {
+                assert_eq!(wall.auto_live.contains_key(&id), monitoring);
+                assert_eq!(is_window_minimized(id), !monitoring);
+                assert_eq!(window_restore_rect(id), original);
+                if monitoring {
+                    assert!(wall.dwm_thumbs.is_live(id));
+                }
             }
-            assert!(wall.dwm_thumbs.is_live(windows[1].0));
-            assert_eq!(window_restore_rect(windows[1].0), windows[1].1);
         }
         let first = wall.card_viewports[0].1;
         wall.scroll_offset = 3;
