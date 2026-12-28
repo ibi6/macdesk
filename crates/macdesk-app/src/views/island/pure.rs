@@ -1,0 +1,190 @@
+//! PURE island skin: one flat near-black surface, one hairline rim, one mint accent.
+//! No colour-tinted gradients, no gloss, no drop rings — only rounded squares, thin
+//! lines and type. Every helper here is layout-agnostic: callers keep their own rects.
+
+use super::*;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+
+/// Near-black capsule surface (#08080a), the single background of the whole island.
+pub(super) const BG: Color = Color::rgb_u8(8, 8, 10, 1.0);
+/// The one accent colour of the PURE skin (mint). Cover art never tints the chrome.
+pub(super) const ACCENT: Color = Color::rgb_u8(108, 230, 203, 1.0);
+/// Ink on top of white primary buttons.
+pub(super) const INK: Color = Color::rgb_u8(8, 8, 10, 1.0);
+
+/// Rounded-square album tile. Replaces the old spinning vinyl disc: a cover is a
+/// cover, shown as a crisp rounded square with a short cross-fade between tracks.
+pub(super) fn art_tile(
+    c: &GlassCanvas<'_>,
+    bmp: Option<&ID2D1Bitmap1>,
+    previous: Option<&ID2D1Bitmap1>,
+    fade: f32,
+    rect: RectF,
+    radius: f32,
+    accent: Color,
+) {
+    c.fill_rounded_rect(rect, radius, Color::rgb_u8(26, 27, 34, 1.0));
+    match (bmp, previous) {
+        (Some(b), Some(old)) => {
+            c.draw_bitmap_rounded(old, rect, radius, 1.0);
+            c.draw_bitmap_rounded(b, rect, radius, fade.clamp(0.0, 1.0));
+        }
+        (Some(b), None) => c.draw_bitmap_rounded(b, rect, radius, 1.0),
+        (None, Some(old)) => c.draw_bitmap_rounded(old, rect, radius, (1.0 - fade).clamp(0.0, 1.0)),
+        (None, None) => {
+            let s = rect.w.min(rect.h);
+            let head = accent.with_alpha(0.85);
+            c.fill_circle(rect.cx() - s * 0.10, rect.cy() + s * 0.15, s * 0.13, head);
+            c.fill_rounded_rect(
+                RectF::new(rect.cx() - s * 0.10 + s * 0.07, rect.cy() - s * 0.24, s * 0.07, s * 0.40),
+                s * 0.035,
+                head,
+            );
+        }
+    }
+}
+
+/// Three slim mint bars driven by the live output meter. Bars rest at 3 DIP when
+/// paused/silent so the capsule never collapses its rhythm slot.
+pub(super) fn equalizer(
+    c: &GlassCanvas<'_>,
+    right_x: f32,
+    cy: f32,
+    bars: &[f32; 7],
+    accent: Color,
+    scale: f32,
+) {
+    let bar_w = 2.4 * scale;
+    let gap = 2.2 * scale;
+    let total = bar_w * 3.0 + gap * 2.0;
+    let start = right_x - total;
+    for (i, level) in [bars[4], bars[5], bars[6]].iter().enumerate() {
+        let h = (3.0 + level.clamp(0.0, 1.0) * 8.5) * scale;
+        let x = start + i as f32 * (bar_w + gap);
+        c.fill_rounded_rect(RectF::new(x, cy - h * 0.5, bar_w, h), bar_w * 0.5, accent);
+    }
+}
+
+/// Minimal text tab: active label turns white with a 4 DIP mint dot under it.
+pub(super) fn tab_label(
+    c: &GlassCanvas<'_>,
+    rect: RectF,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    alpha: f32,
+    accent: Color,
+) {
+    if hovered && !active {
+        c.fill_rounded_rect(rect.inset(8.0, 2.0), 9.0, Color::rgba(1.0, 1.0, 1.0, 0.05));
+    }
+    c.draw_text_ex(
+        label,
+        rect.inset(4.0, 0.0),
+        12.5,
+        if active { TextWeight::SemiBold } else { TextWeight::Medium },
+        Color::rgba(1.0, 1.0, 1.0, alpha * if active { 0.96 } else { 0.42 }),
+        TextAlign::Center,
+        false,
+        true,
+    );
+    if active {
+        c.fill_rounded_rect(RectF::new(rect.cx() - 2.0, rect.bottom() - 3.0, 4.0, 2.0), 1.0, accent.with_alpha(alpha));
+    }
+}
+
+/// Two-tone capsule button: primary = solid white with near-black ink,
+/// secondary = hairline ghost. Replaces the glossy accent pills inside the island.
+pub(super) fn button(
+    c: &GlassCanvas<'_>,
+    rect: RectF,
+    label: &str,
+    primary: bool,
+    hovered: bool,
+) {
+    let rad = rect.h * 0.5;
+    if primary {
+        c.fill_rounded_rect(
+            rect,
+            rad,
+            if hovered { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(0.97, 0.97, 1.0, 0.94) },
+        );
+        c.draw_text_ex(label, rect.inset(8.0, 0.0), 11.8, TextWeight::SemiBold, INK, TextAlign::Center, false, true);
+    } else {
+        c.fill_rounded_rect(
+            rect,
+            rad,
+            if hovered { Color::rgba(1.0, 1.0, 1.0, 0.10) } else { Color::rgba(1.0, 1.0, 1.0, 0.045) },
+        );
+        c.stroke_rounded_rect(rect.inset(0.4, 0.4), rad, Color::rgba(1.0, 1.0, 1.0, 0.12), 0.8);
+        c.draw_text_ex(
+            label,
+            rect.inset(8.0, 0.0),
+            11.8,
+            TextWeight::Medium,
+            Color::rgba(1.0, 1.0, 1.0, 0.86),
+            TextAlign::Center,
+            false,
+            true,
+        );
+    }
+}
+
+/// PURE transport: white circular play/pause disc flanked by two quiet glyph
+/// buttons. Returns the same hit rects as `draw_transport` so event routing is
+/// unchanged.
+pub(super) fn transport(
+    c: &GlassCanvas<'_>,
+    center_x: f32,
+    center_y: f32,
+    size: f32,
+    hover: Option<(f32, f32)>,
+    playing: bool,
+    ink: Color,
+    _accent: Color,
+) -> [(RectF, &'static str); 3] {
+    let spacing = size + 8.0;
+    let buttons = [
+        (RectF::new(center_x - spacing - size * 0.5, center_y - size * 0.5, size, size), "prev"),
+        (RectF::new(center_x - size * 0.5, center_y - size * 0.5, size, size), "toggle"),
+        (RectF::new(center_x + spacing - size * 0.5, center_y - size * 0.5, size, size), "next"),
+    ];
+    for (rect, action) in buttons {
+        let hovered = hover.is_some_and(|(x, y)| rect.contains(x, y));
+        let (x, y) = (rect.cx(), rect.cy());
+        if action == "toggle" {
+            let r = size * 0.42;
+            c.fill_circle(
+                x,
+                y,
+                r + if hovered { 1.5 } else { 0.0 },
+                if hovered { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(0.97, 0.97, 1.0, 0.96) },
+            );
+            if playing {
+                for left in [x - 4.2, x + 1.2] {
+                    c.fill_rounded_rect(RectF::new(left, y - 5.2, 3.0, 10.4), 1.0, INK);
+                }
+            } else {
+                for step in 0..10 {
+                    let half = 5.4 * (1.0 - step as f32 / 10.0);
+                    let at = x - 2.6 + step as f32;
+                    c.draw_line(at, y - half, at, y + half, INK, 1.4);
+                }
+            }
+        } else {
+            let direction = if action == "prev" { -1.0 } else { 1.0 };
+            let col = if hovered { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { ink.with_alpha(ink.a * 0.72) };
+            if hovered {
+                c.fill_circle(x, y, size * 0.42, Color::rgba(1.0, 1.0, 1.0, 0.08));
+            }
+            let start = x - 4.2 * direction;
+            for step in 0..7 {
+                let half = 5.0 * (1.0 - step as f32 / 7.0);
+                let at = start + direction * step as f32;
+                c.draw_line(at, y - half, at, y + half, col, 1.45);
+            }
+            c.fill_rounded_rect(RectF::new(x + 4.2 * direction - 0.8, y - 5.0, 1.6, 10.0), 0.7, col);
+        }
+    }
+    buttons
+}
