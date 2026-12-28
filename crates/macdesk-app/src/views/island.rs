@@ -1,8 +1,8 @@
+mod pure;
 mod visual;
 #[cfg(test)]
 pub(super) use visual::capture as capture_test_frame;
 use crate::actions::AppAction;
-use super::media_controls::draw_transport;
 use macdesk_core::config::{
     should_reserve_menubar_work_area, LyricsOnlineDecision, MacDeskConfig,
 };
@@ -16,7 +16,6 @@ use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
-use macdesk_gfx::widgets_ui::draw_pill_button;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -394,7 +393,6 @@ impl DynamicIslandView {
         self.media_sample_at = Instant::now();
         self.lyric_refresh_at = None;
         if track_changed {
-            self.motion.accent = None;
             self.motion.angle = 0.0;
             self.motion.previous.clear();
             self.lyric_layout = visual::LyricLayout::default();
@@ -740,7 +738,6 @@ impl DynamicIslandView {
     }
 
     pub fn set_cover(&mut self, pixels: Option<Vec<u8>>) {
-        self.motion.accent = pixels.as_deref().and_then(visual::tint);
         if self.previous_cover.is_some() { self.fade_at = Some(Instant::now()); }
         self.cover = pixels;
         self.dirty |= self.needs_cover();
@@ -1366,34 +1363,29 @@ impl DynamicIslandView {
         let mut hits = Vec::new();
         let mut tab_hits = Vec::new();
 
-        let accent = self.motion.accent();
+        let accent = pure::ACCENT;
         let arrival = if cfg.island.appearance.reduced_motion { 1.0 } else { visual::phase(self.motion.arrival, 0.36) };
         let slide = if st.media.playing && !cfg.island.appearance.reduced_motion { visual::phase(self.motion.lyric_start, 0.24) } else { 1.0 };
-        let mut lyric = |c: &GlassCanvas<'_>, text: &str, rect: RectF| {
-            self.lyric_layout.draw(c,text,rect,highlighted,st.media.playing,accent);
+        let mut lyric = |c: &GlassCanvas<'_>, text: &str, rect: RectF, size: f32| {
+            self.lyric_layout.draw_aligned(c, text, rect, highlighted, st.media.playing, accent, size, TextAlign::Left);
         };
         let mut draw = |c: &mut GlassCanvas<'_>| {
             let radius = if is_expanded { (cfg.island.appearance.radius.clamp(14,34) as f32).min(ph * 0.5) } else { ph * 0.5 };
             if !fit_top {
                 c.fill_rounded_rect(
-                    RectF::new(pill.x - 2.0, pill.y + 3.0, pill.w + 4.0, pill.h + 2.0),
-                    radius + 2.0,
-                    Color::rgba(0.0, 0.0, 0.0, 0.36),
+                    RectF::new(pill.x - 1.0, pill.y + 3.0, pill.w + 2.0, pill.h + 1.0),
+                    radius + 1.0,
+                    Color::rgba(0.0, 0.0, 0.0, 0.34),
                 );
             }
-            let black = Color::rgb_u8(5, 6, 9, 1.0);
-            if is_expanded && active_tab == "media" {
-                c.fill_gradient_rounded_rect(pill, radius, black.lerp(accent, 0.26), black);
-            } else if !is_expanded {
-                c.fill_gradient_rounded_rect(pill, radius, Color::rgb_u8(20, 21, 25, 1.0), Color::rgb_u8(2, 2, 4, 1.0));
-            } else {
-                c.fill_rounded_rect(pill, radius, theme.island_bg);
-            }
+            // PURE surface: one flat near-black fill and one hairline rim. No colour
+            // tint, no gloss, no gradient — the cover art is the only colour on screen.
+            c.fill_rounded_rect(pill, radius, pure::BG);
             c.stroke_gradient_rounded_rect(pill.inset(0.5, 0.5), radius,
-                Color::rgba(1.0, 1.0, 1.0, 0.24), Color::rgba(1.0, 1.0, 1.0, 0.04), 1.0);
+                Color::rgba(1.0, 1.0, 1.0, 0.14), Color::rgba(1.0, 1.0, 1.0, 0.05), 1.0);
 
             let white = Color::rgba(0.98, 0.98, 1.0, 0.96);
-            let muted = Color::rgba(0.86, 0.88, 0.94, 0.68);
+            let muted = Color::rgba(0.86, 0.88, 0.94, 0.52);
 
             if !is_expanded {
                 if let Some(banner) = osd_opt.filter(|b| b.kind <= BannerKind::Headphones) {
@@ -1421,9 +1413,10 @@ impl DynamicIslandView {
                             }
                         }
                         BannerKind::Track => {
-                            visual::disc(c,cover.as_ref(),previous.as_ref(),fade, icon, self.motion.angle, accent);
-                            visual::waveform(c, right-9.0, pill.cy(), &self.motion.bars, accent, 1.0);
-                            right -= 30.0;
+                            let side = icon.w.min(icon.h);
+                            pure::art_tile(c, cover.as_ref(), previous.as_ref(), fade, icon, side * 0.29, accent);
+                            pure::equalizer(c, right - 2.0, pill.cy() + 6.0, &self.motion.bars, accent, 1.0, st.media.playing);
+                            right -= 22.0;
                         }
                         BannerKind::Headphones => {
                             visual::headphones(c, icon, white);
@@ -1443,7 +1436,7 @@ impl DynamicIslandView {
                             &[0.2, 0.45, 0.7, 1.0, 0.5, 0.2, 0.4], accent, 0.8),
                         _ => {
                             c.fill_rounded_rect(icon.inset(3.0, 5.0), 7.0, accent);
-                            for j in [-1.0,0.0,1.0] { c.fill_circle(icon.cx()+j*5.0,icon.cy(),1.4,black); }
+                            for j in [-1.0,0.0,1.0] { c.fill_circle(icon.cx()+j*5.0,icon.cy(),1.4,pure::INK); }
                         }
                     }
                     let r = RectF::new(icon.right()+8.0, pill.y+(1.0-arrival)*5.0,
@@ -1453,11 +1446,13 @@ impl DynamicIslandView {
                         white.with_alpha(0.45+0.55*arrival), TextAlign::Left, false, true);
                     c.pop_clip();
                 } else if let Some(osd) = osd_opt {
+                    // PURE OSD: label on the left, a 4 DIP hairline bar, the value
+                    // on the right. White fill; danger only for muted/warning.
                     let label_w = if osd.is_warning { 132.0_f32 } else { 64.0_f32 }
                         .min((pill.w - 108.0).max(34.0));
                     c.draw_text_ex(
                         &osd.label,
-                        RectF::new(pill.x + 14.0, pill.y, label_w, pill.h),
+                        RectF::new(pill.x + 16.0, pill.y, label_w, pill.h),
                         11.5,
                         TextWeight::SemiBold,
                         if osd.is_warning { theme.danger } else { white },
@@ -1465,18 +1460,18 @@ impl DynamicIslandView {
                         false,
                         true,
                     );
-                    let bar_x = pill.x + 18.0 + label_w;
-                    let bar_w = (pill.right() - 50.0 - bar_x).max(40.0);
-                    let bar = RectF::new(bar_x, pill.cy() - 3.0, bar_w, 6.0);
-                    c.fill_rounded_rect(bar, 3.0, Color::rgba(1.0, 1.0, 1.0, 0.22));
+                    let bar_x = pill.x + 20.0 + label_w;
+                    let bar_w = (pill.right() - 54.0 - bar_x).max(40.0);
+                    let bar = RectF::new(bar_x, pill.cy() - 2.0, bar_w, 4.0);
+                    c.fill_rounded_rect(bar, 2.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
                     let fill_col = if osd.muted || osd.is_warning {
                         theme.danger
                     } else {
-                        theme.accent
+                        Color::rgba(0.98, 0.98, 1.0, 0.96)
                     };
                     c.fill_rounded_rect(
                         RectF::new(bar.x, bar.y, bar.w * (osd.pct as f32 / 100.0), bar.h),
-                        3.0,
+                        2.0,
                         fill_col,
                     );
                     let pct_str = if osd.muted {
@@ -1486,33 +1481,52 @@ impl DynamicIslandView {
                     };
                     c.draw_text(
                         &pct_str,
-                        RectF::new(pill.right() - 46.0, pill.y, 36.0, pill.h),
+                        RectF::new(pill.right() - 50.0, pill.y, 34.0, pill.h),
                         11.0,
-                        TextWeight::Bold,
-                        if osd.is_warning { theme.danger } else { white },
+                        TextWeight::SemiBold,
+                        if osd.is_warning { theme.danger } else { Color::rgba(0.98, 0.98, 1.0, 0.62) },
                         TextAlign::Right,
                     );
                 } else {
                     if slot.slot == "media" {
-                        let d = (pill.h-7.0).clamp(19.0,25.0);
-                        let art = RectF::new(pill.x+5.0,pill.cy()-d*0.5,d,d);
-                        visual::disc(c,cover.as_ref(),previous.as_ref(),fade,art,self.motion.angle,accent);
-                        visual::waveform(c,pill.right()-23.0,pill.cy(),&self.motion.bars,accent,1.0);
-                        let r = RectF::new(art.right()+8.0,pill.y,pill.right()-art.right()-51.0,pill.h);
+                        // PURE collapsed capsule: rounded-square cover, left-aligned
+                        // title/lyric, three mint bars, hairline progress on the rim.
+                        let d = (pill.h - 7.0).clamp(19.0, 25.0);
+                        let art = RectF::new(pill.x + 5.0, pill.cy() - d * 0.5, d, d);
+                        pure::art_tile(c, cover.as_ref(), previous.as_ref(), fade, art, d * 0.29, accent);
+                        pure::equalizer(c, pill.right() - 15.0, pill.cy() + 5.5, &self.motion.bars, accent, 1.0, st.media.playing);
+                        let r = RectF::new(
+                            art.right() + 9.0,
+                            pill.y,
+                            (pill.right() - 26.0 - art.right() - 9.0).max(1.0),
+                            pill.h,
+                        );
                         c.push_clip(r);
                         if let Some(text)=current_lyric {
                             let dy = (1.0-slide)*r.h;
                             if slide < 1.0 {
                                 c.draw_text_ex(&self.motion.previous,RectF::new(r.x,r.y+dy-r.h,r.w,r.h),
-                                    14.0,TextWeight::Medium,muted,TextAlign::Center,false,true);
+                                    13.0,TextWeight::Medium,muted,TextAlign::Left,false,true);
                             }
-                            lyric(c,text,RectF::new(r.x,r.y+dy,r.w,r.h));
+                            lyric(c,text,RectF::new(r.x,r.y+dy,r.w,r.h),13.0);
                         } else {
-                            c.draw_text_ex(&slot.badge_text,r,14.0,TextWeight::Medium,white,TextAlign::Center,false,true);
+                            c.draw_text_ex(&slot.badge_text,r,13.0,TextWeight::SemiBold,white,TextAlign::Left,false,true);
                         }
                         c.pop_clip();
+                        if st.media.active && st.media.dur_sec > 1.0 {
+                            let ratio = (media_pos / st.media.dur_sec).clamp(0.0, 1.0) as f32;
+                            let track = RectF::new(pill.x + 16.0, pill.bottom() - 4.0, pill.w - 32.0, 1.5);
+                            c.fill_rounded_rect(track, 0.75, Color::rgba(1.0, 1.0, 1.0, 0.12));
+                            if ratio > 0.0 {
+                                c.fill_rounded_rect(
+                                    RectF::new(track.x, track.y, track.w * ratio, track.h),
+                                    0.75,
+                                    accent,
+                                );
+                            }
+                        }
                     } else if slot.slot == "subtitle" {
-                        let dot = Color::rgb_u8(159, 147, 255, 1.0);
+                        let dot = accent;
                         c.fill_circle(pill.x + 17.0, pill.cy(), 6.5, dot.with_alpha(0.18));
                         c.fill_circle(pill.x + 17.0, pill.cy(), 3.2, dot);
                         if let Some((subtitle_text, subtitle_translation, _, _, shown_at, compact_layout)) =
@@ -1593,18 +1607,17 @@ impl DynamicIslandView {
                             }
                         }
                     } else if slot.slot == "idle" {
-                        let x = pill.cx()-40.0;
-                        for (i,h) in [7.0,14.0,10.0,16.0,8.0].into_iter().enumerate() {
-                            let col = Color::rgb_u8(118,240,217,1.0).lerp(Color::rgb_u8(159,147,255,1.0),i as f32*0.25);
-                            c.fill_rounded_rect(RectF::new(x+i as f32*4.0,pill.cy()-h*0.5,2.6,h),1.3,col);
+                        let x = pill.x + 16.0;
+                        for (i, h) in [5.0, 10.0, 7.0].into_iter().enumerate() {
+                            c.fill_rounded_rect(RectF::new(x + i as f32 * 4.0, pill.cy() - h * 0.5, 2.5, h), 1.25, accent);
                         }
-                        c.draw_text("MacDesk",RectF::new(x+26.0,pill.y,69.0,pill.h),14.0,TextWeight::SemiBold,white,TextAlign::Left);
+                        c.draw_text("MacDesk", RectF::new(x + 18.0, pill.y, (pill.w - 34.0).max(40.0), pill.h), 13.0, TextWeight::SemiBold, white, TextAlign::Left);
                     } else {
                         let col = if slot.is_alert {theme.warn} else {accent};
-                        c.fill_circle(pill.x+17.0,pill.cy(),6.0,col.with_alpha(0.16));
-                        c.fill_circle(pill.x+17.0,pill.cy(),3.0,col);
-                        c.draw_text_ex(&slot.badge_text,RectF::new(pill.x+26.0,pill.y,pill.w-41.0,pill.h),
-                            14.0,TextWeight::Medium,white,TextAlign::Center,false,true);
+                        c.fill_circle(pill.x+17.0,pill.cy(),5.5,col.with_alpha(0.16));
+                        c.fill_circle(pill.x+17.0,pill.cy(),2.8,col);
+                        c.draw_text_ex(&slot.badge_text,RectF::new(pill.x+28.0,pill.y,pill.w-42.0,pill.h),
+                            13.0,TextWeight::Medium,white,TextAlign::Left,false,true);
                     }
                 }
                 return;
@@ -1613,63 +1626,55 @@ impl DynamicIslandView {
             // ---- Expanded Multi-Tab Panel ----
             let reveal = |start: f32, span: f32| ((ph - start) / span).clamp(0.0,1.0);
             let tab_alpha = reveal(60.0, 34.0);
-            let tab_y = pill.y + 12.0 + (1.0 - tab_alpha) * 5.0;
-            let mut tx = pill.x + 14.0;
-            let tab_w = ((pill.w - 28.0 + 4.0) / tabs.len().max(1) as f32 - 4.0).max(1.0);
+            let tab_y = pill.y + 10.0 + (1.0 - tab_alpha) * 4.0;
+            let mut tx = pill.x + 12.0;
+            let tab_w = ((pill.w - 24.0) / tabs.len().max(1) as f32).max(1.0);
             for t in &tabs {
-                let tw = tab_w;
-                let tr = RectF::new(tx, tab_y, tw, 24.0);
+                let tr = RectF::new(tx, tab_y, tab_w, 26.0);
                 let active = t.id == active_tab;
                 let hov = hover_pos.is_some_and(|(hx, hy)| tr.contains(hx, hy));
-                let bg = if active {
-                    Color::rgba(1.0, 1.0, 1.0, 0.20 * tab_alpha)
-                } else if hov {
-                    Color::rgba(1.0, 1.0, 1.0, 0.10)
-                } else {
-                    Color::rgba(0.0, 0.0, 0.0, 0.0)
-                };
-                c.fill_rounded_rect(tr, 12.0, bg);
-                c.draw_text(
-                    &t.label,
-                    tr,
-                    14.0,
-                    if active { TextWeight::SemiBold } else { TextWeight::Normal },
-                    white.with_alpha(tab_alpha * if active { 0.96 } else { 0.68 }),
-                    TextAlign::Center,
-                );
+                pure::tab_label(c, tr, &t.label, active, hov, tab_alpha, accent);
                 if tab_alpha >= 0.95 { tab_hits.push((tr, t.id.clone())); }
-                tx += tw + 4.0;
+                tx += tab_w;
             }
 
-            let body = RectF::new(pill.x + 16.0, pill.y + 44.0, pill.w - 32.0, pill.h - 58.0);
+            let body = RectF::new(pill.x + 20.0, pill.y + 44.0, pill.w - 40.0, pill.h - 58.0);
             if active_tab != "media" && ph < 208.0 { return; }
             match active_tab.as_str() {
                 "media" => {
-                    if ph < 128.0 || pw < 350.0 { return; }
+                    if ph < 104.0 || pw < 350.0 { return; }
                     let has_track = st.media.active && !st.media.title.is_empty();
-                    let meta_alpha = reveal(128.0,32.0);
-                    let inset = (1.0 - meta_alpha) * 24.0;
-                    let art = RectF::new(body.x+2.0, body.y+6.0, 66.0, 66.0).inset(inset,inset);
-                    c.fill_circle(art.cx(),art.cy()+2.0,35.0,black.with_alpha(0.55));
-                    visual::disc(c,cover.as_ref(),previous.as_ref(),fade,art,self.motion.angle,accent);
-                    let x = body.x + 83.0;
-                    let meta_w = body.right()-x-48.0;
+                    let meta_alpha = reveal(104.0, 30.0);
+                    let inset = (1.0 - meta_alpha) * 20.0;
+                    // Hero: 84 DIP rounded-square cover, mint eyebrow, 19 DIP title.
+                    let art = RectF::new(body.x, body.y, 84.0, 84.0).inset(inset, inset);
+                    pure::art_tile(c, cover.as_ref(), previous.as_ref(), fade, art, 22.0, accent);
+                    let x = body.x + 100.0;
+                    let meta_w = body.right() - x - 30.0;
                     let title = if has_track { &st.media.title }
                         else if external_subtitle.is_some() { "外部字幕" }
                         else { "暂无播放" };
-                    let artist = if !st.media.artist.is_empty() { &st.media.artist }
-                        else if has_track { "正在播放的媒体" }
+                    let artist = if !st.media.artist.is_empty() { st.media.artist.as_str() }
+                        else if has_track {
+                            let app = st.media.app_name.trim();
+                            if app.is_empty() { "未知来源" } else { app }
+                        }
                         else if let Some((_, _, source, _, _, _)) = &external_subtitle {
                             if source.is_empty() { "通过本机字幕接口推送" } else { source.as_str() }
                         } else { "播放音乐后自动同步" };
-                    let metadata = RectF::new(x, body.y+10.0, meta_w, 56.0);
+                    let eyebrow = if has_track { "正在播放" }
+                        else if external_subtitle.is_some() { "外部字幕" }
+                        else { "媒体" };
+                    let metadata = RectF::new(x, body.y + 2.0, meta_w, 80.0);
                     c.push_clip(metadata);
-                    c.draw_text_ex(title,RectF::new(x,body.y+11.0,meta_w,28.0),
-                        19.0,TextWeight::Bold,white.with_alpha(meta_alpha),TextAlign::Left,false,true);
-                    c.draw_text_ex(artist,RectF::new(x,body.y+41.0,meta_w,22.0),
-                        14.0,TextWeight::Medium,white.with_alpha(0.82*meta_alpha),TextAlign::Left,false,true);
+                    c.draw_text_ex(eyebrow, RectF::new(x, body.y + 2.0, meta_w, 14.0),
+                        10.0, TextWeight::SemiBold, accent.with_alpha(0.9 * meta_alpha), TextAlign::Left, false, true);
+                    c.draw_text_ex(title, RectF::new(x, body.y + 19.0, meta_w, 28.0),
+                        19.0, TextWeight::Bold, white.with_alpha(meta_alpha), TextAlign::Left, false, true);
+                    c.draw_text_ex(artist, RectF::new(x, body.y + 48.0, meta_w, 20.0),
+                        12.5, TextWeight::Medium, white.with_alpha(0.5 * meta_alpha), TextAlign::Left, false, true);
                     c.pop_clip();
-                    visual::waveform(c,body.right()-21.0,art.cy(),&self.motion.bars,accent,1.25);
+                    pure::equalizer(c, body.right() - 2.0, body.y + 82.0, &self.motion.bars, accent, 1.15, st.media.playing);
 
                     let subtitle_layout = external_subtitle
                         .as_ref()
@@ -1677,11 +1682,13 @@ impl DynamicIslandView {
                     let external_band_h = subtitle_layout
                         .map_or(ISLAND_MEDIA_BAND_BASE_H, |layout| layout.band_h);
                     let extra = (external_band_h - ISLAND_MEDIA_BAND_BASE_H).max(0.0);
-                    let band_reveal_at = 182.0 + extra;
+                    let band_reveal_at = 148.0 + extra;
                     if ph < band_reveal_at { return; }
-                    let band = RectF::new(body.x,body.y+82.0,body.w,external_band_h);
-                    let lyric_alpha = reveal(band_reveal_at,22.0);
-                    c.fill_rounded_rect(band,12.0,white.with_alpha(0.075*lyric_alpha));
+                    let band = RectF::new(body.x, body.y + 92.0, body.w, external_band_h);
+                    let lyric_alpha = reveal(band_reveal_at, 22.0);
+                    if external_subtitle.is_some() {
+                        c.fill_rounded_rect(band, 16.0, white.with_alpha(0.05 * lyric_alpha));
+                    }
                     if let Some((subtitle_text, subtitle_translation, _, layout_opt, shown_at, _)) = &external_subtitle {
                         if let Some(layout) = layout_opt {
                             let inner = RectF::new(
@@ -1785,6 +1792,8 @@ impl DynamicIslandView {
                         }
                     } else if lyrics_ask {
                         let app_name = st.media.app_name.trim();
+                        c.fill_rounded_rect(band, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.045 * lyric_alpha));
+                        c.stroke_rounded_rect(band.inset(0.5, 0.5), 15.5, Color::rgba(1.0, 1.0, 1.0, 0.06 * lyric_alpha), 1.0);
                         let deny = RectF::new(band.right()-56.0, band.cy()-13.0, 46.0, 26.0);
                         let allow = RectF::new(deny.x-6.0-50.0, band.cy()-13.0, 50.0, 26.0);
                         let text_r = RectF::new(band.x+10.0, band.y+4.0, (allow.x-band.x-16.0).max(40.0), 38.0);
@@ -1800,60 +1809,76 @@ impl DynamicIslandView {
                             10.0, TextWeight::Normal, muted, TextAlign::Left, false, true,
                         );
                         c.pop_clip();
-                        let dark_t = Theme::DARK;
-                        draw_pill_button(
-                            c, allow, "允许", true,
-                            hover_pos.is_some_and(|(x, y)| allow.contains(x, y)), &dark_t,
-                        );
-                        draw_pill_button(
-                            c, deny, "拒绝", false,
-                            hover_pos.is_some_and(|(x, y)| deny.contains(x, y)), &dark_t,
-                        );
+                        pure::button(c, allow, "允许", true, hover_pos.is_some_and(|(x, y)| allow.contains(x, y)));
+                        pure::button(c, deny, "拒绝", false, hover_pos.is_some_and(|(x, y)| deny.contains(x, y)));
                         if lyric_alpha >= 0.95 {
                             hits.push(Hit { rect: allow, action: AppAction::LyricsAllowApp(app_name.to_string()) });
                             hits.push(Hit { rect: deny, action: AppAction::LyricsDenyApp(app_name.to_string()) });
                         }
                     } else {
-                        let row_width = band.w-if has_track {106.0} else {20.0};
-                        let row = RectF::new(band.x+10.0,band.y+2.0,row_width,band.h-4.0);
-                        c.push_clip(row);
-                        let dy=(1.0-slide*lyric_alpha)*row.h;
-                        if slide < 1.0 {
-                            c.draw_text_ex(&self.motion.previous,RectF::new(row.x,row.y+dy-row.h,row.w,row.h),
-                                14.0,TextWeight::Medium,muted,TextAlign::Center,false,true);
-                        }
-                        if let Some(line)=lyric_line.filter(|t|!t.is_empty()) {
-                            let h=if translation.is_some(){row.h*0.5}else{row.h};
-                            lyric(c,line,RectF::new(row.x,row.y+dy,row.w,h));
-                            if let Some(t)=translation {
-                                c.draw_text_ex(t,RectF::new(row.x,row.y+dy+h,row.w,h),14.0,
-                                    TextWeight::Normal,white.with_alpha(0.84),TextAlign::Center,false,true);
+                        // PURE lyric block: left-aligned 19 DIP current line with karaoke
+                        // accent fill and a muted translation. Without lyrics the same
+                        // band becomes a quiet empty-state row instead of a lone sentence.
+                        let row_w = band.w - if has_track { 100.0 } else { 0.0 };
+                        if let Some(line) = lyric_line.filter(|t| !t.is_empty()) {
+                            let row = RectF::new(band.x, band.y + 2.0, row_w, band.h - 4.0);
+                            c.push_clip(row);
+                            let dy = (1.0 - slide * lyric_alpha) * row.h;
+                            if slide < 1.0 {
+                                c.draw_text_ex(&self.motion.previous, RectF::new(row.x, row.y + dy - row.h, row.w, row.h),
+                                    18.0, TextWeight::Medium, muted, TextAlign::Left, false, true);
                             }
+                            if let Some(t) = translation {
+                                lyric(c, line, RectF::new(row.x, row.y + dy + 1.0, row.w, 27.0), 19.0);
+                                c.draw_text_ex(t, RectF::new(row.x, row.y + dy + 29.0, row.w, 18.0), 13.0,
+                                    TextWeight::Normal, white.with_alpha(0.5), TextAlign::Left, false, true);
+                            } else {
+                                lyric(c, line, RectF::new(row.x, row.y + dy + 8.0, row.w, row.h - 16.0), 19.0);
+                            }
+                            c.pop_clip();
                         } else {
-                            let hint=if !has_track { "播放后可在这里查看歌词" }
-                                else if has_lyrics { "等待歌词开始" }
-                                else if !cfg.island.auto_lyrics { "支持导入 LRC 歌词" }
-                                else { match lyrics_policy {
-                                    LyricsOnlineDecision::Blocked => "当前应用未允许联网匹配歌词",
+                            c.fill_rounded_rect(band, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.045 * lyric_alpha));
+                            c.stroke_rounded_rect(band.inset(0.5, 0.5), 15.5, Color::rgba(1.0, 1.0, 1.0, 0.06 * lyric_alpha), 1.0);
+                            let ic = RectF::new(band.x + 14.0, band.cy() - 13.0, 26.0, 26.0);
+                            c.fill_circle(ic.cx(), ic.cy(), 13.0, accent.with_alpha(0.14 * lyric_alpha));
+                            c.fill_circle(ic.cx() - 3.0, ic.cy() + 4.0, 2.8, accent.with_alpha(lyric_alpha));
+                            c.fill_rounded_rect(RectF::new(ic.cx() - 0.9, ic.cy() - 7.0, 1.8, 11.5), 0.9, accent.with_alpha(lyric_alpha));
+                            c.fill_rounded_rect(RectF::new(ic.cx() - 0.9, ic.cy() - 7.0, 6.0, 2.0), 1.0, accent.with_alpha(lyric_alpha));
+                            let (head, sub) = if !has_track {
+                                ("暂无播放", "播放音乐后自动同步歌词与封面")
+                            } else if has_lyrics {
+                                ("等待歌词开始", "歌词已同步")
+                            } else if !cfg.island.auto_lyrics {
+                                ("未开启自动歌词", "可导入本地 LRC 歌词")
+                            } else {
+                                match lyrics_policy {
+                                    LyricsOnlineDecision::Blocked => ("当前应用未允许联网匹配歌词", "可导入本地 LRC 歌词"),
                                     _ => match self.lyrics_lookup {
-                                        LyricsLookup::Searching => "正在匹配歌词…",
-                                        LyricsLookup::NoMatch => "未匹配到同步歌词",
-                                        LyricsLookup::Idle => "可导入同步歌词",
+                                        LyricsLookup::Searching => ("正在匹配歌词…", "正在搜索同步歌词"),
+                                        LyricsLookup::NoMatch => ("未匹配到同步歌词", "可导入本地 LRC 歌词"),
+                                        LyricsLookup::Idle => ("暂无同步歌词", "可导入本地 LRC 歌词"),
                                     },
-                                }};
-                            c.draw_text(hint,row,14.0,TextWeight::Medium,white,TextAlign::Center);
+                                }
+                            };
+                            let text_w = (band.w - 62.0 - if has_track { 96.0 } else { 10.0 }).max(60.0);
+                            c.push_clip(RectF::new(band.x + 50.0, band.y + 4.0, text_w, band.h - 8.0));
+                            c.draw_text_ex(head, RectF::new(band.x + 50.0, band.y + 5.0, text_w, 18.0), 13.0,
+                                TextWeight::SemiBold, white.with_alpha(0.88 * lyric_alpha), TextAlign::Left, false, true);
+                            c.draw_text_ex(sub, RectF::new(band.x + 50.0, band.y + 23.0, text_w, 16.0), 11.0,
+                                TextWeight::Normal, white.with_alpha(0.42 * lyric_alpha), TextAlign::Left, false, true);
+                            c.pop_clip();
                         }
-                        c.pop_clip();
                         if has_track && lyric_alpha >= 0.95 {
                             let import=RectF::new(band.right()-88.0,band.cy()-16.0,80.0,32.0);
                             let hov=hover_pos.is_some_and(|(x,y)| import.contains(x,y));
-                            c.fill_rounded_rect(import,9.0,accent.with_alpha(if hov {0.23}else{0.11}));
+                            c.fill_rounded_rect(import,16.0,accent.with_alpha(if hov {0.20}else{0.10}));
+                            c.stroke_rounded_rect(import.inset(0.4,0.4),16.0,accent.with_alpha(if hov {0.6}else{0.32}),1.0);
                             c.draw_text(if has_lyrics {"更换歌词"} else {"导入歌词"},import,
-                                14.0,TextWeight::SemiBold,accent,TextAlign::Center);
+                                12.5,TextWeight::SemiBold,accent,TextAlign::Center);
                             hits.push(Hit{rect:import,action:AppAction::PickMediaLyrics});
                         }
                     }
-                    if ph < 208.0 + extra { return; }
+                    if ph < 186.0 + extra { return; }
                     if !has_track && external_subtitle.is_some() {
                         c.draw_text(
                             "由本机字幕接口推送 · 到期自动隐藏",
@@ -1866,30 +1891,34 @@ impl DynamicIslandView {
                         return;
                     }
                     let ratio=if st.media.dur_sec>1.0{(media_pos/st.media.dur_sec).clamp(0.0,1.0) as f32}else{0.0};
-                    let bar=RectF::new(body.x+3.0,band.bottom()+13.0,body.w-6.0,3.5);
-                    c.fill_rounded_rect(bar,1.75,white.with_alpha(0.2));
+                    // Keep `bar` as the seek hit rect; draw it as a 2 DIP hairline.
+                    let bar=RectF::new(body.x+3.0,band.bottom()+10.0,body.w-6.0,3.5);
+                    let line=RectF::new(bar.x,bar.cy()-1.0,bar.w,2.0);
+                    c.fill_rounded_rect(line,1.0,white.with_alpha(0.14));
                     if ratio>0.0 {
-                        c.fill_rounded_rect(RectF::new(bar.x,bar.y,bar.w*ratio,bar.h),1.75,accent);
-                        c.fill_circle(bar.x+bar.w*ratio,bar.cy(),3.6,white);
+                        c.fill_rounded_rect(RectF::new(line.x,line.y,line.w*ratio,line.h),1.0,accent);
                     }
+                    let hover_bar = hover_pos.is_some_and(|(hx, hy)| bar.inset(0.0, -8.0).contains(hx, hy));
                     if st.media.seekable && has_track && self.expanded {
                         seek_rect = Some(bar);
-                        c.fill_circle(bar.x+bar.w*ratio,bar.cy(),if self.seeking.is_some(){6.0}else{4.5},white);
-                    }
-                    if ph < 233.0 + extra { return; }
-                    let control_alpha = reveal(233.0 + extra, 16.0);
-                    let y = band.bottom() + 46.0 - (1.0-control_alpha)*11.0;
-                    let white = white.with_alpha(0.96 * control_alpha);
-                    if st.media.dur_sec>1.0 {
-                        for (sec,x,align) in [(media_pos.min(st.media.dur_sec),body.x,TextAlign::Left),
-                            (st.media.dur_sec,body.right()-70.0,TextAlign::Right)] {
-                            let sec=sec.max(0.0) as u64;
-                            c.draw_text(&format!("{:02}:{:02}",sec/60,sec%60),RectF::new(x,y-10.0,70.0,20.0),
-                                14.0,TextWeight::Medium,white.with_alpha(0.82),align);
+                        if self.seeking.is_some() || hover_bar {
+                            c.fill_circle(line.x+line.w*ratio,line.cy(),if self.seeking.is_some(){5.5}else{4.0},white);
                         }
                     }
-                    for (rect,action) in draw_transport(c,body.cx(),y,40.0,hover_pos,st.media.playing,
-                        white,accent.with_alpha(0.25)) {
+                    if ph < 206.0 + extra { return; }
+                    let control_alpha = reveal(206.0 + extra, 16.0);
+                    let y = band.bottom() + 42.0 - (1.0-control_alpha)*11.0;
+                    let white = white.with_alpha(0.96 * control_alpha);
+                    if st.media.dur_sec>1.0 {
+                        for (sec,x,align) in [(media_pos.min(st.media.dur_sec),body.x+2.0,TextAlign::Left),
+                            (st.media.dur_sec,body.right()-72.0,TextAlign::Right)] {
+                            let sec=sec.max(0.0) as u64;
+                            c.draw_text(&format!("{:02}:{:02}",sec/60,sec%60),RectF::new(x,y-9.0,70.0,18.0),
+                                11.0,TextWeight::Medium,Color::rgba(0.92,0.94,1.0,0.5*control_alpha),align);
+                        }
+                    }
+                    for (rect,action) in pure::transport(c,body.cx(),y,40.0,hover_pos,st.media.playing,
+                        white,accent) {
                         if control_alpha >= 0.95 { hits.push(Hit{rect,action:AppAction::MediaControl(action)}); }
                     }
                 }
@@ -1905,15 +1934,15 @@ impl DynamicIslandView {
                         body.x + 52.0,
                         body.cy() - 4.0,
                         38.0,
-                        6.0,
+                        4.5,
                         prog,
-                        Color::rgba(1.0, 1.0, 1.0, 0.16),
-                        theme.accent,
+                        Color::rgba(1.0, 1.0, 1.0, 0.10),
+                        accent,
                     );
                     c.draw_text(
                         &format!("{mins:02}:{secs:02}"),
                         RectF::new(body.x + 12.0, body.cy() - 16.0, 80.0, 24.0),
-                        16.0,
+                        18.0,
                         TextWeight::Bold,
                         white,
                         TextAlign::Center,
@@ -1922,38 +1951,17 @@ impl DynamicIslandView {
                     let b1 = RectF::new(body.x + 114.0, body.y + 12.0, 96.0, 32.0);
                     let b2 = RectF::new(body.x + 220.0, body.y + 12.0, 74.0, 32.0);
                     let b3 = RectF::new(body.x + 302.0, body.y + 12.0, 74.0, 32.0);
-                    let dark_t = Theme::DARK;
-                    draw_pill_button(
-                        c,
-                        b1,
-                        if self.timer_running { "暂停专注" } else { "开始专注" },
-                        self.timer_running,
-                        hover_pos.is_some_and(|(x, y)| b1.contains(x, y)),
-                        &dark_t,
-                    );
-                    draw_pill_button(
-                        c,
-                        b2,
-                        "25 分钟",
-                        false,
-                        hover_pos.is_some_and(|(x, y)| b2.contains(x, y)),
-                        &dark_t,
-                    );
-                    draw_pill_button(
-                        c,
-                        b3,
-                        "5 分钟",
-                        false,
-                        hover_pos.is_some_and(|(x, y)| b3.contains(x, y)),
-                        &dark_t,
-                    );
+                    pure::button(c, b1, if self.timer_running { "暂停专注" } else { "开始专注" },
+                        self.timer_running, hover_pos.is_some_and(|(x, y)| b1.contains(x, y)));
+                    pure::button(c, b2, "25 分钟", false, hover_pos.is_some_and(|(x, y)| b2.contains(x, y)));
+                    pure::button(c, b3, "5 分钟", false, hover_pos.is_some_and(|(x, y)| b3.contains(x, y)));
                     hits.push(Hit { rect: b1, action: AppAction::IslandTimerToggle });
                     hits.push(Hit { rect: b2, action: AppAction::IslandTimerReset(25 * 60) });
                     hits.push(Hit { rect: b3, action: AppAction::IslandTimerReset(5 * 60) });
 
                     // Quick note display
                     let note_r = RectF::new(body.x + 114.0, body.y + 56.0, body.w - 118.0, 76.0);
-                    c.fill_rounded_rect(note_r, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+                    c.fill_rounded_rect(note_r, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.05));
                     let note_txt = if cfg.island.note.is_empty() {
                         "专注番茄钟 · 原生 GPU 计时"
                     } else {
@@ -1973,7 +1981,7 @@ impl DynamicIslandView {
                 "shelf" => {
                     if self.shelf_files.is_empty() {
                         let drop_r = body.inset(4.0, 8.0);
-                        c.stroke_rounded_rect(drop_r, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.24), 1.2);
+                        c.stroke_rounded_rect(drop_r, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.16), 1.0);
                         c.draw_text(
                             "将任意文件拖放到此处暂存\n点击文件即可直接拖出到微信 / QQ / 桌面",
                             drop_r,
@@ -1990,7 +1998,7 @@ impl DynamicIslandView {
                                 .file_name()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or(path);
-                            c.fill_rounded_rect(row, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
+                            c.fill_rounded_rect(row, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.05));
                             c.draw_text(
                                 &format!("📄 {name}（按住拖出）"),
                                 row.inset(8.0, 0.0),
@@ -1999,7 +2007,7 @@ impl DynamicIslandView {
                                 white,
                                 TextAlign::Left,
                             );
-                            c.fill_rounded_rect(del, 8.0, theme.danger.with_alpha(0.28));
+                            c.fill_rounded_rect(del, 10.0, theme.danger.with_alpha(0.22));
                             c.draw_text("移除", del, 11.0, TextWeight::Medium, white, TextAlign::Center);
                             hits.push(Hit {
                                 rect: row,
@@ -2011,7 +2019,7 @@ impl DynamicIslandView {
                             });
                         }
                         let clr = RectF::new(body.right() - 68.0, body.bottom() - 22.0, 68.0, 22.0);
-                        draw_pill_button(c, clr, "清空暂存", false, false, &Theme::DARK);
+                        pure::button(c, clr, "清空暂存", false, hover_pos.is_some_and(|(x, y)| clr.contains(x, y)));
                         hits.push(Hit { rect: clr, action: AppAction::IslandShelfClear });
                     }
                 }
@@ -2027,24 +2035,11 @@ impl DynamicIslandView {
                     let clr_btn = RectF::new(body.right() - 134.0, body.y, 50.0, 22.0);
                     let dnd_btn = RectF::new(body.right() - 78.0, body.y, 78.0, 22.0);
                     if !snap.notifications.is_empty() {
-                        draw_pill_button(
-                            c,
-                            clr_btn,
-                            "清空",
-                            false,
-                            hover_pos.is_some_and(|(x, y)| clr_btn.contains(x, y)),
-                            &Theme::DARK,
-                        );
+                        pure::button(c, clr_btn, "清空", false, hover_pos.is_some_and(|(x, y)| clr_btn.contains(x, y)));
                         hits.push(Hit { rect: clr_btn.inset(-3.0, -3.0), action: AppAction::NotifClearAll });
                     }
-                    draw_pill_button(
-                        c,
-                        dnd_btn,
-                        if st.dnd { "勿扰已开" } else { "开启勿扰" },
-                        st.dnd,
-                        hover_pos.is_some_and(|(x, y)| dnd_btn.contains(x, y)),
-                        &Theme::DARK,
-                    );
+                    pure::button(c, dnd_btn, if st.dnd { "勿扰已开" } else { "开启勿扰" },
+                        st.dnd, hover_pos.is_some_and(|(x, y)| dnd_btn.contains(x, y)));
                     hits.push(Hit { rect: dnd_btn, action: AppAction::ToggleDnd });
 
                     if snap.notifications.is_empty() {
@@ -2059,7 +2054,7 @@ impl DynamicIslandView {
                     } else {
                         for (idx, n) in snap.notifications.iter().take(3).enumerate() {
                             let row = RectF::new(body.x, body.y + 30.0 + idx as f32 * 36.0, body.w, 32.0);
-                            c.fill_rounded_rect(row, 9.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+                            c.fill_rounded_rect(row, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.05));
                             c.draw_text(
                                 &format!("[{}] {}  {}", n.app_name, n.title, n.body),
                                 RectF::new(row.x + 10.0, row.y, row.w - 38.0, row.h),
@@ -2069,7 +2064,7 @@ impl DynamicIslandView {
                                 TextAlign::Left,
                             );
                             let xb = RectF::new(row.right() - 24.0, row.cy() - 9.0, 18.0, 18.0);
-                            c.fill_circle(xb.cx(), xb.cy(), 8.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
+                            c.fill_circle(xb.cx(), xb.cy(), 8.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
                             c.draw_text("×", xb, 11.0, TextWeight::Bold, white, TextAlign::Center);
                             hits.push(Hit { rect: xb.inset(-3.0, -3.0), action: AppAction::NotifDismiss(n.id) });
                         }
@@ -2093,7 +2088,6 @@ impl DynamicIslandView {
                     let gap = 8.0;
                     let cw = (body.w - gap * 2.0) / 3.0;
                     let ch = 36.0;
-                    let dark_t = Theme::DARK;
                     for (idx, (lbl, act_on, action)) in actions_grid.iter().enumerate() {
                         let r = idx / cols;
                         let col = idx % cols;
@@ -2104,7 +2098,7 @@ impl DynamicIslandView {
                             ch,
                         );
                         let hov = hover_pos.is_some_and(|(x, y)| rect.contains(x, y));
-                        draw_pill_button(c, rect, lbl, *act_on, hov, &dark_t);
+                        pure::button(c, rect, lbl, *act_on, hov);
                         hits.push(Hit {
                             rect,
                             action: action.clone(),
@@ -2632,6 +2626,32 @@ mod tests {
             std::thread::sleep(Duration::from_millis(600));
         }
         assert!(v.pill_rect.h > 180.0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "opens a real island window; run on an isolated Windows desktop"]
+    fn island_pure_expanded_media_without_lyrics_or_cover() -> anyhow::Result<()> {
+        use macdesk_gfx::device::RendererMode;
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.island.enabled = true;
+        cfg.island.placement = "below".into();
+        let mut snap = AppSnapshot::default();
+        snap.media.active = true;
+        snap.media.title = "发现更多精彩视频 - 抖音搜索".into();
+        snap.media.app_name = "抖音".into();
+        snap.media.pos_sec = 1.0;
+        snap.media.dur_sec = 180.0;
+        let mut v = DynamicIslandView::new(1280)?;
+        v.expanded = true;
+        for _ in 0..90 { v.tick(1.0 / 60.0, &cfg, &snap, false); }
+        v.render(&gpu, &cfg, &snap, &Theme::DARK);
+        assert!(v.pill_rect.h > 180.0);
+        // Without the consent prompt the lyric band falls back to the empty-state row.
+        cfg.island.lyrics_ask_unknown = false;
+        v.mark_state_dirty();
+        v.render(&gpu, &cfg, &snap, &Theme::DARK);
         Ok(())
     }
 

@@ -8,8 +8,6 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 
-const MINT: Color = Color::rgb_u8(108, 230, 203, 1.0);
-
 /// One outstanding request at most. CoreAudio activation and reads stay off the UI thread.
 /// No recording client or microphone is opened.
 struct Meter {
@@ -60,16 +58,12 @@ pub(super) struct Motion {
     pub arrival: Option<Instant>,
     pub lyric_start: Option<Instant>,
     pub previous: String,
-    pub accent: Option<Color>,
 }
 
 impl Motion {
     pub fn reset_output(&mut self) {
         self.meter = None;
         self.retry = None;
-    }
-    pub fn accent(&self) -> Color {
-        self.accent.unwrap_or(MINT)
     }
     pub fn tick(&mut self, now: Instant, playing: bool, visible: bool) -> bool {
         let transient = visible
@@ -118,31 +112,6 @@ impl Motion {
     }
 }
 
-/// Prefer vivid midtones over letterboxing and white highlights.
-pub(super) fn tint(data: &[u8]) -> Option<Color> {
-    let mut sum = [0.0f32; 3];
-    let mut total = 0.;
-    for p in data.chunks_exact(4).step_by(5) {
-        if p[3] < 192 {
-            continue;
-        }
-        let rgb = [p[2] as f32 / 255., p[1] as f32 / 255., p[0] as f32 / 255.];
-        let high = rgb[0].max(rgb[1]).max(rgb[2]);
-        let low = rgb[0].min(rgb[1]).min(rgb[2]);
-        let weight = (high - low).powi(2) * high;
-        total += weight;
-        for i in 0..3 {
-            sum[i] += weight * rgb[i];
-        }
-    }
-    if total < 1.0 {
-        return None;
-    }
-    let max = sum[0].max(sum[1]).max(sum[2]);
-    let channel = |i: usize| 0.39 + 0.61 * sum[i] / max;
-    Some(Color::rgba(channel(0), channel(1), channel(2), 1.))
-}
-
 pub(super) fn waveform(
     c: &GlassCanvas<'_>,
     cx: f32,
@@ -160,59 +129,6 @@ pub(super) fn waveform(
             accent,
         );
     }
-}
-
-pub(super) fn disc(
-    c: &GlassCanvas<'_>,
-    bmp: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
-    previous: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
-    fade: f32,
-    rect: RectF,
-    angle: f32,
-    accent: Color,
-) {
-    let (cx, cy, r) = (rect.cx(), rect.cy(), rect.w / 2.);
-    c.fill_circle(cx, cy, r, Color::rgb_u8(20, 22, 30, 1.));
-    unsafe {
-        let mut old = Default::default();
-        c.ctx.GetTransform(&mut old);
-        let mut m = old;
-        let (sin, cos) = angle.sin_cos();
-        m.M11 = cos;
-        m.M12 = sin;
-        m.M21 = -sin;
-        m.M22 = cos;
-        m.M31 = cx - cos * cx + sin * cy;
-        m.M32 = cy - sin * cx - cos * cy;
-        c.ctx.SetTransform(&(m * old));
-        if let Some(b) = bmp {
-            if let Some(old) = previous { c.draw_bitmap_rounded(old, rect, r, 1.); }
-            c.draw_bitmap_rounded(b, rect, r, if previous.is_some() { fade } else { 1. });
-        } else {
-            for i in 1..=4 {
-                c.stroke_circle(
-                    cx,
-                    cy,
-                    r * (0.48 + i as f32 * 0.10),
-                    accent.with_alpha(0.19),
-                    0.7,
-                );
-            }
-            c.draw_line(
-                cx + r * 0.34,
-                cy - r * 0.34,
-                cx + r * 0.61,
-                cy - r * 0.61,
-                accent.with_alpha(0.8),
-                r * 0.19,
-            );
-            c.fill_circle(cx, cy, r * 0.39, accent);
-            if let Some(old) = previous { c.draw_bitmap_rounded(old, rect, r, 1. - fade); }
-        }
-        c.ctx.SetTransform(&old);
-    }
-    c.stroke_circle(cx, cy, r - 0.5, Color::rgba(1., 1., 1., 0.28), 1.);
-    c.fill_circle(cx, cy, (r * 0.095).max(1.2), Color::rgb_u8(15, 16, 21, 1.));
 }
 
 pub(super) fn headphones(c: &GlassCanvas<'_>, icon: RectF, ink: Color) {
@@ -279,6 +195,7 @@ pub(crate) fn capture(c: &GlassCanvas<'_>) {
 #[derive(Default)]
 pub(super) struct LyricLayout {
     text: String,
+    size: f32,
     bounds: Vec<f32>,
     from: f32,
     to: f32,
@@ -286,7 +203,9 @@ pub(super) struct LyricLayout {
     line_start: Option<Instant>,
 }
 impl LyricLayout {
-    pub fn draw(
+    /// Karaoke-highlighted single line with an explicit type size and alignment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_aligned(
         &mut self,
         c: &GlassCanvas<'_>,
         text: &str,
@@ -294,16 +213,18 @@ impl LyricLayout {
         units: Option<usize>,
         playing: bool,
         accent: Color,
+        size: f32,
+        align: TextAlign,
     ) {
         let white = Color::rgba(0.98, 0.98, 1., 0.98);
         let draw = |rect, color| {
             c.draw_text_ex(
                 text,
                 rect,
-                14.,
+                size,
                 TextWeight::Medium,
                 color,
-                TextAlign::Center,
+                align,
                 false,
                 true,
             )
@@ -312,13 +233,14 @@ impl LyricLayout {
             draw(r, white);
             return;
         }
-        if self.text != text {
+        if self.text != text || self.size != size {
             self.text.clear();
             self.text.push_str(text);
+            self.size = size;
             self.bounds = c.text_boundaries(
                 text,
-                RectF::new(0., 0., 16384., 22.),
-                14.,
+                RectF::new(0., 0., 16384., size * 1.6),
+                size,
                 TextWeight::Medium,
                 false,
                 true,
@@ -356,8 +278,13 @@ impl LyricLayout {
         } else {
             0.
         };
+        let aligned_x = match align {
+            TextAlign::Left => r.x,
+            TextAlign::Right => r.right() - width,
+            TextAlign::Center => r.cx() - width * 0.5,
+        };
         let x = if overflow == 0. {
-            r.cx() - width * 0.5
+            aligned_x
         } else {
             r.x - pan
         };
