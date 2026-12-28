@@ -1415,7 +1415,7 @@ impl DynamicIslandView {
                         BannerKind::Track => {
                             let side = icon.w.min(icon.h);
                             pure::art_tile(c, cover.as_ref(), previous.as_ref(), fade, icon, side * 0.29, accent);
-                            pure::equalizer(c, right - 2.0, pill.cy(), &self.motion.bars, accent, 1.0);
+                            pure::equalizer(c, right - 2.0, pill.cy() + 6.0, &self.motion.bars, accent, 1.0, st.media.playing);
                             right -= 22.0;
                         }
                         BannerKind::Headphones => {
@@ -1494,7 +1494,7 @@ impl DynamicIslandView {
                         let d = (pill.h - 7.0).clamp(19.0, 25.0);
                         let art = RectF::new(pill.x + 5.0, pill.cy() - d * 0.5, d, d);
                         pure::art_tile(c, cover.as_ref(), previous.as_ref(), fade, art, d * 0.29, accent);
-                        pure::equalizer(c, pill.right() - 15.0, pill.cy(), &self.motion.bars, accent, 1.0);
+                        pure::equalizer(c, pill.right() - 15.0, pill.cy() + 5.5, &self.motion.bars, accent, 1.0, st.media.playing);
                         let r = RectF::new(
                             art.right() + 9.0,
                             pill.y,
@@ -1642,30 +1642,39 @@ impl DynamicIslandView {
             if active_tab != "media" && ph < 208.0 { return; }
             match active_tab.as_str() {
                 "media" => {
-                    if ph < 128.0 || pw < 350.0 { return; }
+                    if ph < 104.0 || pw < 350.0 { return; }
                     let has_track = st.media.active && !st.media.title.is_empty();
-                    let meta_alpha = reveal(128.0,32.0);
-                    let inset = (1.0 - meta_alpha) * 24.0;
-                    let art = RectF::new(body.x, body.y + 4.0, 64.0, 64.0).inset(inset, inset);
-                    pure::art_tile(c, cover.as_ref(), previous.as_ref(), fade, art, 18.0, accent);
-                    let x = body.x + 80.0;
-                    let meta_w = body.right()-x-40.0;
+                    let meta_alpha = reveal(104.0, 30.0);
+                    let inset = (1.0 - meta_alpha) * 20.0;
+                    // Hero: 84 DIP rounded-square cover, mint eyebrow, 19 DIP title.
+                    let art = RectF::new(body.x, body.y, 84.0, 84.0).inset(inset, inset);
+                    pure::art_tile(c, cover.as_ref(), previous.as_ref(), fade, art, 22.0, accent);
+                    let x = body.x + 100.0;
+                    let meta_w = body.right() - x - 30.0;
                     let title = if has_track { &st.media.title }
                         else if external_subtitle.is_some() { "外部字幕" }
                         else { "暂无播放" };
-                    let artist = if !st.media.artist.is_empty() { &st.media.artist }
-                        else if has_track { "正在播放的媒体" }
+                    let artist = if !st.media.artist.is_empty() { st.media.artist.as_str() }
+                        else if has_track {
+                            let app = st.media.app_name.trim();
+                            if app.is_empty() { "未知来源" } else { app }
+                        }
                         else if let Some((_, _, source, _, _, _)) = &external_subtitle {
                             if source.is_empty() { "通过本机字幕接口推送" } else { source.as_str() }
                         } else { "播放音乐后自动同步" };
-                    let metadata = RectF::new(x, body.y+6.0, meta_w, 60.0);
+                    let eyebrow = if has_track { "正在播放" }
+                        else if external_subtitle.is_some() { "外部字幕" }
+                        else { "媒体" };
+                    let metadata = RectF::new(x, body.y + 2.0, meta_w, 80.0);
                     c.push_clip(metadata);
-                    c.draw_text_ex(title,RectF::new(x,body.y+8.0,meta_w,26.0),
-                        17.0,TextWeight::Bold,white.with_alpha(meta_alpha),TextAlign::Left,false,true);
-                    c.draw_text_ex(artist,RectF::new(x,body.y+34.0,meta_w,20.0),
-                        12.0,TextWeight::Medium,white.with_alpha(0.46*meta_alpha),TextAlign::Left,false,true);
+                    c.draw_text_ex(eyebrow, RectF::new(x, body.y + 2.0, meta_w, 14.0),
+                        10.0, TextWeight::SemiBold, accent.with_alpha(0.9 * meta_alpha), TextAlign::Left, false, true);
+                    c.draw_text_ex(title, RectF::new(x, body.y + 19.0, meta_w, 28.0),
+                        19.0, TextWeight::Bold, white.with_alpha(meta_alpha), TextAlign::Left, false, true);
+                    c.draw_text_ex(artist, RectF::new(x, body.y + 48.0, meta_w, 20.0),
+                        12.5, TextWeight::Medium, white.with_alpha(0.5 * meta_alpha), TextAlign::Left, false, true);
                     c.pop_clip();
-                    pure::equalizer(c, body.right() - 2.0, art.cy(), &self.motion.bars, accent, 1.2);
+                    pure::equalizer(c, body.right() - 2.0, body.y + 82.0, &self.motion.bars, accent, 1.15, st.media.playing);
 
                     let subtitle_layout = external_subtitle
                         .as_ref()
@@ -1673,12 +1682,12 @@ impl DynamicIslandView {
                     let external_band_h = subtitle_layout
                         .map_or(ISLAND_MEDIA_BAND_BASE_H, |layout| layout.band_h);
                     let extra = (external_band_h - ISLAND_MEDIA_BAND_BASE_H).max(0.0);
-                    let band_reveal_at = 182.0 + extra;
+                    let band_reveal_at = 148.0 + extra;
                     if ph < band_reveal_at { return; }
-                    let band = RectF::new(body.x,body.y+82.0,body.w,external_band_h);
-                    let lyric_alpha = reveal(band_reveal_at,22.0);
+                    let band = RectF::new(body.x, body.y + 92.0, body.w, external_band_h);
+                    let lyric_alpha = reveal(band_reveal_at, 22.0);
                     if external_subtitle.is_some() {
-                        c.fill_rounded_rect(band, 14.0, white.with_alpha(0.05 * lyric_alpha));
+                        c.fill_rounded_rect(band, 16.0, white.with_alpha(0.05 * lyric_alpha));
                     }
                     if let Some((subtitle_text, subtitle_translation, _, layout_opt, shown_at, _)) = &external_subtitle {
                         if let Some(layout) = layout_opt {
@@ -1783,6 +1792,8 @@ impl DynamicIslandView {
                         }
                     } else if lyrics_ask {
                         let app_name = st.media.app_name.trim();
+                        c.fill_rounded_rect(band, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.045 * lyric_alpha));
+                        c.stroke_rounded_rect(band.inset(0.5, 0.5), 15.5, Color::rgba(1.0, 1.0, 1.0, 0.06 * lyric_alpha), 1.0);
                         let deny = RectF::new(band.right()-56.0, band.cy()-13.0, 46.0, 26.0);
                         let allow = RectF::new(deny.x-6.0-50.0, band.cy()-13.0, 50.0, 26.0);
                         let text_r = RectF::new(band.x+10.0, band.y+4.0, (allow.x-band.x-16.0).max(40.0), 38.0);
@@ -1805,49 +1816,69 @@ impl DynamicIslandView {
                             hits.push(Hit { rect: deny, action: AppAction::LyricsDenyApp(app_name.to_string()) });
                         }
                     } else {
-                        // PURE lyric block: left-aligned large current line (karaoke
-                        // accent fill), translation below in muted grey. No band box.
-                        let row = RectF::new(band.x, band.y + 4.0, band.w - if has_track { 100.0 } else { 0.0 }, band.h - 8.0);
-                        c.push_clip(row);
-                        let dy=(1.0-slide*lyric_alpha)*row.h;
-                        if slide < 1.0 {
-                            c.draw_text_ex(&self.motion.previous,RectF::new(row.x,row.y+dy-row.h,row.w,row.h),
-                                16.0,TextWeight::Medium,muted,TextAlign::Left,false,true);
-                        }
-                        if let Some(line)=lyric_line.filter(|t|!t.is_empty()) {
-                            if let Some(t)=translation {
-                                lyric(c,line,RectF::new(row.x,row.y+dy+2.0,row.w,row.h*0.5),17.0);
-                                c.draw_text_ex(t,RectF::new(row.x,row.y+dy+row.h*0.5+4.0,row.w,row.h*0.42),13.0,
-                                    TextWeight::Normal,white.with_alpha(0.45),TextAlign::Left,false,true);
-                            } else {
-                                lyric(c,line,RectF::new(row.x,row.y+dy+4.0,row.w,row.h-8.0),17.0);
+                        // PURE lyric block: left-aligned 19 DIP current line with karaoke
+                        // accent fill and a muted translation. Without lyrics the same
+                        // band becomes a quiet empty-state row instead of a lone sentence.
+                        let row_w = band.w - if has_track { 100.0 } else { 0.0 };
+                        if let Some(line) = lyric_line.filter(|t| !t.is_empty()) {
+                            let row = RectF::new(band.x, band.y + 2.0, row_w, band.h - 4.0);
+                            c.push_clip(row);
+                            let dy = (1.0 - slide * lyric_alpha) * row.h;
+                            if slide < 1.0 {
+                                c.draw_text_ex(&self.motion.previous, RectF::new(row.x, row.y + dy - row.h, row.w, row.h),
+                                    18.0, TextWeight::Medium, muted, TextAlign::Left, false, true);
                             }
+                            if let Some(t) = translation {
+                                lyric(c, line, RectF::new(row.x, row.y + dy + 1.0, row.w, 27.0), 19.0);
+                                c.draw_text_ex(t, RectF::new(row.x, row.y + dy + 29.0, row.w, 18.0), 13.0,
+                                    TextWeight::Normal, white.with_alpha(0.5), TextAlign::Left, false, true);
+                            } else {
+                                lyric(c, line, RectF::new(row.x, row.y + dy + 8.0, row.w, row.h - 16.0), 19.0);
+                            }
+                            c.pop_clip();
                         } else {
-                            let hint=if !has_track { "播放后可在这里查看歌词" }
-                                else if has_lyrics { "等待歌词开始" }
-                                else if !cfg.island.auto_lyrics { "支持导入 LRC 歌词" }
-                                else { match lyrics_policy {
-                                    LyricsOnlineDecision::Blocked => "当前应用未允许联网匹配歌词",
+                            c.fill_rounded_rect(band, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.045 * lyric_alpha));
+                            c.stroke_rounded_rect(band.inset(0.5, 0.5), 15.5, Color::rgba(1.0, 1.0, 1.0, 0.06 * lyric_alpha), 1.0);
+                            let ic = RectF::new(band.x + 14.0, band.cy() - 13.0, 26.0, 26.0);
+                            c.fill_circle(ic.cx(), ic.cy(), 13.0, accent.with_alpha(0.14 * lyric_alpha));
+                            c.fill_circle(ic.cx() - 3.0, ic.cy() + 4.0, 2.8, accent.with_alpha(lyric_alpha));
+                            c.fill_rounded_rect(RectF::new(ic.cx() - 0.9, ic.cy() - 7.0, 1.8, 11.5), 0.9, accent.with_alpha(lyric_alpha));
+                            c.fill_rounded_rect(RectF::new(ic.cx() - 0.9, ic.cy() - 7.0, 6.0, 2.0), 1.0, accent.with_alpha(lyric_alpha));
+                            let (head, sub) = if !has_track {
+                                ("暂无播放", "播放音乐后自动同步歌词与封面")
+                            } else if has_lyrics {
+                                ("等待歌词开始", "歌词已同步")
+                            } else if !cfg.island.auto_lyrics {
+                                ("未开启自动歌词", "可导入本地 LRC 歌词")
+                            } else {
+                                match lyrics_policy {
+                                    LyricsOnlineDecision::Blocked => ("当前应用未允许联网匹配歌词", "可导入本地 LRC 歌词"),
                                     _ => match self.lyrics_lookup {
-                                        LyricsLookup::Searching => "正在匹配歌词…",
-                                        LyricsLookup::NoMatch => "未匹配到同步歌词",
-                                        LyricsLookup::Idle => "可导入同步歌词",
+                                        LyricsLookup::Searching => ("正在匹配歌词…", "正在搜索同步歌词"),
+                                        LyricsLookup::NoMatch => ("未匹配到同步歌词", "可导入本地 LRC 歌词"),
+                                        LyricsLookup::Idle => ("暂无同步歌词", "可导入本地 LRC 歌词"),
                                     },
-                                }};
-                            c.draw_text_ex(hint,row,13.5,TextWeight::Normal,white.with_alpha(0.42),TextAlign::Left,false,true);
+                                }
+                            };
+                            let text_w = (band.w - 62.0 - if has_track { 96.0 } else { 10.0 }).max(60.0);
+                            c.push_clip(RectF::new(band.x + 50.0, band.y + 4.0, text_w, band.h - 8.0));
+                            c.draw_text_ex(head, RectF::new(band.x + 50.0, band.y + 5.0, text_w, 18.0), 13.0,
+                                TextWeight::SemiBold, white.with_alpha(0.88 * lyric_alpha), TextAlign::Left, false, true);
+                            c.draw_text_ex(sub, RectF::new(band.x + 50.0, band.y + 23.0, text_w, 16.0), 11.0,
+                                TextWeight::Normal, white.with_alpha(0.42 * lyric_alpha), TextAlign::Left, false, true);
+                            c.pop_clip();
                         }
-                        c.pop_clip();
                         if has_track && lyric_alpha >= 0.95 {
                             let import=RectF::new(band.right()-88.0,band.cy()-16.0,80.0,32.0);
                             let hov=hover_pos.is_some_and(|(x,y)| import.contains(x,y));
-                            c.fill_rounded_rect(import,16.0,accent.with_alpha(if hov {0.18}else{0.08}));
-                            c.stroke_rounded_rect(import.inset(0.4,0.4),16.0,accent.with_alpha(if hov {0.55}else{0.28}),1.0);
+                            c.fill_rounded_rect(import,16.0,accent.with_alpha(if hov {0.20}else{0.10}));
+                            c.stroke_rounded_rect(import.inset(0.4,0.4),16.0,accent.with_alpha(if hov {0.6}else{0.32}),1.0);
                             c.draw_text(if has_lyrics {"更换歌词"} else {"导入歌词"},import,
                                 12.5,TextWeight::SemiBold,accent,TextAlign::Center);
                             hits.push(Hit{rect:import,action:AppAction::PickMediaLyrics});
                         }
                     }
-                    if ph < 208.0 + extra { return; }
+                    if ph < 186.0 + extra { return; }
                     if !has_track && external_subtitle.is_some() {
                         c.draw_text(
                             "由本机字幕接口推送 · 到期自动隐藏",
@@ -1861,7 +1892,7 @@ impl DynamicIslandView {
                     }
                     let ratio=if st.media.dur_sec>1.0{(media_pos/st.media.dur_sec).clamp(0.0,1.0) as f32}else{0.0};
                     // Keep `bar` as the seek hit rect; draw it as a 2 DIP hairline.
-                    let bar=RectF::new(body.x+3.0,band.bottom()+13.0,body.w-6.0,3.5);
+                    let bar=RectF::new(body.x+3.0,band.bottom()+10.0,body.w-6.0,3.5);
                     let line=RectF::new(bar.x,bar.cy()-1.0,bar.w,2.0);
                     c.fill_rounded_rect(line,1.0,white.with_alpha(0.14));
                     if ratio>0.0 {
@@ -1874,9 +1905,9 @@ impl DynamicIslandView {
                             c.fill_circle(line.x+line.w*ratio,line.cy(),if self.seeking.is_some(){5.5}else{4.0},white);
                         }
                     }
-                    if ph < 233.0 + extra { return; }
-                    let control_alpha = reveal(233.0 + extra, 16.0);
-                    let y = band.bottom() + 46.0 - (1.0-control_alpha)*11.0;
+                    if ph < 206.0 + extra { return; }
+                    let control_alpha = reveal(206.0 + extra, 16.0);
+                    let y = band.bottom() + 42.0 - (1.0-control_alpha)*11.0;
                     let white = white.with_alpha(0.96 * control_alpha);
                     if st.media.dur_sec>1.0 {
                         for (sec,x,align) in [(media_pos.min(st.media.dur_sec),body.x+2.0,TextAlign::Left),
@@ -2595,6 +2626,32 @@ mod tests {
             std::thread::sleep(Duration::from_millis(600));
         }
         assert!(v.pill_rect.h > 180.0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "opens a real island window; run on an isolated Windows desktop"]
+    fn island_pure_expanded_media_without_lyrics_or_cover() -> anyhow::Result<()> {
+        use macdesk_gfx::device::RendererMode;
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        cfg.island.enabled = true;
+        cfg.island.placement = "below".into();
+        let mut snap = AppSnapshot::default();
+        snap.media.active = true;
+        snap.media.title = "发现更多精彩视频 - 抖音搜索".into();
+        snap.media.app_name = "抖音".into();
+        snap.media.pos_sec = 1.0;
+        snap.media.dur_sec = 180.0;
+        let mut v = DynamicIslandView::new(1280)?;
+        v.expanded = true;
+        for _ in 0..90 { v.tick(1.0 / 60.0, &cfg, &snap, false); }
+        v.render(&gpu, &cfg, &snap, &Theme::DARK);
+        assert!(v.pill_rect.h > 180.0);
+        // Without the consent prompt the lyric band falls back to the empty-state row.
+        cfg.island.lyrics_ask_unknown = false;
+        v.mark_state_dirty();
+        v.render(&gpu, &cfg, &snap, &Theme::DARK);
         Ok(())
     }
 

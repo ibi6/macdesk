@@ -23,7 +23,7 @@ pub(super) fn art_tile(
     radius: f32,
     accent: Color,
 ) {
-    c.fill_rounded_rect(rect, radius, Color::rgb_u8(26, 27, 34, 1.0));
+    c.fill_rounded_rect(rect, radius, Color::rgb_u8(22, 23, 30, 1.0));
     match (bmp, previous) {
         (Some(b), Some(old)) => {
             c.draw_bitmap_rounded(old, rect, radius, 1.0);
@@ -32,36 +32,53 @@ pub(super) fn art_tile(
         (Some(b), None) => c.draw_bitmap_rounded(b, rect, radius, 1.0),
         (None, Some(old)) => c.draw_bitmap_rounded(old, rect, radius, (1.0 - fade).clamp(0.0, 1.0)),
         (None, None) => {
+            // Beamed eighth-note glyph for tracks without cover art.
             let s = rect.w.min(rect.h);
-            let head = accent.with_alpha(0.85);
-            c.fill_circle(rect.cx() - s * 0.10, rect.cy() + s * 0.15, s * 0.13, head);
-            c.fill_rounded_rect(
-                RectF::new(rect.cx() - s * 0.10 + s * 0.07, rect.cy() - s * 0.24, s * 0.07, s * 0.40),
-                s * 0.035,
-                head,
-            );
+            let cx = rect.cx();
+            let cy = rect.cy();
+            let ink = accent.with_alpha(0.9);
+            let r = s * 0.105;
+            let left = cx - s * 0.13;
+            let right = cx + s * 0.19;
+            c.fill_circle(left, cy + s * 0.17, r, ink);
+            c.fill_circle(right, cy + s * 0.10, r, ink);
+            let stem = s * 0.055;
+            c.fill_rounded_rect(RectF::new(left + r - stem * 0.5, cy - s * 0.19, stem, s * 0.37), stem * 0.5, ink);
+            c.fill_rounded_rect(RectF::new(right + r - stem * 0.5, cy - s * 0.26, stem, s * 0.37), stem * 0.5, ink);
+            c.fill_rounded_rect(RectF::new(left + r - stem * 0.5, cy - s * 0.24, right - left + stem, s * 0.085), s * 0.03, ink);
         }
     }
+    c.stroke_rounded_rect(rect.inset(0.5, 0.5), (radius - 0.5).max(0.0), Color::rgba(1.0, 1.0, 1.0, 0.07), 1.0);
 }
 
-/// Three slim mint bars driven by the live output meter. Bars rest at 3 DIP when
-/// paused/silent so the capsule never collapses its rhythm slot.
+/// Three slim mint bars anchored to a baseline, driven by the live output meter.
+/// Paused/silent playback shows a quiet pause glyph instead, so the slot never
+/// reads as a stray ellipsis.
 pub(super) fn equalizer(
     c: &GlassCanvas<'_>,
     right_x: f32,
-    cy: f32,
+    baseline_y: f32,
     bars: &[f32; 7],
     accent: Color,
     scale: f32,
+    playing: bool,
 ) {
-    let bar_w = 2.4 * scale;
-    let gap = 2.2 * scale;
+    let bar_w = 2.8 * scale;
+    let gap = 2.4 * scale;
     let total = bar_w * 3.0 + gap * 2.0;
     let start = right_x - total;
+    if !playing {
+        let w = 2.6 * scale;
+        let h = 9.0 * scale;
+        let rest = Color::rgba(0.86, 0.88, 0.94, 0.42);
+        c.fill_rounded_rect(RectF::new(start + bar_w * 0.5 - w * 0.5, baseline_y - h, w, h), w * 0.5, rest);
+        c.fill_rounded_rect(RectF::new(right_x - bar_w * 0.5 - w * 0.5, baseline_y - h, w, h), w * 0.5, rest);
+        return;
+    }
     for (i, level) in [bars[4], bars[5], bars[6]].iter().enumerate() {
-        let h = (3.0 + level.clamp(0.0, 1.0) * 8.5) * scale;
+        let h = (2.5 + level.clamp(0.0, 1.0) * 10.5) * scale;
         let x = start + i as f32 * (bar_w + gap);
-        c.fill_rounded_rect(RectF::new(x, cy - h * 0.5, bar_w, h), bar_w * 0.5, accent);
+        c.fill_rounded_rect(RectF::new(x, baseline_y - h, bar_w, h), bar_w * 0.5, accent);
     }
 }
 
@@ -89,7 +106,7 @@ pub(super) fn tab_label(
         true,
     );
     if active {
-        c.fill_rounded_rect(RectF::new(rect.cx() - 2.0, rect.bottom() - 3.0, 4.0, 2.0), 1.0, accent.with_alpha(alpha));
+        c.fill_rounded_rect(RectF::new(rect.cx() - 7.0, rect.bottom() - 3.5, 14.0, 2.5), 1.25, accent.with_alpha(alpha));
     }
 }
 
