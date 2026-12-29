@@ -59,6 +59,8 @@ pub fn open_recycle_bin() {
 pub fn system_tool_target(tool: &str) -> Option<String> {
     Some(match tool {
         "taskmgr" => "taskmgr.exe".into(),
+        "project" => Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32").join("DisplaySwitch.exe").to_string_lossy().into_owned(),
         "settings" => "ms-settings:".into(),
         "control" => "control.exe".into(),
         "devmgmt" => "devmgmt.msc".into(),

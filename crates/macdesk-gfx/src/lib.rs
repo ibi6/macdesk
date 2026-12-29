@@ -1,6 +1,7 @@
 pub mod canvas;
 pub mod device;
 pub mod surface;
+pub mod symbols;
 pub mod theme;
 pub mod widgets_ui;
 

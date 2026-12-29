@@ -398,6 +398,35 @@ pub fn decode_icon_snapshot_bgra(bytes: &[u8], out_dim: u32) -> Option<IconBitma
     }
 }
 
+/// Decode bundled preference artwork on the already COM-initialized UI thread.
+/// It is neither an icon nor a file path. Keep the natural aspect ratio for cover cropping.
+pub fn settings_art_bgra(bytes: &'static [u8]) -> Option<IconBitmap> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height).ok()?;
+        if !(1..=1536).contains(&width) || !(1..=640).contains(&height) {
+            return None;
+        }
+        let source: IWICBitmapSource = frame.into();
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter.Initialize(
+            &source, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None,
+            0.0, WICBitmapPaletteTypeCustom,
+        ).ok()?;
+        let stride = width * 4;
+        let mut pixels = vec![0u8; (stride * height) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+        Some(IconBitmap { width, height, pixels })
+    }
+}
+
 fn extract_indexed_icon_bgra(path: &str, icon_index: i32, out_dim: u32) -> Option<IconBitmap> {
     if path.is_empty() || !Path::new(path).exists() {
         return None;

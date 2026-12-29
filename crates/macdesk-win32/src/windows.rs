@@ -3403,12 +3403,13 @@ pub fn position_window_rect(hwnd_id: isize, target: ScreenRect) {
 }
 
 pub fn snap_foreground_window(layout: SnapLayout) {
+    let _=snap_with_target(layout);
+}
+pub fn snap_with_target(layout:SnapLayout)->Option<(ScreenRect,ScreenRect)>{
     let hwnd = unsafe { GetForegroundWindow() };
     let hid = hwnd_to_isize(hwnd);
-    if hid == 0 {
-        return;
-    }
-    let (_, wa) = get_primary_monitor_rects();
+    if hid == 0 {return None;}
+    let wa = window_monitor_work_area(hid);
     let w = wa.width();
     let h = wa.height();
     let rect = match layout {
@@ -3452,10 +3453,11 @@ pub fn snap_foreground_window(layout: SnapLayout) {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             }
-            return;
+            return Some((wa,wa));
         }
     };
     position_window_rect(hid, rect);
+    Some((wa,rect))
 }
 
 pub fn get_taskbar_auto_hide() -> bool {

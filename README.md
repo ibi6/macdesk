@@ -3,7 +3,7 @@
   <h1>MacDesk</h1>
   <p><strong>纯 Rust + DirectComposition 原生渲染的 Windows 10 / 11 液态玻璃桌面外壳与效率套件</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.8.8-007aff?style=flat-square" alt="Version v1.8.8" />
+    <img src="https://img.shields.io/badge/Version-v1.9.0-007aff?style=flat-square" alt="Version v1.9.0" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20D3D11%20%2F%20DComp-e45a28?style=flat-square&logo=rust" alt="Pure Rust + DirectComposition" />
     <img src="https://img.shields.io/badge/UI-No%20WebView-34c759?style=flat-square" alt="原生界面，无 WebView" />
@@ -34,6 +34,8 @@ MacDesk v1.3.0 完成了从 Electron 到 **纯 Rust + Windows 原生绘图管线
 ## v1.3.0 纯 Rust 重构亮点
 
 以下为 v1.3.0 发布时期的历史对比，未代表当前版本重新实测的结果。当前社区反馈的核对、修复及待验证项见[社区反馈记录](docs/community-feedback-2026-12-10.md)。
+
+[v1.9.0](docs/releases/v1.9.0.md) 整合新版控制中心、启动台、台前驾驶舱、程序坞与设置界面，统一矢量图标并恢复原版蓝色 MacDesk 主标，加入 PURE 灵动岛皮肤、拼音搜索、跳转列表与无线网络控制，并修复预览与更新交接稳定性问题。
 
 [v1.8.8](docs/releases/v1.8.8.md) 整合窗口恢复、每屏帧率、歌词白名单和本机字幕接口，加入默认关闭的最小化动态预览，并降低预览截屏与键盘钩子造成的整机卡顿。
 
@@ -103,7 +105,7 @@ MacDesk 内置纯 MIT 原生外设电量引擎（无需安装厂商驱动、零�
 
 ### 直接下载便携版（推荐）
 
-前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.8.8-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
+前往 [Releases 最新版本](https://github.com/ibi6/macdesk/releases/latest) 下载 **`MacDesk-1.9.0-x64-Portable.zip`**（仅支持 Windows 10 / 11 64 位，解压即用，无需安装任何运行库）：
 
 1. 解压压缩包，双击运行 **`macdesk.exe`** 即可启动。
 2. 正常退出时自动完整恢复 Windows 原生任务栏与色温；若遇到异常退出，`macdesk-guard.exe` 会在毫秒内自动复原，也可随时双击同目录的 **`恢复Windows任务栏.bat`** 手动还原。

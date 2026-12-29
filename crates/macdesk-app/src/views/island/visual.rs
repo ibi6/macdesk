@@ -55,6 +55,7 @@ pub(super) struct Motion {
     last: Option<Instant>,
     pub angle: f32,
     pub bars: [f32; 7],
+    samples: [f32; 7],
     pub arrival: Option<Instant>,
     pub lyric_start: Option<Instant>,
     pub previous: String,
@@ -76,6 +77,7 @@ impl Motion {
         if !visible || !playing {
             self.reset_output();
             self.bars = [0.; 7];
+            self.samples = [0.; 7];
             self.last = None;
             if !transient {
                 return self.due.take().is_some();
@@ -97,8 +99,16 @@ impl Motion {
             }
             if let Some(m) = &self.meter {
                 if let Ok(value) = m.samples.try_recv() {
-                    self.bars.rotate_left(1);
-                    self.bars[6] = value.sqrt();
+                    self.samples.rotate_left(1);
+                    self.samples[6] = value.clamp(0., 1.).sqrt();
+                    // Faster attack than release, independent of the actual polling interval.
+                    for (v, &target) in self.bars.iter_mut().zip(&self.samples) {
+                        let rate = if target > *v { 40. } else { 16. };
+                        *v += (target - *v) * -(-elapsed.max(0.005) * rate).exp_m1();
+                        if *v < 0.002 {
+                            *v = 0.;
+                        }
+                    }
                 }
                 if matches!(
                     m.request.try_send(()),
@@ -283,11 +293,7 @@ impl LyricLayout {
             TextAlign::Right => r.right() - width,
             TextAlign::Center => r.cx() - width * 0.5,
         };
-        let x = if overflow == 0. {
-            aligned_x
-        } else {
-            r.x - pan
-        };
+        let x = if overflow == 0. { aligned_x } else { r.x - pan };
         let rect = RectF::new(x - 2., r.y, width + 4., r.h);
         c.push_clip(r);
         draw(

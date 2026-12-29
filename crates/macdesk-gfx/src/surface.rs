@@ -338,19 +338,22 @@ unsafe fn apply_ime_position(hwnd: HWND, px: i32, py: i32, ph: i32) {
 
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CS_DBLCLKS, CreateCaret, CreateWindowExW, DefWindowProcW, DestroyCaret,
-    DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible, LWA_ALPHA,
-    LoadCursorW, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetCaretPos, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
-    WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    BringWindowToTop, CS_DBLCLKS, ChangeWindowMessageFilterEx, CreateCaret, CreateWindowExW,
+    DefWindowProcW, DestroyCaret, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetWindowLongPtrW,
+    GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsIconic,
+    IsWindowVisible, LWA_ALPHA, LoadCursorW, MSGFLT_ALLOW, RegisterClassExW,
+    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCaretPos,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 const HTTRANSPARENT: isize = -1;
+// Undocumented shell message used to pass global-memory handles (HDROP) across integrity levels.
+const WM_COPYGLOBALDATA: u32 = 0x0049;
 
 pub const WM_APP_TRAY: u32 = WM_USER + 0x42;
 pub const WM_APP_WAKE: u32 = WM_USER + 0x43;
@@ -944,6 +947,9 @@ impl ComposedWindow {
             }
             if spec.accept_drops {
                 DragAcceptFiles(hwnd, true);
+                // MacDesk runs elevated; let Explorer (medium integrity) deliver drops anyway.
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None);
             }
             // Adjust initial physical size for DPI
             let pw = ((spec.width as f32) * dpi_scale).round().max(16.0) as i32;

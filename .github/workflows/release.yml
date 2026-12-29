@@ -107,6 +107,7 @@ jobs:
             Write-Warning "macdesk_trayhook.dll not found; packaging without the optional tray hook."
           }
           Copy-Item "tools/恢复Windows任务栏.bat" "$pkgDir/恢复Windows任务栏.bat"
+          Copy-Item "assets/symbols/lucide/LICENSE" "$pkgDir/Lucide-LICENSE.txt"
           Compress-Archive -Path "$pkgDir/*" -DestinationPath $zipPath -Force
 
           $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()

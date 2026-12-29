@@ -1,3 +1,4 @@
+mod choreo;
 mod pure;
 mod visual;
 #[cfg(test)]
@@ -19,20 +20,9 @@ use macdesk_gfx::theme::{Color, Theme};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-// Only the island uses this motion profile. Keep the Dock spring unchanged.
-fn animate_axis(axis: &mut Spring, target: f32, dt: f32) -> bool {
-    if axis.target != target && (target - axis.value) * axis.velocity < 0.0 {
-        axis.velocity *= 0.30;
-    }
-    let changed = axis.target != target;
-    axis.set_target(target);
-    if !changed && axis.velocity == 0.0 && axis.value == target { return false; }
-    let dt = dt.clamp(0.0005, 0.05);
-    let steps = (dt * 240.0).ceil() as usize;
-    for _ in 0..steps {
-        if !axis.step(dt / steps as f32) { break; }
-    }
-    true
+#[cfg(test)]
+fn animate_axis(s:&mut Spring,target:f32,dt:f32)->bool{
+    choreo::axis(s,target,dt,25.,0.79,0.045)
 }
 
 struct Hit {
@@ -70,7 +60,6 @@ const SUBTITLE_BAND_MIN_H: f32 = 46.0;
 const SUBTITLE_BAND_MAX_H: f32 = 360.0;
 const ISLAND_MEDIA_BASE_H: f32 = 252.0;
 const ISLAND_MEDIA_BAND_BASE_H: f32 = 46.0;
-const ISLAND_WINDOW_HEIGHT_SLACK: f32 = 18.0;
 const SUBTITLE_SCROLL_SPEED: f32 = 28.0;
 const SUBTITLE_SCROLL_TOP_HOLD: f32 = 1.4;
 const SUBTITLE_SCROLL_BOTTOM_HOLD: f32 = 1.4;
@@ -190,6 +179,7 @@ pub struct DynamicIslandView {
     osd_banner: Option<IslandOsdBanner>,
     waiting: Vec<IslandOsdBanner>,
     motion: visual::Motion,
+    flow: choreo::Flow,
     lyric_layout: visual::LyricLayout,
     latest_notification: Option<(i64, i64)>,
     pending_wechat: Option<(u32, Instant)>,
@@ -271,6 +261,7 @@ impl DynamicIslandView {
             osd_banner: None,
             waiting: Vec::new(),
             motion: visual::Motion::default(),
+            flow: choreo::Flow::default(),
             lyric_layout: visual::LyricLayout::default(),
             latest_notification: None,
             pending_wechat: None,
@@ -393,6 +384,8 @@ impl DynamicIslandView {
         self.media_sample_at = Instant::now();
         self.lyric_refresh_at = None;
         if track_changed {
+            self.flow.cue();
+            self.flow.color(choreo::MINT);
             self.motion.angle = 0.0;
             self.motion.previous.clear();
             self.lyric_layout = visual::LyricLayout::default();
@@ -739,6 +732,7 @@ impl DynamicIslandView {
 
     pub fn set_cover(&mut self, pixels: Option<Vec<u8>>) {
         if self.previous_cover.is_some() { self.fade_at = Some(Instant::now()); }
+        self.flow.color(pixels.as_deref().map(choreo::swatch).unwrap_or(choreo::MINT));
         self.cover = pixels;
         self.dirty |= self.needs_cover();
     }
@@ -762,6 +756,7 @@ impl DynamicIslandView {
         let kind = banner.kind;
         if self.osd_banner.as_ref().is_none_or(|old| old.kind != kind || old.label != banner.label) {
             self.motion.arrival = Some(Instant::now());
+            self.flow.cue();
         }
         if let Some(old) = self.osd_banner.replace(banner) {
             if old.kind < kind && old.expires_at > Instant::now() {
@@ -877,6 +872,11 @@ impl DynamicIslandView {
         let ly = gy - win_ly;
         let inside = self.pill_rect.inset(-4.0, -2.0).contains(lx, ly);
         self.win.set_click_through(!inside && self.seeking.is_none());
+        // The first message can be missing while the window is still click-through.
+        if inside && self.hover_pos.is_none() && self.win.visible {
+            self.hover_pos=Some((lx,ly));
+            self.dirty=true;
+        }
         if !inside && self.hover_pos.is_some() {
             self.hover_pos = None;
             if self.expanded && self.last_hover_sig.take().is_some_and(|(k, _)| k != 0) {
@@ -1065,6 +1065,7 @@ impl DynamicIslandView {
             self.waiting.retain(|b| b.expires_at > now);
             self.waiting.sort_by_key(|b| b.kind);
             self.osd_banner = self.waiting.pop();
+            if self.osd_banner.is_some(){ self.flow.cue(); }
             self.motion.arrival = Some(now);
             self.mark_state_dirty();
         }
@@ -1189,7 +1190,7 @@ impl DynamicIslandView {
                 if self.active_tab == "media" {
                     self.expanded_media_panel_height(now)
                 } else {
-                    ISLAND_MEDIA_BASE_H
+                    choreo::AUX_HEIGHT
                 },
             )
         } else if let Some(ref osd) = self.osd_banner {
@@ -1206,15 +1207,19 @@ impl DynamicIslandView {
             (self.cached_compact_w, 30.0)
         };
 
-        if style.reduced_motion {
-            self.dirty |= self.w_spring.value != target_w || self.h_spring.value != target_h;
-            self.w_spring.snap(target_w);
-            self.h_spring.snap(target_h);
-            return false;
-        }
-        let dt = dt * style.speed.clamp(75,125) as f32 / 100.0;
-        animating |= animate_axis(&mut self.w_spring, target_w, dt);
-        animating |= animate_axis(&mut self.h_spring, target_h, dt);
+        let over = self.hover_pos.is_some() && self.osd_banner.is_none()
+            && !self.compact_subtitle_slot && !self.hover_blocked;
+        let tab = self.expanded.then(||self.tab_hits.iter().position(|(_,id)|id==&self.active_tab))
+            .flatten().map(|i|i as f32);
+        let level = self.osd_banner.as_ref().filter(|b|!self.expanded && b.kind>=BannerKind::Control)
+            .map(|b|if b.muted {0.}else{b.pct as f32/100.});
+        let still=style.reduced_motion || !visible;
+        let step=dt * style.speed.clamp(75,125) as f32 / 100.0;
+        let changed=self.flow.advance(&mut self.w_spring,&mut self.h_spring,
+            step,target_w,target_h,self.expanded,over,tab,level,still);
+        self.dirty |= changed;
+        if still {return false;}
+        animating |= changed;
         if animating {
             self.dirty = true;
         }
@@ -1258,7 +1263,7 @@ impl DynamicIslandView {
             if self.active_tab == "media" {
                 self.expanded_media_panel_height(now)
             } else {
-                ISLAND_MEDIA_BASE_H
+                choreo::AUX_HEIGHT
             }
         } else if let Some(ref osd) = self.osd_banner {
             if osd.kind <= BannerKind::Headphones || osd.is_warning {
@@ -1269,13 +1274,7 @@ impl DynamicIslandView {
         } else {
             self.compact_subtitle_pill_height(now)
         };
-        let max_pill_h = self.h_spring.value.max(target_pill_h);
-        let slack = if max_pill_h > 44.0 || self.expanded {
-            ISLAND_WINDOW_HEIGHT_SLACK
-        } else {
-            12.0
-        };
-        let target_win_h = ((max_pill_h + slack).ceil() as i32).max(Self::WIN_H_COMPACT);
+        let target_win_h=choreo::backing(self.win.height,self.h_spring.value,target_pill_h,self.expanded);
         let phys_w = (Self::WIN_W as f32 * dpi).round() as i32;
         self.win.set_bounds(
             ((self.screen_w - phys_w) / 2).max(0),
@@ -1306,18 +1305,22 @@ impl DynamicIslandView {
         } else {
             ISLAND_MAX_WIDTH
         };
-        let pw = self.w_spring.value.clamp(120.0, width_limit);
+        let over=self.flow.hover();
+        let pop=self.flow.pop;
+        let energy=self.flow.activity;
+        let pw=(self.w_spring.value+pop*if self.expanded{3.0}else{10.0}).clamp(120.,width_limit.max(120.));
         let max_media_h = ISLAND_MEDIA_BASE_H
             + (SUBTITLE_BAND_MAX_H - ISLAND_MEDIA_BAND_BASE_H);
-        let compact_subtitle_h = self.compact_subtitle_pill_height(now);
+        // The incoming tab can be shorter than the outgoing one. Clip only
+        // to the *global* bound so the spring gets to finish the height change.
         let max_height = if fit_top {
             28.0
-        } else if self.active_tab == "media" {
-            max_media_h
         } else {
-            212.0_f32.max(compact_subtitle_h)
+            (max_media_h + 8.0).max(self.compact_subtitle_pill_height(now))
         };
-        let ph = self.h_spring.value.clamp(28.0, max_height);
+        let ph = (self.h_spring.value+if self.expanded{0.}else{pop*1.8}).clamp(28.0,max_height);
+        let opening=choreo::ramp(ph,36.,148.);
+        let [hx,hy,edge]=choreo::hero(ph,pop);
         let px = (Self::WIN_W as f32 - pw) * 0.5;
         let py = 2.0;
         let pill = RectF::new(px, py, pw, ph);
@@ -1360,17 +1363,38 @@ impl DynamicIslandView {
         let highlighted = self.lyrics.as_ref().and_then(|l| l.highlighted_units(media_pos));
         let current_lyric = self.current_lyric.as_deref();
         let hover_pos = self.hover_pos;
-        let mut hits = Vec::new();
-        let mut tab_hits = Vec::new();
+        let mut hits = std::mem::take(&mut self.hits);
+        let mut tab_hits = std::mem::take(&mut self.tab_hits);
+        hits.clear();
+        tab_hits.clear();
 
-        let accent = pure::ACCENT;
+        let [red,green,blue]=self.flow.accent;
+        let on_media=if self.expanded{active_tab=="media"}else{slot.slot=="media"};
+        let accent = match osd_opt.filter(|_| !self.expanded).map(|b|b.kind){
+            Some(BannerKind::Battery)=>Color::rgb_u8(255,122,88,1.),
+            Some(BannerKind::Wechat)=>Color::rgb_u8(79,229,153,1.),
+            Some(BannerKind::Message)=>Color::rgb_u8(122,186,255,1.),
+            Some(BannerKind::Control|BannerKind::Output|BannerKind::Headphones)=>Color::rgb_u8(141,208,255,1.),
+            _ if on_media || osd_opt.is_some_and(|b|b.kind==BannerKind::Track)=>Color::rgba(red,green,blue,1.),
+            _=>pure::ACCENT,
+        };
+        let level=self.flow.level.value.clamp(0.,1.);
+        let idx=tabs.iter().position(|t|t.id==active_tab).unwrap_or(0) as f32;
+        let rail=self.flow.rail(idx).clamp(0.,tabs.len().saturating_sub(1) as f32);
+        let pull=(idx-rail).clamp(-1.,1.);
+        let hero=RectF::new(px+hx,py+hy,edge,edge);
+        let cover_radius=(edge*0.268).min(15.);
+        let hero_path=active_tab=="media" && (self.expanded || self.compact_media_slot)
+            && osd_opt.is_none() && !self.compact_subtitle_slot;
+        let pause_motion=cfg.island.appearance.reduced_motion;
+        let signal=if pause_motion{0.}else{self.motion.bars[6].clamp(0.,1.)};
         let arrival = if cfg.island.appearance.reduced_motion { 1.0 } else { visual::phase(self.motion.arrival, 0.36) };
         let slide = if st.media.playing && !cfg.island.appearance.reduced_motion { visual::phase(self.motion.lyric_start, 0.24) } else { 1.0 };
         let mut lyric = |c: &GlassCanvas<'_>, text: &str, rect: RectF, size: f32| {
             self.lyric_layout.draw_aligned(c, text, rect, highlighted, st.media.playing, accent, size, TextAlign::Left);
         };
         let mut draw = |c: &mut GlassCanvas<'_>| {
-            let radius = if is_expanded { (cfg.island.appearance.radius.clamp(14,34) as f32).min(ph * 0.5) } else { ph * 0.5 };
+            let radius=choreo::radius(ph,cfg.island.appearance.radius.clamp(14,34) as f32);
             if !fit_top {
                 c.fill_rounded_rect(
                     RectF::new(pill.x - 1.0, pill.y + 3.0, pill.w + 2.0, pill.h + 1.0),
@@ -1378,19 +1402,27 @@ impl DynamicIslandView {
                     Color::rgba(0.0, 0.0, 0.0, 0.34),
                 );
             }
-            // PURE surface: one flat near-black fill and one hairline rim. No colour
-            // tint, no gloss, no gradient — the cover art is the only colour on screen.
-            c.fill_rounded_rect(pill, radius, pure::BG);
-            c.stroke_gradient_rounded_rect(pill.inset(0.5, 0.5), radius,
-                Color::rgba(1.0, 1.0, 1.0, 0.14), Color::rgba(1.0, 1.0, 1.0, 0.05), 1.0);
-
+            // Static gradient endpoints keep the brush cache bounded. Dynamic
+            // colour uses the shared solid brush, including the short accent pulse.
+            c.fill_gradient_rounded_rect(pill,radius,Color::rgb_u8(17,18,25,1.),pure::BG);
+            let tint=0.038*opening+0.055*over+0.083*energy+signal*0.022;
+            if tint>0.002 {c.fill_rounded_rect(pill,radius,accent.with_alpha(tint));}
+            c.stroke_gradient_rounded_rect(pill.inset(0.5,0.5), (radius-0.5).max(1.),
+                Color::rgba(1.,1.,1.,0.19),Color::rgba(1.,1.,1.,0.055),1.);
+            let rim=0.27*over+energy*0.46;
+            if rim>0.01 {
+                c.stroke_rounded_rect(pill.inset(0.85,0.85),radius-0.85,accent.with_alpha(rim),1.35);
+            }
+            if hero_path{
+                pure::art_tile(c,cover.as_ref(),previous.as_ref(),fade,hero,cover_radius,accent);
+            }
             let white = Color::rgba(0.98, 0.98, 1.0, 0.96);
             let muted = Color::rgba(0.86, 0.88, 0.94, 0.52);
 
             if !is_expanded {
                 if let Some(banner) = osd_opt.filter(|b| b.kind <= BannerKind::Headphones) {
-                    let side = (pill.h - 8.0).clamp(18.0, 30.0) * (0.75 + arrival * 0.25);
-                    let icon = RectF::new(pill.x + 7.0, pill.cy() - side * 0.5, side, side);
+                    let side = (pill.h - 8.0).clamp(18.0, 30.0) * (0.79 + arrival * 0.21 + 0.09*pop);
+                    let icon = RectF::new(pill.x + 7.0+pop*2.0, pill.cy() - side * 0.5, side, side);
                     let mut right = pill.right() - 14.0;
                     match banner.kind {
                         BannerKind::Wechat => {
@@ -1439,15 +1471,14 @@ impl DynamicIslandView {
                             for j in [-1.0,0.0,1.0] { c.fill_circle(icon.cx()+j*5.0,icon.cy(),1.4,pure::INK); }
                         }
                     }
-                    let r = RectF::new(icon.right()+8.0, pill.y+(1.0-arrival)*5.0,
-                        (right-icon.right()-8.0).max(1.0), pill.h);
+                    let r = RectF::new(icon.right()+8.0+(1.0-arrival)*10.0, pill.y+(1.0-arrival)*5.0,
+                        (right-icon.right()-8.0-(1.0-arrival)*10.0).max(1.0), pill.h);
                     c.push_clip(r);
                     c.draw_text_ex(&banner.label, r, 14.0, TextWeight::SemiBold,
                         white.with_alpha(0.45+0.55*arrival), TextAlign::Left, false, true);
                     c.pop_clip();
                 } else if let Some(osd) = osd_opt {
-                    // PURE OSD: label on the left, a 4 DIP hairline bar, the value
-                    // on the right. White fill; danger only for muted/warning.
+                    // The label follows hardware immediately. The fill catches up smoothly.
                     let label_w = if osd.is_warning { 132.0_f32 } else { 64.0_f32 }
                         .min((pill.w - 108.0).max(34.0));
                     c.draw_text_ex(
@@ -1462,18 +1493,20 @@ impl DynamicIslandView {
                     );
                     let bar_x = pill.x + 20.0 + label_w;
                     let bar_w = (pill.right() - 54.0 - bar_x).max(40.0);
-                    let bar = RectF::new(bar_x, pill.cy() - 2.0, bar_w, 4.0);
+                    let thickness=4.+1.5*energy;
+                    let bar = RectF::new(bar_x,pill.cy()-thickness*0.5,bar_w,thickness);
                     c.fill_rounded_rect(bar, 2.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
                     let fill_col = if osd.muted || osd.is_warning {
                         theme.danger
                     } else {
-                        Color::rgba(0.98, 0.98, 1.0, 0.96)
+                        accent
                     };
-                    c.fill_rounded_rect(
-                        RectF::new(bar.x, bar.y, bar.w * (osd.pct as f32 / 100.0), bar.h),
-                        2.0,
-                        fill_col,
-                    );
+                    if level>0.001{
+                        c.fill_rounded_rect(RectF::new(bar.x,bar.y,bar.w*level,bar.h),thickness*0.5,fill_col);
+                        if energy>0.01{
+                            c.fill_circle(bar.x+bar.w*level,bar.cy(),3.5+energy*2.,fill_col.with_alpha(0.22*energy));
+                        }
+                    }
                     let pct_str = if osd.muted {
                         "静音".to_string()
                     } else {
@@ -1489,16 +1522,17 @@ impl DynamicIslandView {
                     );
                 } else {
                     if slot.slot == "media" {
-                        // PURE collapsed capsule: rounded-square cover, left-aligned
-                        // title/lyric, three mint bars, hairline progress on the rim.
-                        let d = (pill.h - 7.0).clamp(19.0, 25.0);
-                        let art = RectF::new(pill.x + 5.0, pill.cy() - d * 0.5, d, d);
-                        pure::art_tile(c, cover.as_ref(), previous.as_ref(), fade, art, d * 0.29, accent);
+                        let art=if hero_path{hero}else{
+                            let d=(pill.h-7.).clamp(19.,25.);
+                            let b=RectF::new(pill.x+5.,pill.cy()-d*0.5,d,d);
+                            pure::art_tile(c,cover.as_ref(),previous.as_ref(),fade,b,d*0.29,accent);
+                            b
+                        };
                         pure::equalizer(c, pill.right() - 15.0, pill.cy() + 5.5, &self.motion.bars, accent, 1.0, st.media.playing);
                         let r = RectF::new(
                             art.right() + 9.0,
                             pill.y,
-                            (pill.right() - 26.0 - art.right() - 9.0).max(1.0),
+                            (pill.right() - 40.0 - art.right() - 9.0).max(1.0),
                             pill.h,
                         );
                         c.push_clip(r);
@@ -1515,7 +1549,7 @@ impl DynamicIslandView {
                         c.pop_clip();
                         if st.media.active && st.media.dur_sec > 1.0 {
                             let ratio = (media_pos / st.media.dur_sec).clamp(0.0, 1.0) as f32;
-                            let track = RectF::new(pill.x + 16.0, pill.bottom() - 4.0, pill.w - 32.0, 1.5);
+                            let track = RectF::new(art.right()+9.,pill.bottom()-4.,r.w,1.5);
                             c.fill_rounded_rect(track, 0.75, Color::rgba(1.0, 1.0, 1.0, 0.12));
                             if ratio > 0.0 {
                                 c.fill_rounded_rect(
@@ -1623,12 +1657,35 @@ impl DynamicIslandView {
                 return;
             }
 
+            // A single text run tracks the cover, even when reversing mid-frame.
+            let follows_cover = hero_path && st.media.active && !st.media.title.is_empty();
+            if hero_path {
+                let [blend, text_y, meter_y] = choreo::bridge(ph);
+                if follows_cover {
+                    let x = hero.right() + 9. + 7. * blend;
+                    let rect = RectF::new(x, py + text_y - 14., (pill.right() - x - 52.).max(1.), 28.);
+                    c.push_clip(rect);
+                    c.draw_text_ex(&st.media.title, rect, 13. + 6. * blend,
+                        TextWeight::Bold, white, TextAlign::Left, false, true);
+                    c.pop_clip();
+                }
+                let scale = 1. + 0.15 * blend;
+                pure::equalizer(c, pill.right() - 15. - 7. * blend, py + meter_y + 5.5 * scale,
+                    &self.motion.bars, accent, scale, st.media.playing);
+            }
             // ---- Expanded Multi-Tab Panel ----
-            let reveal = |start: f32, span: f32| ((ph - start) / span).clamp(0.0,1.0);
-            let tab_alpha = reveal(60.0, 34.0);
+            let tab_alpha = if hero_path {choreo::ramp(ph,109.,148.)} else {choreo::ramp(ph,60.,102.)};
             let tab_y = pill.y + 10.0 + (1.0 - tab_alpha) * 4.0;
             let mut tx = pill.x + 12.0;
             let tab_w = ((pill.w - 24.0) / tabs.len().max(1) as f32).max(1.0);
+            if tab_alpha>0.001 && !tabs.is_empty(){
+                let cx=tx+(rail+0.5)*tab_w;
+                let span=(14.+pull.abs()*13.).min(tab_w-1.);
+                let dot=RectF::new(cx-span*0.5,tab_y+22.,span,2.6);
+                c.fill_rounded_rect(dot,1.3,accent.with_alpha(tab_alpha));
+                let chip=RectF::new(cx-tab_w*0.5+2.,tab_y,tab_w-4.,20.);
+                c.fill_rounded_rect(chip,9.,accent.with_alpha(tab_alpha*0.11));
+            }
             for t in &tabs {
                 let tr = RectF::new(tx, tab_y, tab_w, 26.0);
                 let active = t.id == active_tab;
@@ -1638,18 +1695,18 @@ impl DynamicIslandView {
                 tx += tab_w;
             }
 
-            let body = RectF::new(pill.x + 20.0, pill.y + 44.0, pill.w - 40.0, pill.h - 58.0);
-            if active_tab != "media" && ph < 208.0 { return; }
+            let body = RectF::new(pill.x + 20.0 + pull*8., pill.y + 44.0, pill.w - 40.0, pill.h - 58.0);
+            if active_tab != "media" && ph < choreo::AUX_HEIGHT - 4.0 { return; }
             match active_tab.as_str() {
                 "media" => {
                     if ph < 104.0 || pw < 350.0 { return; }
                     let has_track = st.media.active && !st.media.title.is_empty();
-                    let meta_alpha = reveal(104.0, 30.0);
-                    let inset = (1.0 - meta_alpha) * 20.0;
-                    // Hero: 84 DIP rounded-square cover, mint eyebrow, 19 DIP title.
-                    let art = RectF::new(body.x, body.y, 84.0, 84.0).inset(inset, inset);
-                    pure::art_tile(c, cover.as_ref(), previous.as_ref(), fade, art, 22.0, accent);
-                    let x = body.x + 100.0;
+                    let meta_alpha=choreo::ramp(ph,104.,149.);
+                    if !hero_path {
+                        pure::art_tile(c,cover.as_ref(),previous.as_ref(),fade,hero,cover_radius,accent);
+                    }
+                    let offset = if hero_path { 0. } else { (1. - meta_alpha) * 12. };
+                    let x = body.x + 100. + offset + pop * 2.;
                     let meta_w = body.right() - x - 30.0;
                     let title = if has_track { &st.media.title }
                         else if external_subtitle.is_some() { "外部字幕" }
@@ -1662,19 +1719,23 @@ impl DynamicIslandView {
                         else if let Some((_, _, source, _, _, _)) = &external_subtitle {
                             if source.is_empty() { "通过本机字幕接口推送" } else { source.as_str() }
                         } else { "播放音乐后自动同步" };
-                    let eyebrow = if has_track { "正在播放" }
+                    let eyebrow = if has_track && !st.media.playing { "已暂停" } else if has_track { "正在播放" }
                         else if external_subtitle.is_some() { "外部字幕" }
                         else { "媒体" };
                     let metadata = RectF::new(x, body.y + 2.0, meta_w, 80.0);
                     c.push_clip(metadata);
                     c.draw_text_ex(eyebrow, RectF::new(x, body.y + 2.0, meta_w, 14.0),
                         10.0, TextWeight::SemiBold, accent.with_alpha(0.9 * meta_alpha), TextAlign::Left, false, true);
-                    c.draw_text_ex(title, RectF::new(x, body.y + 19.0, meta_w, 28.0),
-                        19.0, TextWeight::Bold, white.with_alpha(meta_alpha), TextAlign::Left, false, true);
+                    if !follows_cover {
+                        c.draw_text_ex(title, RectF::new(x, body.y + 19.0, meta_w, 28.0),
+                            19.0, TextWeight::Bold, white.with_alpha(meta_alpha), TextAlign::Left, false, true);
+                    }
                     c.draw_text_ex(artist, RectF::new(x, body.y + 48.0, meta_w, 20.0),
                         12.5, TextWeight::Medium, white.with_alpha(0.5 * meta_alpha), TextAlign::Left, false, true);
                     c.pop_clip();
-                    pure::equalizer(c, body.right() - 2.0, body.y + 82.0, &self.motion.bars, accent, 1.15, st.media.playing);
+                    if !hero_path {
+                        pure::equalizer(c, body.right() - 2.0, body.y + 47.3, &self.motion.bars, accent, 1.15, st.media.playing);
+                    }
 
                     let subtitle_layout = external_subtitle
                         .as_ref()
@@ -1688,7 +1749,7 @@ impl DynamicIslandView {
                     let band_reveal_at = 160.0 + extra;
                     if ph < band_reveal_at { return; }
                     let band = RectF::new(body.x, body.y + 92.0, body.w, external_band_h);
-                    let lyric_alpha = reveal(band_reveal_at, 22.0);
+                    let lyric_alpha=choreo::ramp(ph,band_reveal_at,band_reveal_at+22.);
                     if external_subtitle.is_some() {
                         c.fill_rounded_rect(band, 16.0, white.with_alpha(0.05 * lyric_alpha));
                     }
@@ -1883,8 +1944,9 @@ impl DynamicIslandView {
                             hits.push(Hit{rect:import,action:AppAction::PickMediaLyrics});
                         }
                     }
-                    if ph < 186.0 + extra { return; }
+                    if ph < 197.0 + extra { return; }
                     if !has_track && external_subtitle.is_some() {
+                        if ph < 230.0 + extra { return; }
                         c.draw_text(
                             "由本机字幕接口推送 · 到期自动隐藏",
                             RectF::new(body.x, band.bottom()+23.0, body.w, 24.0),
@@ -1899,12 +1961,13 @@ impl DynamicIslandView {
                     // Keep `bar` as the seek hit rect; draw it as a 2 DIP hairline.
                     let bar=RectF::new(body.x+3.0,band.bottom()+10.0,body.w-6.0,3.5);
                     let line=RectF::new(bar.x,bar.cy()-1.0,bar.w,2.0);
-                    c.fill_rounded_rect(line,1.0,white.with_alpha(0.14));
+                    let seek_alpha = choreo::ramp(ph, 197.0 + extra, 212.0 + extra);
+                    c.fill_rounded_rect(line,1.0,white.with_alpha(0.14 * seek_alpha));
                     if ratio>0.0 {
-                        c.fill_rounded_rect(RectF::new(line.x,line.y,line.w*ratio,line.h),1.0,accent);
+                        c.fill_rounded_rect(RectF::new(line.x,line.y,line.w*ratio,line.h),1.0,accent.with_alpha(seek_alpha));
                     }
                     let hover_bar = hover_pos.is_some_and(|(hx, hy)| bar.inset(0.0, -8.0).contains(hx, hy));
-                    if st.media.seekable && has_track && self.expanded {
+                    if st.media.seekable && has_track && self.expanded && seek_alpha >= 0.95 {
                         seek_rect = Some(bar);
                         if self.seeking.is_some() || hover_bar {
                             c.fill_circle(line.x+line.w*ratio,line.cy(),if self.seeking.is_some(){5.5}else{4.0},white);
@@ -1914,7 +1977,7 @@ impl DynamicIslandView {
                     // (bottom = pill.y + 244); alpha hits 0.95 at ph >= 236 + 15.2 = 251.2,
                     // so the controls are only pushed once the pill can contain them.
                     if ph < 236.0 + extra { return; }
-                    let control_alpha = reveal(236.0 + extra, 16.0);
+                    let control_alpha = choreo::ramp(ph,236.+extra,252.+extra);
                     let y = band.bottom() + 42.0 - (1.0-control_alpha)*11.0;
                     let white = white.with_alpha(0.96 * control_alpha);
                     if st.media.dur_sec>1.0 {
@@ -1925,7 +1988,7 @@ impl DynamicIslandView {
                                 11.0,TextWeight::Medium,Color::rgba(0.92,0.94,1.0,0.5*control_alpha),align);
                         }
                     }
-                    for (rect,action) in pure::transport(c,body.cx(),y,40.0,hover_pos,st.media.playing,
+                    for (rect,action) in pure::transport(c,body.cx(),y,34.+6.*control_alpha,hover_pos,st.media.playing,
                         white,accent) {
                         if control_alpha >= 0.95 { hits.push(Hit{rect,action:AppAction::MediaControl(action)}); }
                     }
@@ -2128,6 +2191,7 @@ impl DynamicIslandView {
         if !self.expanded {
             hits.clear();
             tab_hits.clear();
+            seek_rect=None;
         }
         self.seek_rect = seek_rect;
         self.hits = hits;

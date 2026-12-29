@@ -1,3 +1,5 @@
+#[path = "dock_tint.rs"]
+mod dock_tint;
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use std::cell::RefCell;
@@ -86,6 +88,7 @@ struct TextFormatKey {
 }
 
 struct IconBitmapEntry {
+    tint: Option<[u8; 3]>,
     bmp: ID2D1Bitmap1,
     /// Uploaded pixel size; `0` for baked sprites. A different size replaces the entry so
     /// DPI-dependent icon requests (96 / 112 / 144 px) never reuse a stale resolution.
@@ -170,6 +173,7 @@ pub struct GpuDevice {
     pub noise_brush: RefCell<Option<ID2D1BitmapBrush1>>,
     pub wall_brush: RefCell<Option<(u64, ID2D1BitmapBrush1, f32, f32)>>,
     pub round_stroke_style: Option<ID2D1StrokeStyle>,
+    pub(crate) symbols: RefCell<crate::symbols::SymbolCache>,
     pub renderer_mode: RendererMode,
     pub renderer_name: String,
     text_formats: Mutex<HashMap<TextFormatKey, IDWriteTextFormat>>,
@@ -419,6 +423,7 @@ impl GpuDevice {
                 noise_brush: RefCell::new(None),
                 wall_brush: RefCell::new(None),
                 round_stroke_style,
+                symbols: RefCell::new(crate::symbols::SymbolCache::default()),
                 renderer_mode: actual_mode,
                 renderer_name,
                 text_formats: Mutex::new(HashMap::with_capacity(32)),
@@ -649,6 +654,7 @@ impl GpuDevice {
                 .render_ctx
                 .CreateBitmap(sz, Some(pixels.as_ptr() as *const _), width * 4, &props)
                 .ok()?;
+            let tint = dock_tint::sample(width, height, pixels);
             let mut pool = self.icon_bitmaps.lock();
             pool.evict_lru_if_needed();
             pool.clock = pool.clock.wrapping_add(1);
@@ -657,6 +663,7 @@ impl GpuDevice {
             pool.entries.insert(
                 key.to_string(),
                 IconBitmapEntry {
+                    tint,
                     bmp: bmp.clone(),
                     width,
                     height,
@@ -673,12 +680,17 @@ impl GpuDevice {
     }
 
     pub fn get_cached_bitmap(&self, key: &str) -> Option<ID2D1Bitmap1> {
+        self.cached_icon_with_tint(key).map(|(bitmap, _)| bitmap)
+    }
+
+    /// Retrieve image and its immutable accent under the same LRU lock.
+    pub fn cached_icon_with_tint(&self, key: &str) -> Option<(ID2D1Bitmap1, Option<[u8; 3]>)> {
         let mut pool = self.icon_bitmaps.lock();
         pool.clock = pool.clock.wrapping_add(1);
         let now = pool.clock;
         pool.entries.get_mut(key).map(|e| {
             e.last_used = now;
-            e.bmp.clone()
+            (e.bmp.clone(), e.tint)
         })
     }
 
@@ -690,6 +702,7 @@ impl GpuDevice {
         pool.entries.insert(
             key.to_string(),
             IconBitmapEntry {
+                tint: None,
                 bmp,
                 width: 0,
                 height: 0,

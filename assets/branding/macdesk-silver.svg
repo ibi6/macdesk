@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="silver" x1="88" y1="28" x2="410" y2="494" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E4E7EB"/>
+      <stop offset=".32" stop-color="#CDD2D9"/>
+      <stop offset=".65" stop-color="#ADB5C0"/>
+      <stop offset="1" stop-color="#979FAB"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="68" y1="36" x2="448" y2="488" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity=".85"/>
+      <stop offset=".48" stop-color="#E5E9EE" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#606976" stop-opacity=".65"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="152" y1="28" x2="344" y2="486" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity=".27"/>
+      <stop offset=".48" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="1" stop-color="#F3F5F8" stop-opacity=".08"/>
+    </linearGradient>
+    <linearGradient id="rear" x1="-130" y1="-112" x2="76" y2="104" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#89929F"/>
+      <stop offset=".5" stop-color="#6E7887"/>
+      <stop offset="1" stop-color="#535F70"/>
+    </linearGradient>
+    <linearGradient id="front" x1="-54" y1="-2" x2="162" y2="200" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E6E9ED"/>
+      <stop offset=".42" stop-color="#CED4DC"/>
+      <stop offset="1" stop-color="#A7B1BF"/>
+    </linearGradient>
+    <linearGradient id="paneRim" x1="-98" y1="-110" x2="148" y2="214" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F7F9FC" stop-opacity=".88"/>
+      <stop offset=".55" stop-color="#E7EBF2" stop-opacity=".58"/>
+      <stop offset="1" stop-color="#657184" stop-opacity=".58"/>
+    </linearGradient>
+    <linearGradient id="frontSheen" x1="-60" y1="0" x2="80" y2="182" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity=".18"/>
+      <stop offset=".6" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="bodyShadow" x="0" y="0" width="512" height="512" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="7" stdDeviation="6" flood-color="#182231" flood-opacity=".2"/>
+    </filter>
+    <filter id="paneShadow" x="-184" y="-148" width="400" height="396" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="6" stdDeviation="5" flood-color="#263140" flood-opacity=".3"/>
+    </filter>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#silver)" filter="url(#bodyShadow)"/>
+  <rect x="25.5" y="25.5" width="461" height="461" rx="106.5" stroke="url(#rim)" stroke-width="3"/>
+  <rect x="29.5" y="29.5" width="453" height="453" rx="103" fill="url(#sheen)" stroke="#EFF2F6" stroke-opacity=".25"/>
+  <g transform="translate(256 232) skewY(-14)">
+    <rect x="-150" y="-116" width="232" height="210" rx="31" fill="url(#rear)" filter="url(#paneShadow)"/>
+    <rect x="-149" y="-115" width="230" height="208" rx="30" stroke="url(#paneRim)" stroke-width="2"/>
+    <rect x="-144" y="-110" width="220" height="198" rx="26" stroke="#142135" stroke-opacity=".14"/>
+    <rect x="-62" y="-4" width="232" height="208" rx="31" fill="url(#front)" filter="url(#paneShadow)"/>
+    <rect x="-60.5" y="-2.5" width="229" height="205" rx="29.5" stroke="url(#paneRim)" stroke-width="3"/>
+    <rect x="-56" y="2" width="220" height="196" rx="26" fill="url(#frontSheen)" stroke="#F4F7FC" stroke-opacity=".28"/>
+  </g>
+</svg>

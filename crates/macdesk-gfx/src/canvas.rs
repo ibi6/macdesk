@@ -3,17 +3,19 @@ use crate::theme::{Color, GlassStyle, Theme};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
-    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1LinearGradientBrush,
+    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Layer, ID2D1LinearGradientBrush,
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_GAMMA_2_2,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
@@ -147,6 +149,8 @@ pub struct GlassCanvas<'a> {
     pub win_log_y: f32,
     pub width: f32,
     pub height: f32,
+    active_layers: RefCell<Vec<ID2D1Layer>>,
+    saved_transforms: RefCell<Vec<Matrix3x2>>,
 }
 
 impl<'a> GlassCanvas<'a> {
@@ -178,6 +182,8 @@ impl<'a> GlassCanvas<'a> {
             win_log_y,
             width,
             height,
+            active_layers: RefCell::new(Vec::new()),
+            saved_transforms: RefCell::new(Vec::new()),
         }
     }
 
@@ -185,6 +191,31 @@ impl<'a> GlassCanvas<'a> {
     fn set_solid(&self, color: Color) {
         unsafe {
             self.solid_brush.SetColor(&color.to_d2d());
+        }
+    }
+
+    /// Draw a cached 24-unit outline symbol inside a centered square viewport.
+    /// Round caps, joins and the two-unit stroke scale together at every DPI.
+    pub fn draw_symbol(&self, symbol: crate::symbols::Symbol, rect: RectF, color: Color) {
+        let side = rect.w.min(rect.h);
+        if !side.is_finite() || side <= 0.0 || !rect.x.is_finite() || !rect.y.is_finite() {
+            return;
+        }
+        let Ok((geometry, stroke)) = self.gpu.symbols.borrow_mut().get(&self.gpu.d2d_factory, symbol) else {
+            return;
+        };
+        let scale = side / 24.0;
+        self.set_solid(color);
+        unsafe {
+            let mut original = Matrix3x2::identity();
+            self.ctx.GetTransform(&mut original);
+            let local = Matrix3x2 {
+                M11: scale, M12: 0.0, M21: 0.0, M22: scale,
+                M31: rect.cx() - side * 0.5, M32: rect.cy() - side * 0.5,
+            };
+            self.ctx.SetTransform(&(local * original));
+            self.ctx.DrawGeometry(&geometry, self.solid_brush, 2.0, &stroke);
+            self.ctx.SetTransform(&original);
         }
     }
 
@@ -197,6 +228,19 @@ impl<'a> GlassCanvas<'a> {
                 a: 0.0,
             }));
         }
+    }
+
+    /// Scale and translate in DIPs, retaining the parent transform.
+    pub fn draw_from(&mut self,k:f32,x:f32,y:f32,draw:impl FnOnce(&mut Self)) {
+        if k == 1. && x == 0. && y == 0. { draw(self); return; }
+        let mut orig=Matrix3x2::identity();
+        let local=Matrix3x2 { M11:k, M12:0., M21:0., M22:k, M31:x, M32:y };
+        unsafe {
+            self.ctx.GetTransform(&mut orig);
+            self.ctx.SetTransform(&(local * orig));
+        }
+        draw(self);
+        unsafe { self.ctx.SetTransform(&orig); }
     }
 
     pub fn push_clip(&self, rect: RectF) {
@@ -214,6 +258,60 @@ impl<'a> GlassCanvas<'a> {
         }
         draw(self);
         unsafe { self.ctx.SetTransform(&original) };
+    }
+
+    /// Pushes a translucent D2D layer covering `rect`; pair with `end_opacity`.
+    pub fn begin_opacity(&self, rect: RectF, opacity: f32) -> bool {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity >= 0.999 {
+            return false;
+        }
+        let layer = match unsafe { self.ctx.CreateLayer(None) } {
+            Ok(layer) => layer,
+            Err(_) => return false,
+        };
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rect.to_d2d(),
+            opacity,
+            ..Default::default()
+        };
+        unsafe {
+            self.ctx.PushLayer(&params, &layer);
+        }
+        self.active_layers.borrow_mut().push(layer);
+        true
+    }
+
+    pub fn end_opacity(&self, active: bool) {
+        if active {
+            unsafe {
+                let _ = self.ctx.PopLayer();
+            }
+            self.active_layers.borrow_mut().pop();
+        }
+    }
+
+    /// Translates subsequent drawing by `(dx, dy)` logical pixels; pair with `end_translate`.
+    pub fn begin_translate(&self, dx: f32, dy: f32) -> bool {
+        if dx.abs() < 0.001 && dy.abs() < 0.001 {
+            return false;
+        }
+        let mut original = Matrix3x2::identity();
+        unsafe {
+            self.ctx.GetTransform(&mut original);
+            self.ctx
+                .SetTransform(&(Matrix3x2::translation(dx, dy) * original));
+        }
+        self.saved_transforms.borrow_mut().push(original);
+        true
+    }
+
+    pub fn end_translate(&self, active: bool) {
+        if active {
+            if let Some(original) = self.saved_transforms.borrow_mut().pop() {
+                unsafe { self.ctx.SetTransform(&original) };
+            }
+        }
     }
 
     pub fn pop_clip(&self) {
@@ -654,11 +752,33 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
-    /// Draws a macOS translucent glass surface respecting `theme.glass_style`.
-    /// Uses a 2-frame-stable offscreen bitmap cache for static panels (Settings, Launchpad,
-    /// Control Center, Popovers, MenuBar wings, resting Dock) so hover/clock/slider repaints
-    /// blit the entire multi-layer glass panel in `<0.04ms`, while dynamically resizing panels
-    /// use Direct2D's SIMD `FillRoundedRectangle` fast path with zero allocation churn!
+    /// A muted, opaque Control Center surface with a hint of wallpaper tint.
+    /// Keep this separate from shared glass so desktop text cannot show through.
+    pub fn draw_control_center_backdrop(&self, rect: RectF, radius: f32, theme: &Theme) {
+        let base = if theme.dark {
+            Color::rgb_u8(33, 36, 40, 1.0)
+        } else {
+            Color::rgb_u8(199, 203, 207, 1.0)
+        };
+        self.fill_rounded_rect(rect, radius, base);
+        if self.fill_frosted_wallpaper_rr(rect, radius, 0.04) {
+            self.fill_rounded_rect(
+                rect, radius, base.with_alpha(0.24),
+            );
+        } else {
+            self.fill_gradient_rounded_rect(
+                rect, radius, base,
+                base.lerp(theme.text, if theme.dark { 0.012 } else { 0.018 }),
+            );
+        }
+        self.stroke_rounded_rect(
+            rect.inset(0.5, 0.5), radius - 0.5,
+            if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.10) }
+            else { Color::rgba(0.0, 0.0, 0.0, 0.15) }, 1.0,
+        );
+    }
+
+    /// Caches stable glass panels while keeping animated geometry allocation-free.
     pub fn draw_liquid_glass(&self, rect: RectF, radius: f32, theme: &Theme, strong: bool) {
         let wall_gen = self.gpu.frosted_wallpaper_gen();
         let style_bits = match theme.glass_style {
@@ -783,6 +903,8 @@ impl<'a> GlassCanvas<'a> {
                             win_log_y: self.win_log_y + pad_rect.y,
                             width: pad_rect.w,
                             height: pad_rect.h,
+                            active_layers: RefCell::new(Vec::new()),
+                            saved_transforms: RefCell::new(Vec::new()),
                         };
                         bake_canvas.draw_liquid_glass_direct(local_rect, radius, theme, strong);
                         let res = bctx.EndDraw(None, None).is_ok();
@@ -889,6 +1011,8 @@ impl<'a> GlassCanvas<'a> {
                 win_log_y: 0.0,
                 width: logical_w,
                 height: logical_h,
+                active_layers: RefCell::new(Vec::new()),
+                saved_transforms: RefCell::new(Vec::new()),
             };
             draw_fn(&bake_canvas);
             let res = bctx.EndDraw(None, None).is_ok();
@@ -1790,6 +1914,19 @@ impl<'a> GlassCanvas<'a> {
         radius: f32,
         opacity: f32,
     ) {
+        self.bitmap_in_round_rect(bmp, dst, radius, opacity, None);
+    }
+
+    /// Center-crop in the horizontal direction, with an adjustable vertical focal point.
+    pub fn draw_cover_rounded(
+        &self, bmp: &ID2D1Bitmap1, dst: RectF, radius: f32, focus_y: f32,
+    ) {
+        self.bitmap_in_round_rect(bmp, dst, radius, 1.0, Some(focus_y));
+    }
+
+    fn bitmap_in_round_rect(
+        &self, bmp: &ID2D1Bitmap1, dst: RectF, radius: f32, opacity: f32, cover: Option<f32>,
+    ) {
         if radius <= 0.1 {
             self.draw_bitmap(bmp, dst, opacity);
             return;
@@ -1810,14 +1947,15 @@ impl<'a> GlassCanvas<'a> {
                 self.draw_bitmap(bmp, dst, opacity);
                 return;
             };
-            let mat = Matrix3x2 {
-                M11: dst.w / sz.width,
-                M12: 0.0,
-                M21: 0.0,
-                M22: dst.h / sz.height,
-                M31: dst.x,
-                M32: dst.y,
+            let (sx, sy) = (dst.w / sz.width, dst.h / sz.height);
+            let (sx, sy, dx, dy) = if let Some(focus_y) = cover {
+                let scale = sx.max(sy);
+                (scale, scale, dst.x + (dst.w - sz.width * scale) * 0.5,
+                 dst.y + (dst.h - sz.height * scale) * focus_y.clamp(0.0, 1.0))
+            } else {
+                (sx, sy, dst.x, dst.y)
             };
+            let mat = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: dx, M32: dy };
             brush.SetTransform(&mat);
             brush.SetOpacity(opacity.clamp(0.0, 1.0));
             let rr = D2D1_ROUNDED_RECT {
@@ -2043,10 +2181,20 @@ impl<'a> GlassCanvas<'a> {
     }
 
     pub fn draw_macdesk_logo(&self, cx: f32, cy: f32, size: f32, color: Color) {
-        let r = size * 0.42;
-        self.stroke_circle(cx, cy, r, color, 1.6);
-        self.fill_circle(cx - r * 0.35, cy - r * 0.2, r * 0.22, color);
-        self.fill_circle(cx + r * 0.35, cy + r * 0.2, r * 0.22, color);
+        if !size.is_finite() || size <= 0.0 {
+            return;
+        }
+        // Preserve the official blue desktop identity in every UI location.
+        // Only the caller's alpha affects the brand, so animation cannot recolor it.
+        let key = "sys:macdesk-original";
+        let bitmap = self.gpu.get_cached_bitmap(key).or_else(|| {
+            self.gpu.get_or_upload_bgra(key, 128, 128,
+                include_bytes!("../../../assets/branding/macdesk-original-128.bgra"))
+        });
+        if let Some(bitmap) = bitmap {
+            self.draw_bitmap(&bitmap,
+                RectF::new(cx - size * 0.5, cy - size * 0.5, size, size), color.a.clamp(0.0, 1.0));
+        }
     }
 
     /// Crisp 4-pane Windows 11 Fluent logo glyph for the top MenuBar.
@@ -2134,14 +2282,134 @@ impl<'a> GlassCanvas<'a> {
     }
 
     pub fn draw_control_center_glyph(&self, cx: f32, cy: f32, color: Color) {
-        // Two macOS mini toggle pills stacked
-        let pill1 = RectF::new(cx - 7.5, cy - 6.0, 15.0, 5.2);
-        let pill2 = RectF::new(cx - 7.5, cy + 1.0, 15.0, 5.2);
-        self.stroke_rounded_rect(pill1, 2.6, color, 1.2);
-        self.fill_circle(pill1.right() - 2.8, pill1.cy(), 2.2, color);
-        self.fill_rounded_rect(pill2, 2.6, color.with_alpha(0.32));
-        self.stroke_rounded_rect(pill2, 2.6, color, 1.2);
-        self.fill_circle(pill2.x + 2.8, pill2.cy(), 2.2, color);
+        self.draw_controls_pills_glyph(RectF::new(cx - 9.0, cy - 9.0, 18.0, 18.0), color);
+    }
+
+    /// Authentic macOS Control Center double toggle-switch pills.
+    pub fn draw_controls_pills_glyph(&self, rect: RectF, color: Color) {
+        let side = rect.w.min(rect.h);
+        if !side.is_finite() || side <= 0.0 {
+            return;
+        }
+        let u = side / 18.0;
+        let cx = rect.cx();
+        let cy = rect.cy();
+        let pw = 15.2 * u;
+        let ph = 6.0 * u;
+        let pr = ph * 0.5;
+        let sw = (1.25 * u).max(1.0);
+        let pill1 = RectF::new(cx - pw * 0.5, cy - 6.3 * u, pw, ph);
+        let pill2 = RectF::new(cx - pw * 0.5, cy + 0.3 * u, pw, ph);
+        // Top pill: subtle track + right solid knob
+        self.fill_rounded_rect(pill1, pr, color.with_alpha(0.11));
+        self.stroke_rounded_rect(pill1, pr, color, sw);
+        self.fill_circle(pill1.right() - ph * 0.5, pill1.cy(), 2.15 * u, color);
+        // Bottom pill: tinted track + left solid knob
+        self.fill_rounded_rect(pill2, pr, color.with_alpha(0.30));
+        self.stroke_rounded_rect(pill2, pr, color, sw);
+        self.fill_circle(pill2.x + ph * 0.5, pill2.cy(), 2.15 * u, color);
+    }
+
+    /// Four quiet solid tiles match the silver identity's compact menubar treatment.
+    pub fn draw_launchpad_glyph(&self, rect: RectF, color: Color) {
+        let side = rect.w.min(rect.h);
+        if !side.is_finite() || side <= 0.0 {
+            return;
+        }
+        let u = side / 18.0;
+        for x in [-7.0, 1.2] {
+            for y in [-7.0, 1.2] {
+                self.fill_rounded_rect(
+                    RectF::new(rect.cx() + x * u, rect.cy() + y * u, 5.8 * u, 5.8 * u),
+                    1.45 * u, color,
+                );
+            }
+        }
+    }
+
+    /// Two offset window outlines distinguish Stage from the filled brand mark.
+    pub fn draw_stage_glyph(&self, rect: RectF, color: Color) {
+        let side = rect.w.min(rect.h);
+        if !side.is_finite() || side <= 0.0 {
+            return;
+        }
+        let u = side / 18.0;
+        let cx = rect.cx();
+        let cy = rect.cy();
+        let weight = 1.45 * u;
+        self.stroke_rounded_rect(
+            RectF::new(cx - 7.2 * u, cy - 6.5 * u, 10.5 * u, 9.0 * u),
+            1.8 * u, color.with_alpha(color.a * 0.82), weight,
+        );
+        self.stroke_rounded_rect(
+            RectF::new(cx - 3.2 * u, cy - 1.8 * u, 10.5 * u, 9.0 * u),
+            1.8 * u, color, weight,
+        );
+    }
+
+    /// Rounded hollow gear, using the shared cached outline geometry.
+    pub fn draw_gear_glyph(&self, rect: RectF, color: Color) {
+        self.draw_symbol(crate::symbols::Symbol::Settings, rect, color);
+    }
+
+    /// Refined tray toggle chevron inside a subtle translucent pill.
+    pub fn draw_tray_glyph(&self, rect: RectF, color: Color) {
+        let side = rect.w.min(rect.h);
+        if !side.is_finite() || side <= 0.0 {
+            return;
+        }
+        let u = side / 18.0;
+        let cx = rect.cx();
+        let cy = rect.cy();
+        let pill = RectF::new(cx - 8.5 * u, cy - 6.0 * u, 17.0 * u, 12.0 * u);
+        self.fill_rounded_rect(pill, 6.0 * u, color.with_alpha(color.a * 0.08));
+        self.stroke_rounded_rect(pill, 6.0 * u, color.with_alpha(color.a * 0.14), (0.85 * u).max(0.7));
+        let sw = (1.65 * u).max(1.2);
+        self.draw_line(cx - 3.6 * u, cy + 1.4 * u, cx, cy - 2.0 * u, color, sw);
+        self.draw_line(cx, cy - 2.0 * u, cx + 3.6 * u, cy + 1.4 * u, color, sw);
+    }
+
+    /// True vector crescent moon (no background-color cutout disc).
+    pub fn draw_crescent_moon(&self, cx: f32, cy: f32, radius: f32, color: Color) {
+        if !radius.is_finite() || radius <= 0.5 {
+            return;
+        }
+        let ax = cx + radius * 0.18;
+        let ay = cy - radius * 0.98;
+        let bx = cx + radius * 0.94;
+        let by = cy + radius * 0.34;
+        unsafe {
+            let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(Vector2 { X: ax, Y: ay }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: bx, Y: by },
+                size: D2D_SIZE_F {
+                    width: radius,
+                    height: radius,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_LARGE,
+            });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: ax, Y: ay },
+                size: D2D_SIZE_F {
+                    width: radius * 0.85,
+                    height: radius * 0.85,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.set_solid(color);
+                self.ctx.FillGeometry(&geo, self.solid_brush, None);
+            }
+        }
     }
 }
 
@@ -2149,6 +2417,80 @@ impl<'a> GlassCanvas<'a> {
 mod tests {
     use super::*;
     use crate::device::RendererMode;
+
+    #[test]
+    fn outline_symbols_render_at_menu_sizes_and_restore_the_parent_transform() -> anyhow::Result<()> {
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ,
+        };
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp)?;
+        for scale in [1.0, 1.5, 2.0] {
+            let dpi = 96.0 * scale;
+            let width = (32.0 * crate::symbols::ALL.len() as f32 * scale) as u32;
+            let height = (64.0 * scale) as u32;
+            unsafe {
+                let ctx = gpu.d2d_device.CreateDeviceContext(Default::default())?;
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi, dpiY: dpi, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    ..Default::default()
+                };
+                let target = ctx.CreateBitmap(D2D_SIZE_U { width, height }, None, 0, &props)?;
+                ctx.SetTarget(&target);
+                ctx.SetDpi(dpi, dpi);
+                let solid = ctx.CreateSolidColorBrush(&Color::rgba(1., 1., 1., 1.).to_d2d(), None)?;
+                let gradients = RefCell::new(HashMap::new());
+                let noise = RefCell::new(None);
+                let wall = RefCell::new(None);
+                let panels = RefCell::new(GlassPanelCache::default());
+                let canvas = GlassCanvas::new(&gpu, &ctx, &solid, &gradients, &noise,
+                    &wall, &panels, scale, 0., 0., width as f32 / scale, 64.);
+                let parent = Matrix3x2 {
+                    M31: 1.0, M32: 2.0, ..Matrix3x2::identity()
+                };
+                ctx.SetTransform(&parent);
+                ctx.BeginDraw();
+                canvas.clear_transparent();
+                for (i, symbol) in crate::symbols::ALL.into_iter().enumerate() {
+                    for (row, size, color) in [(0, 18., Color::rgb_u8(35, 37, 42, 1.)),
+                                               (1, 20., Color::rgb_u8(242, 244, 248, 1.))] {
+                        canvas.draw_symbol(symbol,
+                            RectF::new(i as f32 * 32. + 5., row as f32 * 32. + 4., size, size), color);
+                        let mut restored = Matrix3x2::identity();
+                        ctx.GetTransform(&mut restored);
+                        assert_eq!(restored, parent);
+                    }
+                }
+                ctx.EndDraw(None, None)?;
+                let readback = ctx.CreateBitmap(D2D_SIZE_U { width, height }, None, 0,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        ..props
+                    })?;
+                readback.CopyFromRenderTarget(None, &ctx, None)?;
+                let mapped = readback.Map(D2D1_MAP_OPTIONS_READ)?;
+                let pixels = std::slice::from_raw_parts(mapped.bits, (mapped.pitch * height) as usize);
+                for i in 0..crate::symbols::ALL.len() {
+                    for row in 0..2 {
+                        let mut ink = 0;
+                        for y in (row as f32 * 32. * scale) as u32..((row + 1) as f32 * 32. * scale) as u32 {
+                            for x in (i as f32 * 32. * scale) as u32..((i + 1) as f32 * 32. * scale) as u32 {
+                                ink += (pixels[(y * mapped.pitch + x * 4 + 3) as usize] > 64) as usize;
+                            }
+                        }
+                        assert!(ink > (10. * scale) as usize, "missing {:?} at {scale}x, row {row}", crate::symbols::ALL[i]);
+                        assert!(ink < (32. * 32. * scale * scale * 0.5) as usize, "filled icon instead of outline");
+                    }
+                }
+                readback.Unmap()?;
+                ctx.SetTarget(None);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn glass_panel_cache_bakes_static_panels_and_speeds_up_warps() {
@@ -2432,5 +2774,102 @@ mod tests {
             readback.Unmap().expect("unmap readback");
             ctx.SetTarget(None);
         }
+    }
+
+    #[test]
+    fn bespoke_ui_glyphs_render_across_scales() -> anyhow::Result<()> {
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ,
+        };
+        let gpu = GpuDevice::new_with_mode(RendererMode::Warp)?;
+        for scale in [1.0f32, 1.5, 2.0] {
+            let dpi = 96.0 * scale;
+            let count = 7u32;
+            let width = (32.0 * count as f32 * scale) as u32;
+            let height = (32.0 * scale) as u32;
+            unsafe {
+                let ctx = gpu.d2d_device.CreateDeviceContext(Default::default())?;
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    ..Default::default()
+                };
+                let target = ctx.CreateBitmap(D2D_SIZE_U { width, height }, None, 0, &props)?;
+                ctx.SetTarget(&target);
+                ctx.SetDpi(dpi, dpi);
+                let solid = ctx.CreateSolidColorBrush(&Color::rgba(1., 1., 1., 1.).to_d2d(), None)?;
+                let gradients = RefCell::new(HashMap::new());
+                let noise = RefCell::new(None);
+                let wall = RefCell::new(None);
+                let panels = RefCell::new(GlassPanelCache::default());
+                let canvas = GlassCanvas::new(
+                    &gpu,
+                    &ctx,
+                    &solid,
+                    &gradients,
+                    &noise,
+                    &wall,
+                    &panels,
+                    scale,
+                    0.,
+                    0.,
+                    width as f32 / scale,
+                    32.,
+                );
+                let ink = Color::rgb_u8(28, 32, 42, 1.0);
+                ctx.BeginDraw();
+                canvas.clear_transparent();
+                canvas.draw_controls_pills_glyph(RectF::new(7., 7., 18., 18.), ink);
+                canvas.draw_launchpad_glyph(RectF::new(39., 7., 18., 18.), ink);
+                canvas.draw_stage_glyph(RectF::new(71., 7., 18., 18.), ink);
+                canvas.draw_gear_glyph(RectF::new(103., 7., 18., 18.), ink);
+                canvas.draw_tray_glyph(RectF::new(135., 7., 18., 18.), ink);
+                canvas.draw_crescent_moon(176., 16., 7.8, ink);
+                let mut before_logo = Matrix3x2::identity();
+                ctx.GetTransform(&mut before_logo);
+                canvas.draw_macdesk_logo(208., 16., 18., ink);
+                let mut after_logo = Matrix3x2::identity();
+                ctx.GetTransform(&mut after_logo);
+                assert_eq!(
+                    (before_logo.M11, before_logo.M12, before_logo.M21, before_logo.M22, before_logo.M31, before_logo.M32),
+                    (after_logo.M11, after_logo.M12, after_logo.M21, after_logo.M22, after_logo.M31, after_logo.M32),
+                );
+                ctx.EndDraw(None, None)?;
+
+                let readback = ctx.CreateBitmap(
+                    D2D_SIZE_U { width, height },
+                    None,
+                    0,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        ..props
+                    },
+                )?;
+                readback.CopyFromRenderTarget(None, &ctx, None)?;
+                let mapped = readback.Map(D2D1_MAP_OPTIONS_READ)?;
+                let pixels = std::slice::from_raw_parts(mapped.bits, (mapped.pitch * height) as usize);
+                for idx in 0..count {
+                    let mut ink_px = 0usize;
+                    let x0 = (idx as f32 * 32. * scale) as u32;
+                    let x1 = ((idx + 1) as f32 * 32. * scale) as u32;
+                    for y in 0..height {
+                        for x in x0..x1 {
+                            if pixels[(y * mapped.pitch + x * 4 + 3) as usize] > 48 {
+                                ink_px += 1;
+                            }
+                        }
+                    }
+                    assert!(ink_px > (20. * scale * scale) as usize, "glyph {idx} empty at {scale}x");
+                }
+                readback.Unmap()?;
+                ctx.SetTarget(None);
+            }
+        }
+        Ok(())
     }
 }

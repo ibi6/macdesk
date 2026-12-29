@@ -1,4 +1,7 @@
+mod switcher;
+use super::effects;
 use super::launchpad::{self, COLS, ROWS, Selection};
+use super::launchpad::motion::{Camera, Flow, Wheel};
 use super::todo::{self, VISIBLE_ROWS, serialize_todo_lines};
 use super::widgets::countdown_date;
 use crate::actions::AppAction;
@@ -42,6 +45,7 @@ struct LaunchpadAppMenu {
 
 #[derive(Clone)]
 enum OverlayHitKind {
+    SwitchTo(effects::Key),
     ActionAndClose(AppAction),
     ActionKeepOpen(AppAction),
     ClearSearch,
@@ -96,6 +100,9 @@ struct Hit {
 /// - 9x9 Magnifier Screen Color Picker (click to copy #RRGGBB)
 /// - Standalone Volume/Brightness OSD
 pub struct OverlayHost {
+    thumbnails: macdesk_win32::dwm_thumb::DwmThumbManager,
+    deck: effects::Deck,
+    deck_busy: bool,
     pub win: ComposedWindow,
     pub active: ActiveOverlay,
     pub opened_at: Option<Instant>,
@@ -127,6 +134,14 @@ pub struct OverlayHost {
     /// A click waiting to be converted into a caret once the focused field's rect is known.
     pending_caret_click: Option<(f32, f32)>,
     selection: Selection,
+    flight: Flow,
+    lookup: launchpad::Lookup,
+    pivot: Option<f32>,
+    last_frame: Option<Instant>,
+    wheel: Wheel,
+    wheel_at: Option<Instant>,
+    slots: [usize; COLS * ROWS],
+    camera: Option<Camera>,
     status_toast: Option<(String, Instant)>,
     hits: Vec<Hit>,
     right_hits: Vec<(RectF, String, String)>, // (rect, path, app_name)
@@ -156,6 +171,7 @@ impl OverlayHost {
             },
         )?;
         Ok(Self {
+            thumbnails: Default::default(), deck: Default::default(), deck_busy:false,
             win,
             active: ActiveOverlay::None,
             opened_at: None,
@@ -184,6 +200,14 @@ impl OverlayHost {
             caret: None,
             pending_caret_click: None,
             selection: Selection::default(),
+            flight: Flow::default(),
+            lookup: launchpad::Lookup::default(),
+            pivot: None,
+            last_frame: None,
+            wheel: Wheel::default(),
+            wheel_at: None,
+            slots: [0; COLS * ROWS],
+            camera: None,
             status_toast: None,
             hits: Vec::new(),
             right_hits: Vec::new(),
@@ -205,6 +229,11 @@ impl OverlayHost {
     }
 
     pub fn next_deadline_ms(&self) -> Option<u32> {
+        if self.deck_busy {return Some(15);}
+        if self.closing() || self.flight.waiting() { return Some(8); }
+        if let Some((_, exp)) = &self.status_toast {
+            return Some(exp.saturating_duration_since(Instant::now()).as_millis().clamp(1,2000) as u32);
+        }
         match &self.active {
             ActiveOverlay::Osd { expires_at, .. } | ActiveOverlay::Notice { expires_at, .. } => {
                 let rem = expires_at.saturating_duration_since(Instant::now());
@@ -259,7 +288,7 @@ impl OverlayHost {
 
     pub fn open_widget_editor(&mut self, item: &WidgetItemConfig) {
         self.ed_font_family = item.font_family.clone();
-        self.ed_font_size = item.font_size.clamp(11.0, 22.0);
+        self.ed_font_size = item.font_size.clamp(14.0, 22.0);
         self.ed_font_bold = item.font_bold;
         self.ed_title = item.title.clone();
         self.ed_body = item.subtitle.clone();
@@ -496,7 +525,63 @@ impl OverlayHost {
         self.dirty = true;
     }
 
+    pub fn catalog_replaced(&mut self) {
+        self.lookup = Default::default();
+        self.flight.reset_grid();
+        if self.active == ActiveOverlay::Launchpad { self.dirty = true; }
+    }
+
+    pub fn open_launchpad(&mut self, pivot: Option<f32>) {
+        self.open(ActiveOverlay::Launchpad);
+        self.pivot = pivot;
+    }
+
+    fn closing(&self) -> bool {
+        self.active == ActiveOverlay::None && !self.flight.finished()
+    }
+
+    fn launchpad_len(&mut self,cfg:&MacDeskConfig,snap:&AppSnapshot)->usize {
+        self.lookup.sync(&snap.catalog,&cfg.launchpad,self.active_category_id.as_deref(),&self.search_query);
+        self.lookup.rows.len()
+    }
+
+    /// Stop accepting input immediately, then keep drawing until the exit finishes.
+    pub fn dismiss(&mut self, activated: Option<usize>) {
+        if self.active != ActiveOverlay::Launchpad || self.flight.phase == 0. {
+            self.close();
+            return;
+        }
+        self.flight.hide(activated);
+        self.active=ActiveOverlay::None;
+        self.needs_front=false;
+        self.opened_at=None;
+        self.win.set_click_through(true);
+        self.app_ctx_menu=None;
+        self.hover_pos=None;
+        self.ime_preedit.clear();
+        self.win.clear_ime_caret();
+        self.hits.clear();
+        self.last_frame=Some(Instant::now());
+        self.dirty=true;
+    }
+
     pub fn open(&mut self, next: ActiveOverlay) {
+        self.thumbnails.clear();
+        self.deck=Default::default();
+        self.deck_busy=false;
+        self.hits.clear();
+        self.right_hits.clear();
+        self.cat_right_hits.clear();
+        self.wheel_at=None;
+        self.pivot=None;
+        self.camera=None;
+        if next == ActiveOverlay::Launchpad {
+            self.flight.show();
+            self.last_frame=Some(Instant::now());
+        } else {
+            self.flight=Default::default();
+            self.lookup=Default::default();
+        }
         self.reset_ime_input_state();
         self.search_query.clear();
         self.cat_input_mode = CatInputMode::None;
@@ -513,6 +598,13 @@ impl OverlayHost {
     }
 
     pub fn close(&mut self) {
+        self.thumbnails.clear();
+        self.deck=Default::default();
+        self.deck_busy=false;
+        self.flight=Default::default();
+        self.lookup=Default::default();
+        self.last_frame=None;
+        self.camera=None;
         self.ime_preedit.clear();
         self.select_all = false;
         self.active = ActiveOverlay::None;
@@ -550,12 +642,26 @@ impl OverlayHost {
             && gy_phys <= self.win.y + ph
     }
 
-    pub fn tick(&mut self) -> bool {
+    pub fn tick(&mut self, reduced: bool) -> bool {
+        if matches!(self.active,ActiveOverlay::Switcher{..}){
+            self.dirty |= self.deck_busy;
+            self.deck_busy=!reduced && self.deck.moving(self.switch_time());
+            self.dirty |= self.deck_busy;
+            return self.deck_busy;
+        }
         if let Some((_, exp)) = &self.status_toast {
             if Instant::now() >= *exp {
                 self.status_toast = None;
                 self.dirty = true;
             }
+        }
+        if self.active==ActiveOverlay::Launchpad || self.closing() {
+            let now=Instant::now();
+            let dt=self.last_frame.replace(now).map_or(0.016,|t|now.duration_since(t).as_secs_f32());
+            let busy=self.flight.advance(if dt>0.10 {0.016} else {dt},reduced);
+            if self.flight.finished() { self.close(); return false; }
+            self.dirty |= busy;
+            return busy;
         }
         match &self.active {
             ActiveOverlay::Osd { expires_at, .. } | ActiveOverlay::Notice { expires_at, .. } => {
@@ -595,7 +701,7 @@ impl OverlayHost {
         if self.cat_input_mode != CatInputMode::None || !self.ime_preedit.is_empty() {
             return;
         }
-        let len = self.filter_catalog(cfg, snap).len();
+        let len = self.launchpad_len(cfg,snap);
         self.selection.navigate(vk, len);
         self.app_ctx_menu = None;
         self.dirty = true;
@@ -632,6 +738,27 @@ impl OverlayHost {
         self.dirty = true;
     }
 
+    fn switch_time(&self)->f32 { self.opened_at.map_or(1.,|t|t.elapsed().as_secs_f32()) }
+    fn sync_deck(&mut self,snap:&AppSnapshot) {
+        if let ActiveOverlay::Switcher{selected_idx}=self.active{
+            let t=self.switch_time();
+            let empty=self.deck.order.is_empty();
+            self.deck.sync(snap.windows.iter().map(|w|(w.hwnd,w.pid)),t);
+            if empty {self.deck.select(selected_idx,t);}
+            self.active=ActiveOverlay::Switcher{selected_idx:self.deck.selected};
+        }
+    }
+    pub(crate) fn cycle_switcher(&mut self,snap:&AppSnapshot){
+        self.sync_deck(snap);
+        self.step_deck(1);
+    }
+    fn step_deck(&mut self,d:i32){
+        let next=effects::advance(self.deck.selected,d,self.deck.order.len());
+        self.deck.select(next,self.switch_time());
+        self.active=ActiveOverlay::Switcher{selected_idx:self.deck.selected};
+        self.dirty=true;
+    }
+
     pub fn handle_events(&mut self, cfg: &MacDeskConfig, snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
         self.process_events(self.win.drain_events(), cfg, snap, actions);
     }
@@ -643,7 +770,11 @@ impl OverlayHost {
         snap: &AppSnapshot,
         actions: &mut Vec<AppAction>,
     ) {
+        let prior=self.deck.key();
+        self.sync_deck(snap);
+        let mut changed=prior.is_some() && prior!=self.deck.key();
         for ev in events {
+            if self.closing() { break; }
             match ev {
                 WindowEvent::Deactivated => {
                     if self.app_ctx_menu.take().is_some() {
@@ -667,7 +798,7 @@ impl OverlayHost {
                             self.selection.reset();
                             self.dirty = true;
                         } else {
-                            self.close();
+                            self.dismiss(None);
                         }
                     } else if matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "todo")
                         && self.todo.editing.is_some()
@@ -774,7 +905,7 @@ impl OverlayHost {
                             let filtered = self.filter_catalog(cfg, snap);
                             if let Some(selected) = self.selection.selected(&filtered) {
                                 actions.push(AppAction::LaunchPath(selected.path.clone()));
-                                self.close();
+                                self.dismiss(Some(self.selection.cell()));
                             }
                         }
                     } else if let ActiveOverlay::WidgetEditor { kind, .. } = self.active.clone() {
@@ -816,11 +947,11 @@ impl OverlayHost {
                             self.relay_focus += 1;
                             self.dirty = true;
                         }
-                    } else if let ActiveOverlay::Switcher { selected_idx } = self.active {
-                        if let Some(w) = snap.windows.get(selected_idx) {
-                            actions.push(AppAction::FocusWindow(w.hwnd));
+                    } else if matches!(self.active,ActiveOverlay::Switcher{..}) {
+                        if !changed && let Some(key)=self.deck.key().filter(|k|switcher::validate(*k,snap)){
+                            actions.push(AppAction::FocusWindow(key.0));self.close();break;
                         }
-                        self.close();
+                        self.dirty=true;
                     }
                 }
                 WindowEvent::KeyDown { vk: vk @ 0x21..=0x28 } => {
@@ -831,26 +962,33 @@ impl OverlayHost {
                     );
                     if launchpad {
                         // ←/→/Home/End edit the search text; ↑/↓ still walk the app grid.
-                        if matches!(vk, 0x25 | 0x27 | 0x24 | 0x23) {
+                        if matches!(vk, 0x25 | 0x27 | 0x24 | 0x23)
+                            && (!self.search_query.is_empty() || self.cat_input_mode!=CatInputMode::None || !self.ime_preedit.is_empty()) {
                             self.move_caret(vk);
                         } else {
                             self.navigate_launchpad(vk, cfg, snap);
                         }
                     } else if editing {
                         self.move_caret(vk);
-                    } else if let ActiveOverlay::Switcher { selected_idx } = &mut self.active
-                        && !snap.windows.is_empty()
-                        && matches!(vk, 0x25 | 0x27)
-                    {
-                        let len = snap.windows.len();
-                        let step = if vk == 0x25 { len - 1 } else { 1 };
-                        *selected_idx = (*selected_idx + step) % len;
-                        self.dirty = true;
+                     } else if matches!(self.active,ActiveOverlay::Switcher{..}){
+                        let count=self.deck.order.len() as i32;
+                        let d=match vk {0x24=>-(self.deck.selected as i32),0x23=>count-1-self.deck.selected as i32,0x25|0x26|0x21=>-1,_=>1};
+                        self.step_deck(d);changed=false;
                     }
                 }
                 WindowEvent::Wheel { delta, .. } => {
+                    if matches!(self.active,ActiveOverlay::Switcher{..}){
+                        let d=self.wheel.push(delta,self.wheel_at.is_none_or(|t|t.elapsed()>Duration::from_millis(250)));
+                        self.wheel_at=Some(Instant::now());
+                        if d!=0{self.step_deck(-d);changed=false;}continue;
+                    }
                     if matches!(self.active, ActiveOverlay::Launchpad) && delta != 0 {
-                        self.navigate_launchpad(if delta < 0 { 0x22 } else { 0x21 }, cfg, snap);
+                        if self.app_ctx_menu.is_some() || !self.ime_preedit.is_empty() { continue; }
+                        let steps=self.wheel.push(delta,self.wheel_at.is_none_or(|t| t.elapsed()>Duration::from_millis(260)));
+                        self.wheel_at=Some(Instant::now());
+                        for _ in 0..steps.unsigned_abs() {
+                            self.navigate_launchpad(if steps<0 { 0x22 } else { 0x21 },cfg,snap);
+                        }
                     } else if matches!(&self.active, ActiveOverlay::WidgetEditor { kind, .. } if kind == "todo") {
                         let max_scroll = self.todo.items.len().saturating_sub(VISIBLE_ROWS);
                         if delta < 0 && self.todo.scroll < max_scroll {
@@ -885,6 +1023,11 @@ impl OverlayHost {
                 }
                 WindowEvent::PointerMove { x, y } => {
                     self.hover_pos = Some((x, y));
+                    if self.active==ActiveOverlay::Launchpad && self.app_ctx_menu.is_none() {
+                        let slot=self.right_hits.iter().rposition(|(r,_,_)|r.contains(x,y))
+                            .map(|i| self.slots[i]);
+                        self.flight.hover(slot);
+                    }
                     if matches!(self.active, ActiveOverlay::ColorPicker) {
                         self.dirty = true;
                     } else {
@@ -897,6 +1040,7 @@ impl OverlayHost {
                 }
                 WindowEvent::PointerLeave => {
                     self.hover_pos = None;
+                    self.flight.hover(None);
                     if self.last_hover_idx.take().is_some() {
                         self.dirty = true;
                     }
@@ -943,9 +1087,15 @@ impl OverlayHost {
                         .map(|h| h.kind.clone());
                     if let Some(hit) = matched_hit {
                         match hit {
+                            OverlayHitKind::SwitchTo(k) => {
+                                if switcher::validate(k,snap) {actions.push(AppAction::FocusWindow(k.0));self.close();break;}
+                                self.dirty=true;
+                            }
                             OverlayHitKind::ActionAndClose(act) => {
                                 actions.push(act);
-                                self.close();
+                                let slot=self.right_hits.iter().rposition(|(r,_,_)|r.contains(x,y))
+                                    .map(|i| self.slots[i]);
+                                self.dismiss(slot);
                             }
                             OverlayHitKind::ActionKeepOpen(act) => {
                                 if matches!(act, AppAction::RemoveLaunchpadApp(_)) {
@@ -962,7 +1112,7 @@ impl OverlayHost {
                             OverlayHitKind::PrevPage => self.navigate_launchpad(0x21, cfg, snap),
                             OverlayHitKind::NextPage => self.navigate_launchpad(0x22, cfg, snap),
                             OverlayHitKind::JumpPage(p) => {
-                                let len = self.filter_catalog(cfg, snap).len();
+                                let len = self.launchpad_len(cfg,snap);
                                 self.selection.select_page(p, len);
                                 self.app_ctx_menu = None;
                                 self.dirty = true;
@@ -1074,7 +1224,7 @@ impl OverlayHost {
                                 self.save_widget_editor(actions);
                             }
                             OverlayHitKind::EditorFontFamily(family) => { self.ed_font_family = family.into(); self.dirty = true; }
-                            OverlayHitKind::EditorFontSize(delta) => { self.ed_font_size = (self.ed_font_size + delta).clamp(11.0, 22.0); self.dirty = true; }
+                            OverlayHitKind::EditorFontSize(delta) => { self.ed_font_size = (self.ed_font_size + delta).clamp(14.0, 22.0); self.dirty = true; }
                             OverlayHitKind::EditorFontBold => { self.ed_font_bold = !self.ed_font_bold; self.dirty = true; }
                             OverlayHitKind::TodoToggleImportantInput => {
                                 self.todo.important = !self.todo.important;
@@ -1141,7 +1291,7 @@ impl OverlayHost {
                             OverlayHitKind::RelaySave => {
                                 self.save_relay_editor(actions);
                             }
-                            OverlayHitKind::Close => self.close(),
+                            OverlayHitKind::Close => self.dismiss(None),
                         }
                     } else if matches!(self.active, ActiveOverlay::Switcher { .. }) {
                         self.close();
@@ -1184,6 +1334,8 @@ impl OverlayHost {
                         {
                             self.cat_input_mode = CatInputMode::None;
                             self.cat_input_buf.clear();
+                            let (x,y)=self.camera.map_or((x,y),|c| c.local(x,y));
+                            self.flight.hover(None);
                             self.app_ctx_menu = Some(LaunchpadAppMenu {
                                 x,
                                 y,
@@ -1205,7 +1357,7 @@ impl OverlayHost {
                     ) {
                         continue;
                     }
-                    self.close();
+                    self.dismiss(None);
                 }
                 _ => {}
             }
@@ -1220,7 +1372,11 @@ impl OverlayHost {
         theme: &Theme,
         actions: &mut Vec<AppAction>,
     ) {
-        if self.active == ActiveOverlay::None {
+        let closing=self.closing();
+        self.sync_deck(snap);
+        let active_clone=if closing {ActiveOverlay::Launchpad} else {self.active.clone()};
+        let lp=active_clone==ActiveOverlay::Launchpad;
+        if active_clone==ActiveOverlay::None {
             self.win.hide_and_release();
             self.dirty = false;
             return;
@@ -1230,13 +1386,13 @@ impl OverlayHost {
         let log_screen_w = (self.screen_w as f32 / scale).round();
         let log_screen_h = (self.screen_h as f32 / scale).round();
 
-        let (x, y, w, h) = match &self.active {
+        let (x, y, w, h) = match &active_clone {
             ActiveOverlay::None => return,
             ActiveOverlay::Launchpad => {
                 // Sleek, compact macOS floating glass Launchpad cleanly centered above the Dock
                 // (DPI-aware with room for the custom category tab strip + 6x4 app grid!)
-                let max_w = (log_screen_w * 0.58).clamp(580.0, 764.0);
-                let max_h = (log_screen_h - 156.0).clamp(432.0, 514.0);
+                let max_w = (log_screen_w * 0.62).clamp(590.0, 810.0);
+                let max_h = (log_screen_h - 156.0).clamp(432.0, 550.0);
                 let lw = max_w.round() as i32;
                 let lh = max_h.round() as i32;
                 let pw = (lw as f32 * scale).round() as i32;
@@ -1247,9 +1403,9 @@ impl OverlayHost {
                 (px, py, lw, lh)
             }
             ActiveOverlay::Switcher { .. } => {
-                let sw = (snap.windows.len().clamp(1, 8) as i32 * 102 + 40)
-                    .min((log_screen_w as i32 - 80).max(240));
-                let sh = 142;
+                let cap=effects::slots(log_screen_w-44.,self.deck.order.len());
+                let sw=(cap as f32*224.+38.).min((log_screen_w-44.).max(206.)) as i32;
+                let sh=248.min((log_screen_h-40.).max(175.) as i32);
                 let pw = (sw as f32 * scale).round() as i32;
                 let ph = (sh as f32 * scale).round() as i32;
                 ((self.screen_w - pw) / 2, (self.screen_h - ph) / 2, sw, sh)
@@ -1285,10 +1441,10 @@ impl OverlayHost {
             }
             ActiveOverlay::WidgetEditor { kind, .. } => {
                 let (ew, eh) = match kind.as_str() {
-                    "weather" => (456, 316),
-                    "countdown" => (456, 296),
-                    "todo" => (492, 528),
-                    _ => (456, 424),
+                    "weather" => (520, 340),
+                    "countdown" => (520, 320),
+                    "todo" => (560, 560),
+                    _ => (560, 460),
                 };
                 let pw = (ew as f32 * scale).round() as i32;
                 let ph = (eh as f32 * scale).round() as i32;
@@ -1303,8 +1459,19 @@ impl OverlayHost {
             }
         };
 
-        self.win.set_bounds(x, y, w, h);
-        self.win.set_click_through(matches!(
+        // Fit high-DPI screens without allocating a new surface on every frame.
+        let fit=if lp {
+            ((log_screen_w-12.)/w as f32).min((log_screen_h-132.)/h as f32).clamp(0.25,1.)
+        } else {1.};
+        let (x,y,sw,sh)=if fit<1. {
+            let sw=(w as f32*fit).ceil() as i32;
+            let sh=(h as f32*fit).ceil() as i32;
+            let left=(self.screen_w-(sw as f32*scale).round() as i32)/2;
+            let top=self.screen_h-((sh+88) as f32*scale).round() as i32;
+            (left,top.max(0),sw,sh)
+        } else {(x,y,w,h)};
+        self.win.set_bounds(x,y,sw,sh);
+        self.win.set_click_through(closing || matches!(
             self.active,
             ActiveOverlay::Osd { .. } | ActiveOverlay::Notice { .. }
         ));
@@ -1323,23 +1490,24 @@ impl OverlayHost {
             }
         }
 
-        // Precompute filtered & paginated Launchpad apps + request missing icons lazily
-        let mut lp_page_items = Vec::new();
-        let mut total_pages = 1;
-        if matches!(self.active, ActiveOverlay::Launchpad) {
-            let filtered = self.filter_catalog(cfg, snap);
-            total_pages = launchpad::page_count(filtered.len());
-            let visible = self.selection.visible(filtered.len());
-            let mut missing = Vec::new();
-            for &app in &filtered[visible] {
-                if !app.icon_key.is_empty()
-                    && gpu.get_cached_bitmap(&app.icon_key).is_none()
-                    && self.requested_icons.insert(app.icon_key.clone())
-                {
-                    missing.push(app.icon_key.clone());
+        let mut result_count=0;
+        let mut total_pages=1;
+        if lp {
+            let changed=self.lookup.sync(&snap.catalog,&cfg.launchpad,self.active_category_id.as_deref(),&self.search_query);
+            result_count=self.lookup.rows.len();
+            total_pages=launchpad::page_count(result_count);
+            let visible=self.selection.visible(result_count);
+            let mut keys=[0u32;COLS*ROWS];
+            let mut missing=Vec::new();
+            for (i,&id) in self.lookup.rows[visible.clone()].iter().enumerate() {
+                keys[i]=id as u32;
+                let key=&snap.catalog[id].icon_key;
+                if !closing && !key.is_empty() && !self.requested_icons.contains(key)
+                    && gpu.get_cached_bitmap(key).is_none() && self.requested_icons.insert(key.clone()) {
+                    missing.push(key.clone());
                 }
-                lp_page_items.push(app);
             }
+            self.flight.sync(&keys[..visible.len()],self.selection.page(),self.selection.cell(),changed);
             // Add the next page to the same request, never start a second decoder
             // for the icons already requested by this visible page.
             if !missing.is_empty() && self.search_query.is_empty()
@@ -1356,16 +1524,22 @@ impl OverlayHost {
             }
         }
 
-        let active_clone = self.active.clone();
+        let flight=&self.flight;
+        let pivot=self.pivot.map_or(w as f32*0.5,|px|(px-x as f32)/(scale*fit));
+        let cam=if lp {
+            let c=flight.camera(w as f32,h as f32,pivot);
+            Camera{k:c.k*fit,x:c.x*fit,y:c.y*fit}
+        } else {Camera{k:1.,x:0.,y:0.}};
+        self.camera=lp.then_some(cam);
+        let slots=&mut self.slots;
         let search_display = self.search_query.clone();
         let active_cat_id = self.active_category_id.clone();
         let cat_input_mode = self.cat_input_mode.clone();
         let cat_input_buf = self.cat_input_buf.clone();
         let mut app_ctx_menu = self.app_ctx_menu.clone();
-        let categories = cfg.launchpad.categories.clone();
-        let hover_pos = self.hover_pos;
+        let categories=&cfg.launchpad.categories;
+        let hover_pos=self.hover_pos.map(|(x,y)|cam.local(x,y));
         let cur_page = self.selection.page();
-        let selected_cell = self.selection.cell();
         let ed_title = self.ed_title.clone();
         let ed_body = self.ed_body.clone();
         let ed_focus_body = self.ed_focus_body;
@@ -1387,12 +1561,15 @@ impl OverlayHost {
         let select_all = self.select_all;
         let toast = self.status_toast.as_ref().map(|(s, _)| s.clone());
         let mut ime_caret: Option<(f32, f32, f32)> = None;
-        let mut hits = Vec::new();
-        let mut right_hits = Vec::new();
-        let mut cat_right_hits = Vec::new();
+        let mut hits=std::mem::take(&mut self.hits);
+        let mut right_hits=std::mem::take(&mut self.right_hits);
+        let mut cat_right_hits=std::mem::take(&mut self.cat_right_hits);
+        hits.clear();
+        right_hits.clear();
+        cat_right_hits.clear();
         // Caret state for the focused field: a click is turned into a caret index inside the
         // render pass (that is the only place with the text layout engine).
-        let pending_click = self.pending_caret_click.take();
+        let pending_click = self.pending_caret_click.take().map(|(x,y)| cam.local(x,y));
         let caret_cell: std::cell::Cell<Option<usize>> = std::cell::Cell::new(self.caret);
         let caret_resolved = std::cell::Cell::new(false);
         let resolve_caret = |c: &GlassCanvas<'_>,
@@ -1415,15 +1592,25 @@ impl OverlayHost {
             Some(caret)
         };
 
-        let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| match &active_clone {
+        let mut thumb_slots=Vec::new();
+        let switch_time=if cfg.island.appearance.reduced_motion{1000000.}else{self.opened_at.map_or(1.,|t|t.elapsed().as_secs_f32())};
+        let deck=&self.deck;
+        let painted = self.win.render(gpu, |c: &mut GlassCanvas<'_>| c.draw_from(cam.k, cam.x, cam.y, |c| match &active_clone {
             ActiveOverlay::None => {}
             ActiveOverlay::Launchpad => {
                 let panel = RectF::new(8.0, 8.0, w as f32 - 16.0, h as f32 - 16.0);
                 // Refined theme-adaptive Liquid-Glass floating Launchpad card
-                c.draw_liquid_glass(panel, 24.0, theme, true);
+                c.draw_liquid_glass(panel, 27.0, theme, true);
+                if flight.phase<1. {
+                    let shine=(std::f32::consts::PI*flight.phase).sin();
+                    let rim=Color::rgba(1.,1.,1.,0.52*shine);
+                    c.stroke_gradient_rounded_rect(panel,27.,rim,theme.accent.with_alpha(0.36*shine),1.5);
+                }
 
                 let fg = theme.text;
                 let muted = theme.text_muted;
+                c.draw_text("启动台",RectF::new(panel.x+25.,panel.y+16.,70.,32.),
+                            17.,TextWeight::SemiBold,fg,TextAlign::Left);
                 let chip_bg = if theme.dark {
                     Color::rgba(1.0, 1.0, 1.0, 0.10)
                 } else {
@@ -1436,7 +1623,7 @@ impl OverlayHost {
                 };
 
                 // Sleek Centered Search Pill + compact '+' add button
-                let sb_w = 290.0f32.min(panel.w - 136.0);
+                let sb_w = 290.0f32.min(panel.w - 314.0);
                 let sb_h = 32.0f32;
                 let sb_x = panel.cx() - sb_w * 0.5 - 16.0;
                 let sb_y = panel.y + 16.0;
@@ -1472,7 +1659,7 @@ impl OverlayHost {
                     TextWeight::Medium
                 };
                 if lp_search_focused {
-                    resolve_caret(c, &search_display, sb_txt_r, 12.2, lp_weight, false, true);
+                    resolve_caret(c, &search_display, sb_txt_r, 14.0, lp_weight, false, true);
                 }
                 let lp_caret_u16 = caret_cell.get().map(|b| {
                     let b = crate::text_caret::clamp_caret(&search_display, b);
@@ -1481,9 +1668,9 @@ impl OverlayHost {
                 if let Some(pos) = c.draw_editable_text_at(
                     &search_display,
                     if lp_search_focused { &ime_preedit } else { "" },
-                    "搜索应用（方向键选择，Enter 打开）",
+                    "搜索应用、拼音或首字母",
                     sb_txt_r,
-                    12.2,
+                    14.0,
                     lp_weight,
                     fg,
                     muted,
@@ -1509,7 +1696,7 @@ impl OverlayHost {
                             chip_bg
                         },
                     );
-                    c.draw_text("×", clr_r, 11.5, TextWeight::Bold, fg, TextAlign::Center);
+                    c.draw_text("×", clr_r, 14.0, TextWeight::Bold, fg, TextAlign::Center);
                     hits.push(Hit {
                         rect: clr_r.inset(-3.0, -3.0),
                         kind: OverlayHitKind::ClearSearch,
@@ -1538,7 +1725,8 @@ impl OverlayHost {
                 if !cfg.launchpad.hidden_apps.is_empty() {
                     let restore = RectF::new(plus_r.right() + 8.0, plus_r.y, 76.0, plus_r.h);
                     let hovered = hover_pos.is_some_and(|(x, y)| restore.contains(x, y));
-                    draw_pill_button(c, restore, "恢复隐藏项", false, hovered, theme);
+                    c.fill_rounded_rect(restore, 15.0, if hovered { theme.accent.with_alpha(0.18) } else { chip_bg });
+                    c.draw_text("恢复隐藏项", restore, 14.0, TextWeight::Medium, fg, TextAlign::Center);
                     hits.push(Hit {
                         rect: restore,
                         kind: OverlayHitKind::ActionKeepOpen(AppAction::RestoreLaunchpadApps),
@@ -1557,7 +1745,7 @@ impl OverlayHost {
                 c.draw_text(
                     "×",
                     cls_r,
-                    13.5,
+                    14.0,
                     TextWeight::Medium,
                     if hov_cls { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { muted },
                     TextAlign::Center,
@@ -1576,7 +1764,7 @@ impl OverlayHost {
                 // Helper to estimate crisp pill width for mixed CJK/ASCII category titles
                 let est_text_w = |s: &str| -> f32 {
                     s.chars()
-                        .map(|ch| if ch.is_ascii() { 7.0 } else { 12.2 })
+                        .map(|ch| if ch.is_ascii() { 7.5 } else { 14.0 })
                         .sum::<f32>()
                 };
 
@@ -1586,7 +1774,7 @@ impl OverlayHost {
                 let hov_all = hover_pos.is_some_and(|(hx, hy)| all_r.contains(hx, hy));
                 c.fill_rounded_rect(
                     all_r,
-                    13.0,
+                    14.0,
                     if all_active {
                         theme.accent
                     } else if hov_all {
@@ -1601,7 +1789,7 @@ impl OverlayHost {
                 c.draw_text(
                     "全部",
                     all_r,
-                    11.5,
+                    14.0,
                     if all_active { TextWeight::SemiBold } else { TextWeight::Medium },
                     if all_active { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { fg },
                     TextAlign::Center,
@@ -1616,25 +1804,23 @@ impl OverlayHost {
                 let trail_reserve = if cat_input_mode != CatInputMode::None {
                     188.0
                 } else {
-                    74.0
+                    if categories.len()<8 {74.0} else {0.0}
                 };
-                for cat in &categories {
+                for (index,cat) in categories.iter().enumerate() {
                     let is_act = active_cat_id.as_deref() == Some(cat.id.as_str());
-                    let label = if cat.app_paths.is_empty() {
-                        cat.name.clone()
-                    } else {
-                        format!("{} ({})", cat.name, cat.app_paths.len())
-                    };
+                    let label = cat.name.clone();
                     let show_del = is_act;
                     let tw = (est_text_w(&label) + if show_del { 34.0 } else { 22.0 }).clamp(56.0, 136.0);
-                    if tab_x + tw > tabs_max_x - trail_reserve {
+                    let remaining=(categories.len()-index) as f32;
+                    let tw=tw.min(((tabs_max_x-tab_x-trail_reserve+7.)/remaining-7.).max(40.));
+                    if tab_x + tw > tabs_max_x - trail_reserve + 0.5 {
                         break;
                     }
                     let tr = RectF::new(tab_x, tabs_y, tw, tab_h);
                     let hov = hover_pos.is_some_and(|(hx, hy)| tr.contains(hx, hy));
                     c.fill_rounded_rect(
                         tr,
-                        13.0,
+                        14.0,
                         if is_act {
                             theme.accent
                         } else if hov {
@@ -1654,7 +1840,7 @@ impl OverlayHost {
                     c.draw_text_ex(
                         &label,
                         text_r,
-                        11.3,
+                        14.0,
                         if is_act { TextWeight::SemiBold } else { TextWeight::Medium },
                         if is_act { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { fg },
                         if show_del { TextAlign::Left } else { TextAlign::Center },
@@ -1679,7 +1865,7 @@ impl OverlayHost {
                                 Color::rgba(0.0, 0.0, 0.0, 0.22)
                             },
                         );
-                        c.draw_text("×", del_r, 10.5, TextWeight::Bold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
+                        c.draw_text("×", del_r, 14.0, TextWeight::Bold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
                         hits.push(Hit {
                             rect: del_r.inset(-2.0, -2.0),
                             kind: OverlayHitKind::DeleteCategory {
@@ -1702,7 +1888,7 @@ impl OverlayHost {
                         _ => "输入分类名...",
                     };
                     let cat_txt_r = RectF::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 50.0, inp_r.h);
-                    resolve_caret(c, &cat_input_buf, cat_txt_r, 11.2, TextWeight::Medium, false, true);
+                    resolve_caret(c, &cat_input_buf, cat_txt_r, 14.0, TextWeight::Medium, false, true);
                     let cat_caret_u16 = caret_cell.get().map(|b| {
                         let b = crate::text_caret::clamp_caret(&cat_input_buf, b);
                         cat_input_buf[..b].encode_utf16().count()
@@ -1712,7 +1898,7 @@ impl OverlayHost {
                         &ime_preedit,
                         cat_ph,
                         cat_txt_r,
-                        11.2,
+                        14.0,
                         TextWeight::Medium,
                         fg,
                         muted,
@@ -1728,9 +1914,9 @@ impl OverlayHost {
                     let ok_r = RectF::new(inp_r.right() - 40.0, inp_r.cy() - 9.0, 18.0, 18.0);
                     let no_r = RectF::new(inp_r.right() - 20.0, inp_r.cy() - 9.0, 18.0, 18.0);
                     c.fill_circle(ok_r.cx(), ok_r.cy(), 8.0, theme.success.with_alpha(0.88));
-                    c.draw_text("✓", ok_r, 10.5, TextWeight::Bold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
+                    c.draw_text("✓", ok_r, 14.0, TextWeight::Bold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
                     c.fill_circle(no_r.cx(), no_r.cy(), 8.0, chip_bg);
-                    c.draw_text("×", no_r, 10.5, TextWeight::Bold, muted, TextAlign::Center);
+                    c.draw_text("×", no_r, 14.0, TextWeight::Bold, muted, TextAlign::Center);
                     hits.push(Hit { rect: ok_r.inset(-2.0, -2.0), kind: OverlayHitKind::ConfirmCategoryInput });
                     hits.push(Hit { rect: no_r.inset(-2.0, -2.0), kind: OverlayHitKind::CancelCategoryInput });
                 } else if categories.len() < 8 && tab_x + 68.0 <= tabs_max_x {
@@ -1747,22 +1933,22 @@ impl OverlayHost {
                         if hov_add { theme.accent.with_alpha(0.65) } else { chip_rim },
                         0.9,
                     );
-                    c.draw_text("+ 分类", add_r, 11.2, TextWeight::Medium, fg, TextAlign::Center);
+                    c.draw_text("+ 分类", add_r, 14.0, TextWeight::Medium, fg, TextAlign::Center);
                     hits.push(Hit {
                         rect: add_r,
                         kind: OverlayHitKind::StartCreateCategory,
                     });
                 }
 
-                // 6x4 Compact Crisp App Grid (24 apps/page, refined 46px icons!)
+                // 6x4 application grid
                 let grid_x = panel.x + 22.0;
                 let grid_y = tabs_y + tab_h + 10.0;
                 let grid_w = panel.w - 44.0;
                 let grid_h = (panel.bottom() - 40.0 - grid_y).max(160.0);
                 let cell_w = grid_w / COLS as f32;
-                let cell_h = (grid_h / ROWS as f32).min(92.0);
+                let cell_h = (grid_h / ROWS as f32).min(101.0);
 
-                if lp_page_items.is_empty() {
+                if result_count == 0 {
                     if let Some(cid) = &active_cat_id && search_display.trim().is_empty() {
                         let cat_name = categories
                             .iter()
@@ -1780,7 +1966,7 @@ impl OverlayHost {
                         c.draw_text(
                             "切换到「全部」，右键任意应用图标即可归入此分类",
                             RectF::new(panel.x, grid_y + grid_h * 0.28 + 28.0, panel.w, 20.0),
-                            11.5,
+                            14.0,
                             TextWeight::Normal,
                             muted,
                             TextAlign::Center,
@@ -1795,7 +1981,7 @@ impl OverlayHost {
                         c.draw_text(
                             "前往「全部」挑选应用",
                             back_r,
-                            11.8,
+                            14.0,
                             TextWeight::SemiBold,
                             Color::rgba(1.0, 1.0, 1.0, 0.98),
                             TextAlign::Center,
@@ -1808,111 +1994,77 @@ impl OverlayHost {
                         c.draw_text(
                             "未找到匹配的应用",
                             RectF::new(panel.x, grid_y + grid_h * 0.36, panel.w, 28.0),
-                            13.5,
+                            14.0,
                             TextWeight::Medium,
                             muted,
                             TextAlign::Center,
                         );
                     }
                 } else {
-                    for (idx, app) in lp_page_items.iter().enumerate() {
-                        let r = idx / COLS;
-                        let col = idx % COLS;
-                        let cell = RectF::new(
-                            grid_x + col as f32 * cell_w + 3.0,
-                            grid_y + r as f32 * cell_h + 2.0,
-                            cell_w - 6.0,
-                            cell_h - 4.0,
-                        );
-                        let hov = hover_pos.is_some_and(|(hx, hy)| cell.contains(hx, hy));
-                        if hov {
-                            c.fill_rounded_rect(
-                                cell,
-                                14.0,
-                                if theme.dark {
-                                    Color::rgba(1.0, 1.0, 1.0, 0.12)
-                                } else {
-                                    theme.accent.with_alpha(0.11)
-                                },
-                            );
-                            c.stroke_rounded_rect(
-                                cell,
-                                14.0,
-                                if theme.dark {
-                                    Color::rgba(1.0, 1.0, 1.0, 0.22)
-                                } else {
-                                    theme.accent.with_alpha(0.28)
-                                },
-                                0.9,
-                            );
-                        }
-                        if idx == selected_cell && lp_search_focused {
-                            c.fill_rounded_rect(cell, 14.0, theme.accent.with_alpha(0.12));
-                            c.stroke_rounded_rect(cell, 14.0, theme.accent.with_alpha(0.85), 1.6);
-                        }
-                        let base_icon = (cell_h - 38.0).clamp(40.0, 46.0);
-                        let icon_sz = if hov { base_icon + 3.0 } else { base_icon };
-                        let icon_r = RectF::new(
-                            cell.cx() - icon_sz * 0.5,
-                            cell.y + 8.0 - if hov { 1.5 } else { 0.0 },
-                            icon_sz,
-                            icon_sz,
-                        );
-                        // Subtle drop shadow under each icon for floating macOS polish
-                        c.fill_rounded_rect(
-                            RectF::new(icon_r.x + 2.0, icon_r.y + 4.0, icon_r.w - 4.0, icon_r.h - 2.0),
-                            11.0,
-                            Color::rgba(0.0, 0.0, 0.0, if theme.dark { 0.26 } else { 0.10 }),
-                        );
-                        if let Some(bmp) = gpu.get_cached_bitmap(&app.icon_key) {
-                            c.draw_bitmap(&bmp, icon_r, 1.0);
-                        } else {
-                            // Subtle monochrome placeholder shimmer while background thread delivers crisp icon
-                            c.fill_gradient_rounded_rect(
-                                icon_r,
-                                11.0,
-                                theme.accent.with_alpha(0.82),
-                                theme.purple.with_alpha(0.76),
-                            );
-                            let ch = app
-                                .name
-                                .chars()
-                                .next()
-                                .unwrap_or('A')
-                                .to_uppercase()
-                                .to_string();
-                            c.draw_text(
-                                &ch,
-                                icon_r,
-                                19.0,
-                                TextWeight::SemiBold,
-                                Color::rgba(1.0, 1.0, 1.0, 0.95),
-                                TextAlign::Center,
-                            );
-                        }
-                        c.draw_text_ex(
-                            &app.name,
-                            RectF::new(cell.x + 3.0, icon_r.bottom() + 5.0, cell.w - 6.0, 20.0),
-                            11.0,
-                            if hov { TextWeight::SemiBold } else { TextWeight::Medium },
-                            fg,
-                            TextAlign::Center,
-                            false,
-                            true,
-                        );
-                        hits.push(Hit {
-                            rect: cell,
-                            kind: OverlayHitKind::ActionAndClose(AppAction::LaunchPath(app.path.clone())),
-                        });
-                        right_hits.push((cell, app.path.clone(), app.name.clone()));
+                    c.push_clip(RectF::new(grid_x-4.,grid_y-4.,grid_w+8.,grid_h+8.));
+                    let at=|x:f32,y:f32|RectF::new(grid_x+x*cell_w+4.,grid_y+y*cell_h+2.,cell_w-8.,cell_h-4.);
+                    if lp_search_focused && app_ctx_menu.is_none() {
+                        let cell=at(flight.fx,flight.fy);
+                        let a=((flight.phase-0.65)*3.).clamp(0.,1.)*flight.focus*(1.-0.76*flight.hot);
+                        c.fill_rounded_rect(cell,16.,theme.accent.with_alpha(0.12*a));
+                        c.stroke_rounded_rect(cell,16.,theme.accent.with_alpha(0.78*a),1.35);
                     }
+                    let labels=!cfg.launchpad.hide_app_names;
+                    let size=if labels {(cell_h-35.).clamp(28.,52.)} else {(cell_h-20.).clamp(34.,62.)};
+                    for outgoing in [true,false] {
+                        for i in 0..COLS*ROWS {
+                            let Some((id,p))=flight.pose(i,outgoing) else { continue };
+                            let Some(app)=snap.catalog.get(id as usize) else { continue };
+                            let cell=at(p.x,p.y);
+                            let a=p.alpha;
+                            if p.lift>0.001 {
+                                let tint=if theme.dark {fg} else {theme.accent};
+                                c.fill_rounded_rect(cell,16.,tint.with_alpha(0.115*p.lift*a));
+                                c.stroke_rounded_rect(cell,16.,tint.with_alpha(0.25*p.lift*a),1.);
+                            }
+                            let side=p.zoom*size;
+                            let cy=cell.cy()-if labels {10.} else {0.};
+                            let icon=RectF::new(cell.cx()-side*0.5,cy-side*0.5,side,side);
+                            c.fill_rounded_rect(RectF::new(icon.x+2.,icon.y+3.+2.*p.lift,icon.w-4.,icon.h-2.),
+                                side*0.24,Color::rgba(0.,0.,0.,a*(0.10+0.10*p.lift)));
+                            if !outgoing && flight.launch==Some(i) && flight.phase>0.65 {
+                                let t=((1.-flight.phase)/0.35).min(1.);
+                                let halo=4.+7.*t;
+                                let glow=0.68*(std::f32::consts::PI*t).sin().max(0.);
+                                c.stroke_rounded_rect(icon.inset(-halo,-halo),side*0.24+halo,theme.accent.with_alpha(glow),1.7);
+                            }
+                            if let Some(bmp)=gpu.get_cached_bitmap(&app.icon_key) {
+                                c.draw_bitmap(&bmp,icon,a);
+                            } else {
+                                c.fill_gradient_rounded_rect(icon,side*0.24,theme.accent.with_alpha(0.88*a),theme.purple.with_alpha(0.78*a));
+                                let ch=app.name.chars().next().unwrap_or('A').to_uppercase().to_string();
+                                c.draw_text(&ch,icon,side*0.42,TextWeight::SemiBold,Color::rgba(1.,1.,1.,a),TextAlign::Center);
+                            }
+                            if labels {
+                                c.draw_text_ex(&app.name,RectF::new(cell.x+2.,cy+size*0.5+3.+p.lift*3.,cell.w-4.,18.),
+                                    14.0,TextWeight::Medium,fg.with_alpha(a),TextAlign::Center,false,true);
+                            }
+                            if !outgoing && !closing && a>0.53 {
+                                let x0=cell.x.max(grid_x);
+                                let y0=cell.y.max(grid_y);
+                                let x1=cell.right().min(grid_x+grid_w);
+                                let y1=cell.bottom().min(grid_y+grid_h);
+                                if x1<=x0 || y1<=y0 { continue; }
+                                let rect=RectF::new(x0,y0,x1-x0,y1-y0);
+                                hits.push(Hit {rect,kind:OverlayHitKind::ActionAndClose(AppAction::LaunchPath(app.path.clone()))});
+                                slots[right_hits.len()]=i;
+                                right_hits.push((rect,app.path.clone(),app.name.clone()));
+                            }
+                        }
+                    }
+                    c.pop_clip();
                 }
 
                 // Bottom macOS-Style Clickable Page Dots + Arrows
                 let pag_y = panel.bottom() - 32.0;
                 let dots = launchpad::page_dots(cur_page, total_pages);
                 let dot_count = dots.len();
-                let dot_gap = 13.0f32;
+                let dot_gap = 16.0f32;
                 let dots_w = if dot_count > 1 {
                     (dot_count as f32 - 1.0) * dot_gap + 16.0
                 } else {
@@ -1950,11 +2102,14 @@ impl OverlayHost {
                     hits.push(Hit { rect: prev_r, kind: OverlayHitKind::PrevPage });
                     hits.push(Hit { rect: next_r, kind: OverlayHitKind::NextPage });
 
+                    let dot_start=dots.start as f32;
+                    let dot_end=(dots.end-1) as f32;
                     for (index, p) in dots.enumerate() {
                         let dcx = dots_x0 + 8.0 + index as f32 * dot_gap;
                         let dcy = pag_y + 11.0;
                         let active_dot = p == cur_page;
                         if active_dot {
+                            let dcx=dcx+(flight.dot.clamp(dot_start,dot_end)-p as f32)*dot_gap;
                             c.fill_rounded_rect(
                                 RectF::new(dcx - 7.0, dcy - 3.0, 14.0, 6.0),
                                 3.0,
@@ -1974,7 +2129,7 @@ impl OverlayHost {
                     c.draw_text(
                         &format!("第 {} / {} 页", cur_page + 1, total_pages),
                         RectF::new(panel.x + 22.0, pag_y, 130.0, 22.0),
-                        10.5, TextWeight::Medium, muted, TextAlign::Left,
+                        14.0, TextWeight::Medium, muted, TextAlign::Left,
                     );
                 }
                 let hint_x = (dots_x0 + dots_w + 38.0).max(panel.right() - 252.0);
@@ -1984,33 +2139,19 @@ impl OverlayHost {
                     c.draw_text_ex(
                         msg,
                         tr.inset(8.0, 0.0),
-                        10.4,
+                        14.0,
                         TextWeight::SemiBold,
                         Color::rgba(1.0, 1.0, 1.0, 0.98),
                         TextAlign::Center,
                         false,
                         true,
                     );
-                } else {
-                    let hint = if categories.is_empty() {
-                        "右键归类或固定 | 滚轮翻页"
-                    } else {
-                        "右键归类或固定 | 右键标签改名"
-                    };
-                    c.draw_text(
-                        hint,
-                        tr,
-                        10.0,
-                        TextWeight::Normal,
-                        muted.with_alpha(0.58),
-                        TextAlign::Right,
-                    );
                 }
 
                 // Floating Right-Click Context Popover inside Launchpad (Pin to Dock + Assign Categories!)
                 if let Some(ref mut menu) = app_ctx_menu {
                     let row_h = 28.0f32;
-                    let extra_rows = if categories.is_empty() { 1 } else { categories.len().min(7) };
+                    let extra_rows = if categories.is_empty() { 1 } else { categories.len().min(8) };
                     let mw = 192.0f32;
                     let mh = 12.0 + row_h * 2.0 + 7.0 + extra_rows as f32 * row_h + 6.0;
                     let mx = menu.x.clamp(panel.x + 12.0, (panel.right() - mw - 12.0).max(panel.x + 12.0));
@@ -2030,7 +2171,7 @@ impl OverlayHost {
                     c.draw_text(
                         "固定到程序坞",
                         pin_r.inset(10.0, 0.0),
-                        11.8,
+                        14.0,
                         TextWeight::Medium,
                         if hov_pin { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { fg },
                         TextAlign::Left,
@@ -2048,7 +2189,7 @@ impl OverlayHost {
                     if hovered {
                         c.fill_rounded_rect(remove, 8.0, theme.danger.with_alpha(0.18));
                     }
-                    c.draw_text("从启动台移除", remove.inset(10.0, 0.0), 11.8,
+                    c.draw_text("从启动台移除", remove.inset(10.0, 0.0), 14.0,
                         TextWeight::Medium, theme.danger, TextAlign::Left);
                     hits.push(Hit {
                         rect: remove,
@@ -2068,7 +2209,7 @@ impl OverlayHost {
                         c.draw_text(
                             "+ 新建自定义分类...",
                             cr.inset(10.0, 0.0),
-                            11.5,
+                            14.0,
                             TextWeight::Medium,
                             if hov_c { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.accent },
                             TextAlign::Left,
@@ -2078,7 +2219,7 @@ impl OverlayHost {
                             kind: OverlayHitKind::MenuStartCreateCategory,
                         });
                     } else {
-                        for cat in categories.iter().take(7) {
+                        for cat in categories.iter().take(8) {
                             let in_cat = cat
                                 .app_paths
                                 .iter()
@@ -2124,37 +2265,8 @@ impl OverlayHost {
                     }
                 }
             }
-            ActiveOverlay::Switcher { selected_idx } => {
-                let panel = RectF::new(6.0, 6.0, w as f32 - 12.0, h as f32 - 12.0);
-                c.draw_liquid_glass(panel, 22.0, theme, true);
-                for (idx, win) in snap.windows.iter().take(8).enumerate() {
-                    let card = RectF::new(22.0 + idx as f32 * 106.0, 20.0, 96.0, 108.0);
-                    let sel = idx == *selected_idx;
-                    if sel {
-                        c.fill_rounded_rect(card, 14.0, theme.accent.with_alpha(0.28));
-                        c.stroke_rounded_rect(card, 14.0, theme.accent, 1.5);
-                    }
-                    let ir = RectF::new(card.cx() - 26.0, card.y + 12.0, 52.0, 52.0);
-                    if let Some(bmp) = gpu.get_cached_bitmap(&win.exe_path) {
-                        c.draw_bitmap(&bmp, ir, 1.0);
-                    } else {
-                        c.fill_rounded_rect(ir, 12.0, theme.accent);
-                    }
-                    c.draw_text_ex(
-                        &win.app_name,
-                        RectF::new(card.x + 4.0, ir.bottom() + 8.0, card.w - 8.0, 22.0),
-                        11.5,
-                        TextWeight::Medium,
-                        theme.text,
-                        TextAlign::Center,
-                        false,
-                        true,
-                    );
-                    hits.push(Hit {
-                        rect: card,
-                        kind: OverlayHitKind::ActionAndClose(AppAction::FocusWindow(win.hwnd)),
-                    });
-                }
+            ActiveOverlay::Switcher { .. } => {
+                switcher::draw(c,gpu,cfg,snap,theme,deck,w as f32,h as f32,scale,switch_time,&mut hits,&mut thumb_slots);
             }
             ActiveOverlay::ColorPicker => {
                 let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
@@ -2339,8 +2451,12 @@ impl OverlayHost {
                 }
             }
             ActiveOverlay::WidgetEditor { kind, .. } => {
+                let editor_theme = super::widget_style::palette(theme);
+                let theme = &editor_theme;
+                use super::widget_style::button as draw_pill_button;
                 let panel = RectF::new(8.0, 8.0, w as f32 - 16.0, h as f32 - 16.0);
-                c.draw_liquid_glass(panel, 22.0, theme, true);
+                c.draw_settings_backdrop(panel, 18.0, theme, true);
+                c.fill_rounded_rect(panel, 18.0, theme.card_bg.with_alpha(1.0));
 
                 let fg = theme.text;
                 let muted = theme.text_muted;
@@ -2369,7 +2485,7 @@ impl OverlayHost {
                 c.draw_text(
                     "×",
                     cls_r,
-                    13.5,
+                    14.0,
                     TextWeight::Medium,
                     if hov_cls { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { muted },
                     TextAlign::Center,
@@ -2381,15 +2497,15 @@ impl OverlayHost {
 
                 // Field 1: City / Title Input Box
                 let f1_label = match kind.as_str() {
-                    "weather" => "城市名称（支持中文、拼音或英文，输入后按 Enter 立即生效）",
+                    "weather" => "城市",
                     "todo" => "清单标题",
-                    "countdown" => "目标事件名称",
-                    _ => "便签标题",
+                    "countdown" => "事件名称",
+                    _ => "标题",
                 };
                 c.draw_text(
                     f1_label,
                     RectF::new(inner_x, panel.y + 50.0, inner_w, 18.0),
-                    11.2,
+                    14.0,
                     TextWeight::SemiBold,
                     muted,
                     TextAlign::Left,
@@ -2409,7 +2525,7 @@ impl OverlayHost {
                     "点击输入标题..."
                 };
                 if f1_focused {
-                    resolve_caret(c, &ed_title, f1_box.inset(12.0, 0.0), 12.8, TextWeight::Medium, false, true);
+                    resolve_caret(c, &ed_title, f1_box.inset(12.0, 0.0), 14.0, TextWeight::Medium, false, true);
                 }
                 let title_caret = caret_cell.get().map(|b| {
                     let b = crate::text_caret::clamp_caret(&ed_title, b);
@@ -2420,7 +2536,7 @@ impl OverlayHost {
                     if f1_focused { &ime_preedit } else { "" },
                     f1_ph,
                     f1_box.inset(12.0, 0.0),
-                    12.8,
+                    14.0,
                     TextWeight::Medium,
                     fg,
                     muted,
@@ -2441,9 +2557,9 @@ impl OverlayHost {
                 if kind == "weather" {
                     // Quick City Grid (12 one-click cities including Auto-Detect!)
                     c.draw_text(
-                        "常用城市快捷切换（点击即刻更新天气）",
+                        "常用城市",
                         RectF::new(inner_x, f1_box.bottom() + 14.0, inner_w, 18.0),
-                        11.2,
+                        14.0,
                         TextWeight::SemiBold,
                         muted,
                         TextAlign::Left,
@@ -2480,7 +2596,7 @@ impl OverlayHost {
                     c.draw_text(
                         if valid_date { "目标日期（格式 YYYY-MM-DD）" } else { "请输入有效日期，格式为 YYYY-MM-DD" },
                         RectF::new(inner_x, f1_box.bottom() + 14.0, inner_w, 18.0),
-                        11.2,
+                        14.0,
                         TextWeight::SemiBold,
                         if valid_date { muted } else { theme.danger },
                         TextAlign::Left,
@@ -2494,7 +2610,7 @@ impl OverlayHost {
                         if ed_focus_body { 1.5 } else { 0.9 },
                     );
                     if ed_focus_body {
-                        resolve_caret(c, &ed_body, f2_box.inset(12.0, 0.0), 12.8, TextWeight::Medium, false, true);
+                        resolve_caret(c, &ed_body, f2_box.inset(12.0, 0.0), 14.0, TextWeight::Medium, false, true);
                     }
                     let countdown_caret = caret_cell.get().map(|b| {
                         let b = crate::text_caret::clamp_caret(&ed_body, b);
@@ -2505,7 +2621,7 @@ impl OverlayHost {
                         if ed_focus_body { &ime_preedit } else { "" },
                         "YYYY-MM-DD",
                         f2_box.inset(12.0, 0.0),
-                        12.8,
+                        14.0,
                         TextWeight::Medium,
                         fg,
                         muted,
@@ -2546,12 +2662,12 @@ impl OverlayHost {
                     let qy = f1_box.bottom() + 12.0;
                     c.draw_text(
                         todo_error.unwrap_or(if editing.is_some() {
-                            "修改待办（Enter 应用，Esc 取消本次修改）"
+                            "修改待办"
                         } else {
-                            "Enter 添加待办，点击文字修改，点击圆圈标记完成"
+                            "添加或编辑待办"
                         }),
                         RectF::new(inner_x, qy, inner_w, 16.0),
-                        10.6,
+                        14.0,
                         TextWeight::SemiBold,
                         if todo_error.is_some() { theme.danger } else { muted },
                         TextAlign::Left,
@@ -2569,7 +2685,7 @@ impl OverlayHost {
                         if ed_focus_body { 1.5 } else { 0.9 },
                     );
                     if ed_focus_body {
-                        resolve_caret(c, todo_input, inp_box.inset(12.0, 0.0), 12.4, TextWeight::Medium, false, true);
+                        resolve_caret(c, todo_input, inp_box.inset(12.0, 0.0), 14.0, TextWeight::Medium, false, true);
                     }
                     let todo_caret = caret_cell.get().map(|b| {
                         let b = crate::text_caret::clamp_caret(todo_input, b);
@@ -2580,7 +2696,7 @@ impl OverlayHost {
                         if ed_focus_body { &ime_preedit } else { "" },
                         if editing.is_some() { "输入待办内容" } else { "输入新的待办事项…" },
                         inp_box.inset(12.0, 0.0),
-                        12.4,
+                        14.0,
                         TextWeight::Medium,
                         fg,
                         muted,
@@ -2614,7 +2730,7 @@ impl OverlayHost {
                     c.draw_text(
                         "! 重要",
                         imp_r,
-                        10.8,
+                        14.0,
                         TextWeight::SemiBold,
                         if todo_input_important { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { muted },
                         TextAlign::Center,
@@ -2643,7 +2759,7 @@ impl OverlayHost {
                         c.draw_text(
                             "清单还是空的\n在上方输入任务后按 Enter 即可逐条添加",
                             list_bg,
-                            12.0,
+                            14.0,
                             TextWeight::Normal,
                             muted,
                             TextAlign::Center,
@@ -2680,7 +2796,7 @@ impl OverlayHost {
                                     1.2,
                                 );
                             } else {
-                                c.draw_text("✓", chk_r, 9.5, TextWeight::Bold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
+                                c.draw_text("✓", chk_r, 14.0, TextWeight::Bold, Color::rgba(1.0, 1.0, 1.0, 0.98), TextAlign::Center);
                             }
                             if idx < todo::CAPACITY {
                                 hits.push(Hit {
@@ -2717,20 +2833,20 @@ impl OverlayHost {
                                 6.0,
                                 if important { theme.warn.with_alpha(0.24) } else { theme.input_bg },
                             );
-                            c.draw_text("!", b_imp, 10.8, TextWeight::Bold, if important { theme.warn } else { muted }, TextAlign::Center);
+                            c.draw_text("!", b_imp, 14.0, TextWeight::Bold, if important { theme.warn } else { muted }, TextAlign::Center);
                             hits.push(Hit { rect: b_imp, kind: OverlayHitKind::TodoToggleImportant(idx) });
 
                             c.fill_rounded_rect(b_up, 6.0, theme.input_bg);
-                            c.draw_text("↑", b_up, 10.5, TextWeight::Bold, if idx > 0 { fg } else { muted.with_alpha(0.4) }, TextAlign::Center);
+                            c.draw_text("↑", b_up, 14.0, TextWeight::Bold, if idx > 0 { fg } else { muted.with_alpha(0.4) }, TextAlign::Center);
                             hits.push(Hit { rect: b_up, kind: OverlayHitKind::TodoMove(idx, -1) });
 
                             c.fill_rounded_rect(b_dn, 6.0, theme.input_bg);
-                            c.draw_text("↓", b_dn, 10.5, TextWeight::Bold, if idx + 1 < todo_items.len() { fg } else { muted.with_alpha(0.4) }, TextAlign::Center);
+                            c.draw_text("↓", b_dn, 14.0, TextWeight::Bold, if idx + 1 < todo_items.len() { fg } else { muted.with_alpha(0.4) }, TextAlign::Center);
                             hits.push(Hit { rect: b_dn, kind: OverlayHitKind::TodoMove(idx, 1) });
 
                             let hov_rm = hover_pos.is_some_and(|(hx, hy)| b_rm.contains(hx, hy));
                             c.fill_rounded_rect(b_rm, 6.0, if hov_rm { theme.danger } else { theme.danger.with_alpha(0.16) });
-                            c.draw_text("×", b_rm, 11.5, TextWeight::Bold, if hov_rm { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.danger }, TextAlign::Center);
+                            c.draw_text("×", b_rm, 14.0, TextWeight::Bold, if hov_rm { Color::rgba(1.0, 1.0, 1.0, 0.98) } else { theme.danger }, TextAlign::Center);
                             hits.push(Hit { rect: b_rm, kind: OverlayHitKind::TodoDelete(idx) });
                         }
                     }
@@ -2746,23 +2862,23 @@ impl OverlayHost {
                     c.draw_text(
                         &stat_txt,
                         RectF::new(inner_x, list_bg.bottom() + 6.0, inner_w, 16.0),
-                        10.4,
+                        14.0,
                         TextWeight::Normal,
                         muted,
                         TextAlign::Left,
                     );
                 } else {
                     // Multiline Note Editor Box
-                    let f2_label = "便签正文（支持中文输入，Enter 换行，Ctrl+V 粘贴）";
+                    let f2_label = "内容";
                     c.draw_text(
                         f2_label,
                         RectF::new(inner_x, f1_box.bottom() + 14.0, inner_w, 18.0),
-                        11.2,
+                        14.0,
                         TextWeight::SemiBold,
                         muted,
                         TextAlign::Left,
                     );
-                    let f2_box = RectF::new(inner_x, f1_box.bottom() + 36.0, inner_w, 138.0);
+                    let f2_box = RectF::new(inner_x, f1_box.bottom() + 36.0, inner_w, 192.0);
                     c.fill_rounded_rect(f2_box, 12.0, theme.input_bg);
                     c.stroke_rounded_rect(
                         f2_box,
@@ -2771,7 +2887,7 @@ impl OverlayHost {
                         if ed_focus_body { 1.5 } else { 0.9 },
                     );
                     if ed_focus_body {
-                        resolve_caret(c, &ed_body, f2_box.inset(12.0, 10.0), 12.2, TextWeight::Normal, true, false);
+                        resolve_caret(c, &ed_body, f2_box.inset(12.0, 10.0), 14.0, TextWeight::Normal, true, false);
                     }
                     let note_caret = caret_cell.get().map(|b| {
                         let b = crate::text_caret::clamp_caret(&ed_body, b);
@@ -2782,7 +2898,7 @@ impl OverlayHost {
                         if ed_focus_body { &ime_preedit } else { "" },
                         "点击此处自由输入便签内容...",
                         f2_box.inset(12.0, 10.0),
-                        12.2,
+                        14.0,
                         TextWeight::Normal,
                         fg,
                         muted,
@@ -2801,9 +2917,9 @@ impl OverlayHost {
                     });
 
                     c.draw_text(
-                        "Tab 切换输入框 | Ctrl+A 全选 | Ctrl+V 粘贴 | Ctrl+Enter 保存",
+                        "",
                         RectF::new(inner_x, f2_box.bottom() + 6.0, inner_w, 16.0),
-                        10.2,
+                        14.0,
                         TextWeight::Normal,
                         muted.with_alpha(0.75),
                         TextAlign::Left,
@@ -2828,7 +2944,7 @@ impl OverlayHost {
                         hits.push(Hit { rect: button, kind: OverlayHitKind::EditorFontSize(delta) });
                         x += 32.0;
                         if delta < 0.0 {
-                            c.draw_text(&format!("{ed_font_size:.0}"), RectF::new(x, style_y, 28.0, 26.0), 12.0, TextWeight::Medium, fg, TextAlign::Center);
+                            c.draw_text(&format!("{ed_font_size:.0}"), RectF::new(x, style_y, 28.0, 26.0), 14.0, TextWeight::Medium, fg, TextAlign::Center);
                             x += 34.0;
                         }
                     }
@@ -3071,13 +3187,27 @@ impl OverlayHost {
                 hits.push(Hit { rect: cancel_r, kind: OverlayHitKind::Close });
                 hits.push(Hit { rect: save_r, kind: OverlayHitKind::RelaySave });
             }
-        });
+        }));
+        if matches!(active_clone,ActiveOverlay::Switcher{..}){
+            if painted.is_err(){self.close();return}
+            self.thumbnails.sync_slots(self.win.hwnd_isize(),&thumb_slots);
+        }
+        if lp {
+            let screen=|r:&mut RectF| {
+                let (x,y)=cam.screen(r.x,r.y);
+                *r=RectF::new(x,y,r.w*cam.k,r.h*cam.k);
+            };
+            for hit in &mut hits { screen(&mut hit.rect); }
+            for (r,_,_) in right_hits.iter_mut().chain(&mut cat_right_hits) { screen(r); }
+            if let Some(menu)=&mut app_ctx_menu { screen(&mut menu.rect); }
+        }
 
         if caret_resolved.get() {
             self.caret = caret_cell.get();
         }
-        if let Some((cx, cy, lh)) = ime_caret {
-            self.win.set_ime_caret(cx, cy, lh);
+        if let Some((cx, cy, lh)) = ime_caret.filter(|_| !closing) {
+            let (cx,cy)=cam.screen(cx,cy);
+            self.win.set_ime_caret(cx,cy,lh*cam.k);
         } else {
             self.win.clear_ime_caret();
         }
@@ -3092,6 +3222,162 @@ impl OverlayHost {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "native Launchpad animation, hit testing and input; run on an isolated desktop"]
+    fn imported_launchpad_keeps_animated_controls_and_selection_in_sync() -> anyhow::Result<()> {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
+        };
+
+        fn settle(host: &mut OverlayHost, gpu: &GpuDevice, cfg: &MacDeskConfig,
+                  snap: &AppSnapshot, theme: &Theme) {
+            for _ in 0..70 {
+                host.last_frame = Some(Instant::now() - Duration::from_millis(16));
+                host.tick(cfg.island.appearance.reduced_motion);
+                host.render(gpu, cfg, snap, theme, &mut Vec::new());
+            }
+            assert!(!host.tick(cfg.island.appearance.reduced_motion), "idle animation kept running");
+        }
+        fn key(host: &mut OverlayHost, vk: usize, cfg: &MacDeskConfig,
+               snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
+            unsafe { SendMessageW(host.win.hwnd(), WM_KEYDOWN, Some(WPARAM(vk)), None); }
+            host.handle_events(cfg, snap, actions);
+        }
+        fn click(host: &mut OverlayHost, rect: RectF, right: bool, cfg: &MacDeskConfig,
+                 snap: &AppSnapshot, actions: &mut Vec<AppAction>) {
+            let x = (rect.cx() * host.win.dpi_scale).round() as isize;
+            let y = (rect.cy() * host.win.dpi_scale).round() as isize;
+            unsafe {
+                SendMessageW(host.win.hwnd(), if right { WM_RBUTTONDOWN } else { WM_LBUTTONDOWN },
+                             Some(WPARAM(if right { 2 } else { 1 })), Some(LPARAM(x | (y << 16))));
+                if !right { SendMessageW(host.win.hwnd(), WM_LBUTTONUP, None, Some(LPARAM(x | (y << 16)))); }
+            }
+            host.handle_events(cfg, snap, actions);
+        }
+
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let cfg = MacDeskConfig::default();
+        let mut snap = AppSnapshot::default();
+        snap.catalog = (0..55).map(|i| AppCatalogItem {
+            name: if i == 0 { "微信".into() } else { format!("应用 {i:02}") },
+            path: format!("launchpad-fixture-{i}.exe"), icon_key: String::new(),
+        }).collect();
+
+        for (width, height, dpi) in [(1920, 1080, 1.0), (1280, 720, 1.5), (800, 600, 2.0)] {
+            for theme in [Theme::LIGHT, Theme::DARK] {
+                let mut host = OverlayHost::new(width, height)?;
+                // The HWND decoder and the painter must receive the same DPI notification.
+                let logical_dpi = (dpi * 96.0) as usize;
+                unsafe { SendMessageW(host.win.hwnd(), 0x02E0,
+                    Some(WPARAM(logical_dpi | (logical_dpi << 16))), None); }
+                host.win.dpi_scale = dpi;
+                host.open_launchpad(Some(width as f32 * 0.35));
+                settle(&mut host, &gpu, &cfg, &snap, &theme);
+                assert_eq!(host.right_hits.len(), 24);
+                assert!(host.win.x >= 0 && host.win.y >= 0);
+                assert!(host.win.x + (host.win.width as f32 * dpi).ceil() as i32 <= width + 1);
+                assert!(host.win.y + (host.win.height as f32 * dpi).ceil() as i32 <= height + 1);
+                for h in &host.hits {
+                    assert!(h.rect.x >= 0.0 && h.rect.y >= 0.0
+                        && h.rect.right() <= host.win.width as f32 + 1.0
+                        && h.rect.bottom() <= host.win.height as f32 + 1.0,
+                        "{width}x{height}@{dpi}: control outside surface");
+                }
+                let mut actions = Vec::new();
+                // Rapid navigation must agree with Enter even before the next paint.
+                key(&mut host, 0x22, &cfg, &snap, &mut actions);
+                key(&mut host, 0x22, &cfg, &snap, &mut actions);
+                key(&mut host, 0x0D, &cfg, &snap, &mut actions);
+                assert!(matches!(actions.last(), Some(AppAction::LaunchPath(p)) if p == "launchpad-fixture-48.exe"));
+                host.open_launchpad(None);
+                settle(&mut host, &gpu, &cfg, &snap, &theme);
+                key(&mut host, 0x22, &cfg, &snap, &mut actions);
+                host.render(&gpu, &cfg, &snap, &theme, &mut Vec::new());
+                key(&mut host, 0x22, &cfg, &snap, &mut actions);
+                settle(&mut host, &gpu, &cfg, &snap, &theme);
+                assert_eq!(host.right_hits.len(), 7, "departing apps kept clickable slots");
+                let last = host.right_hits.last().unwrap().0;
+                actions.clear();
+                click(&mut host, last, false, &cfg, &snap, &mut actions);
+                assert!(matches!(actions.last(), Some(AppAction::LaunchPath(p)) if p == "launchpad-fixture-54.exe"),
+                    "{width}x{height}@{dpi}: clicked {},{}; actions={actions:?}", last.cx(), last.cy());
+                actions.clear();
+                key(&mut host, 0x0D, &cfg, &snap, &mut actions);
+                assert!(actions.is_empty(), "closing overlay accepted another launch");
+
+                host.open_launchpad(None);
+                settle(&mut host, &gpu, &cfg, &snap, &theme);
+                for ch in ['w', 'x'] {
+                    unsafe { SendMessageW(host.win.hwnd(), WM_CHAR, Some(WPARAM(ch as usize)), None); }
+                    host.handle_events(&cfg, &snap, &mut actions);
+                }
+                settle(&mut host, &gpu, &cfg, &snap, &theme);
+                assert_eq!(host.right_hits.len(), 1);
+                let found = host.right_hits[0].0;
+                click(&mut host, found, true, &cfg, &snap, &mut actions);
+                host.render(&gpu, &cfg, &snap, &theme, &mut Vec::new());
+                let pin = host.hits.iter().find(|h| matches!(h.kind, OverlayHitKind::MenuPinToDock { .. })).unwrap().rect;
+                click(&mut host, pin, false, &cfg, &snap, &mut actions);
+                assert!(actions.iter().any(|a| matches!(a, AppAction::PinFileToDock(path) if path == "launchpad-fixture-0.exe")));
+                key(&mut host, 0x1B, &cfg, &snap, &mut actions);
+                assert!(host.search_query.is_empty());
+                host.dismiss(None);
+                host.last_frame = Some(Instant::now() - Duration::from_millis(32));
+                host.tick(false);
+                let phase = host.flight.phase;
+                host.open_launchpad(None);
+                assert_eq!(host.flight.phase, phase, "reopen restarted the camera");
+                settle(&mut host, &gpu, &cfg, &snap, &theme);
+                host.dismiss(None);
+                host.tick(true);
+                assert_eq!(host.active, ActiveOverlay::None);
+                assert!(!host.win.visible);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "isolated widget editor rendering and save interactions"]
+    fn widget_editors_keep_fields_and_save_actions_reachable() -> anyhow::Result<()> {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let cfg = MacDeskConfig::default();
+        let snap = AppSnapshot::default();
+        let mut host = OverlayHost::new(1280, 720)?;
+        for theme in [Theme::LIGHT, Theme::DARK] {
+            for kind in ["note", "todo", "countdown", "weather"] {
+                let body = match kind { "countdown" => "2027-01-01", "todo" => "! 重点事项\n普通事项", _ => "第一行\n第二行" };
+                let item = WidgetItemConfig {id:"editor-fixture".into(),kind:kind.into(),
+                    title:"测试内容".into(),subtitle:body.into(),checked_mask:1,..Default::default()};
+                host.open_widget_editor(&item);
+                host.render(&gpu, &cfg, &snap, &theme, &mut Vec::new());
+                for h in &host.hits {
+                    assert!(h.rect.x>=0.0 && h.rect.y>=0.0 && h.rect.right()<=host.win.width as f32 && h.rect.bottom()<=host.win.height as f32,
+                        "editor {kind}: control outside window");
+                }
+                let save = host.hits.iter().find(|h|matches!(h.kind,OverlayHitKind::EditorSave)).expect("save button").rect;
+                let mut actions = Vec::new();
+                let x = (save.cx() * host.win.dpi_scale).round() as isize;
+                let y = (save.cy() * host.win.dpi_scale).round() as isize;
+                unsafe {
+                    SendMessageW(host.win.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(x | (y << 16))));
+                    SendMessageW(host.win.hwnd(), WM_LBUTTONUP, None, Some(LPARAM(x | (y << 16))));
+                }
+                host.handle_events(&cfg,&snap,&mut actions);
+                assert_eq!(host.active,ActiveOverlay::None);
+                if kind=="todo" {
+                    assert!(actions.iter().any(|a|matches!(a,AppAction::WidgetUpdateTodo{subtitle,checked_mask:1,..} if subtitle==body)));
+                } else {
+                    assert!(actions.iter().any(|a|matches!(a,AppAction::WidgetUpdateContent{subtitle,..} if subtitle==body)));
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn selected_todo() -> OverlayHost {
         let mut host = OverlayHost::new(1280, 720).unwrap();

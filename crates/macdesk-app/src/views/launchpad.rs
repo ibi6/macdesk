@@ -73,8 +73,45 @@ pub(super) fn search<'a>(
     category_id: Option<&str>,
     query: &str,
 ) -> Vec<&'a AppCatalogItem> {
+    search_indices(catalog,config,category_id,query).into_iter().map(|i|&catalog[i]).collect()
+}
+
+pub(crate) mod motion;
+
+#[derive(Default)]
+pub(super) struct Lookup {
+    pub rows: Vec<usize>,
+    previous: Option<u64>,
+}
+
+impl Lookup {
+    /// Do not rerun pinyin matching on every animation frame. The host also
+    /// invalidates the index when the worker replaces the catalog.
+    pub fn sync(&mut self, catalog: &[AppCatalogItem], cfg: &LaunchpadConfig,
+                category: Option<&str>, query: &str) -> bool {
+        use std::hash::{DefaultHasher,Hash,Hasher};
+        let mut h = DefaultHasher::new();
+        catalog.as_ptr().hash(&mut h);
+        catalog.len().hash(&mut h);
+        query.hash(&mut h);
+        category.hash(&mut h);
+        cfg.hidden_apps.hash(&mut h);
+        for group in &cfg.categories {
+            group.id.hash(&mut h);
+            group.app_paths.hash(&mut h);
+        }
+        let key = Some(h.finish());
+        if key == self.previous { return false; }
+        self.rows = search_indices(catalog,cfg,category,query);
+        self.previous=key;
+        true
+    }
+}
+
+fn search_indices(catalog: &[AppCatalogItem], config: &LaunchpadConfig,
+                  category_id: Option<&str>, query: &str) -> Vec<usize> {
     let category = category_id.and_then(|id| config.categories.iter().find(|c| c.id == id));
-    let visible = catalog.iter().filter(|app| {
+    let visible = catalog.iter().enumerate().filter(|(_,app)| {
         let includes = |paths: &[String]| paths.iter().any(|p| p.eq_ignore_ascii_case(&app.path));
         if includes(&config.hidden_apps) {
             return false;
@@ -91,21 +128,19 @@ pub(super) fn search<'a>(
     });
     let query = query.trim().to_lowercase();
     if query.is_empty() {
-        return visible.collect();
+        return visible.map(|(i,_)|i).collect();
     }
 
     let terms: Vec<_> = query.split_whitespace().collect();
     let mut ranked = Vec::new();
-    for app in visible {
+    let compact: String = query.chars().filter(|c| c.is_alphanumeric()).collect();
+    for (index,app) in visible {
         let name = app.name.to_lowercase();
         let stem = Path::new(&app.path)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_lowercase();
-        let reading = macdesk_win32::pinyin::reading(&app.name);
-        let compact: String = query.chars().filter(|c| c.is_alphanumeric()).collect();
-        let pinyin_rank = macdesk_core::pinyin::hit(&app.name, &reading, &compact);
         let rank = if name == query {
             0
         } else if stem == query {
@@ -114,24 +149,18 @@ pub(super) fn search<'a>(
             2
         } else if name.contains(&query) || stem.contains(&query) {
             3
-        } else if pinyin_rank == Some(0) {
-            4
-        } else if pinyin_rank == Some(1) {
-            5
-        } else if pinyin_rank == Some(2) {
-            6
-        } else if terms.len() > 1
-            && terms.iter().all(|term| {
-                name.contains(term)
-                    || stem.contains(term)
-                    || macdesk_core::pinyin::hit(&app.name, &reading, term).is_some()
-            })
-        {
-            7
         } else {
-            continue;
+            let reading = macdesk_win32::pinyin::reading(&app.name);
+            match macdesk_core::pinyin::hit(&app.name,&reading,&compact) {
+                Some(rank @ 0..=2) => 4 + rank,
+                _ if terms.len() > 1 && terms.iter().all(|term| {
+                    name.contains(term) || stem.contains(term)
+                        || macdesk_core::pinyin::hit(&app.name,&reading,term).is_some()
+                }) => 7,
+                _ => continue,
+            }
         };
-        ranked.push((rank, app));
+        ranked.push((rank,index));
     }
     // Preserve the catalog's order within a rank, including duplicate display names.
     ranked.sort_by_key(|&(rank, _)| rank);

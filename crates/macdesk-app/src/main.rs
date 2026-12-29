@@ -81,7 +81,7 @@ use macdesk_win32::windows::{
     refit_maximized_windows_to_work_area, relaunch_as_admin, restore_default_work_area,
     restore_original_system_state, set_gamma_brightness, set_keep_awake, set_night_shift,
     set_primary_work_area_insets, set_secondary_taskbars_hidden, set_taskbar_mode, set_taskbar_mode_explicit, show_desktop,
-    snap_foreground_window, snapshot_original_system_state, toggle_pin_top, SnapLayout,
+    snap_with_target, snapshot_original_system_state, toggle_pin_top, SnapLayout,
 };
 use std::collections::{HashMap, HashSet};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -860,6 +860,10 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
         shell_batch::serve()?;
         return Ok(None);
     }
+    if args.get(1).is_some_and(|arg| arg == macdesk_win32::launch::STANDARD_SHELL_ARG) {
+        macdesk_win32::launch::serve_standard_shell(&args)?;
+        return Ok(None);
+    }
     let test_run = test_run::TestRun::parse(&args[1..])?;
     let smoke_test_secs = test_run.smoke_secs;
     let bench_dock = test_run.bench_dock;
@@ -1034,11 +1038,15 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
     let mut widgets = WidgetsView::new(screen_w, screen_h, &cfg_store.data)?;
     widgets.test_windows = is_test_run && args.iter().any(|arg| arg == "--test-widgets");
     let mut popovers = PopoverHost::new(screen_w, screen_h)?;
+    let mut feedback=views::feedback::Feedback::default();
+    let mut paper_tint=None;
     let mut overlays = OverlayHost::new(screen_w, screen_h)?;
     let mut stage_wall = StageWallView::new(screen_w, screen_h)?;
     let mut secondary_stage_walls = Vec::<StageWallView>::new();
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
     let mut settings = SettingsView::new()?;
+    let mut settings_art_was_open = false;
+    let mut gallery_art_was_open = false;
     settings.restore_window_size(&cfg_store.data);
     if is_test_run && args.iter().any(|arg| arg == "--test-shell") {
         menubar.win.expose_test_window();
@@ -1302,7 +1310,8 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                 overlays.open(ActiveOverlay::Launchpad);
             }
             "shortcuts" => settings.open_tab(7),
-            kind @ ("todo" | "countdown") => {
+            "widgets" => widget_gallery.open_gallery(),
+            kind @ ("todo" | "countdown" | "note" | "weather") => {
                 if let Some(item) = cfg_store.data.widgets.items.iter().find(|w| w.kind == kind) {
                     overlays.open_widget_editor(item);
                 }
@@ -1656,7 +1665,8 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                             s.windows.iter().any(|nw| {
                                 match snap.windows.iter().find(|ow| ow.hwnd == nw.hwnd) {
                                     Some(ow) => {
-                                        ow.title != nw.title
+                                        ow.pid != nw.pid || ow.exe_path != nw.exe_path
+                                            || ow.title != nw.title
                                             || ow.app_name != nw.app_name
                                             || ow.minimized != nw.minimized
                                             || ow.rect != nw.rect
@@ -1772,13 +1782,20 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     // Compare FORMATTED text so 1 B/s background TCP noise NEVER triggers full repaints!
                     let net_text_changed = format_net_speed_short(next.net_rx_bps)
                         != format_net_speed_short(snap.stats.net_rx_bps);
-                    let cpu_ram_bat_changed = next.cpu_pct != snap.stats.cpu_pct
+                    let widget_stats_changed = next.cpu_pct != snap.stats.cpu_pct
                         || next.ram_pct != snap.stats.ram_pct
-                        || next.battery_pct != snap.stats.battery_pct
-                        || next.battery_charging != snap.stats.battery_charging;
-                    let mb_changed = cpu_ram_bat_changed
-                        || ((cfg_store.data.menubar.show_net_speed
-                            || (cfg_store.data.menubar.secondary.enabled && cfg_store.data.menubar.secondary.show_net_speed)) && net_text_changed);
+                        || net_text_changed
+                        || format_net_speed_short(next.net_tx_bps)
+                            != format_net_speed_short(snap.stats.net_tx_bps);
+                    let mb=&cfg_store.data.menubar;
+                    let want_net=(mb.enabled && mb.show_net_speed) || (mb.secondary.enabled && mb.secondary.show_net_speed);
+                    let want_load=(mb.enabled && mb.show_stats) || (mb.secondary.enabled && mb.secondary.show_stats);
+                    let want_cell=(mb.enabled && mb.show_battery) || (mb.secondary.enabled && mb.secondary.show_battery);
+                    let mb_changed=(want_load && (next.cpu_pct != snap.stats.cpu_pct || next.ram_pct != snap.stats.ram_pct))
+                        || (want_cell && (next.battery_pct != snap.stats.battery_pct || next.battery_charging != snap.stats.battery_charging
+                            || next.has_battery != snap.stats.has_battery))
+                        || (want_net && (net_text_changed || (next.net_tx_bps!=snap.stats.net_tx_bps
+                            && format_net_speed_short(next.net_tx_bps)!=format_net_speed_short(snap.stats.net_tx_bps))));
                     let dock_changed = next.recycle_count != snap.stats.recycle_count;
                     dock.on_meter_sample(&cfg_store.data.dock, &snap.stats, &next);
                     for secondary in &mut secondary_docks {
@@ -1810,12 +1827,17 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     if dock_changed {
                         mark_docks_dirty(&mut dock, &mut secondary_docks);
                     }
-                    if widgets_changed {
+                    if cfg_store.data.widgets.enabled && has_stats_widget && !session_locked && !snap.shell_suspended() {
+                        widgets.sample_load(snap.stats.cpu_pct,snap.stats.ram_pct);
+                    }
+                    if widgets_changed || (mem_changed && has_stats_widget && cfg_store.data.widgets.enabled) {
                         widgets.mark_kind_dirty("stats");
                     }
                     if bat_changed && cfg_store.data.widgets.enabled {
                         widgets.mark_kind_dirty("battery");
                     }
+                    if widget_stats_changed { widget_gallery.mark_preview_kind_dirty("stats"); }
+                    if bat_changed { widget_gallery.mark_preview_kind_dirty("battery"); }
                     if cc_changed && matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
                         popovers.dirty = true;
                     }
@@ -1841,6 +1863,20 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                 WorkerEvent::CoverReady(id, pixels) => {
                     cover_busy = false;
                     if id == cover_generation {
+                        if let Some(data) = pixels.as_deref().filter(|data| data.len() == 96 * 96 * 4) {
+                            let _ = gpu.get_or_upload_bgra("island:cover", 96, 96, data);
+                        }
+                        if matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
+                            popovers.dirty = true;
+                        }
+                        if cfg_store.data.widgets.enabled && cfg_store.data.widgets.items.iter().any(|it|it.kind=="media") {
+                            widgets.album(pixels.as_deref());
+                        }
+                        gpu.forget_bitmap("cc:art");
+                        if let Some(data)=pixels.as_deref(){
+                            let _=gpu.get_or_upload_bgra("cc:art",96,96,data);
+                        }
+                        popovers.cover_changed();
                         island.set_cover(pixels);
                     }
                 }
@@ -1962,10 +1998,13 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     }
                     let summary_changed = track_changed || m.active != snap.media.active
                         || m.playing != snap.media.playing;
+                    if summary_changed && matches!(popovers.active,ActivePopover::ControlCenter{..}){popovers.dirty=true;}
                     if track_changed {
                         cover_generation = cover_generation.wrapping_add(1);
                         gpu.forget_bitmap("island:previous");
+                        gpu.forget_bitmap("cc:art");
                         gpu.forget_bitmap("island:cover");
+                        widgets.album(None);
                         if m.title != snap.media.title || m.app_name != snap.media.app_name {
                             island.clear_track_banner();
                         }
@@ -1984,6 +2023,10 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     }
                     snap.media = m;
                     island.media_updated(track_changed, summary_changed);
+                    if matches!(popovers.active, ActivePopover::ControlCenter { .. }) {
+                        popovers.dirty = true;
+                    }
+                    if summary_changed { widget_gallery.mark_preview_kind_dirty("media"); }
                     if summary_changed {
                         let has_media_widget = if cfg_store.data.widgets.items.is_empty() {
                             cfg_store.data.widgets.media
@@ -2061,10 +2104,12 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                         || merged.primary_is_low != snap.ai_quota.primary_is_low
                         || merged.providers.len() != snap.ai_quota.providers.len();
                     snap.ai_quota = merged;
+                    popovers.sample_quota(&snap);
                     // A "name only" top-bar label stays constant while quota values change.
                     // Refresh the data surfaces on each update independently of that label.
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled { widgets.mark_kind_dirty("ai_quota"); }
+                    widget_gallery.mark_preview_kind_dirty("ai_quota");
                     if changed {
                         menubar.dirty = true;
                         island.mark_state_dirty();
@@ -2096,8 +2141,10 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                         || merged.primary_is_low != snap.ai_quota.primary_is_low
                         || merged.providers.len() != snap.ai_quota.providers.len();
                     snap.ai_quota = merged;
+                    popovers.sample_quota(&snap);
                     island.mark_state_dirty();
                     if cfg_store.data.widgets.enabled { widgets.mark_kind_dirty("ai_quota"); }
+                    widget_gallery.mark_preview_kind_dirty("ai_quota");
                     if changed {
                         menubar.dirty = true;
                         island.mark_state_dirty();
@@ -2255,6 +2302,7 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                 WorkerEvent::CatalogUpdated(_) if qa_panel.as_deref() == Some("launchpad") => {}
                 WorkerEvent::CatalogUpdated(items) => {
                     snap.catalog = items;
+                    overlays.catalog_replaced();
                     append_launchpad_apps(&mut snap.catalog, &cfg_store.data.launchpad.custom_apps);
                     let catalog_icon_keys: Vec<String> = snap
                         .catalog
@@ -2293,7 +2341,7 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     }
                     if settings.open
                         && !settings.minimized
-                        && (settings.active_tab == 1 || settings.active_tab == 8)
+                        && (settings.preview_visible() || matches!(settings.active_tab, 1 | 8))
                     {
                         settings.dirty = true;
                     }
@@ -2353,6 +2401,7 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                         continue;
                     }
                     if gpu.set_frosted_wallpaper(bmp.width, bmp.height, &bmp.pixels) {
+                        paper_tint=views::effects::tint(&bmp.pixels);
                         menubar.dirty = true;
                         mark_docks_dirty(&mut dock, &mut secondary_docks);
                         if cfg_store.data.widgets.enabled {
@@ -2391,6 +2440,17 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                         || path.starts_with("tray-hook:");
                     let is_wall = path.starts_with("wall:");
                     let is_win11 = path.starts_with("win11:");
+                    // Reuse worker results; the settings preview does not request a catalog scan.
+                    if settings.preview_visible() && !is_tray {
+                        let shown = if is_wall {
+                            snap.wallpapers.iter().any(|w| w.thumb_key == path
+                                && w.path.eq_ignore_ascii_case(&snap.current_wallpaper))
+                        } else {
+                            cfg_store.data.dock.enabled && (is_win11 || path.starts_with("sys:")
+                                || cfg_store.data.pins.iter().any(|pin| pin.path.eq_ignore_ascii_case(&path)))
+                        };
+                        if shown { settings.dirty = true; }
+                    }
                     if !is_tray && !is_wall {
                         let used_by_dock = is_win11
                             || cfg_store
@@ -2576,6 +2636,10 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                 }
                 WorkerEvent::WallpaperApplied(path) => {
                     logger.info("wallpaper", format!("已切换桌面壁纸: {path}"));
+                    settings.paper_from=if !cfg_store.data.island.appearance.reduced_motion && settings.open && settings.active_tab==1 {
+                        snap.wallpapers.iter().find(|it|it.path.eq_ignore_ascii_case(&snap.current_wallpaper))
+                            .map(|it|(it.thumb_key.clone(),Instant::now()))
+                    }else{None};
                     snap.current_wallpaper = path;
                     // A static wallpaper replaces any live wallpaper that was playing.
                     if cfg_store.data.live_wallpaper.enabled {
@@ -2903,8 +2967,8 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
             && actions.is_empty()
             && !hot_corner_pending
             && !has_any_window_event()
-            && (stage_any_open(&stage_wall, &secondary_stage_walls) || (!menubar.dirty && !dock.dirty && !island.dirty
-                && !secondary_menubars.iter().any(|bar| bar.dirty)))
+            && (stage_any_open(&stage_wall, &secondary_stage_walls) || (!menubar.needs_render() && !dock.dirty && !island.dirty
+                && !secondary_menubars.iter().any(|bar| bar.needs_render())))
             && !widgets.dirty
             && !popovers.dirty
             && !overlays.dirty
@@ -3023,8 +3087,14 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                         .opened_at
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
                     && !overlays.contains_screen_point(gx_phys, gy_phys)
+                    // The button already toggles. Avoid closing on global down then opening on button up.
+                    && !(overlays.active == ActiveOverlay::Launchpad
+                        && (std::iter::once(&dock).chain(&secondary_docks)
+                            .any(|d| d.over_launchpad_toggle(gx_phys, gy_phys))
+                            || std::iter::once(&menubar).chain(&secondary_menubars)
+                                .any(|m| m.over_launchpad_toggle(gx_phys, gy_phys))))
                 {
-                    overlays.close();
+                    overlays.dismiss(None);
                 }
             }
 
@@ -3773,6 +3843,15 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     title,
                     subtitle,
                 } => {
+                    if cfg_store.data.widgets.items.len() >= views::widgets::MAX_WIDGET_SLOTS {
+                        overlays.open(ActiveOverlay::Notice {
+                            title: "组件数量已达上限".into(),
+                            subtitle: "最多放置 16 个组件，请先移除不需要的组件。".into(),
+                            expires_at: Instant::now() + Duration::from_secs(4),
+                        });
+                        if widget_gallery.open { widget_gallery.dirty = true; }
+                        continue;
+                    }
                     let id = format!("w-{}-{}", kind, chrono::Utc::now().timestamp_millis());
                     let is_weather = kind == "weather";
                     let weather_city = title.clone();
@@ -3807,7 +3886,7 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                 AppAction::WidgetSetTypography { id, family, size, bold } => {
                     if let Some(item) = cfg_store.data.widgets.items.iter_mut().find(|w| w.id == id) {
                         item.font_family = family;
-                        item.font_size = size.clamp(11.0, 22.0);
+                        item.font_size = size.clamp(14.0, 22.0);
                         item.font_bold = bold;
                         widgets.mark_id_dirty(&id);
                         settings.dirty = true;
@@ -3995,10 +4074,10 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                 AppAction::ToggleLaunchpad => {
                     if overlays.active == ActiveOverlay::Launchpad {
                         logger.debug("ui", "关闭悬浮启动台");
-                        overlays.close();
+                        overlays.dismiss(None);
                     } else {
                         logger.debug("ui", "打开悬浮启动台");
-                        overlays.open(ActiveOverlay::Launchpad);
+                        overlays.open_launchpad(dock.launchpad_anchor());
                         launchpad_prewarm_at = None;
                         launchpad_prewarm_icons_pending = false;
                         bg.send(WorkerCommand::LoadCatalog);
@@ -4006,7 +4085,7 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                 }
                 AppAction::ToggleSwitcher => {
                     if matches!(overlays.active, ActiveOverlay::Switcher { .. }) {
-                        overlays.close();
+                        overlays.cycle_switcher(&snap);
                     } else {
                         overlays.open(ActiveOverlay::Switcher { selected_idx: 0 });
                     }
@@ -4313,6 +4392,17 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     );
                 }
                 AppAction::MinimizeWindow(h) => {
+                    if !cfg_store.data.island.appearance.reduced_motion && !snap.shell_suspended()
+                        && !stage_any_open(&stage_wall, &secondary_stage_walls)
+                        && let Some(win) = snap.windows.iter().find(|w| w.hwnd == h && !w.minimized)
+                        && macdesk_win32::windows::window_belongs_to_process(h, win.pid)
+                        && let Some(rect) = macdesk_win32::windows::get_window_screen_rect(h)
+                        && let Some(anchor) = secondary_docks.iter().chain(std::iter::once(&dock))
+                            .filter_map(|d| d.window_target(h))
+                            .min_by_key(|(x, y, _)| x.abs_diff(rect.left + rect.width() / 2).saturating_add(y.abs_diff(rect.bottom)))
+                    {
+                        feedback.stow(rect, anchor);
+                    }
                     dock_live_previews.stop_for_action(h);
                     // Dock activation already decided minimise vs. follow-the-Dock restore.
                     // Once here, a minimise request must always minimise even when the window
@@ -4843,7 +4933,9 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     }
                 }
                 AppAction::ShowDesktop => show_desktop(),
-                AppAction::SnapWindow(layout) => snap_foreground_window(layout),
+                AppAction::SnapWindow(layout) => {
+                    if let Some((work,target))=snap_with_target(layout){feedback.snap(work,target);}
+                }
                 AppAction::PinActiveTop => {
                     let _ = toggle_pin_top(0);
                 }
@@ -5293,6 +5385,9 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                 }
                 AppAction::SessionLocked(locked) => {
                     session_locked = locked;
+                    macdesk_win32::live_wallpaper::set_suspended(locked||snap.fullscreen_active);
+                    if locked && matches!(overlays.active,ActiveOverlay::Switcher{..}){overlays.close();}
+                    if locked && !popovers.active.is_none(){popovers.close();}
                     island.set_locked(locked);
                     if locked && has_preview_textures {
                         gpu.clear_window_previews();
@@ -5763,6 +5858,10 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     widget_gallery.dirty = true;
                 }
                 if minute_changed {
+                    for kind in ["clock", "calendar", "countdown"] { widget_gallery.mark_preview_kind_dirty(kind); }
+                    if settings.preview_clock_visible(&cfg_store.data) {
+                        settings.dirty = true;
+                    }
                     let has_time_widget = if cfg_store.data.widgets.items.is_empty() {
                         cfg_store.data.widgets.clock || cfg_store.data.widgets.calendar
                     } else {
@@ -5811,7 +5910,8 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                 } else if menu_anim {
                     unknown_active_monitors.push(mon_rect);
                 }
-                let dock_anim = dock.tick(dt, &cfg_store.data.dock, &mut actions);
+                let dock_anim = dock.tick(dt, &cfg_store.data.dock, &mut actions)
+                    | settings.tick_dock_tuning(dt, &cfg_store.data);
                 anim_dock = dock_anim;
                 if let Some(index) = primary_monitor_index {
                     monitor_active_flags[index] |= dock_anim;
@@ -5819,6 +5919,9 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                     unknown_active_monitors.push(dock.monitor_rect());
                 }
                 let island_anim = island.tick(dt, &cfg_store.data, &snap, media_widget_visible);
+                let widget_anim = widgets.animate(dt,cfg_store.data.widgets.enabled &&
+                    !session_locked && !snap.shell_suspended(),cfg_store.data.island.appearance.reduced_motion);
+                let island_anim=island_anim || widget_anim;
                 anim_island = island_anim;
                 if let Some(index) = primary_monitor_index {
                     monitor_active_flags[index] |= island_anim;
@@ -5890,10 +5993,12 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
             wall.tick();
         }
         if !cover_busy && cover_requested != Some(cover_generation) && !is_test_run && !stage_wall.open
-            && !session_locked && !snap.shell_suspended() && cfg_store.data.island.enabled
-            && island.visible_for_media(&cfg_store.data, &snap)
-            && cfg_store.data.island.modules.media.enabled && snap.media.active
-            && !snap.media.title.is_empty() && island.needs_cover()
+            && !session_locked && !snap.shell_suspended()
+            && snap.media.active && !snap.media.title.is_empty()
+            && (media_widget_visible || matches!(popovers.active, ActivePopover::ControlCenter { .. })
+                || (cfg_store.data.island.enabled
+                && island.visible_for_media(&cfg_store.data,&snap)
+                && cfg_store.data.island.modules.media.enabled && island.needs_cover()))
         {
             cover_requested = Some(cover_generation);
             cover_busy = true;
@@ -5941,9 +6046,16 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
             snap.media_lyric = widget_lyric.map(str::to_owned);
             widgets.mark_kind_dirty("media");
         }
+        macdesk_win32::live_wallpaper::set_suspended(session_locked || snap.fullscreen_active);
+        if let Some((_,at))=&settings.paper_from{
+            if !settings.open||settings.minimized||settings.active_tab!=1||at.elapsed()>=Duration::from_millis(380){
+                settings.paper_from=None;
+            }
+            if settings.open && !settings.minimized{settings.dirty=true;}
+        }
         popovers.tick();
         widget_gallery.tick();
-        let overlays_anim = overlays.tick();
+        let overlays_anim = overlays.tick(cfg_store.data.island.appearance.reduced_motion);
         if overlays_anim {
             if let Some(index) = primary_monitor_index {
                 if tick_dts[index].is_some() {
@@ -6037,13 +6149,19 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
             _ => snap.dark_mode_os,
         };
         let glass_style = GlassStyle::from_config_str(&cfg_store.data.glass_style);
-        let theme = Theme::for_config(
+        let mut theme = Theme::for_config(
             dark_effective,
             glass_style,
             cfg_store.data.glass_blur,
             cfg_store.data.glass_opacity,
         );
 
+        if let Some([r, g, b]) = paper_tint {
+            theme.accent = theme.accent.lerp(macdesk_gfx::theme::Color::rgba(r, g, b, 1.), 0.23);
+        }
+        let mute_effects = session_locked || snap.shell_suspended() || cfg_store.data.island.appearance.reduced_motion || stage_any_open(&stage_wall, &secondary_stage_walls);
+        feedback.preview_drag(snap.active_hwnd, mute_effects);
+        feedback.draw(&gpu, &theme, mute_effects);
         if dock_live_previews.reconcile(
             &cfg_store.data,
             popovers.dock_monitor().map(|_| &secondary_config),
@@ -6083,12 +6201,13 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
         let mut rendered_any = false;
         if !stage_wall.open {
             let menu_data_changed = menubar.dirty;
-            if menu_data_changed {
+            if menubar.needs_render() {
                 menubar.render(&gpu, &cfg_store.data, &snap, &theme);
                 rendered_any = true;
             }
             for bar in &mut secondary_menubars {
-                if bar.dirty || menu_data_changed {
+                bar.dirty |= menu_data_changed;
+                if bar.needs_render() {
                     bar.render(&gpu, &cfg_store.data, &snap, &theme);
                     rendered_any = true;
                 }
@@ -6116,7 +6235,7 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
             island.render(&gpu, &cfg_store.data, &snap, &theme);
             rendered_any = true;
         }
-        if widgets.dirty {
+        if widgets.dirty || widgets.frame_pending {
             widgets.render(
                 &gpu,
                 &mut cfg_store.data,
@@ -6185,10 +6304,18 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
             bg.retain_stage_requests(|hwnd, pid| stage_wall.wants_preview(hwnd, pid)
                 || secondary_stage_walls.iter().any(|wall| wall.wants_preview(hwnd, pid)));
         }
+        if gallery_art_was_open && !widget_gallery.open {
+            WidgetGalleryView::release_preview_art(&gpu);
+        }
+        gallery_art_was_open = widget_gallery.open;
         if widget_gallery.dirty {
             widget_gallery.render(&gpu, &cfg_store.data, &snap, &theme);
             rendered_any = true;
         }
+        if settings_art_was_open && !((settings.open && !settings.minimized && settings.active_tab == 0) || settings.tuning_visible()) {
+            SettingsView::release_preview_art(&gpu);
+        }
+        settings_art_was_open = (settings.open && !settings.minimized && settings.active_tab == 0) || settings.tuning_visible();
         if settings.dirty {
             settings.render(&gpu, &cfg_store.data, &snap, &theme, displayed_fps);
             rendered_any = true;
@@ -6792,6 +6919,7 @@ fn run() -> anyhow::Result<Option<update_handoff::Handoff>> {
                             ms = ms.min(d);
                         }
                     }
+                    if feedback.active()||settings.paper_from.is_some(){ms=ms.min(16);}
                     if let Some(d) = popovers.next_deadline_ms() {
                         ms = ms.min(d);
                     }

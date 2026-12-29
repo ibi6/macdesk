@@ -27,21 +27,46 @@ pub enum SliderGlyph {
     Sun,
 }
 
+#[inline]
+fn smooth_t(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 pub fn draw_mac_switch(canvas: &GlassCanvas<'_>, rect: RectF, on: bool, theme: &Theme) {
+    draw_mac_switch_anim(canvas, rect, on, if on { 1.0 } else { 0.0 }, 0.0, theme);
+}
+
+/// `t` is the 0..1 knob travel (animated by the caller); `hover` is 0..1.
+pub fn draw_mac_switch_anim(
+    canvas: &GlassCanvas<'_>,
+    rect: RectF,
+    _on: bool,
+    t: f32,
+    hover: f32,
+    theme: &Theme,
+) {
+    let e = smooth_t(t);
+    let hover = hover.clamp(0.0, 1.0);
     let r = rect.h * 0.5;
-    let track = if on {
-        theme.success
-    } else {
-        theme.slider_track
-    };
+    let track = theme.slider_track.lerp(theme.success, e);
     canvas.fill_rounded_rect(rect, r, track);
-    let knob_r = r - 2.0;
-    let kx = if on {
-        rect.right() - r
-    } else {
-        rect.x + r
-    };
-    canvas.fill_circle(kx, rect.cy(), knob_r, Color::rgba(1.0, 1.0, 1.0, 0.98));
+    canvas.stroke_rounded_rect(
+        rect.inset(0.4, 0.4),
+        r,
+        Color::rgba(1.0, 1.0, 1.0, 0.08 + 0.12 * hover),
+        0.8,
+    );
+    let knob_r = r - 2.0 + 0.6 * hover;
+    let kx = rect.x + r + (rect.w - rect.h).max(0.0) * e;
+    canvas.fill_circle(kx, rect.cy() + 1.0, knob_r + 0.4, Color::rgba(0.0, 0.0, 0.0, 0.20));
+    canvas.fill_circle(kx, rect.cy(), knob_r, Color::rgba(1.0, 1.0, 1.0, 0.99));
+    canvas.fill_circle(
+        kx,
+        rect.cy() - knob_r * 0.28,
+        knob_r * 0.5,
+        Color::rgba(1.0, 1.0, 1.0, 0.55),
+    );
 }
 
 pub fn draw_mac_slider(
@@ -51,12 +76,25 @@ pub fn draw_mac_slider(
     fill_color: Color,
     theme: &Theme,
 ) {
+    draw_mac_slider_anim(canvas, rect, pct_0_100, fill_color, theme, 0.0, false);
+}
+
+pub fn draw_mac_slider_anim(
+    canvas: &GlassCanvas<'_>,
+    rect: RectF,
+    pct_0_100: f32,
+    fill_color: Color,
+    theme: &Theme,
+    hover: f32,
+    active: bool,
+) {
     let p = (pct_0_100 / 100.0).clamp(0.0, 1.0);
-    let track_h = 6.5;
-    let knob_r = 8.0;
+    let hover = hover.clamp(0.0, 1.0);
+    let track_h = 6.5 + 0.7 * hover;
+    let knob_r = 8.0 + 1.0 * hover + if active { 0.5 } else { 0.0 };
     let track = RectF::new(rect.x, rect.cy() - track_h * 0.5, rect.w, track_h);
     canvas.fill_rounded_rect(track, track_h * 0.5, theme.slider_track);
-    let knob_x = rect.x + knob_r + (rect.w - knob_r * 2.0).max(0.0) * p;
+    let knob_x = rect.x + 8.0 + (rect.w - 16.0).max(0.0) * p;
     if p > 0.001 {
         let filled_w = (knob_x - rect.x).clamp(track_h, rect.w);
         canvas.fill_rounded_rect(
@@ -65,8 +103,94 @@ pub fn draw_mac_slider(
             fill_color,
         );
     }
+    if hover > 0.01 {
+        canvas.fill_circle(
+            knob_x,
+            rect.cy(),
+            knob_r + 5.0 * hover,
+            fill_color.with_alpha(0.16 * hover),
+        );
+    }
+    canvas.fill_circle(knob_x, rect.cy() + 0.8, knob_r + 0.4, Color::rgba(0.0, 0.0, 0.0, 0.18));
     canvas.fill_circle(knob_x, rect.cy(), knob_r, Color::rgba(1.0, 1.0, 1.0, 0.99));
-    canvas.stroke_circle(knob_x, rect.cy(), knob_r, Color::rgba(0.0, 0.0, 0.0, 0.18), 1.0);
+    canvas.stroke_circle(knob_x, rect.cy(), knob_r, Color::rgba(0.0, 0.0, 0.0, 0.16), 1.0);
+}
+
+/// Sliding segmented control: `sel_pos` is the fractional selected index, `hover_pos`
+/// the fractional hovered index (negative when none), both animated by the caller.
+pub fn draw_segmented_control(
+    canvas: &GlassCanvas<'_>,
+    rects: &[RectF],
+    labels: &[&str],
+    sel_pos: f32,
+    hover_pos: f32,
+    hover_t: f32,
+    theme: &Theme,
+) {
+    let (Some(first), Some(last)) = (rects.first(), rects.last()) else {
+        return;
+    };
+    let _ = (first, last);
+    let slot = |pos: f32| -> RectF {
+        let max_i = rects.len().saturating_sub(1);
+        let pos = pos.clamp(0.0, max_i as f32);
+        let i = pos.floor() as usize;
+        let j = (i + 1).min(max_i);
+        let f = pos - i as f32;
+        let a = rects[i];
+        let b = rects[j];
+        RectF::new(
+            a.x + (b.x - a.x) * f,
+            a.y + (b.y - a.y) * f,
+            a.w + (b.w - a.w) * f,
+            a.h + (b.h - a.h) * f,
+        )
+    };
+    if hover_pos >= 0.0 && hover_t > 0.01 {
+        let hr = slot(hover_pos).inset(2.0, 2.0);
+        canvas.fill_rounded_rect(
+            hr,
+            hr.h * 0.5,
+            if theme.dark {
+                Color::rgba(1.0, 1.0, 1.0, 0.06 * hover_t)
+            } else {
+                Color::rgba(0.07, 0.10, 0.16, 0.05 * hover_t)
+            },
+        );
+    }
+    let sel = slot(sel_pos).inset(1.0, 1.0);
+    let sel_r = sel.h * 0.5;
+    if theme.dark {
+        let top = Color::rgba(
+            (theme.accent.r + 0.08).min(1.0),
+            (theme.accent.g + 0.06).min(1.0),
+            (theme.accent.b + 0.04).min(1.0),
+            0.92,
+        );
+        let bot = Color::rgba(theme.accent.r * 0.86, theme.accent.g * 0.86, theme.accent.b * 0.94, 0.86);
+        canvas.fill_gradient_rounded_rect(sel, sel_r, top, bot);
+    } else {
+        canvas.fill_rounded_rect(sel, sel_r, theme.accent);
+    }
+    for (i, (rect, label)) in rects.iter().zip(labels.iter()).enumerate() {
+        let near = (1.0 - (i as f32 - sel_pos).abs()).clamp(0.0, 1.0);
+        let base = if theme.dark {
+            Color::rgba(1.0, 1.0, 1.0, 0.68)
+        } else {
+            theme.text.with_alpha(0.72)
+        };
+        let fg = base.lerp(Color::rgba(1.0, 1.0, 1.0, 0.98), near);
+        canvas.draw_text_ex(
+            label,
+            rect.inset(6.0, 0.0),
+            12.4,
+            TextWeight::Medium,
+            fg,
+            TextAlign::Center,
+            false,
+            true,
+        );
+    }
 }
 
 pub fn slider_value_from_x(rect: RectF, click_x: f32) -> u8 {

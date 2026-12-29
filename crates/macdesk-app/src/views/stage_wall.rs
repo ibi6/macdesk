@@ -28,6 +28,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+
+mod flight;
+use flight::{Flight, Key, Wheel};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CockpitLayoutMode {
     Spatial, // 空间：多窗全景卡片墙（单击卡片立刻挂载真窗互动）
@@ -211,20 +215,20 @@ impl StagePalette {
     fn for_mode(mode: StageThemeMode) -> Self {
         match mode {
             StageThemeMode::Dusk => Self {
-                bg_top: Color::rgb_u8(9, 12, 24, 0.98),
-                bg_bot: Color::rgb_u8(15, 19, 36, 0.99),
+                bg_top: Color::rgb_u8(23, 33, 58, 0.99),
+                bg_bot: Color::rgb_u8(8, 12, 24, 0.99),
                 star_col: Color::rgba(0.92, 0.95, 1.0, 0.55),
                 card_bg: Color::rgb_u8(18, 21, 32, 0.96),
-                card_hdr: Color::rgb_u8(25, 29, 43, 0.98),
+                card_hdr: Color::rgb_u8(34, 42, 62, 0.99),
                 vp_bg: Color::rgb_u8(11, 13, 21, 0.98),
                 pill_bg: Color::rgb_u8(24, 28, 42, 0.88),
                 pill_rim: Color::rgba(1.0, 1.0, 1.0, 0.12),
                 text: Color::rgba(0.96, 0.97, 1.0, 0.96),
                 muted: Color::rgba(0.68, 0.74, 0.85, 0.84),
-                gold: Color::rgb_u8(236, 178, 72, 1.0),
-                gold_soft: Color::rgb_u8(236, 178, 72, 0.20),
-                ice: Color::rgb_u8(66, 178, 255, 1.0),
-                ice_soft: Color::rgb_u8(66, 178, 255, 0.18),
+                gold: Color::rgb_u8(255, 200, 116, 1.0),
+                gold_soft: Color::rgb_u8(255, 200, 116, 0.20),
+                ice: Color::rgb_u8(113, 201, 255, 1.0),
+                ice_soft: Color::rgb_u8(113, 201, 255, 0.18),
                 green: Color::rgb_u8(52, 211, 153, 1.0),
                 red: Color::rgb_u8(255, 95, 87, 1.0),
                 yellow: Color::rgb_u8(255, 189, 46, 1.0),
@@ -1388,6 +1392,14 @@ pub struct StageWallView {
     /// Strip wheel scrolling accumulates notches for a brief settle window before one
     /// whole-page swap, so a burst of wheel events never triggers repeated real-window remounts.
     strip_wheel_pending: i32,
+    flight: Flight,
+    motion_start: Instant,
+    motion_due: Option<Instant>,
+    render_failures: u8,
+    wheel: Wheel,
+    wheel_at: Option<Instant>,
+    owners: HashMap<isize, u32>,
+    recent_close: Option<(Key, Instant)>,
     strip_wheel_due: Option<Instant>,
     /// When each auto-live source was first observed restored; the card stays `LivePending`
     /// until the short restore-animation settle hold elapses.
@@ -1715,6 +1727,14 @@ impl StageWallView {
             pending_real_promotions: Vec::new(),
             pending_real_activation: None,
             strip_wheel_pending: 0,
+            flight: Flight::default(),
+            motion_start: Instant::now(),
+            motion_due: None,
+            render_failures: 0,
+            wheel: Wheel::default(),
+            wheel_at: None,
+            owners: HashMap::new(),
+            recent_close: None,
             strip_wheel_due: None,
             live_ready_at: HashMap::new(),
             pending_diag: Vec::new(),
@@ -1787,7 +1807,7 @@ impl StageWallView {
         let mut promoted_any = false;
         for (hwnd, no_activate, allow_foreground) in pending {
             if !self.mounted_rects.contains_key(&hwnd)
-                || !self.original_snapshots.contains_key(&hwnd)
+                || !self.original_snapshots.get(&hwnd).is_some_and(|s| window_belongs_to_process(hwnd, s.pid))
             {
                 continue;
             }
@@ -1802,7 +1822,8 @@ impl StageWallView {
             }
         }
         if let Some(hwnd) = self.pending_real_activation.take() {
-            if self.mounted_rects.contains_key(&hwnd) {
+            if self.mounted_rects.contains_key(&hwnd) && !failed.contains(&hwnd)
+                && self.original_snapshots.get(&hwnd).is_some_and(|s| window_belongs_to_process(hwnd, s.pid)) {
                 let _ = focus_window(hwnd);
             }
         }
@@ -2062,7 +2083,87 @@ impl StageWallView {
         }
     }
 
+    fn reset_stage_motion(&mut self) {
+        self.flight = Flight::default();
+        self.motion_start = Instant::now();
+        self.render_failures = 0;
+        self.motion_due = None;
+        self.wheel_at = None;
+        self.wheel = Wheel::default();
+        self.recent_close = None;
+        self.strip_wheel_pending = 0;
+        self.strip_wheel_due = None;
+        self.hits.clear();
+        self.card_headers.clear();
+        self.card_viewports.clear();
+        self.last_hover_sig = None;
+        self.pending_activate_hwnd = None;
+    }
+
+    /// A rendered HWND is only a valid target while the scanner and Win32 both
+    /// agree with the exact owner of the frame that the user clicked.
+    fn valid_card(&self, h: isize, windows: &[&WindowInfo]) -> bool {
+        let pid = windows.iter().find(|w| w.hwnd == h).map(|w| w.pid);
+        self.flight.valid(h, pid, window_belongs_to_process)
+    }
+
+    fn update_owners(&mut self, windows: &[&WindowInfo]) {
+        let mut changed = false;
+        for win in windows {
+            let h = win.hwnd;
+            if self.owners.insert(h, win.pid).is_some_and(|old| old != win.pid) {
+                // The old handle has been recycled. Never restore its placement on the new app.
+                remove_stage_confined_slot(self.stage_owner, h);
+                self.mounted_insets.remove(&h);
+                self.original_snapshots.remove(&h);
+                self.pending_real_releases.retain(|item| item.hwnd != h);
+                if self.pending_reveal_hwnd == Some(h) {
+                    self.pending_reveal_hwnd = None;
+                    self.pending_reveal_until = None;
+                }
+                self.user_released.remove(&h);
+                self.hidden_live_wanted.remove(&h);
+                self.rendered_live_hwnds.remove(&h);
+                if self.live_preview.as_ref().is_some_and(|v| v.hwnd == h) {
+                    self.live_preview = None;
+                }
+                self.mounted_rects.remove(&h);
+                self.mounted_order.retain(|id| *id != h);
+                self.pending_real_promotions.retain(|item| item.0 != h);
+                if self.pending_real_activation == Some(h) { self.pending_real_activation = None; }
+                if self.pending_activate_hwnd == Some(h) { self.pending_activate_hwnd = None; }
+                if self.focused_hero_hwnd == h { self.focused_hero_hwnd = 0; }
+                if self.selected_hwnd == h { self.selected_hwnd = 0; }
+                self.manual_real_hwnds.retain(|id| *id != h);
+                self.pinned_order.retain(|id| *id != h);
+                self.session_order.retain(|id| *id != h);
+                self.cropped_hwnds.remove(&h);
+                self.strip_suppressed_hwnds.remove(&h);
+                self.auto_suppressed.remove(&h);
+                self.uipi_fallback_hwnds.remove(&h);
+                self.hidden_live_frames.remove(&h);
+                self.preview_cards.remove(&h);
+                self.auto_live.remove(&h);
+                self.live_ready_at.remove(&h);
+                changed = true;
+            }
+        }
+        if changed {
+            self.needs_z_sync = true;
+            self.mount_verified_at = None;
+            self.dwm_thumbs.clear();
+            self.sync_click_raise_guard();
+        }
+        if self.owners.len() == windows.len() { return; }
+        self.owners.retain(|id, _| windows.iter().any(|w| w.hwnd == *id)
+            || self.pinned_order.contains(id) || self.original_snapshots.contains_key(id)
+            || self.manual_real_hwnds.contains(id) || self.cropped_hwnds.contains(id)
+            || self.strip_suppressed_hwnds.contains(id) || self.focused_hero_hwnd == *id);
+    }
+
     pub fn open_with_config(&mut self, cfg: &MacDeskConfig) {
+        self.reset_stage_motion();
+        let _ = self.win.drain_events();
         self.focus_double_columns = cfg.stage_wall.focus_columns == "double";
         self.focus_hero_right = cfg.stage_wall.focus_hero_side == "right";
         self.focus_hero_bottom = cfg.stage_wall.focus_hero_vertical == "bottom";
@@ -2340,6 +2441,10 @@ impl StageWallView {
     pub fn tick(&mut self) {
         if self.open {
             let now = Instant::now();
+            if self.motion_due.is_some_and(|due| now >= due) {
+                self.motion_due = None;
+                self.dirty = true;
+            }
             if self.auto_retry.is_some_and(|(due, _)| now >= due) {
                 self.dirty = true;
             }
@@ -2366,7 +2471,10 @@ impl StageWallView {
                             skipped_dragging = true;
                             continue;
                         }
-                        if !stage_window_is_mounted_in_slot(*hwnd, *slot) {
+                        if !self.original_snapshots.get(hwnd)
+                            .is_some_and(|s| window_belongs_to_process(*hwnd, s.pid))
+                            || !stage_window_is_mounted_in_slot(*hwnd, *slot)
+                        {
                             all_healthy = false;
                             break;
                         }
@@ -2459,7 +2567,11 @@ impl StageWallView {
                 }
             }
         }
-        rem.map(|value| value.clamp(12, 1000))
+        if let Some(due) = self.motion_due {
+            let delay = due.saturating_duration_since(Instant::now()).as_millis() as u32;
+            rem = Some(rem.map_or(delay, |current| current.min(delay)));
+        }
+        rem.map(|value| value.clamp(1, 1000))
     }
 
     pub fn wants_icon(&self, path: &str) -> bool {
@@ -2689,6 +2801,8 @@ impl StageWallView {
     }
 
     pub fn close(&mut self) {
+        self.reset_stage_motion();
+        let _ = self.win.drain_events();
         self.auto_suppressed.clear();
         self.clear_previews();
         self.restore_all_real_windows();
@@ -2739,6 +2853,7 @@ impl StageWallView {
     }
 
     pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+        self.reset_stage_motion();
         self.win.refresh_dpi_scale();
         self.screen_w = screen_w;
         self.screen_h = screen_h;
@@ -3160,7 +3275,7 @@ impl StageWallView {
                     deferred_any = true;
                     continue;
                 };
-                if snap.was_hidden {
+                if snap.was_hidden || self.owners.get(&hwnd).is_some_and(|pid| *pid != snap.pid) {
                     continue;
                 }
                 self.original_snapshots.insert(hwnd, snap);
@@ -3171,7 +3286,9 @@ impl StageWallView {
             let already_mounted = self.mounted_rects.contains_key(&hwnd);
             // Hover-only repaints reuse the 250 ms health tick's result for a short window
             // instead of repeating ~8 cross-process queries per mounted window at 22 Hz.
-            let skip_live_checks = already_mounted && fast_mount_trust;
+            // Trust cached geometry only when this pass will not move or activate the HWND.
+            let skip_live_checks = already_mounted && fast_mount_trust && cached_match
+                && activate_target != Some(hwnd);
             if !skip_live_checks {
                 if !window_belongs_to_process(hwnd, pid) {
                     self.restore_single_real_window(hwnd);
@@ -3577,7 +3694,18 @@ impl StageWallView {
         );
 
         for ev in events {
+            // Explicit navigation, IME and pointer actions supersede a queued wheel page.
+            if matches!(&ev, WindowEvent::PointerDown { .. } | WindowEvent::DoubleClick { .. }
+                | WindowEvent::Char { .. } | WindowEvent::ImeCommit(_) | WindowEvent::KeyDown { .. }) {
+                self.wheel_at = None;
+                self.strip_wheel_due = None;
+                self.strip_wheel_pending = 0;
+            }
             match ev {
+                WindowEvent::KeyDown { vk: 0x1B } if !self.ime_preedit.is_empty() => {
+                    self.ime_preedit.clear();
+                    self.dirty = true;
+                }
                 WindowEvent::KeyDown { vk: 0x1B } => {
                     if self.search_focused && !self.search_query.is_empty() {
                         self.search_query.clear();
@@ -3622,11 +3750,16 @@ impl StageWallView {
                         self.dirty = true;
                     }
                 }
+                WindowEvent::KeyDown { vk: 0x0D } if !self.ime_preedit.is_empty() => continue,
                 WindowEvent::KeyDown { vk: 0x0D } => {
                     if self.search_focused {
                         let ordered = self.ordered_windows(&all_windows);
                         if let Some(first) = ordered.first() {
                             let h = first.hwnd;
+                            if !window_belongs_to_process(h, first.pid) {
+                                self.dirty = true;
+                                continue;
+                            }
                             self.search_focused = false;
                             self.layout_mode = CockpitLayoutMode::Focus;
                             self.focus_rail_offset = 0;
@@ -3717,37 +3850,35 @@ impl StageWallView {
                     }
                 }
                 WindowEvent::Wheel { delta, .. } => {
-                    let count = self.ordered_windows(&all_windows).len();
-                    if self.layout_mode == CockpitLayoutMode::Focus {
-                        // Scroll ONLY the right column of remaining windows; keep left Hero locked!
+                    if delta == 0 || self.focus_resize_drag.is_some() || !self.ime_preedit.is_empty() {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let stale = self.wheel_at.is_none_or(|t| now.duration_since(t) > Duration::from_millis(250));
+                    self.wheel_at = Some(now);
+                    let steps = self.wheel.push(delta, stale);
+                    if self.layout_mode == CockpitLayoutMode::Strip {
+                        // A reversed gesture cancels a not-yet-committed swap, even on a sub-notch.
+                        if self.strip_wheel_pending.signum() == (delta as i32).signum() {
+                            self.strip_wheel_pending = 0;
+                            self.strip_wheel_due = None;
+                        }
+                        if steps != 0 {
+                            self.strip_wheel_pending = flight::accumulate(self.strip_wheel_pending, steps);
+                            self.strip_wheel_due = Some(now + Duration::from_millis(STRIP_WHEEL_SETTLE_MS));
+                        }
+                    } else if steps != 0 {
                         let ordered = self.ordered_windows(&all_windows);
-                        let forward = delta < 0;
-                        if self.focus_scroll_by(&ordered, focus_area, forward) {
-                            self.dirty = true;
-                        }
-                    } else if self.layout_mode == CockpitLayoutMode::Strip {
-                        // Accumulate notches and apply one whole-page swap after the wheel
-                        // settles. This coalesces bursts that would otherwise queue a blocking
-                        // real-window remount for every notch.
-                        if delta != 0 {
-                            let down = if delta < 0 { 1 } else { -1 };
-                            if self.strip_wheel_pending != 0
-                                && self.strip_wheel_pending.signum() != down
-                            {
-                                self.strip_wheel_pending = 0;
+                        if self.layout_mode == CockpitLayoutMode::Focus {
+                            for _ in 0..steps.unsigned_abs() {
+                                if !self.focus_scroll_by(&ordered, focus_area, steps > 0) { break; }
+                                self.dirty = true;
                             }
-                            self.strip_wheel_pending += down;
-                            self.strip_wheel_due =
-                                Some(Instant::now() + Duration::from_millis(STRIP_WHEEL_SETTLE_MS));
-                        }
-                    } else {
-                        let ps = self.page_size(log_w);
-                        if delta < 0 && self.scroll_offset + ps < count {
-                            self.scroll_offset += 1;
-                            self.dirty = true;
-                        } else if delta > 0 && self.scroll_offset > 0 {
-                            self.scroll_offset -= 1;
-                            self.dirty = true;
+                        } else {
+                            let limit = ordered.len().saturating_sub(self.page_size(log_w));
+                            let next = self.scroll_offset.saturating_add_signed(steps as isize).min(limit);
+                            self.dirty |= self.scroll_offset != next;
+                            self.scroll_offset = next;
                         }
                     }
                 }
@@ -3872,6 +4003,9 @@ impl StageWallView {
                                     h,
                                     CockpitHit::ToggleFocusSizeLock
                                         | CockpitHit::FocusResizeFromHeader
+                                        | CockpitHit::CardClose(_) | CockpitHit::CardMinimize(_)
+                                        | CockpitHit::CardTogglePin(_) | CockpitHit::CardToggleCrop(_)
+                                        | CockpitHit::CardToggleReal(_) | CockpitHit::CardTransfer(_)
                                 )
                             });
                         let target = if on_size_control {
@@ -3884,6 +4018,10 @@ impl StageWallView {
                                 .map(|(_, h)| *h)
                         };
                         if let Some(hwnd) = target {
+                            if !self.valid_card(hwnd, &all_windows) {
+                                self.dirty = true;
+                                continue;
+                            }
                             self.layout_mode = CockpitLayoutMode::Focus;
                             self.focus_rail_offset = 0;
                             self.focused_hero_hwnd = hwnd;
@@ -3904,6 +4042,26 @@ impl StageWallView {
                     if let Some((_, hit)) =
                         self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).cloned()
                     {
+                        let key = match &hit {
+                            CockpitHit::CardSelectViewport(h) | CockpitHit::CardToggleReal(h)
+                            | CockpitHit::CardFocusHero(h) | CockpitHit::CardTransfer(h)
+                            | CockpitHit::CardClose(h) | CockpitHit::CardMinimize(h)
+                            | CockpitHit::CardToggleCrop(h) | CockpitHit::CardTogglePin(h) => Some(*h),
+                            _ => None,
+                        };
+                        if let Some(h) = key {
+                            if !self.valid_card(h, &all_windows) {
+                                self.dirty = true;
+                                continue;
+                            }
+                            let key = Key(h, self.flight.owner(h).unwrap_or(0));
+                            if self.recent_close.is_some_and(|(old,t)| old == key && t.elapsed() < Duration::from_millis(420)) {
+                                continue;
+                            }
+                            if matches!(hit, CockpitHit::CardClose(_)) {
+                                self.recent_close = Some((key, Instant::now()));
+                            }
+                        }
                         if let CockpitHit::CardSelectViewport(h) | CockpitHit::CardToggleReal(h)
                             | CockpitHit::CardFocusHero(h) | CockpitHit::CardTransfer(h)
                             | CockpitHit::CardClose(h) = &hit
@@ -4148,7 +4306,7 @@ impl StageWallView {
                                 if self.native_paths.contains_key(&h) {
                                     self.request_close(actions);
                                     actions.push(AppAction::FocusWindow(h));
-                                    continue;
+                                    return;
                                 }
                                 self.selected_hwnd = h;
                                 self.search_focused = false;
@@ -4313,6 +4471,10 @@ impl StageWallView {
         actions: &mut Vec<AppAction>,
     ) {
         let render_started = Instant::now();
+        if self.open && self.render_failures > 0 && self.motion_due.is_some_and(|t| render_started < t) {
+            self.dirty = false;
+            return;
+        }
         if !self.open {
             self.restore_all_real_windows();
             self.win.hide_and_release();
@@ -4423,6 +4585,7 @@ impl StageWallView {
         self.refresh_handoffs(snap);
         let had_known_windows = !self.session_order.is_empty();
         let all_windows = self.combined_windows(snap);
+        self.update_owners(&all_windows);
         let new_hwnds: HashSet<isize> = all_windows
             .iter()
             .filter(|win| !self.session_order.contains(&win.hwnd))
@@ -4772,7 +4935,7 @@ impl StageWallView {
         } else {
             total_wins.div_ceil(ps.max(1)).max(1)
         };
-        let cur_page = (scroll_off / ps.max(1)) + 1;
+        let cur_page = scroll_off.div_ceil(ps.max(1)) + 1;
 
         let mut hits: Vec<(RectF, CockpitHit)> = Vec::with_capacity(64);
         let mut card_viewports: Vec<(RectF, isize)> = Vec::with_capacity(8);
@@ -4814,6 +4977,22 @@ impl StageWallView {
                 self.live_preview = None;
             }
         }
+        // Keep capture sizes and native mounts stable. Only the DWM destination and
+        // its matching hit boxes follow preview motion.
+        let mode_index = match layout_mode {
+            CockpitLayoutMode::Spatial => 0, CockpitLayoutMode::Focus => 1, CockpitLayoutMode::Strip => 2,
+        };
+        let offset = if layout_mode == CockpitLayoutMode::Focus { self.focus_rail_offset } else { self.scroll_offset };
+        let still = cfg.island.appearance.reduced_motion || self.focus_resize_drag.is_some() || snap.shell_suspended();
+        let time = render_started.saturating_duration_since(self.motion_start).as_secs_f32();
+        self.flight.begin(time, mode_index, offset, still);
+        let poses: Vec<_> = visible.iter().zip(&card_rects).enumerate().map(|(i, (win, &card))| {
+            let anchored = desired_real_ids.contains(&win.hwnd);
+            self.flight.card(i, Key(win.hwnd, win.pid), card, anchored,
+                hover_pos.is_some_and(|(x, y)| card.contains(x, y)), selected_hwnd == win.hwnd)
+        }).collect();
+        let mode_marker = self.flight.marker;
+        let motion_busy = self.flight.busy;
         let preview_cards = &self.preview_cards;
         let hidden_live_frames = &self.hidden_live_frames;
         let stage_monitor_rect = self.monitor_rect();
@@ -4892,7 +5071,7 @@ impl StageWallView {
         } else {
             Vec::new()
         };
-        let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
+        let draw_result = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             let draw_started = Instant::now();
             // 1. Direct zero-extra-bitmap Cosmic Sky Canvas (saves 8-16 MB RAM vs full-screen offscreen bake!)
             c.fill_gradient_rounded_rect(RectF::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bot);
@@ -5176,6 +5355,8 @@ impl StageWallView {
             c.fill_rounded_rect(seg_r, 15.0, pal.pill_bg);
             c.stroke_rounded_rect(seg_r, 15.0, pal.pill_rim, 1.0);
             let seg_item_w = (seg_w - 6.0) / 3.0;
+            let marker = RectF::new(seg_r.x + 3.0 + mode_marker * seg_item_w, seg_r.y + 3., seg_item_w, 24.);
+            c.fill_gradient_rounded_rect(marker, 12., pal.gold, Color::rgb_u8(255, 177, 92, 1.));
             for (idx, (lbl, mode)) in [
                 ("空间", CockpitLayoutMode::Spatial),
                 ("聚焦", CockpitLayoutMode::Focus),
@@ -5192,9 +5373,8 @@ impl StageWallView {
                 );
                 let active = layout_mode == mode;
                 let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
-                if active {
-                    c.fill_rounded_rect(r, 12.0, pal.gold);
-                } else if hov {
+                let lit = (mode_marker - idx as f32).abs() < 0.5;
+                if hov && !lit {
                     c.fill_rounded_rect(r, 12.0, pal.divider);
                 }
                 c.draw_text(
@@ -5202,7 +5382,7 @@ impl StageWallView {
                     r,
                     11.5,
                     if active { TextWeight::Bold } else { TextWeight::Medium },
-                    if active { pal.on_gold } else { pal.muted },
+                    if lit { pal.on_gold } else { pal.muted },
                     TextAlign::Center,
                 );
                 hits.push((r, CockpitHit::SetLayout(mode)));
@@ -5559,6 +5739,9 @@ impl StageWallView {
                 }
 
                 for (idx, (win, card)) in visible.iter().zip(card_rects.iter().copied()).enumerate() {
+                    let target = card;
+                    let pose = poses[idx];
+                    let card = pose.rect;
                     let is_real = desired_real_ids.contains(&win.hwnd);
                     let native_only = macdesk_core::compatibility::native_compatibility_app(&cfg.compatibility, &win.exe_path);
                     let is_pinned = pinned_set.contains(&win.hwnd);
@@ -5590,7 +5773,20 @@ impl StageWallView {
                         );
                     }
                     c.fill_rounded_rect(card, 15.0, pal.card_bg);
+                    let accent = if is_real || is_pinned { pal.gold } else { pal.ice };
+                    let energy = (pose.heat * 0.65 + pose.pulse + 0.38 * pose.selected).min(1.);
+                    if energy > 0.01 {
+                        c.stroke_rounded_rect(card.inset(-2.,-2.), 17., accent.with_alpha(0.16 * energy), 3.);
+                        c.stroke_gradient_rounded_rect(card, 15., accent.with_alpha(0.86 * energy),
+                            pal.ice.with_alpha(0.46 * energy), 1.6);
+                    }
                     c.stroke_rounded_rect(card, 15.0, border_col, border_w);
+                    if pose.pulse > 0.01 {
+                        let beam = (card.w * 0.23).min(140.);
+                        let x = card.x + 16. + (card.w - 32. - beam) * pose.sweep;
+                        c.draw_line(x, card.y, x + beam, card.y,
+                            Color::rgba(1., 1., 1., 0.78 * pose.pulse), 2.);
+                    }
 
                     let hdr_h = if is_focus_side {
                         FOCUS_SIDE_HEADER_H
@@ -6112,7 +6308,7 @@ impl StageWallView {
                                 let eligible = allow_preview && win.hwnd > 0 && win.pid != 0
                                     && requested_minimized_previews.len() < 16;
                                 if eligible {
-                                    requested_minimized_previews.push((win.hwnd, win.pid, vp.w * dpi, vp.h * dpi));
+                                    requested_minimized_previews.push((win.hwnd, win.pid, (target.w - 2. * vp_pad) * dpi, (target.h - hdr_h - 2. * vp_pad).max(48.) * dpi));
                                 }
                                 if !allow_preview {
                                     c.draw_text(
@@ -6234,6 +6430,22 @@ impl StageWallView {
             canvas_draw_us = draw_started.elapsed().as_micros() as u64;
         });
         self.clock_cache.2 = clock_txt;
+        if draw_result.is_err() {
+            // Never reconcile native windows to a layout we failed to show.
+            self.hits.clear();
+            self.card_headers.clear();
+            self.card_viewports.clear();
+            self.focus_grip_hit = None;
+            self.bg_icon_hits.clear();
+            self.win.clear_ime_caret();
+            self.render_failures = self.render_failures.saturating_add(1);
+            self.motion_due = flight::retry_delay(self.render_failures)
+                .map(|ms| Instant::now() + Duration::from_millis(ms));
+            if self.motion_due.is_none() { self.request_close(actions); }
+            self.dirty = false;
+            return;
+        }
+        self.render_failures = 0;
         let canvas_us = canvas_started.elapsed().as_micros() as u64;
 
         // The wanted set is rebuilt by every render from the visible card layout: cards that
@@ -6414,8 +6626,13 @@ impl StageWallView {
         self.mount_health_at = if self.mounted_rects.is_empty() {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(250))
+            // Animation and continuous pointer activity must not defer the watchdog.
+            self.mount_health_at.or_else(|| Some(Instant::now() + Duration::from_millis(250)))
         };
+        use macdesk_gfx::device::RendererMode;
+        let interval = flight::cadence(self.screen_w as i64 * self.screen_h as i64,
+            gpu.renderer_mode == RendererMode::Warp, gpu.renderer_mode == RendererMode::LowMemory);
+        self.motion_due = motion_busy.then(|| render_started + Duration::from_millis(interval));
         self.dirty = needs_fallback_repaint;
         self.last_render_timing = StageRenderTiming {
             total_us: render_started.elapsed().as_micros() as u64,

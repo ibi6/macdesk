@@ -12,3 +12,7 @@ pub mod stage_wall;
 pub(crate) mod todo;
 pub mod widget_gallery;
 pub mod widgets;
+
+mod widget_style;
+pub(crate) mod effects;
+pub(crate) mod feedback;

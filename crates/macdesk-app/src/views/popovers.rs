@@ -1,3 +1,6 @@
+mod fx;
+use super::effects;
+mod center;
 use crate::actions::AppAction;
 use crate::views::widgets::{accent_color_opt, battery_level_color, draw_peripheral_glyph};
 use chrono::{Datelike, Local, NaiveDate};
@@ -115,6 +118,7 @@ struct Hit {
 }
 
 enum CtxRow {
+    Step(usize,bool),
     Header(String),
     Divider,
     Item {
@@ -129,6 +133,8 @@ enum CtxRow {
 /// Only ONE popover is visible at a time -> hides & releases SwapChain immediately when dismissed ->
 /// ZERO idle VRAM/RAM overhead across all 9 popovers!
 pub struct PopoverHost {
+    center:center::Center,
+    fx: fx::Motion,
     dock_monitor: Option<(ScreenRect, i32)>,
     // Declare `dwm_thumbs` BEFORE `win` so Rust drops thumbnails BEFORE destroying the destination HWND!
     dwm_thumbs: DwmThumbManager,
@@ -180,6 +186,8 @@ impl PopoverHost {
             },
         )?;
         Ok(Self {
+            fx: Default::default(),
+            center:Default::default(),
             dock_monitor: None,
             win,
             active: ActivePopover::None,
@@ -263,6 +271,11 @@ impl PopoverHost {
         } else {
             self.needs_focus = false;
         }
+        if self.fx.drag.is_some(){self.win.release_capture();}
+        self.clear_targets();
+        self.wifi_prompt=None;
+        self.wifi_password.clear();
+        self.fx.reset();
         self.tray_right_down = None;
         self.tray_context_started = None;
         self.cal_month_offset = 0;
@@ -292,11 +305,24 @@ impl PopoverHost {
             self.win.refresh_dpi_scale();
         }
         self.dock_monitor = monitor;
+        self.center=Default::default();
+        if matches!(next,ActivePopover::ControlCenter{..}){
+            self.center.enter(center::Page::Home,(0.82,0.03));
+        }
+        self.wifi_password.clear();self.wifi_prompt=None;
+        self.hits.clear();self.right_hits.clear();self.vol_slider=None;self.bri_slider=None;self.app_sliders.clear();
         self.active = next;
         self.dirty = true;
     }
 
     pub fn close(&mut self) {
+        self.center=Default::default();
+        self.wifi_prompt=None;self.wifi_password.clear();
+        if self.fx.drag.is_some(){self.win.release_capture();}
+        self.fx.reset();
+        self.clear_targets();
+        self.wifi_prompt=None;
+        self.wifi_password.clear();
         self.dwm_thumbs.clear();
         self.active = ActivePopover::None;
         self.tray_right_down = None;
@@ -326,7 +352,7 @@ impl PopoverHost {
     }
 
     pub fn is_dragging(&self) -> bool {
-        self.dragging.is_some()
+        self.dragging.is_some() || self.fx.drag.is_some()
     }
 
     pub fn is_top_popover_open(&self) -> bool {
@@ -453,6 +479,15 @@ impl PopoverHost {
 
     /// Fires pending popover timers (such as DockPreview auto-dismiss) even when mouse is motionless!
     pub fn tick(&mut self) {
+        if self.center.busy{self.dirty=true;}
+        if !self.active.is_none() {
+            if self.fx.armed.is_some_and(|t|t.elapsed()>=Duration::from_secs(3)){
+                self.fx.armed=None;
+                self.confirm_power=None;
+                self.dirty=true;
+            }
+            if self.fx.busy {self.dirty=true;}
+        }
         if matches!(self.active, ActivePopover::DockPreview { .. }) {
             if let Some(deadline) = self.dock_preview_hide_at {
                 if Instant::now() >= deadline {
@@ -463,6 +498,9 @@ impl PopoverHost {
     }
 
     pub fn next_deadline_ms(&self) -> Option<u32> {
+        if self.center.busy{return Some(16)}
+        if self.fx.busy{return Some(16);}
+        if let Some(t)=self.fx.armed{return Some(3000u32.saturating_sub(t.elapsed().as_millis() as u32).max(1));}
         if matches!(self.active, ActivePopover::DockPreview { .. }) {
             if let Some(deadline) = self.dock_preview_hide_at {
                 let rem = deadline.saturating_duration_since(Instant::now());
@@ -473,7 +511,15 @@ impl PopoverHost {
     }
 
     pub fn handle_events(&mut self, snap: &AppSnapshot, actions: &mut Vec<AppAction>, logger: &macdesk_core::logger::Logger) {
-        for ev in self.win.drain_events() {
+        for mut ev in self.win.drain_events() {
+            if self.active.is_none(){break;}
+            if matches!(self.active,ActivePopover::ControlCenter{..}){
+                self.center.input(&mut ev);
+                if self.center_event(&ev,actions){continue;}
+            }
+            if self.active.is_none(){break}
+            self.fx.localize(&mut ev);
+            if self.layer_event(&ev,snap,actions){continue}
             if matches!(self.active, ActivePopover::AppMenu { .. }) {
                 match &ev {
                     WindowEvent::PointerDown { x, y, .. } => logger.debug("app-menu", format!(
@@ -572,6 +618,11 @@ impl PopoverHost {
                 WindowEvent::Wheel { x, y, delta } => {
                     let notches = (delta as f32 / 120.0).round() as i32;
                     let step = -(delta as f32 / 120.0) * 44.0;
+                    if matches!(self.active,ActivePopover::AiQuota{..}) && snap.ai_quota.providers.len()>4 && delta!=0 {
+                        self.fx.quota_page=if delta>0 {self.fx.quota_page.saturating_sub(1)}
+                            else{(self.fx.quota_page+1).min((snap.ai_quota.providers.len()-1)/4)};
+                        self.dirty=true;continue;
+                    }
                     if matches!(self.active, ActivePopover::ControlCenter { .. }) && notches != 0 {
                         if let Some(r) = self.vol_slider {
                             if r.inset(-8.0, -14.0).contains(x, y) {
@@ -581,13 +632,11 @@ impl PopoverHost {
                                 continue;
                             }
                         }
-                        if let Some(r) = self.bri_slider {
+                        if snap.stats.brightness >= 0
+                            && let Some(r) = self.bri_slider
+                        {
                             if r.inset(-8.0, -14.0).contains(x, y) {
-                                let cur = if snap.stats.brightness >= 0 {
-                                    snap.stats.brightness
-                                } else {
-                                    75
-                                };
+                                let cur = snap.stats.brightness;
                                 let next = (cur + notches * 5).clamp(0, 100) as u8;
                                 actions.push(AppAction::SetBrightness(next));
                                 self.dirty = true;
@@ -639,7 +688,9 @@ impl PopoverHost {
                                 }
                             }
                             DragSlider::Brightness => {
-                                if let Some(r) = self.bri_slider {
+                                if snap.stats.brightness >= 0
+                                    && let Some(r) = self.bri_slider
+                                {
                                     let v = capsule_slider_value_from_x(r, x);
                                     if self.last_drag_val != Some(v) {
                                         self.last_drag_val = Some(v);
@@ -689,6 +740,7 @@ impl PopoverHost {
                         };
                         if self.last_hover_sig != Some(sig) {
                             self.last_hover_sig = Some(sig);
+                            self.fx.hovered=Some(Instant::now());
                             self.dirty = true;
                         }
                     }
@@ -760,7 +812,9 @@ impl PopoverHost {
                             continue;
                         }
                     }
-                    if let Some(r) = self.bri_slider {
+                    if snap.stats.brightness >= 0
+                        && let Some(r) = self.bri_slider
+                    {
                         if r.inset(-8.0, -7.0).contains(x, y) {
                             let v = capsule_slider_value_from_x(r, x);
                             self.dragging = Some(DragSlider::Brightness);
@@ -790,16 +844,19 @@ impl PopoverHost {
                         self.power_confirm_hits.iter().find(|(r, _)| r.contains(x, y))
                     {
                         let kind = *kind;
-                        if self.confirm_power == Some(kind) {
+                        if self.confirm_power==Some(kind)&&self.fx.armed.is_some_and(|t|t.elapsed()<Duration::from_millis(360)){continue;}
+                        if self.confirm_power == Some(kind) && self.fx.armed.is_some_and(|t|t.elapsed()<Duration::from_secs(3)){
                             self.confirm_power = None;
                             actions.push(AppAction::PowerAction(kind));
                             self.close();
                         } else {
                             self.confirm_power = Some(kind);
+                            self.fx.armed=Some(Instant::now());
                             self.dirty = true;
                         }
                         continue;
                     } else if self.confirm_power.is_some() {
+                        self.fx.armed=None;
                         self.confirm_power = None;
                         self.dirty = true;
                     }
@@ -1318,6 +1375,17 @@ impl PopoverHost {
             _ => Vec::new(),
         };
 
+        // Page lengthy menus instead of painting their final actions outside a clipped surface.
+        let ctx_rows=if ctx_rows.len()>13{
+            let pages=ctx_rows.len().div_ceil(12);
+            self.fx.menu_page=self.fx.menu_page.min(pages-1);
+            let page=self.fx.menu_page;
+            let mut list=Vec::new();
+            if page>0{list.push(CtxRow::Step(page-1,false));}
+            list.extend(ctx_rows.into_iter().skip(12*page).take(12));
+            if page+1<pages{list.push(CtxRow::Step(page+1,true));}
+            list
+        }else{ctx_rows};
         let scale = self.win.dpi_scale.max(0.5);
         let (screen_w, screen_h, shift_x, shift_y, lift) = self.dock_monitor
             .map(|(rect, lift)| (rect.width(), rect.height(), rect.left, rect.top, lift))
@@ -1338,8 +1406,13 @@ impl PopoverHost {
         };
 
         let mut widget_zoom = 1.0;
+        self.fx.quota_page=self.fx.quota_page.min(snap.ai_quota.providers.len().saturating_sub(1)/4);
+        let page_start=self.fx.quota_page*4;
         let (w, h, px, py) = match &self.active {
             ActivePopover::None => return,
+            ActivePopover::ControlCenter { anchor_x } if self.center.page!=center::Page::More => {
+                (376,566,anchor_px(*anchor_x,376),top_y)
+            }
             ActivePopover::ControlCenter { anchor_x } => {
                 let dev_rows = if snap.audio.devices.len() > 2 { 2 } else { 1 };
                 let dev_extra = (dev_rows - 1) * 33;
@@ -1347,7 +1420,7 @@ impl PopoverHost {
                 let mixer_extra = if sess_count > 0 { 47 + sess_count * 28 } else { 0 };
                 let wifi_rows = snap.wifi.networks.len().min(4) as i32;
                 let wifi_extra = 54 + wifi_rows * 26;
-                let h = 436 + dev_extra + mixer_extra + wifi_extra;
+                let h = 440 + dev_extra + mixer_extra + wifi_extra + if self.wifi_prompt.is_some(){28}else{0};
                 let w = 356;
                 (w, h, anchor_px(*anchor_x, w), top_y)
             }
@@ -1383,11 +1456,11 @@ impl PopoverHost {
                 (w, h, anchor_px(*anchor_x, w), top_y)
             }
             ActivePopover::AiQuota { anchor_x } => {
-                let shown = snap.ai_quota.providers.iter().take(6);
+                let shown = snap.ai_quota.providers.iter().skip(page_start).take(4);
                 let mut cards_h = 0i32;
                 let mut count = 0i32;
                 for p in shown {
-                    cards_h += if p.used_pct.is_some() { 74 } else { 58 };
+                    cards_h += if p.used_pct.is_some() { 90 } else { 58 };
                     count += 1;
                 }
                 if count > 1 {
@@ -1427,7 +1500,7 @@ impl PopoverHost {
                     content_h += match r {
                         CtxRow::Header(_) => 24.0,
                         CtxRow::Divider => 9.0,
-                        CtxRow::Item { .. } => 29.0,
+                        CtxRow::Item { .. } | CtxRow::Step(..) => 29.0,
                     };
                 }
                 let w = if matches!(self.active, ActivePopover::AppMenu { .. }) { 280 } else { 238 };
@@ -1480,14 +1553,50 @@ impl PopoverHost {
             }
             ActivePopover::Onboarding => {
                 let w = 468;
-                let h = 382;
+                let h = 470;
                 let ph = (h as f32 * scale).round() as i32;
                 let py = ((self.screen_h - ph) / 2).max(top_y + 12);
                 (w, h, center_px(w), py)
             }
         };
 
-        self.win.set_bounds(px + shift_x, py + shift_y, w, h);
+        let is_preview=matches!(self.active,ActivePopover::DockPreview{..});
+        let fixed=matches!(self.active,ActivePopover::ControlCenter{..}|ActivePopover::WidgetContextMenu{..}|ActivePopover::Calendar{..})||is_preview;
+        let fit=if fixed{1.}else{effects::fit(w as f32,h as f32,log_screen_w-10.,(screen_h-top_y-lift-8).max(48) as f32/scale)};
+        let (fw,fh)=((w as f32*fit).ceil() as i32,(h as f32*fit).ceil() as i32);
+        let (px,py)=if fixed{(px,py)}else{
+            ((px+((w-fw) as f32*scale*0.5) as i32).clamp(0,(screen_w-(fw as f32*scale).ceil() as i32).max(0)),
+             py.min((screen_h-lift-(fh as f32*scale).ceil() as i32-4).max(0)))
+        };
+        let (w0,h0)=(fw,fh);
+        self.fx.zones.clear();
+        let calm=cfg.island.appearance.reduced_motion||fixed;
+        self.fx.calm=calm;
+        let opening=fx::motion(self.fx.started,242.,calm).min(1.04);
+        let hovering=fx::motion(self.fx.hovered,155.,calm);
+        let confirm=fx::motion(self.fx.armed,275.,calm);
+        let k=fit*(0.907+0.093*opening);
+        let lower=matches!(self.active,ActivePopover::PowerMenu{..}|ActivePopover::AppMenu{..}|ActivePopover::DockContextMenu{..});
+        let dx=(fit-k)*w as f32*0.5;
+        let dy=(fit-k)*h as f32*if lower{0.93}else{0.07};
+        self.fx.k=k; self.fx.x=dx; self.fx.y=dy;
+        self.fx.busy=!calm&&(self.fx.started.is_some_and(|t|t.elapsed().as_millis()<245)
+          || self.fx.hovered.is_some_and(|t|t.elapsed().as_millis()<158)
+          || self.fx.returning.is_some_and(|(_,_,t)|t.elapsed().as_millis()<180)
+          || self.fx.armed.is_some_and(|t|t.elapsed().as_millis()<280));
+        let fxs=&mut self.fx;
+        let (k,dx,dy)=if let ActivePopover::ControlCenter{anchor_x}=self.active {
+            let fit=((screen_h-lift-top_y-6).max(48) as f32/scale/(h as f32))
+                .min((log_screen_w-10.)/w as f32).clamp(0.05,1.);
+            let fw=(w as f32*fit).ceil() as i32;
+            self.win.set_bounds(anchor_px(anchor_x,fw)+shift_x,py+shift_y,fw,(h as f32*fit).ceil() as i32);
+            self.center.begin(w,h,fit,cfg.island.appearance.reduced_motion);
+            (self.center.k,self.center.dx,self.center.dy)
+        }else{
+            self.win.set_bounds(px + shift_x, py + shift_y, w0, h0);
+            (k,dx,dy)
+        };
+        let cc=&mut self.center;
         self.win.show();
         if self.needs_focus {
             self.needs_focus = false;
@@ -1513,17 +1622,28 @@ impl PopoverHost {
         let username = self.username.clone();
         let dpi = scale;
 
-        let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
+        let drawn = self.win.render(gpu, |c: &mut GlassCanvas<'_>| c.draw_from(k,dx,dy,|c| {
             let panel = RectF::new(6.0, 6.0, w as f32 - 12.0, h as f32 - 12.0);
-            c.draw_liquid_glass(panel, 18.0, theme, true);
+            if matches!(active_clone, ActivePopover::ControlCenter { .. }) {
+                c.draw_control_center_backdrop(panel, 18.0, theme);
+            } else {
+                c.draw_liquid_glass(panel, 18.0, theme, true);
+            }
 
             match &active_clone {
                 ActivePopover::None => {}
+                ActivePopover::ControlCenter { .. } if cc.page!=center::Page::More => {
+                    center::draw(c,gpu,cc,cfg,snap,theme,hover_pos,&mut hits,&mut vol_slider,&mut bri_slider,
+                        self.dragging.as_ref(),self.last_drag_val,self.wifi_prompt.as_deref(), self.wifi_password.chars().count());
+                }
                 ActivePopover::ControlCenter { .. } => {
                     let inner = panel.inset(14.0, 14.0);
+                    let back=RectF::new(inner.x,inner.y-2.,76.,25.);
+                    draw_pill_button(c,back,"‹  返回",false,hover_pos.is_some_and(|(x,y)|back.contains(x,y)),theme);
+                    cc.links.push((back,center::Page::Home));
                     c.draw_text(
-                        "控制中心",
-                        RectF::new(inner.x, inner.y, 140.0, 22.0),
+                        "更多控制",
+                        RectF::new(inner.x+122., inner.y, 100.0, 22.0),
                         14.5,
                         TextWeight::Bold,
                         theme.text,
@@ -1668,13 +1788,14 @@ impl PopoverHost {
                     let disp_y = snd_y + 73.0;
                     let disp_card = RectF::new(inner.x, disp_y, inner.w, 62.0);
                     draw_cc_module(c, disp_card);
-                    let bri_val = if snap.stats.brightness >= 0 {
+                    let bri_ok = snap.stats.brightness >= 0;
+                    let bri_val = if bri_ok {
                         snap.stats.brightness as u8
                     } else {
-                        75
+                        0
                     };
                     c.draw_text(
-                        "显示器亮度",
+                        if bri_ok { "显示器亮度" } else { "显示器亮度 · 不可调" },
                         RectF::new(disp_card.x + 12.0, disp_y + 8.0, cw - 50.0, 18.0),
                         11.5,
                         TextWeight::SemiBold,
@@ -1682,16 +1803,18 @@ impl PopoverHost {
                         TextAlign::Left,
                     );
                     c.draw_text(
-                        &format!("{bri_val}%"),
+                        &if bri_ok { format!("{bri_val}%") } else { "—".into() },
                         RectF::new(disp_card.right() - 52.0, disp_y + 8.0, 40.0, 18.0),
-                        11.0,
+                        11.5,
                         TextWeight::SemiBold,
                         theme.text_muted,
                         TextAlign::Right,
                     );
                     let bs = RectF::new(disp_card.x + 12.0, disp_y + 31.0, cw, 22.0);
                     draw_mac_capsule_slider(c, bs, bri_val as f32, None, SliderGlyph::Sun, theme);
-                    bri_slider = Some(bs);
+                    if bri_ok {
+                        bri_slider = Some(bs);
+                    }
 
                     // Module 4: Output Devices & Segmented Taskbar Control Card
                     let out_y = disp_y + 71.0;
@@ -2092,67 +2215,8 @@ impl PopoverHost {
                             TextAlign::Center,
                         );
                     } else {
-                        let total_h = snap.notifications.len() as f32 * 54.0;
-                        notif_max_scroll = (total_h - list_h).max(0.0);
-                        let scroll = notif_scroll.clamp(0.0, notif_max_scroll);
-
-                        for (idx, n) in snap.notifications.iter().enumerate() {
-                            let y = list_top + idx as f32 * 54.0 - scroll;
-                            if y + 48.0 < list_top || y > inner.bottom() - 4.0 {
-                                continue;
-                            }
-                            let row = RectF::new(inner.x, y, inner.w - 4.0, 48.0);
-                            let hov = hover_pos.is_some_and(|(px, py)| row.contains(px, py));
-                            c.fill_rounded_rect(
-                                row,
-                                12.0,
-                                if hov { theme.surface_card_hover } else { theme.surface_card },
-                            );
-                            c.draw_text_ex(
-                                &format!("{} · {}", n.app_name, n.title),
-                                RectF::new(row.x + 11.0, row.y + 6.0, row.w - 42.0, 18.0),
-                                12.0,
-                                TextWeight::SemiBold,
-                                theme.text,
-                                TextAlign::Left,
-                                false,
-                                true,
-                            );
-                            c.draw_text_ex(
-                                &n.body,
-                                RectF::new(row.x + 11.0, row.y + 25.0, row.w - 42.0, 16.0),
-                                11.0,
-                                TextWeight::Normal,
-                                theme.text_muted,
-                                TextAlign::Left,
-                                false,
-                                true,
-                            );
-                            let x_btn = RectF::new(row.right() - 28.0, row.cy() - 10.0, 20.0, 20.0);
-                            let hov_x = hover_pos.is_some_and(|(px, py)| x_btn.contains(px, py));
-                            c.fill_circle(
-                                x_btn.cx(),
-                                x_btn.cy(),
-                                9.0,
-                                if hov_x { theme.danger } else { theme.surface_card_hover },
-                            );
-                            c.draw_text(
-                                "×",
-                                x_btn,
-                                12.0,
-                                TextWeight::Bold,
-                                if hov_x {
-                                    Color::rgba(1.0, 1.0, 1.0, 0.98)
-                                } else {
-                                    theme.text_muted
-                                },
-                                TextAlign::Center,
-                            );
-                            hits.push(Hit {
-                                rect: x_btn.inset(-6.0, -6.0),
-                                action: AppAction::NotifDismiss(n.id),
-                            });
-                        }
+                        notif_max_scroll=fx::inbox(c,fxs,&snap.notifications,
+                            RectF::new(inner.x,list_top,inner.w,list_h),notif_scroll,hover_pos,theme,&mut hits);
                     }
                 }
                 ActivePopover::Tray { .. } => {
@@ -2314,7 +2378,8 @@ impl PopoverHost {
                                     1.0,
                                 );
                             }
-                            let icon_r = RectF::new(r.cx() - 13.0, r.y + 12.0, 26.0, 26.0);
+                            let m=if hov{3.1*hovering}else{0.};
+                            let icon_r=RectF::new(r.cx()-13.-m,r.y+12.-m*1.4,26.+2.*m,26.+2.*m);
                             draw_tray_icon(c, gpu, icon_r, &it.icon_key, &it.title, it.is_system, theme);
                             c.draw_text_ex(
                                 &it.title,
@@ -2466,7 +2531,8 @@ impl PopoverHost {
                                     if hov {
                                         c.stroke_rounded_rect(row, 10.0, theme.accent.with_alpha(0.42), 0.9);
                                     }
-                                    let icon_r = RectF::new(row.x + 9.0, row.cy() - 10.5, 21.0, 21.0);
+                                    let m=if hov{1.6*hovering}else{0.};
+                                    let icon_r=RectF::new(row.x+9.-m,row.cy()-10.5-m,21.+2.*m,21.+2.*m);
                                     draw_tray_icon(
                                         c,
                                         gpu,
@@ -2898,17 +2964,17 @@ impl PopoverHost {
                         action: AppAction::RefreshAll,
                     });
 
-                    c.draw_text_ex(
-                        "自动识别本机已登录 AGY / Codex / Claude / Copilot，支持添加 New-API 等中转站余额",
-                        RectF::new(inner.x, inner.y + 25.0, inner.w, 16.0),
-                        10.0,
-                        TextWeight::Normal,
-                        theme.text_tertiary,
-                        TextAlign::Left,
-                        false,
-                        true,
-                    );
-
+                    let n=snap.ai_quota.providers.len();
+                    let msg=format!("{} 个来源    ·    第 {} / {} 页    ·    最近 48 次采样",n,fxs.quota_page+1,n.div_ceil(4).max(1));
+                    c.draw_text(&msg,RectF::new(inner.x,inner.y+25.,inner.w-82.,18.),11.5,TextWeight::Normal,theme.text_muted,TextAlign::Left);
+                    if n>4 {
+                        for (step,label,off) in [(-1,"‹",72.),(1,"›",34.)]{
+                            let b=RectF::new(inner.right()-off,inner.y+24.,33.,20.);
+                            c.fill_rounded_rect(b,9.,theme.surface_card);
+                            c.draw_text(label,b,16.,TextWeight::SemiBold,theme.text,TextAlign::Center);
+                            fxs.zones.push((b,fx::Tap::Quota(step)));
+                        }
+                    }
                     if snap.ai_quota.providers.is_empty() {
                         c.draw_text_ex(
                             if snap.ai_quota.all_providers.is_empty() {
@@ -2924,9 +2990,9 @@ impl PopoverHost {
                         );
                     } else {
                         let mut cy = inner.y + 48.0;
-                        for p in snap.ai_quota.providers.iter().take(6) {
+                        for p in snap.ai_quota.providers.iter().skip(page_start).take(4) {
                             let has_bar = p.used_pct.is_some();
-                            let card_h = if has_bar { 74.0 } else { 58.0 };
+                            let card_h = if has_bar { 90.0 } else { 58.0 };
                             let card = RectF::new(inner.x, cy, inner.w, card_h);
                             c.fill_rounded_rect(card, 12.0, theme.surface_card);
 
@@ -2957,7 +3023,10 @@ impl PopoverHost {
                             } else {
                                 ("就绪".into(), theme.accent)
                             };
-                            let badge_w = (badge_txt.chars().count() as f32 * 8.6 + 16.0).clamp(48.0, 114.0);
+                            let (badge_txt,badge_col)=if p.remaining_pct.is_some_and(|v|v<=15.) || p.status=="low" || p.status=="empty"{
+                            (format!("余量低 {}",p.remaining_pct.map_or(String::new(),|x|format!("{x:.0}%"))),theme.danger)
+                        }else{(badge_txt,badge_col)};
+                        let badge_w = (badge_txt.chars().count() as f32 * 8.6 + 16.0).clamp(48.0, 114.0);
                             let badge_r = RectF::new(card.right() - badge_w - 10.0, card.y + 8.0, badge_w, 18.0);
                             c.fill_rounded_rect(badge_r, 9.0, badge_col.with_alpha(0.16));
                             c.draw_text(
@@ -3013,7 +3082,8 @@ impl PopoverHost {
                                     };
                                     (rem, col, format!("剩余 {:.0}%", rem))
                                 };
-                                let pb = RectF::new(card.x + 12.0, card.y + 54.0, card.w - 86.0, 5.0);
+                                fxs.chart(c,&p.id,RectF::new(card.x+13.,card.y+66.,card.w-90.,16.),bar_col,cfg.ai_quota.show_used_pct);
+                            let pb = RectF::new(card.x + 12.0, card.y + 54.0, card.w - 86.0, 5.0);
                                 c.fill_rounded_rect(pb, 2.5, theme.slider_track);
                                 c.fill_rounded_rect(
                                     RectF::new(
@@ -3189,6 +3259,7 @@ impl PopoverHost {
                         let r = RectF::new(inner.x + i as f32 * (tw + gap), py_row, tw, th);
                         let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
                         let armed = confirm_power == Some(key);
+                        let lift=if armed{3.*confirm}else if hov{1.7*hovering}else{0.};
                         let card_bg = if armed {
                             col.with_alpha(0.92)
                         } else if hov {
@@ -3202,7 +3273,8 @@ impl PopoverHost {
                         }
 
                         let circ_cx = r.cx();
-                        let circ_cy = r.y + 29.0;
+                        let circ_cy=r.y+29.-lift;
+                        if armed {c.stroke_circle(r.cx(),circ_cy,16.5+4.*confirm,theme.text.with_alpha(0.32),1.4);}
                         let circ_bg = if armed {
                             Color::rgba(1.0, 1.0, 1.0, 0.24)
                         } else {
@@ -3232,7 +3304,7 @@ impl PopoverHost {
                             TextAlign::Center,
                         );
                         let hint_txt = if armed {
-                            "再次点击"
+                            "3 秒内再点"
                         } else if needs_confirm {
                             "点击确认"
                         } else {
@@ -3355,6 +3427,14 @@ impl PopoverHost {
                     let mut ry = inner.y;
                     for row in &ctx_rows {
                         match row {
+                            CtxRow::Step(page,forward)=>{
+                                let r=RectF::new(inner.x,ry,inner.w,27.);
+                                let hot=hover_pos.is_some_and(|(x,y)|r.contains(x,y));
+                                c.fill_rounded_rect(r,8.,theme.accent.with_alpha(if hot{0.19}else{0.085}));
+                                c.draw_text(if *forward{"更多操作      ›"}else{"‹      返回"},r.inset(12.,0.),12.,TextWeight::SemiBold,theme.accent,TextAlign::Left);
+                                fxs.zones.push((r,fx::Tap::Context(*page)));
+                                ry+=29.;
+                            }
                             CtxRow::Header(txt) => {
                                 c.draw_text_ex(
                                     txt,
@@ -3401,14 +3481,19 @@ impl PopoverHost {
                                 } else {
                                     theme.text
                                 };
-                                let txt = if *active_dot {
-                                    format!("● {label}")
-                                } else {
-                                    label.clone()
-                                };
+                                let symbol=if *active_dot{"●"}else{match action{
+                                    AppAction::FocusWindow(_)=>"▣",AppAction::MinimizeWindow(_)|AppAction::MinimizeAllWindows(_)=>"−",
+                                    AppAction::CloseWindow(_)|AppAction::CloseAllWindows(_)=>"×",
+                                    AppAction::PinFileToDock(_)|AppAction::UnpinDockItem(_)=>"◆",
+                                    AppAction::OpenSettings(_)|AppAction::OpenSettingsLast=>"⚙",
+                                    AppAction::LaunchNewInstance(_)|AppAction::PickCustomAppForDock=>"＋",
+                                    AppAction::ShowInFolder(_)|AppAction::LaunchPath(_)=>"↗",_=>"›"}};
+                                let icon=RectF::new(r.x+6.,r.y,18.,r.h);
+                                c.draw_text(symbol,icon,13.,TextWeight::SemiBold,if hov{col}else{theme.text_muted},TextAlign::Center);
+                                let txt=label.clone();
                                 c.draw_text_ex(
                                     &txt,
-                                    r.inset(10.0, 0.0),
+                                    RectF::new(r.x+28.+if hov{1.8*hovering}else{0.},r.y,r.w-36.,r.h),
                                     12.2,
                                     if *active_dot { TextWeight::SemiBold } else { TextWeight::Medium },
                                     col,
@@ -3966,7 +4051,9 @@ impl PopoverHost {
                     });
 
                     // Helper to render a neat choice card
-                    let mut ry = inner.y + 48.0;
+                    let demo=RectF::new(inner.x,inner.y+46.,inner.w,78.);
+                    fx::welcome(c,demo,cfg,theme,opening);
+                    let mut ry=inner.y+136.;
 
                     // Card 1: Windows Native Taskbar (solves #1 newcomer overlap question!)
                     let card1 = RectF::new(inner.x, ry, inner.w, 86.0);
@@ -4117,8 +4204,12 @@ impl PopoverHost {
                     });
                 }
             }
-        });
-
+        }));
+        if drawn.is_err(){
+            self.close();
+            return;
+        }
+        self.notif_scroll=self.notif_scroll.min(notif_max_scroll);
         if !thumb_slots.is_empty() {
             self.dwm_thumbs.sync_slots(self.win.hwnd_isize(), &thumb_slots);
         } else {

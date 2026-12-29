@@ -1,3 +1,4 @@
+use super::widgets::MAX_WIDGET_SLOTS;
 use crate::actions::AppAction;
 use crate::views::widgets::render_widget_card;
 use chrono::{Datelike, Local};
@@ -35,7 +36,7 @@ const GALLERY: &[GalleryEntry] = &[
     GalleryEntry {
         kind: "clock",
         name: "数字时钟",
-        desc: "大字号 macOS 时钟与星期显示",
+        desc: "数字时间和农历日期，宽幅和大号附指针表盘",
         default_size: "small",
         default_title: "时钟",
         default_subtitle: "",
@@ -44,7 +45,7 @@ const GALLERY: &[GalleryEntry] = &[
     GalleryEntry {
         kind: "calendar",
         name: "农历日历",
-        desc: "经典红顶日历 + 中国农历与节庆",
+        desc: "今日农历、周末标色和整月日期",
         default_size: "small",
         default_title: "农历日历",
         default_subtitle: "",
@@ -53,7 +54,7 @@ const GALLERY: &[GalleryEntry] = &[
     GalleryEntry {
         kind: "stats",
         name: "性能监测环",
-        desc: "CPU / 内存 / 实时下行网速 GPU 环形仪表",
+        desc: "CPU、内存与实时网速，大号显示最近 36 次采样",
         default_size: "wide",
         default_title: "系统性能",
         default_subtitle: "",
@@ -98,7 +99,7 @@ const GALLERY: &[GalleryEntry] = &[
     GalleryEntry {
         kind: "note",
         name: "备忘录",
-        desc: "经典黄顶 macOS 桌面便签，双击编辑、右键改尺寸与配色",
+        desc: "横线便签，双击编辑，右键切换尺寸与配色",
         default_size: "wide",
         default_title: "桌面备忘录",
         default_subtitle: "双击卡片或右键即可自由编辑\n支持中文输入、换行与粘贴",
@@ -148,12 +149,18 @@ pub struct WidgetGalleryView {
     drag_offset: (f32, f32),
     last_drag_paint: Instant,
     last_added: Option<(&'static str, Instant)>,
+    available_slots: usize,
     pub dirty: bool,
 }
 
 impl WidgetGalleryView {
     const W: i32 = 660;
     const H: i32 = 468;
+
+    fn content_scale(&self) -> f32 {
+        (self.win.width as f32 / Self::W as f32)
+            .min(self.win.height as f32 / Self::H as f32).clamp(0.01, 1.0)
+    }
 
     pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
         let mut win = ComposedWindow::new(
@@ -163,7 +170,7 @@ impl WidgetGalleryView {
                 y: 0,
                 width: Self::W,
                 height: Self::H,
-                topmost: true,
+                topmost: false,
                 no_activate: false,
                 accept_drops: false,
                 desktop_layer: false,
@@ -178,7 +185,7 @@ impl WidgetGalleryView {
             Self::W,
             Self::H,
         );
-        Ok(Self {
+        let mut view = Self {
             win,
             open: false,
             opened_at: None,
@@ -191,8 +198,11 @@ impl WidgetGalleryView {
             drag_offset: (0.0, 0.0),
             last_drag_paint: Instant::now() - std::time::Duration::from_secs(1),
             last_added: None,
+            available_slots: MAX_WIDGET_SLOTS,
             dirty: false,
-        })
+        };
+        view.update_screen_metrics(screen_w, screen_h);
+        Ok(view)
     }
 
     pub fn open_gallery(&mut self) {
@@ -204,6 +214,7 @@ impl WidgetGalleryView {
     }
 
     pub fn close(&mut self) {
+        if self.dragging { self.win.release_capture(); }
         self.open = false;
         self.opened_at = None;
         self.dragging = false;
@@ -232,53 +243,90 @@ impl WidgetGalleryView {
                 .is_some_and(|g| g.kind == "clock" && self.chosen_size != "small")
     }
 
+    pub fn mark_preview_kind_dirty(&mut self, kind: &str) {
+        if self.open && GALLERY[self.selected].kind == kind {
+            self.dirty = true;
+        }
+    }
+
     pub fn next_deadline_ms(&self) -> Option<u32> {
         let (_, at) = self.last_added?;
         let rem = Duration::from_millis(1500).saturating_sub(at.elapsed());
         Some(rem.as_millis().clamp(20, 1500) as u32)
     }
 
-    pub fn update_screen_metrics(&mut self, screen_w: i32, screen_h: i32) {
+    pub fn release_preview_art(gpu: &GpuDevice) {
+        gpu.forget_bitmap("widgets:gallery-wallpaper");
+    }
+
+    pub fn update_screen_metrics(&mut self, _screen_w: i32, _screen_h: i32) {
         self.win.refresh_dpi_scale();
+        let work = macdesk_win32::windows::window_monitor_work_area(self.win.hwnd_isize());
         let dpi = self.win.dpi_scale.max(0.5);
-        let pw = (Self::W as f32 * dpi).round() as i32;
-        let ph = (Self::H as f32 * dpi).round() as i32;
+        let width = Self::W.min((work.width() as f32 / dpi).floor().max(1.0) as i32);
+        let height = Self::H.min((work.height() as f32 / dpi).floor().max(1.0) as i32);
         self.win.set_bounds(
-            ((screen_w - pw) / 2).max(0),
-            ((screen_h - ph) / 2).max(0),
-            Self::W,
-            Self::H,
+            work.left + (work.width() - (width as f32 * dpi).round() as i32) / 2,
+            work.top + (work.height() - (height as f32 * dpi).round() as i32) / 2,
+            width,
+            height,
         );
         if self.open {
             self.dirty = true;
         }
     }
 
-    pub fn contains_screen_point(&self, gx_phys: i32, gy_phys: i32) -> bool {
-        if !self.open {
-            return false;
+    pub fn contains_screen_point(&self, x: i32, y: i32) -> bool {
+        let dpi = self.win.dpi_scale.max(0.5);
+        self.open
+            && x >= self.win.x
+            && y >= self.win.y
+            && x <= self.win.x + (self.win.width as f32 * dpi).round() as i32
+            && y <= self.win.y + (self.win.height as f32 * dpi).round() as i32
+    }
+
+    fn request_add(&mut self, actions: &mut Vec<AppAction>) {
+        if self.available_slots == 0 {
+            return;
         }
-        let scale = self.win.dpi_scale.max(0.5);
-        let pw = (Self::W as f32 * scale).round() as i32;
-        let ph = (Self::H as f32 * scale).round() as i32;
-        gx_phys >= self.win.x
-            && gx_phys <= self.win.x + pw
-            && gy_phys >= self.win.y
-            && gy_phys <= self.win.y + ph
+        let g = &GALLERY[self.selected];
+        let (title, subtitle) = g.initial_content(Local::now().year());
+        actions.push(AppAction::WidgetAdd {
+            kind: g.kind.into(),
+            size: self.chosen_size.clone(),
+            title,
+            subtitle,
+        });
+        self.available_slots -= 1;
+        self.last_added = Some((g.kind, Instant::now()));
+        self.dirty = true;
     }
 
     pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) {
+        let scale = self.content_scale();
         for ev in self.win.drain_events() {
             match ev {
                 WindowEvent::CloseRequested | WindowEvent::KeyDown { vk: 0x1B } => self.close(),
+                WindowEvent::KeyDown { vk: 0x26 } => {
+                    self.selected = (self.selected + GALLERY.len() - 1) % GALLERY.len();
+                    self.chosen_size = GALLERY[self.selected].default_size.into();
+                    self.dirty = true;
+                }
+                WindowEvent::KeyDown { vk: 0x28 } => {
+                    self.selected = (self.selected + 1) % GALLERY.len();
+                    self.chosen_size = GALLERY[self.selected].default_size.into();
+                    self.dirty = true;
+                }
+                WindowEvent::KeyDown { vk: 0x0D } => self.request_add(actions),
                 WindowEvent::PointerMove { x, y } => {
+                    let (x,y)=(x / scale,y / scale);
                     self.hover_pos = Some((x, y));
                     if self.dragging {
                         let (gx, gy) = macdesk_win32::windows::get_cursor_pos();
                         let nx = gx - (self.drag_offset.0 * self.win.dpi_scale).round() as i32;
                         let ny = gy - (self.drag_offset.1 * self.win.dpi_scale).round() as i32;
                         if nx != self.win.x || ny != self.win.y {
-                            self.win.set_bounds(nx, ny, Self::W, Self::H);
+                            self.win.set_bounds(nx, ny, self.win.width, self.win.height);
                             if self.last_drag_paint.elapsed() >= std::time::Duration::from_millis(16) {
                                 self.last_drag_paint = Instant::now();
                                 self.dirty = true;
@@ -301,13 +349,17 @@ impl WidgetGalleryView {
                 WindowEvent::PointerUp {
                     button: MouseButton::Left,
                     ..
-                } => self.dragging = false,
+                } => {
+                    if self.dragging {self.win.release_capture();}
+                    self.dragging = false;
+                },
                 WindowEvent::PointerDown {
                     x,
                     y,
                     button: MouseButton::Left,
                     ..
                 } => {
+                    let (x,y)=(x / scale,y / scale);
                     if let Some((_, hit)) = self.hits.iter().find(|(r, _)| r.contains(x, y)).cloned()
                     {
                         match hit {
@@ -321,23 +373,12 @@ impl WidgetGalleryView {
                                 self.chosen_size = sz.into();
                                 self.dirty = true;
                             }
-                            GalHit::AddNow => {
-                                let g = &GALLERY[self.selected];
-                                let (title, subtitle) = g.initial_content(Local::now().year());
-                                actions.push(AppAction::WidgetAdd {
-                                    kind: g.kind.into(),
-                                    size: self.chosen_size.clone(),
-                                    title,
-                                    subtitle,
-                                });
-                                // Keep gallery open so users can add multiple widgets smoothly!
-                                self.last_added = Some((g.kind, Instant::now()));
-                                self.dirty = true;
-                            }
+                            GalHit::AddNow => self.request_add(actions),
                         }
                     } else if y <= 46.0 {
                         self.dragging = true;
-                        self.drag_offset = (x, y);
+                        self.drag_offset = (x * scale, y * scale);
+                        self.win.set_capture();
                     }
                 }
                 _ => {}
@@ -363,6 +404,9 @@ impl WidgetGalleryView {
             self.win.show();
         }
 
+        self.available_slots = MAX_WIDGET_SLOTS.saturating_sub(cfg.widgets.items.len());
+        let available = self.available_slots;
+        let content_scale = self.content_scale();
         let sel = self.selected;
         let chosen_size = self.chosen_size.clone();
         let hover_pos = self.hover_pos;
@@ -372,6 +416,7 @@ impl WidgetGalleryView {
         let mut hits = Vec::new();
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
+          c.draw_scaled(content_scale, |c| {
             let root = RectF::new(8.0, 8.0, Self::W as f32 - 16.0, Self::H as f32 - 16.0);
             c.draw_liquid_glass(root, 22.0, theme, true);
 
@@ -461,12 +506,10 @@ impl WidgetGalleryView {
                 Color::rgb_u8(15, 36, 86, 1.0),
                 Color::rgb_u8(28, 110, 196, 1.0),
             );
-            let (pw, ph) = match chosen_size.as_str() {
-                "wide" => (320.0, 148.0),
-                "large" => (294.0, 212.0),
-                _ => (160.0, 150.0),
-            };
-            let pv_rect = RectF::new(stage.cx() - pw * 0.5, stage.cy() - ph * 0.5, pw, ph);
+            // Keep the real desktop aspect ratio and row layout at every size.
+            let (pw,ph)=crate::views::widgets::widget_card_dims(&chosen_size);
+            let scale=((stage.w-20.)/pw).min((stage.h-18.)/ph).min(1.0);
+            let pv_rect=RectF::new(stage.cx()/scale-pw*0.5,stage.cy()/scale-ph*0.5,pw,ph);
             let (title, subtitle) = g.initial_content(Local::now().year());
             let demo_item = WidgetItemConfig {
                 id: "preview".into(),
@@ -474,14 +517,16 @@ impl WidgetGalleryView {
                 size: chosen_size.clone(),
                 title,
                 subtitle,
-                checked_mask: 1,
+                checked_mask: 0,
                 x: None,
                 y: None,
                 accent: String::new(),
                 ..Default::default()
             };
             let mut dummy_hits = Vec::new();
-            render_widget_card(c, &demo_item, pv_rect, snap, theme, true, None, &mut dummy_hits);
+            c.draw_scaled(scale,|c|{
+                render_widget_card(c,&demo_item,pv_rect,snap,theme,true,None,&mut dummy_hits);
+            });
 
             // Size Selector: 小号 1×1 | 宽幅 2×1 | 大号 2×2
             let sy = stage.bottom() + 22.0;
@@ -500,8 +545,10 @@ impl WidgetGalleryView {
             let done_w = 78.0f32;
             let add_btn = RectF::new(main.x, main.bottom() - 42.0, main.w - done_w - 8.0, 40.0);
             let done_btn = RectF::new(add_btn.right() + 8.0, main.bottom() - 42.0, done_w, 40.0);
-            let add_bg = if just_added { theme.success } else { theme.accent };
-            let add_txt = if just_added {
+            let add_bg = if available == 0 {theme.surface_card} else if just_added { theme.success } else { theme.accent };
+            let add_txt = if available == 0 {
+                format!("已达到 {MAX_WIDGET_SLOTS} 个组件上限")
+            } else if just_added {
                 format!("✓ 已添加「{}」到桌面", g.name)
             } else {
                 format!("+ 添加「{}」到桌面", g.name)
@@ -515,7 +562,7 @@ impl WidgetGalleryView {
                 Color::rgba(1.0, 1.0, 1.0, 0.98),
                 TextAlign::Center,
             );
-            hits.push((add_btn, GalHit::AddNow));
+            if available > 0 {hits.push((add_btn, GalHit::AddNow));}
 
             let hov_done = hover_pos.is_some_and(|(x, y)| done_btn.contains(x, y));
             c.fill_rounded_rect(
@@ -525,6 +572,7 @@ impl WidgetGalleryView {
             );
             c.draw_text("完成", done_btn, 13.0, TextWeight::SemiBold, theme.text, TextAlign::Center);
             hits.push((done_btn, GalHit::Close));
+          });
         });
 
         self.hits = hits;
@@ -542,25 +590,93 @@ mod content_tests {
         let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
         let cfg = MacDeskConfig::default();
         let snap = AppSnapshot::default();
-        let mut view = WidgetGalleryView::new(1920,1080)?;
+        let mut view = WidgetGalleryView::new(1920, 1080)?;
         for i in 0..50 {
             view.selected = i % GALLERY.len();
             view.open_gallery();
-            view.render(&gpu,&cfg,&snap,&Theme::LIGHT);
+            view.render(&gpu, &cfg, &snap, &Theme::LIGHT);
             assert!(view.win.visible && !view.hits.is_empty());
             view.close();
             assert!(!view.win.visible);
         }
-        view.win.set_bounds(0,0,1450,360);
+        // Every kind and size remains selectable at the compact and normal window sizes.
+        for (width, height) in [(760, 560), (900, 640), (640, 480)] {
+            view.win.set_bounds(0, 0, width, height);
+            for theme in [Theme::LIGHT, Theme::DARK] {
+                for kind in 0..GALLERY.len() {
+                    view.selected = kind;
+                    for size in ["small", "wide", "large"] {
+                        view.open = true;
+                        view.chosen_size = size.into();
+                        view.render(&gpu, &cfg, &snap, &theme);
+                        let scale = view.content_scale();
+                        assert_eq!(
+                            view.hits
+                                .iter()
+                                .filter(|(_, h)| matches!(h, GalHit::Select(_)))
+                                .count(),
+                            GALLERY.len()
+                        );
+                        assert_eq!(
+                            view.hits
+                                .iter()
+                                .filter(|(_, h)| matches!(h, GalHit::SetSize(_)))
+                                .count(),
+                            3
+                        );
+                        for (r, _) in &view.hits {
+                            assert!(r.x >= 0.0 && r.y >= 0.0 && r.w > 0.0 && r.h > 0.0);
+                            assert!(
+                                r.right() * scale <= width as f32
+                                    && r.bottom() * scale <= height as f32,
+                                "unreachable control at {width}x{height}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Pending requests reserve slots before the next render, including rapid Enter presses.
+        view.available_slots = 2;
+        let mut actions = Vec::new();
+        for _ in 0..5 {
+            view.request_add(&mut actions);
+        }
+        assert_eq!(actions.len(), 2);
+        let mut full = cfg.clone();
+        full.widgets
+            .items
+            .resize(MAX_WIDGET_SLOTS, WidgetItemConfig::default());
+        view.render(&gpu, &full, &snap, &Theme::LIGHT);
+        assert!(!view.hits.iter().any(|(_, h)| matches!(h, GalHit::AddNow)));
+        view.request_add(&mut actions);
+        assert_eq!(actions.len(), 2);
+        view.win.set_bounds(0, 0, 1450, 360);
         view.win.show();
-        for scale in [1.0,1.5,2.0] {
-            for theme in [&Theme::LIGHT,&Theme::DARK] {
+        for scale in [1.0, 1.5, 2.0] {
+            for theme in [&Theme::LIGHT, &Theme::DARK] {
                 view.win.render(&gpu, |canvas| {
-                    canvas.draw_scaled(scale,|c| {
-                        c.fill_rounded_rect(RectF::new(0.,0.,720.,172.),0.,theme.surface_card);
-                        for (kind,x,width) in [("clock",8.,164.),("weather",184.,164.),("stats",360.,340.)] {
-                            let item = WidgetItemConfig { kind:kind.into(), ..Default::default() };
-                            render_widget_card(c,&item,RectF::new(x,8.,width,154.),&snap,theme,true,None,&mut vec![]);
+                    canvas.draw_scaled(scale, |c| {
+                        c.fill_rounded_rect(RectF::new(0., 0., 720., 172.), 0., theme.surface_card);
+                        for (kind, x, width) in [
+                            ("clock", 8., 164.),
+                            ("weather", 184., 164.),
+                            ("stats", 360., 340.),
+                        ] {
+                            let item = WidgetItemConfig {
+                                kind: kind.into(),
+                                ..Default::default()
+                            };
+                            render_widget_card(
+                                c,
+                                &item,
+                                RectF::new(x, 8., width, 154.),
+                                &snap,
+                                theme,
+                                true,
+                                None,
+                                &mut vec![],
+                            );
                         }
                     });
                     crate::views::island::capture_test_frame(canvas);
@@ -572,11 +688,94 @@ mod content_tests {
     }
 
     #[test]
+    #[ignore = "isolated WARP rendering and widget pointer interactions"]
+    fn redesigned_widget_actions_keep_original_todo_indices() -> anyhow::Result<()> {
+        use super::super::widgets::WidgetHit;
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut win = ComposedWindow::new(
+            "Widget action fixture",
+            WindowSpec {
+                x: 0,
+                y: 0,
+                width: 380,
+                height: 350,
+                topmost: false,
+                no_activate: true,
+                accept_drops: false,
+                desktop_layer: false,
+            },
+        )?;
+        win.show();
+        let card = RectF::new(8.0, 8.0, 340.0, 154.0);
+        let item = WidgetItemConfig {
+            id: "todo-fixture".into(),
+            kind: "todo".into(),
+            size: "wide".into(),
+            subtitle: "已完成\n! 优先任务\n普通任务".into(),
+            checked_mask: 1,
+            ..Default::default()
+        };
+        let mut hits = Vec::new();
+        win.render(&gpu, |c| {
+            render_widget_card(
+                c,
+                &item,
+                card,
+                &AppSnapshot::default(),
+                &Theme::LIGHT,
+                false,
+                Some((40.0, 58.0)),
+                &mut hits,
+            )
+        })?;
+        assert!(hits.iter().any(|(_, h)| matches!(
+            h,
+            WidgetHit::Action(AppAction::WidgetToggleTodo { bit: 1, .. })
+        )));
+        assert!(hits.iter().any(|(_, h)| matches!(
+            h,
+            WidgetHit::Action(AppAction::WidgetTodoDeleteItem { index: 1, .. })
+        )));
+        assert!(hits
+            .iter()
+            .any(|(_, h)| matches!(h, WidgetHit::Action(AppAction::WidgetTodoClearDone(_)))));
+        for (r, _) in &hits {
+            assert!(
+                r.x >= card.x
+                    && r.y >= card.y
+                    && r.right() <= card.right()
+                    && r.bottom() <= card.bottom()
+            );
+        }
+        let mut preview_hits = Vec::new();
+        win.render(&gpu, |c| {
+            render_widget_card(
+                c,
+                &item,
+                card,
+                &AppSnapshot::default(),
+                &Theme::LIGHT,
+                true,
+                None,
+                &mut preview_hits,
+            )
+        })?;
+        assert!(
+            preview_hits.is_empty(),
+            "previews must not mutate desktop content"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn countdown_preview_and_creation_use_next_new_year() {
         let entry = GALLERY.iter().find(|g| g.kind == "countdown").unwrap();
         for year in [2026, 2027, 2030] {
             let next = year + 1;
-            assert_eq!(entry.initial_content(year), (format!("{next} 元旦"), format!("{next}-01-01")));
+            assert_eq!(
+                entry.initial_content(year),
+                (format!("{next} 元旦"), format!("{next}-01-01"))
+            );
         }
     }
 }

@@ -61,6 +61,11 @@ pub fn is_supported_live_wallpaper(path: &str) -> bool {
         .is_some_and(|e| VIDEO_EXTS.contains(&e.as_str()) || GIF_EXTS.contains(&e.as_str()))
 }
 
+// Decoding is suspended during full screen use and WTS lock. This flag owns no HWND.
+static PAUSED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub fn set_suspended(value:bool){
+    PAUSED.store(value,std::sync::atomic::Ordering::Relaxed);
+}
 enum EngineMsg {
     Stop,
 }
@@ -440,6 +445,7 @@ fn wait_until(deadline: Instant, rx: &Receiver<EngineMsg>) -> bool {
         if !unsafe { pump_messages() } {
             return false;
         }
+        if PAUSED.load(std::sync::atomic::Ordering::Relaxed){return true;}
         let now = Instant::now();
         if now >= deadline {
             return true;
@@ -958,6 +964,15 @@ fn run_engine(path: String, fit: String, rx: Receiver<EngineMsg>, ready: mpsc::S
         loop {
             if rx.try_recv().is_ok() || !pump_messages() {
                 break;
+            }
+            if PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                // Keep processing window messages. Stop must always interrupt the wait.
+                match rx.recv_timeout(Duration::from_millis(120)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+                    _=>break,
+                }
+                first_ts=None;
+                continue;
             }
             match &mut source {
                 Source::Video(video) => {

@@ -9,6 +9,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSIDFromString, CoTaskMemFree};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
@@ -1695,7 +1696,12 @@ impl OwnTrayIcon {
             ..Default::default()
         };
         unsafe {
-            if let Ok(icon) = LoadIconW(None, IDI_APPLICATION) {
+            // The tray uses the same embedded identity as the executable.
+            // LoadIconW returns shared handles, valid for the module lifetime.
+            let icon = GetModuleHandleW(None).ok()
+                .and_then(|module| LoadIconW(Some(module.into()), PCWSTR(1usize as *const u16)).ok())
+                .or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
+            if let Some(icon) = icon {
                 nid.hIcon = icon;
             }
         }

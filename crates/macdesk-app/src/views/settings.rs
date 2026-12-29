@@ -10,7 +10,9 @@ use macdesk_gfx::canvas::{GlassCanvas, RectF};
 use macdesk_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use macdesk_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use macdesk_gfx::theme::{Color, Theme};
-use macdesk_gfx::widgets_ui::{draw_mac_slider, draw_mac_switch, draw_pill_button, slider_value_from_x};
+use macdesk_gfx::widgets_ui::{draw_mac_slider, draw_pill_button, slider_value_from_x};
+mod skin;
+use skin::{card_bg as draw_settings_card, switch as draw_mac_switch};
 use macdesk_win32::keyhook::{current_modifier_state, current_modifier_state_with_win, set_hotkey_recording};
 use macdesk_win32::updater::{GITHUB_ISSUES_URL, GITHUB_RELEASES_URL, GITHUB_REPO, GITHUB_URL};
 use std::path::Path;
@@ -50,6 +52,9 @@ const ROW_MEDIUM_STEP: f32 = 58.0;
 /// Trailing breathing room kept below the last card of a scrollable page.
 const FORM_BOTTOM_GAP: f32 = 8.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DockPage { Appearance, Motion, Meters }
+
 #[derive(Clone)]
 #[allow(dead_code)]
 enum SettingHit {
@@ -57,7 +62,8 @@ enum SettingHit {
     FocusSearch,
     ClearSearch,
     DisplayBarTab(bool),
-    DockMetersTab(bool),
+    DockTab(DockPage),
+    TestBounce,
     Close,
     Minimize,
     ToggleMaximize,
@@ -102,13 +108,15 @@ struct ResizeDrag {
 /// Sidebar tabs covering Appearance, Wallpaper, Dock, Displays, MenuBar, Dynamic Island,
 /// Widgets, Stage Wall & AI Quota, Shortcuts & Hot Corners, and Live Diagnostics.
 pub struct SettingsView {
+    pub(crate) paper_from:Option<(String,std::time::Instant)>,
     pub win: ComposedWindow,
     pub open: bool,
     pub minimized: bool,
     pub active_tab: usize,
     island_preview: Option<macdesk_core::config::IslandAppearance>,
     display_bar_tab: bool,
-    dock_meters_tab: bool,
+    dock_page: DockPage,
+    dock_sample: super::dock::tuning::Tuning,
     needs_front: bool,
     maximized: bool,
     content_scale: f32,
@@ -148,8 +156,8 @@ pub struct SettingsView {
 
 impl SettingsView {
     const AI_PROVIDER_ROWS: usize = 6;
-    const W: i32 = 960;
-    const H: i32 = 720;
+    const W: i32 = 1100;
+    const H: i32 = 790;
     const MIN_W: i32 = 860;
     const MIN_H: i32 = 640;
     const TAB_COUNT: usize = 13;
@@ -164,7 +172,7 @@ impl SettingsView {
 
     fn tab_subtitles() -> [&'static str; Self::TAB_COUNT] {
         [
-            "选择桌面方案，常用开关一键完成", "管理壁纸、桌面图标与显示层级", "调整程序坞的外观、行为与唤起方式",
+            "桌面风格、常用开关与图形渲染", "管理壁纸、桌面图标与显示层级", "调整程序坞的外观、行为与唤起方式",
             "配置顶部菜单栏和状态信息", "管理灵动岛模块与交互反馈", "安排桌面小组件与信息卡片",
             "组织台前驾驶舱和 AI 状态显示", "设置全局快捷键和屏幕触发角", "检查版本、更新渠道与项目链接",
             "查看运行状态和诊断日志", "管理应用兼容模式和窗口策略", "整理 AI 来源、顺序与显示方式",
@@ -177,10 +185,10 @@ impl SettingsView {
     /// "连锁启动"/"自定义规则"/"联动" (except tab 6) so the exact-match search tests hold.
     fn tab_keywords() -> [&'static str; Self::TAB_COUNT] {
         [
-            "帧率 帧率上限 动画帧率 刷新率 FPS 限帧 省电 后台 多屏 多显示器 跟随屏幕 每屏 分别设置",
+            "桌面风格 macOS Win11 磨砂 玻璃 设置窗 亚克力 云母 一键美化 开机自动启动 护眼夜览 图形渲染 低内存 软件 WARP 硬件 GPU 管理员 主题 图标风格 模糊 不透明度 帧率 帧率上限 动画帧率 刷新率 FPS 限帧 省电 后台 多屏 多显示器 跟随屏幕 每屏 分别设置",
             "壁纸 壁纸目录 本地图片 还原原壁纸 动态壁纸 本地视频 GIF 在线精选 桌面图标 停止播放",
-            "窗口预览 静态截图 动态预览 动态预览帧率 截屏帧率 临时还原 实时预览 预览大小 最小化 预览窗口大小 卡片宽度 卡片高度 窗口高度 悬停",
-            "菜单栏 顶栏 状态栏 隐藏模式 常驻显示 自动隐藏 最大化避让 徽标 预留顶部工作区 日期 星期 时钟 秒数 网速 CPU 内存 外设电量 低电量提醒 托盘 常驻托盘",
+            "动效调校 图标间距 图标大小 底部距离 点击弹跳 跟随速度 高斯波浪 波浪范围 轻弹 微抬 放大峰值 显示应用名称 性能仪表 仪表 触发灵敏度 悬停效果 启动台 Dock 窗口预览 静态截图 动态预览 动态预览帧率 截屏帧率 临时还原 实时预览 预览大小 最小化 预览窗口大小 卡片宽度 卡片高度 窗口高度 悬停",
+            "菜单栏 顶栏 状态栏 紧凑布局 玻璃背景 最大化增强对比度 12 小时制 24 小时制 电池 控制中心 音量 静音 任务管理器 上传 下载 隐藏模式 常驻显示 自动隐藏 最大化避让 徽标 预留顶部工作区 日期 星期 时钟 秒数 网速 CPU 内存 外设电量 低电量提醒 托盘 常驻托盘",
             "Dynamic Island 接管音量 亮度 OSD 自动匹配歌词 来源白名单 白名单 未知应用 隐私 字幕接口 外部字幕 字幕 API HTTP 灵动岛形态 悬停 宽度 圆角 速度 动画 减少动态效果",
             "小组件 桌面组件 组件 小组件库 一键整齐重排 重排 锁定位置 切尺寸 换色 编辑 删除 宽幅 大号 小号",
             "台前 连锁 连锁启动 连锁模式 联动 分离启动 独立启动 自定义规则 主屏启动 副屏启动 切换主屏 切换副屏 动态监控 多窗口实时预览 实时预览 动态预览 实验性",
@@ -212,6 +220,18 @@ impl SettingsView {
             .collect()
     }
 
+    fn select_subtab_for_search(&mut self, tab: usize, query: &str) {
+        if query.trim().is_empty() { return; }
+        if tab == 2 {
+            self.dock_page = if query.contains("仪表") { DockPage::Meters }
+                else if ["动效","底部距离","间距","弹跳","跟随速度","波浪","图标大小","放大","应用名称","微抬","轻弹"].iter().any(|key| query.contains(key)) { DockPage::Motion }
+                else { DockPage::Appearance };
+        }
+        if tab == 12 {
+            self.display_bar_tab = ["顶栏", "组件", "外设", "电池"].iter().any(|s| query.contains(s));
+        }
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         let win = ComposedWindow::new(
             "MacDesk 偏好设置",
@@ -227,13 +247,15 @@ impl SettingsView {
             },
         )?;
         let mut view = Self {
+            paper_from:None,
             win,
             open: false,
             minimized: false,
             active_tab: 0,
             island_preview: None,
             display_bar_tab: false,
-            dock_meters_tab: false,
+            dock_page: DockPage::Appearance,
+            dock_sample: Default::default(),
             needs_front: false,
             maximized: false,
             content_scale: 1.0,
@@ -288,7 +310,7 @@ impl SettingsView {
 
     pub fn open_dock_meters(&mut self) {
         self.open_tab(2);
-        self.dock_meters_tab = true;
+        self.dock_page = DockPage::Meters;
     }
 
     /// True only while the update/about page (which owns the live telemetry line)
@@ -363,21 +385,41 @@ impl SettingsView {
         let root = RectF::new(
             8.0,
             8.0,
-            (self.win.width as f32 - 16.0).max(100.0),
-            (self.win.height as f32 - 16.0).max(100.0),
+            (self.win.width as f32 / self.content_scale - 16.0).max(100.0),
+            (self.win.height as f32 / self.content_scale - 16.0).max(100.0),
         );
-        let content = RectF::new(
-            root.x + 232.0 + 26.0,
-            root.y + 18.0,
-            root.w - 232.0 - 52.0,
-            root.h - 36.0,
-        );
-        RectF::new(
-            content.x,
-            content.y + 92.0,
-            content.w,
-            (content.bottom() - content.y - 92.0).max(100.0),
-        )
+        skin::form_box(skin::content_box(root))
+    }
+
+    pub fn tuning_visible(&self) -> bool {
+        self.open && !self.minimized && self.active_tab == 2 && self.dock_page == DockPage::Motion
+    }
+
+    pub fn tick_dock_tuning(&mut self, dt: f32, cfg: &MacDeskConfig) -> bool {
+        if !self.tuning_visible() || self.quick_scroll >= 194.0 {
+            self.dock_sample.stop();
+            return false;
+        }
+        let area = self.quick_viewport();
+        let mouse = self.hover_pos.filter(|&(x,y)| {
+            cfg.dock.hover_style != "none" && self.dragging_slider.is_none() && area.contains(x,y)
+                && y < area.y - self.quick_scroll + 194.0
+        }).map(|(x,_)| x-area.x);
+        let moving = self.dock_sample.advance(mouse, cfg.dock.magnify_speed, dt);
+        self.dirty |= moving;
+        moving
+    }
+
+    pub fn preview_visible(&self) -> bool {
+        self.open && !self.minimized && self.active_tab == 0 && self.quick_scroll < 235.0
+    }
+
+    pub fn preview_clock_visible(&self, cfg: &MacDeskConfig) -> bool {
+        self.preview_visible() && skin::has_clock(cfg)
+    }
+
+    pub fn release_preview_art(gpu: &GpuDevice) {
+        skin::release_art(gpu);
     }
 
     /// Maps the pointer (or thumb grab point) to a scroll offset for the quick-settings bar.
@@ -411,8 +453,14 @@ impl SettingsView {
         cfg.island.auto_lyrics
     }
 
-    /// The window is a borderless popup, so it lays itself out at its real logical
-    /// size (content_scale stays 1.0) and clamps to the current monitor's work area.
+    fn layout_scale(width: i32, height: i32) -> f32 {
+        (width as f32 / Self::MIN_W as f32)
+            .min(height as f32 / Self::MIN_H as f32)
+            .clamp(0.01, 1.0)
+    }
+
+    /// Use normal logical pixels unless the work area itself is smaller than
+    /// the minimum layout. Keep drawing, hit tests and IME on the same scale.
     /// Maximizing fills the work area; restoring brings back `normal_size`.
     fn fit_monitor(&mut self, recenter: bool) {
         self.win.refresh_dpi_scale();
@@ -420,8 +468,8 @@ impl SettingsView {
         let dpi = self.win.dpi_scale.max(0.5);
         let work_lw = ((work.width() as f32) / dpi).floor() as i32;
         let work_lh = ((work.height() as f32) / dpi).floor() as i32;
-        let max_w = work_lw.max(480);
-        let max_h = work_lh.max(480);
+        let max_w = work_lw.max(1);
+        let max_h = work_lh.max(1);
         let min_w = Self::MIN_W.min(max_w);
         let min_h = Self::MIN_H.min(max_h);
         let (width, height) = if self.maximized {
@@ -429,7 +477,7 @@ impl SettingsView {
         } else {
             (self.normal_size.0.clamp(min_w, max_w), self.normal_size.1.clamp(min_h, max_h))
         };
-        self.content_scale = 1.0;
+        self.content_scale = Self::layout_scale(width, height);
         let pw = (width as f32 * dpi).round() as i32;
         let ph = (height as f32 * dpi).round() as i32;
         let (x, y) = if self.maximized {
@@ -508,7 +556,7 @@ impl SettingsView {
                             }
                             0x26 | 0x28 => {
                                 let query = format!("{}{}", self.search_query, self.search_preedit);
-                                let count = Self::search_matches(&query).len().min(6);
+                                let count = Self::search_matches(&query).len();
                                 if count > 0 {
                                     self.search_selected = if vk == 0x26 {
                                         (self.search_selected + count - 1) % count
@@ -521,8 +569,9 @@ impl SettingsView {
                             0x0D => {
                                 let query = format!("{}{}", self.search_query, self.search_preedit);
                                 let matches = Self::search_matches(&query);
-                                if let Some(&tab) = matches.get(self.search_selected.min(5)) {
+                                if let Some(&tab) = matches.get(self.search_selected) {
                                     if tab != 4 { self.island_preview = None; }
+                                    self.select_subtab_for_search(tab, &query);
                                     self.active_tab = tab;
                                     self.search_query.clear();
                                     self.search_preedit.clear();
@@ -586,6 +635,19 @@ impl SettingsView {
                     self.quick_scroll_drag = None;
                 }
                 WindowEvent::Wheel { delta, .. } => {
+                    if self.search_focused && delta != 0 {
+                        let query = format!("{}{}", self.search_query, self.search_preedit);
+                        let count = Self::search_matches(&query).len();
+                        if count > 0 {
+                            self.search_selected = if delta > 0 {
+                                self.search_selected.saturating_sub(1)
+                            } else {
+                                (self.search_selected + 1).min(count - 1)
+                            };
+                            self.dirty = true;
+                            continue;
+                        }
+                    }
                     let step = -(delta as f32 / 120.0) * 56.0;
                     if Self::form_scroll_tab(self.active_tab) && self.quick_max_scroll > 0.0 {
                         self.quick_scroll = (self.quick_scroll + step).clamp(0.0, self.quick_max_scroll);
@@ -632,13 +694,14 @@ impl SettingsView {
                             hpx = (rd.start_h_px - dy).clamp(rd.min_h_px, rd.max_h_px);
                             ny = rd.start_y + (rd.start_h_px - hpx);
                         }
-                        let nw = (((wpx as f32) / dpi).round() as i32).max(Self::MIN_W);
-                        let nh = (((hpx as f32) / dpi).round() as i32).max(Self::MIN_H);
+                        let nw = (((wpx as f32) / dpi).round() as i32).max(1);
+                        let nh = (((hpx as f32) / dpi).round() as i32).max(1);
                         if nw != self.win.width
                             || nh != self.win.height
                             || nx != self.win.x
                             || ny != self.win.y
                         {
+                            self.content_scale = Self::layout_scale(nw, nh);
                             self.win.set_bounds(nx, ny, nw, nh);
                             self.normal_size = (nw, nh);
                             self.hover_pos = None;
@@ -686,8 +749,7 @@ impl SettingsView {
                             })
                             .map(|(idx, _)| idx)
                             .unwrap_or(usize::MAX);
-                        let tl_hov = RectF::new(20.0, 20.0, 62.0, 18.0).contains(x, y);
-                        let sig = Some((hit_idx, tl_hov));
+                        let sig = Some((hit_idx, false));
                         if sig != self.last_hover_sig {
                             self.last_hover_sig = sig;
                             self.dirty = true;
@@ -730,6 +792,13 @@ impl SettingsView {
                     ..
                 } => {
                     let (x, y) = (x / self.content_scale, y / self.content_scale);
+                    if self.search_focused && x >= 8.0 + skin::RAIL {
+                        self.search_query.clear();
+                        self.search_preedit.clear();
+                        self.search_selected = 0;
+                        self.search_focused = false;
+                        self.dirty = true;
+                    }
                     // Only invoke SetWindowPos if Settings is not already foreground!
                     if !macdesk_win32::windows::is_window_foreground(self.win.hwnd_isize()) {
                         self.win.bring_to_front();
@@ -740,7 +809,7 @@ impl SettingsView {
                     // window resizing so the tiny painted thumb is easy to drag to the very end.
                     if Self::form_scroll_tab(self.active_tab) && self.quick_max_scroll > 0.0 {
                         if let Some(track @ (top, height, thumb_h)) = self.quick_scroll_track {
-                            let lane = RectF::new(self.quick_viewport().right() - 10.0, top - 4.0, 18.0, height + 8.0);
+                            let lane = RectF::new(self.quick_viewport().right() + 2.0, top - 4.0, 15.0, height + 8.0);
                             if lane.contains(x, y) {
                                 let travel = (height - thumb_h).max(1.0);
                                 let thumb_y = top + travel * (self.quick_scroll / self.quick_max_scroll).clamp(0.0, 1.0);
@@ -758,8 +827,8 @@ impl SettingsView {
                         }
                     }
                     if !self.maximized {
-                        let lw = self.win.width as f32;
-                        let lh = self.win.height as f32;
+                        let lw = self.win.width as f32 / self.content_scale;
+                        let lh = self.win.height as f32 / self.content_scale;
                         // The borderless popup's outer 8px is rounded/transparent and never
                         // receives pointer messages on a layered window, so listen inside the
                         // visible rim instead (x/y 8..16) rather than in the dead transparent band.
@@ -784,10 +853,10 @@ impl SettingsView {
                                 right: on_r,
                                 top: on_t,
                                 bottom: on_b,
-                                min_w_px: s(Self::MIN_W),
-                                min_h_px: s(Self::MIN_H),
-                                max_w_px: work.width().max(s(Self::MIN_W)),
-                                max_h_px: work.height().max(s(Self::MIN_H)),
+                                min_w_px: s(Self::MIN_W).min(work.width().max(1)),
+                                min_h_px: s(Self::MIN_H).min(work.height().max(1)),
+                                max_w_px: work.width().max(1),
+                                max_h_px: work.height().max(1),
                             });
                             self.win.set_capture();
                             self.dragging_window = false;
@@ -835,6 +904,8 @@ impl SettingsView {
                             SettingHit::Tab(idx) => {
                                 self.stop_recording();
                                 if idx != 4 { self.island_preview = None; }
+                                let query = format!("{}{}", self.search_query, self.search_preedit);
+                                self.select_subtab_for_search(idx, &query);
                                 self.active_tab = idx;
                                 self.search_query.clear();
                                 self.search_preedit.clear();
@@ -848,6 +919,7 @@ impl SettingsView {
                                 self.dirty = true;
                             }
                             SettingHit::FocusSearch => {
+                                self.stop_recording();
                                 self.search_focused = true;
                                 self.win.focus_for_typing();
                                 self.dirty = true;
@@ -898,8 +970,14 @@ impl SettingsView {
                                 self.last_hover_sig = None;
                                 self.dirty = true;
                             }
-                            SettingHit::DockMetersTab(open) => {
-                                self.dock_meters_tab = open;
+                            SettingHit::TestBounce => {
+                                if cfg.dock.bounce {
+                                    self.dock_sample.press(x,y);
+                                    self.dirty = true;
+                                }
+                            }
+                            SettingHit::DockTab(page) => {
+                                self.dock_page = page;
                                 self.quick_scroll = 0.0;
                                 self.quick_scroll_drag = None;
                                 self.last_hover_sig = None;
@@ -1018,7 +1096,8 @@ impl SettingsView {
             "dock.minimizedPreviewHeight" => {
                 cfg.dock.minimized_preview_height = val.round().clamp(100.0, 260.0);
             }
-            "dock.magnifyRange" => cfg.dock.magnify_range = (val * 10.0).round() / 10.0,
+            "dock.magnifyRange" => cfg.dock.magnify_range = ((val * 10.0).round() / 10.0).clamp(1.0, 3.2),
+            "dock.magnifySpeed" => cfg.dock.magnify_speed = val.round().clamp(10.0, 27.0),
             "dock.iconGap" => cfg.dock.icon_gap = val.round().clamp(2.0, 16.0),
             "glass.blur" => {
                 let b = val.round().clamp(0.0, 100.0) as u8;
@@ -1081,6 +1160,12 @@ impl SettingsView {
             "menubar.secondary.showNetSpeed" => cfg.menubar.secondary.show_net_speed = !cfg.menubar.secondary.show_net_speed,
             "menubar.secondary.showAi" => cfg.menubar.secondary.show_ai = !cfg.menubar.secondary.show_ai,
             "menubar.reserve" => cfg.menubar.reserve = !cfg.menubar.reserve,
+            "menubar.hour24" => cfg.menubar.hour24 = !cfg.menubar.hour24,
+            "menubar.showWeek" => cfg.menubar.show_week = !cfg.menubar.show_week,
+            "menubar.showBattery" => cfg.menubar.show_battery = !cfg.menubar.show_battery,
+            "menubar.blur" => cfg.menubar.blur = !cfg.menubar.blur,
+            "menubar.collapsed" => cfg.menubar.collapsed = !cfg.menubar.collapsed,
+            "menubar.adaptiveBackdrop" => cfg.menubar.adaptive_backdrop = !cfg.menubar.adaptive_backdrop,
             "menubar.showDate" => cfg.menubar.show_date = !cfg.menubar.show_date,
             "menubar.showSeconds" => cfg.menubar.show_seconds = !cfg.menubar.show_seconds,
             "menubar.showStats" => cfg.menubar.show_stats = !cfg.menubar.show_stats,
@@ -1212,7 +1297,10 @@ impl SettingsView {
                 cfg.dock.secondary.icon_size = None;
                 cfg.dock.secondary.bottom_offset = None;
             },
-            "dock.hoverStyle" => cfg.dock.hover_style = val,
+            "dock.hoverStyle" => {
+                if matches!(val.as_str(), "pop" | "wave") { cfg.dock.magnify = true; }
+                cfg.dock.hover_style = val;
+            }
             "dock.revealSensitivity" => cfg.dock.reveal_sensitivity = val,
             "dock.experimentalLiveFps" => {
                 cfg.dock.experimental_live_fps = val.parse().unwrap_or(10).clamp(2, 30);
@@ -1283,11 +1371,14 @@ impl SettingsView {
 
         let tabs = Self::tab_labels();
         let subtitles = Self::tab_subtitles();
+        let theme = &skin::paint_theme(theme);
 
+        let preview_draft = self.island_preview.is_some();
         let appearance = self.island_preview.unwrap_or(cfg.island.appearance);
         let active_tab = self.active_tab;
         let display_bar_tab = self.display_bar_tab;
-        let dock_meters_tab = self.dock_meters_tab;
+        let dock_page = self.dock_page;
+        let dock_sample = &mut self.dock_sample;
         let mut ime_anchor = None;
         let hover_pos = self.hover_pos;
         let quick_scroll = self.quick_scroll;
@@ -1312,269 +1403,38 @@ impl SettingsView {
 
         let content_scale = self.content_scale;
         let maximized = self.maximized;
-        let win_w = self.win.width as f32;
-        let win_h = self.win.height as f32;
+        let win_w = self.win.width as f32 / self.content_scale;
+        let win_h = self.win.height as f32 / self.content_scale;
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| c.draw_scaled(content_scale, |c| {
             let root = RectF::new(8.0, 8.0, (win_w - 16.0).max(100.0), (win_h - 16.0).max(100.0));
             c.draw_settings_backdrop(root, 22.0, theme, cfg.solid_settings);
-            // The settings page has its own visual system. A quiet workspace keeps
-            // dense controls readable while the dark rail makes navigation obvious.
-            let workspace_top = if theme.dark {
-                Color::rgb_u8(25, 31, 48, 0.98)
-            } else {
-                Color::rgb_u8(248, 250, 253, 0.99)
-            };
-            let workspace_bottom = if theme.dark {
-                Color::rgb_u8(17, 22, 36, 0.98)
-            } else {
-                Color::rgb_u8(241, 244, 249, 0.99)
-            };
-            c.fill_gradient_rounded_rect(root.inset(1.0, 1.0), 21.0, workspace_top, workspace_bottom);
-
-            // Sidebar
-            let sb = RectF::new(root.x, root.y, 232.0, root.h);
-            let rail_top = if theme.dark {
-                Color::rgb_u8(12, 18, 33, 0.99)
-            } else {
-                Color::rgb_u8(239, 242, 248, 0.98)
-            };
-            let rail_bottom = if theme.dark {
-                Color::rgb_u8(8, 13, 26, 0.99)
-            } else {
-                Color::rgb_u8(230, 234, 242, 0.98)
-            };
-            c.fill_gradient_rounded_rect(sb, 22.0, rail_top, rail_bottom);
-            c.draw_line(
-                sb.right(),
-                root.y + 10.0,
-                sb.right(),
-                root.bottom() - 10.0,
-                if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.16) } else { Color::rgb_u8(210, 218, 230, 0.92) },
-                0.8,
-            );
-
-            // macOS Traffic Lights (Red = Close, Yellow = Minimize, Green = Recenter) with hover symbols
-            let tl_zone = RectF::new(sb.x + 12.0, sb.y + 12.0, 62.0, 18.0);
-            let tl_hov = hover_pos.is_some_and(|(x, y)| tl_zone.contains(x, y));
-            let close_dot = RectF::new(sb.x + 14.0, sb.y + 14.0, 14.0, 14.0);
-            let min_dot = RectF::new(sb.x + 34.0, sb.y + 14.0, 14.0, 14.0);
-            let mid_dot = RectF::new(sb.x + 54.0, sb.y + 14.0, 14.0, 14.0);
-            c.fill_circle(close_dot.cx(), close_dot.cy(), 6.5, theme.danger);
-            c.fill_circle(min_dot.cx(), min_dot.cy(), 6.5, theme.warn);
-            c.fill_circle(mid_dot.cx(), mid_dot.cy(), 6.5, theme.success);
-            if tl_hov {
-                let sym = Color::rgba(0.18, 0.05, 0.04, 0.85);
-                c.draw_text("×", close_dot, 10.5, TextWeight::Bold, sym, TextAlign::Center);
-                c.draw_text("−", min_dot, 10.5, TextWeight::Bold, sym, TextAlign::Center);
-                c.draw_text("+", mid_dot, 10.0, TextWeight::Bold, sym, TextAlign::Center);
-            }
-            hits.push((close_dot.inset(-3.0, -3.0), SettingHit::Close));
-            hits.push((min_dot.inset(-3.0, -3.0), SettingHit::Minimize));
-            hits.push((mid_dot.inset(-3.0, -3.0), SettingHit::ToggleMaximize));
-
-            let rail_text = if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.96) } else { Color::rgb_u8(24, 35, 59, 1.0) };
-            let rail_muted = if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.54) } else { Color::rgb_u8(96, 112, 139, 0.96) };
-            let rail_tertiary = if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.34) } else { Color::rgb_u8(138, 149, 168, 0.90) };
-            c.fill_circle(sb.x + 28.0, sb.y + 56.0, 17.0, theme.accent.with_alpha(if theme.dark { 0.22 } else { 0.12 }));
-            c.draw_macdesk_logo(sb.x + 28.0, sb.y + 56.0, 19.0, theme.accent);
-            c.draw_text(
-                "MacDesk",
-                RectF::new(sb.x + 52.0, sb.y + 43.0, sb.w - 66.0, 22.0),
-                16.0,
-                TextWeight::Bold,
-                rail_text,
-                TextAlign::Left,
-            );
-            c.draw_text(
-                "偏好设置中心",
-                RectF::new(sb.x + 52.0, sb.y + 66.0, sb.w - 66.0, 16.0),
-                10.5,
-                TextWeight::Medium,
-                rail_muted,
-                TextAlign::Left,
-            );
-
-            let nav_sections: Vec<(&str, Vec<usize>)> = vec![
-                ("外观与桌面", vec![0, 1, 2, 12]),
-                ("交互与体验", vec![3, 4, 5, 6]),
-                ("效率工具", vec![7, 8, 9]),
-                ("系统与高级", vec![10, 11]),
-            ];
-            let mut nav_y = sb.y + 94.0;
-            for (section, indices) in nav_sections {
-                c.draw_text(
-                    section,
-                    RectF::new(sb.x + 16.0, nav_y, sb.w - 32.0, 13.0),
-                    9.6,
-                    TextWeight::SemiBold,
-                    rail_tertiary,
-                    TextAlign::Left,
-                );
-                nav_y += 16.0;
-                for idx in indices {
-                    let name = tabs[idx];
-                    let r = RectF::new(sb.x + 12.0, nav_y, sb.w - 24.0, 28.0);
-                    let sel = idx == active_tab;
-                    let hov = hover_pos.is_some_and(|(x, y)| r.contains(x, y));
-                    let nav_matches = search_query.is_empty()
-                        || name.to_lowercase().contains(&search_query.to_lowercase())
-                        || subtitles[idx].to_lowercase().contains(&search_query.to_lowercase());
-                    if sel {
-                        c.fill_rounded_rect(r, 10.0, if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.12) } else { Color::rgba(1.0, 1.0, 1.0, 0.96) });
-                        if !theme.dark {
-                            c.stroke_rounded_rect(r.inset(0.5, 0.5), 10.0, Color::rgb_u8(222, 228, 238, 0.92), 0.8);
-                        }
-                        c.fill_rounded_rect(RectF::new(r.x, r.y + 5.0, 3.0, r.h - 10.0), 1.5, theme.accent);
-                    } else if hov {
-                        c.fill_rounded_rect(r, 10.0, if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.07) } else { Color::rgba(1.0, 1.0, 1.0, 0.58) });
-                    }
-                    let glyph = match idx {
-                        0 => "Aa", 1 => "W", 2 => "D", 12 => "2",
-                        3 => "M", 4 => "I", 5 => "W", 6 => "AI",
-                        7 => "⌘", 8 => "↗", 9 => "≡", 10 => "A", 11 => "AI",
-                        _ => "•",
-                    };
-                    let glyph_r = RectF::new(r.x + 8.0, r.y + 5.0, 24.0, 18.0);
-                    c.fill_rounded_rect(glyph_r, 6.0, if sel { theme.accent.with_alpha(0.14) } else { rail_tertiary.with_alpha(0.12) });
-                    c.draw_text(glyph, glyph_r, 9.2, TextWeight::Bold, if sel { theme.accent } else { rail_tertiary }, TextAlign::Center);
-                    c.draw_text(
-                        name,
-                        RectF::new(r.x + 40.0, r.y, r.w - 54.0, r.h),
-                        12.1,
-                        if sel { TextWeight::SemiBold } else { TextWeight::Medium },
-                        if sel {
-                            if theme.dark { rail_text } else { theme.accent }
-                        } else if nav_matches {
-                            rail_muted
-                        } else {
-                            rail_muted.with_alpha(0.32)
-                        },
-                        TextAlign::Left,
-                    );
-                    if idx == 8 && snap.update.has_update {
-                        c.fill_circle(r.right() - 14.0, r.cy(), 4.2, if sel { theme.accent } else { theme.success });
-                    }
-                    hits.push((r, SettingHit::Tab(idx)));
-                    nav_y += 30.0;
-                }
-                nav_y += 4.0;
-            }
-
-            // Sidebar Bottom Clickable GitHub Repository Card
-            let gh_foot = RectF::new(sb.x + 12.0, sb.bottom() - 56.0, sb.w - 24.0, 44.0);
-            let hov_gh = hover_pos.is_some_and(|(x, y)| gh_foot.contains(x, y));
-            let gh_foot_bg = if hov_gh {
-                theme.accent.with_alpha(0.20)
-            } else if theme.dark {
-                Color::rgba(1.0, 1.0, 1.0, 0.075)
-            } else {
-                Color::rgba(1.0, 1.0, 1.0, 0.72)
-            };
-            c.fill_rounded_rect(gh_foot, 11.0, gh_foot_bg);
-            c.stroke_rounded_rect(
-                gh_foot,
-                11.0,
-                if hov_gh { theme.accent.with_alpha(0.75) } else if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.14) } else { Color::rgb_u8(213, 220, 231, 0.96) },
-                0.9,
-            );
-            c.draw_text(
-                &format!("GitHub · {}", GITHUB_REPO),
-                RectF::new(gh_foot.x + 10.0, gh_foot.y + 5.0, gh_foot.w - 20.0, 17.0),
-                11.2,
-                TextWeight::SemiBold,
-                if hov_gh { theme.accent } else { rail_text },
-                TextAlign::Left,
-            );
-            c.draw_text(
-                &format!("v{} · 点击打开开源主页", env!("CARGO_PKG_VERSION")),
-                RectF::new(gh_foot.x + 10.0, gh_foot.y + 23.0, gh_foot.w - 20.0, 14.0),
-                9.8,
-                TextWeight::Normal,
-                rail_muted,
-                TextAlign::Left,
-            );
-            hits.push((gh_foot, SettingHit::Action(AppAction::OpenUrl(GITHUB_URL.into()))));
-
-            // Content Area + Explicit Top-Right Minimize (−) & Close (×) Window Buttons!
-            let content = RectF::new(sb.right() + 26.0, root.y + 18.0, root.w - sb.w - 52.0, root.h - 36.0);
-            let header_glyph = match active_tab {
-                0 => "Aa", 1 => "W", 2 => "D", 12 => "2", 3 => "M", 4 => "I",
-                5 => "W", 6 => "AI", 7 => "⌘", 8 => "↗", 9 => "≡", 10 => "A", 11 => "AI", _ => "•",
-            };
-            let header_badge = RectF::new(content.x + 14.0, content.y + 2.0, 34.0, 34.0);
-            c.fill_rounded_rect(header_badge, 10.0, theme.accent.with_alpha(if theme.dark { 0.20 } else { 0.12 }));
-            c.draw_text(header_glyph, header_badge, 11.5, TextWeight::Bold, theme.accent, TextAlign::Center);
-            c.draw_text(
-                tabs[active_tab],
-                RectF::new(content.x + 58.0, content.y + 1.0, content.w - 260.0, 28.0),
-                21.0,
-                TextWeight::Bold,
-                theme.text,
-                TextAlign::Left,
-            );
-            c.draw_text(
-                subtitles[active_tab],
-                RectF::new(content.x + 58.0, content.y + 29.0, content.w - 260.0, 16.0),
-                10.8,
-                TextWeight::Normal,
-                theme.text_muted,
-                TextAlign::Left,
-            );
-            c.draw_line(
-                content.x + 14.0,
-                content.y + 82.0,
-                content.right(),
-                content.y + 82.0,
-                if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.13) } else { Color::rgb_u8(225, 231, 240, 1.0) },
-                0.8,
-            );
-
-            // A dedicated command row keeps search and page-specific controls in
-            // one predictable band. The old single-line header made the search
-            // field collide with the Dock and monitor segmented controls.
-            let command_y = content.y + 54.0;
-            let search_rect = RectF::new(content.x + 14.0, command_y, 238.0, 28.0);
-            let search_hover = hover_pos.is_some_and(|(x, y)| search_rect.contains(x, y));
-            let search_bg = if search_focused {
-                theme.accent.with_alpha(if theme.dark { 0.20 } else { 0.11 })
-            } else if search_hover {
-                theme.accent.with_alpha(if theme.dark { 0.14 } else { 0.08 })
-            } else if theme.dark {
-                Color::rgba(1.0, 1.0, 1.0, 0.08)
-            } else {
-                Color::rgb_u8(255, 255, 255, 0.84)
-            };
-            c.fill_rounded_rect(search_rect, 14.0, search_bg);
-            c.stroke_rounded_rect(
-                search_rect.inset(0.5, 0.5),
-                14.0,
-                if search_focused { theme.accent.with_alpha(0.75) } else if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.16) } else { Color::rgb_u8(218, 225, 236, 0.96) },
-                0.8,
-            );
-            ime_anchor = c.draw_editable_text(
-                &search_query, &search_preedit, "⌕  搜索设置 · Ctrl K",
-                RectF::new(search_rect.x + 12.0, search_rect.y, search_rect.w - 38.0, search_rect.h),
-                10.8, TextWeight::SemiBold, theme.text, theme.text_muted, theme.accent,
-                search_focused, false, true, false,
-            );
-            hits.push((RectF::new(search_rect.x, search_rect.y, search_rect.w - 30.0, search_rect.h), SettingHit::FocusSearch));
-            if !search_query.is_empty() {
-                let clear = RectF::new(search_rect.right() - 28.0, search_rect.y + 4.0, 20.0, 20.0);
-                c.fill_circle(clear.cx(), clear.cy(), 8.0, theme.text_muted.with_alpha(0.18));
-                c.draw_text("×", clear, 11.0, TextWeight::Bold, theme.text_muted, TextAlign::Center);
-                hits.push((clear.inset(-3.0, -3.0), SettingHit::ClearSearch));
-            }
-
+            let fill = if theme.dark { Color::rgb_u8(20, 24, 32, 1.0) }
+                       else { Color::rgb_u8(247, 249, 252, 1.0) };
+            c.fill_rounded_rect(root.inset(0.6, 0.6), 19.0,
+                fill.with_alpha(if cfg.solid_settings { 1.0 } else { 0.84 }));
+            let search_rect = skin::sidebar(c, root, theme, active_tab, hover_pos,
+                &search_query, snap.update.has_update, &mut hits);
+            ime_anchor = skin::search(c, search_rect, theme, &search_query, &search_preedit,
+                search_focused, &mut hits);
+            let content = skin::content_box(root);
+            let contextual = matches!(active_tab, 2 | 12);
+            let text_width = content.w - if contextual { 346.0 } else { 226.0 };
+            c.draw_text(tabs[active_tab], RectF::new(content.x, content.y, text_width, 29.0),
+                22.0, TextWeight::Bold, theme.text, TextAlign::Left);
+            c.draw_text(subtitles[active_tab], RectF::new(content.x, content.y + 30.0, text_width, 19.0),
+                11.7, TextWeight::Normal, theme.text_muted, TextAlign::Left);
+            let command_y = content.y + 9.0;
             let mut command_has_context = false;
             if active_tab == 2 {
                 command_has_context = true;
                 for (index, (label, selected, hit)) in [
-                    ("外观与图标", !dock_meters_tab, SettingHit::DockMetersTab(false)),
-                    ("性能仪表", dock_meters_tab, SettingHit::DockMetersTab(true)),
+                    ("外观与图标", dock_page == DockPage::Appearance, SettingHit::DockTab(DockPage::Appearance)),
+                    ("动效调校", dock_page == DockPage::Motion, SettingHit::DockTab(DockPage::Motion)),
+                    ("性能仪表", dock_page == DockPage::Meters, SettingHit::DockTab(DockPage::Meters)),
                 ].into_iter().enumerate() {
-                    let r = RectF::new(content.right() - 190.0 + index as f32 * 96.0, command_y, 92.0, 28.0);
+                    let r = RectF::new(content.right() - 350.0 + index as f32 * 79.0, command_y, 76.0, 28.0);
                     c.fill_rounded_rect(r, 12.0, if selected { theme.accent } else { theme.text.with_alpha(0.06) });
-                    c.draw_text(label, r, 14.0, TextWeight::Medium,
+                    c.draw_text(label, r, 12.4, TextWeight::Medium,
                         if selected { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { theme.text }, TextAlign::Center);
                     hits.push((r, hit));
                 }
@@ -1588,39 +1448,25 @@ impl SettingsView {
                 .into_iter()
                 .enumerate()
                 {
-                    let r = RectF::new(content.right() - 216.0 + index as f32 * 106.0, command_y, 102.0, 28.0);
+                    let r = RectF::new(content.right() - 334.0 + index as f32 * 106.0, command_y, 102.0, 28.0);
                     draw_pill_button(c, r, label, display_bar_tab == show_bar,
                         hover_pos.is_some_and(|(x, y)| r.contains(x, y)), theme);
                     hits.push((r, SettingHit::DisplayBarTab(show_bar)));
                 }
             }
             if !command_has_context {
-                let save_badge = RectF::new(content.right() - 106.0, command_y, 92.0, 28.0);
-                c.fill_rounded_rect(save_badge, 14.0, if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.075) } else { Color::rgba(1.0, 1.0, 1.0, 0.72) });
-                c.draw_text("●  自动保存", save_badge, 10.2, TextWeight::Medium, theme.success, TextAlign::Center);
+                let save_badge = RectF::new(content.right() - 213.0, command_y, 84.0, 28.0);
+                let draft = active_tab == 4 && preview_draft;
+                c.fill_circle(save_badge.x + 9.0, save_badge.cy(), 3.1,
+                    if draft { theme.warn } else { theme.success });
+                c.draw_text(if draft { "外观预览中" } else { "自动保存" },
+                    RectF::new(save_badge.x + 18.0, save_badge.y, 66.0, save_badge.h),
+                    11.6, TextWeight::Medium, theme.text_muted, TextAlign::Left);
             }
-
-            let workspace = RectF::new(
-                content.x,
-                content.y + 92.0,
-                content.w,
-                (content.bottom() - content.y - 92.0).max(100.0),
-            );
-            c.fill_rounded_rect(
-                workspace,
-                16.0,
-                if theme.dark { Color::rgba(0.0, 0.0, 0.0, 0.15) } else { Color::rgb_u8(244, 246, 250, 0.94) },
-            );
-            c.stroke_rounded_rect(
-                workspace.inset(0.5, 0.5),
-                16.0,
-                if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.08) } else { Color::rgb_u8(225, 231, 240, 0.84) },
-                0.8,
-            );
-
-            let win_min_btn = RectF::new(content.right() - 102.0, content.y + 2.0, 28.0, 28.0);
-            let win_max_btn = RectF::new(content.right() - 66.0, content.y + 2.0, 28.0, 28.0);
-            let win_cls_btn = RectF::new(content.right() - 30.0, content.y + 2.0, 28.0, 28.0);
+            let workspace = skin::form_box(content);
+            let win_min_btn = RectF::new(content.right() - 102.0, command_y, 28.0, 28.0);
+            let win_max_btn = RectF::new(content.right() - 66.0, command_y, 28.0, 28.0);
+            let win_cls_btn = RectF::new(content.right() - 30.0, command_y, 28.0, 28.0);
             let hov_min = hover_pos.is_some_and(|(x, y)| win_min_btn.contains(x, y));
             let hov_cls = hover_pos.is_some_and(|(x, y)| win_cls_btn.contains(x, y));
 
@@ -1652,94 +1498,6 @@ impl SettingsView {
                 TextAlign::Center,
             );
             hits.push((win_cls_btn, SettingHit::Close));
-
-            fn draw_settings_card(c: &GlassCanvas<'_>, rect: RectF, radius: f32, theme: &Theme, alpha_mul: f32) {
-                if theme.dark {
-                    c.fill_rounded_rect(rect, radius, Color::rgba(1.0, 1.0, 1.0, 0.068 * alpha_mul));
-                    c.stroke_rounded_rect(
-                        rect.inset(0.5, 0.5),
-                        radius,
-                        Color::rgba(1.0, 1.0, 1.0, 0.115 * alpha_mul),
-                        0.85,
-                    );
-                } else {
-                    c.fill_rounded_rect(
-                        RectF::new(rect.x, rect.y + 1.5, rect.w, rect.h),
-                        radius,
-                        Color::rgba(0.12, 0.17, 0.25, 0.055 * alpha_mul),
-                    );
-                    c.fill_rounded_rect(rect, radius, Color::rgb_u8(255, 255, 255, 0.98 * alpha_mul));
-                    c.stroke_rounded_rect(
-                        rect.inset(0.5, 0.5),
-                        radius,
-                        Color::rgb_u8(225, 231, 240, 0.96 * alpha_mul),
-                        0.9,
-                    );
-                }
-            }
-
-            fn draw_beautify_card(
-                c: &GlassCanvas<'_>,
-                rect: RectF,
-                icon: &str,
-                title: &str,
-                desc: &str,
-                action: AppAction,
-                active: bool,
-                hovered: bool,
-                theme: &Theme,
-                hits: &mut Vec<(RectF, SettingHit)>,
-            ) {
-                let fill = if active {
-                    theme.accent.with_alpha(if theme.dark { 0.18 } else { 0.10 })
-                } else if hovered {
-                    theme.accent.with_alpha(if theme.dark { 0.12 } else { 0.06 })
-                } else {
-                    theme.surface_card
-                };
-                c.fill_rounded_rect(rect, 14.0, fill);
-                c.stroke_rounded_rect(
-                    rect.inset(0.5, 0.5),
-                    14.0,
-                    if active {
-                        theme.accent.with_alpha(0.78)
-                    } else if hovered {
-                        theme.accent.with_alpha(0.42)
-                    } else {
-                        theme.glass_divider
-                    },
-                    if active { 1.25 } else { 0.8 },
-                );
-                let icon_box = RectF::new(rect.x + 12.0, rect.y + 16.0, 34.0, 34.0);
-                c.fill_rounded_rect(icon_box, 11.0, theme.accent.with_alpha(if active { 0.22 } else { 0.13 }));
-                c.draw_text(icon, icon_box, 14.0, TextWeight::Bold, theme.accent, TextAlign::Center);
-                c.draw_text(
-                    title,
-                    RectF::new(rect.x + 56.0, rect.y + 10.0, rect.w - 122.0, 19.0),
-                    12.8,
-                    TextWeight::Bold,
-                    theme.text,
-                    TextAlign::Left,
-                );
-                c.draw_text(
-                    desc,
-                    RectF::new(rect.x + 56.0, rect.y + 32.0, rect.w - 68.0, 28.0),
-                    10.2,
-                    TextWeight::Normal,
-                    theme.text_muted,
-                    TextAlign::Left,
-                );
-                let badge = RectF::new(rect.right() - 60.0, rect.y + 12.0, 48.0, 22.0);
-                c.draw_text(
-                    if active { "已应用" } else { "应用" },
-                    badge,
-                    9.6,
-                    TextWeight::SemiBold,
-                    if active { theme.accent } else { theme.text_muted },
-                    TextAlign::Center,
-                );
-                hits.push((rect, SettingHit::Action(action)));
-            }
 
             struct FormBuilder<'a, 'b> {
                 c: &'a GlassCanvas<'b>,
@@ -2023,7 +1781,7 @@ impl SettingsView {
             let mut fb = FormBuilder {
                 c,
                 content,
-                row_y: content.y + 92.0 - if Self::form_scroll_tab(active_tab) { quick_scroll } else { 0.0 },
+                row_y: workspace.y - if Self::form_scroll_tab(active_tab) { quick_scroll } else { 0.0 },
                 compact_spacing: ROW_COMPACT_STEP,
                 theme,
                 // Form controls already use the scrolled `row_y`, so the pointer must be
@@ -2037,128 +1795,31 @@ impl SettingsView {
             // monitor or display-scale fit leaves less vertical room. The
             // hit regions remain based on the same logical layout, while the
             // paint pass cannot leak into the window's rounded bottom edge.
-            c.push_clip(workspace.inset(1.0, 1.0));
+            c.push_clip(workspace);
             quick_hit_end = quick_hit_start;
             match active_tab {
                 0 => {
-                    let cur_preset = if cfg.icon_style == "win11" && cfg.glass_style == "mica" {
-                        "win11_mica"
-                    } else if cfg.icon_style == "win11" && cfg.glass_style == "acrylic" {
-                        "win11_acrylic"
-                    } else if cfg.icon_style == "macos" && cfg.glass_style == "liquid" {
-                        "macos_liquid"
-                    } else if cfg.icon_style == "macos" && cfg.glass_style == "frosted" {
-                        "macos_frosted"
-                    } else {
-                        ""
-                    };
-                        let hero = RectF::new(content.x, fb.row_y, content.w, 78.0);
-                        draw_settings_card(c, hero, 16.0, theme, 1.0);
-                        c.fill_circle(hero.x + 30.0, hero.y + 28.0, 16.0, theme.accent.with_alpha(0.14));
-                        c.draw_macdesk_logo(hero.x + 30.0, hero.y + 28.0, 17.0, theme.accent);
-                        c.draw_text(
-                            "先选一个桌面方案",
-                            RectF::new(hero.x + 58.0, hero.y + 10.0, hero.w - 72.0, 22.0),
-                            15.5,
-                            TextWeight::Bold,
-                            theme.text,
-                            TextAlign::Left,
-                        );
-                        c.draw_text(
-                            "不用逐项研究，选好后会立即应用并自动保存",
-                            RectF::new(hero.x + 58.0, hero.y + 36.0, hero.w - 72.0, 18.0),
-                            FS_DESC,
-                            TextWeight::Normal,
-                            theme.text_muted,
-                            TextAlign::Left,
-                        );
-                        c.draw_text(
-                            "当前方案",
-                            RectF::new(hero.right() - 112.0, hero.y + 24.0, 96.0, 18.0),
-                            10.5,
-                            TextWeight::SemiBold,
-                            theme.accent,
-                            TextAlign::Right,
-                        );
-                        fb.row_y += 88.0;
-                        fb.add_compact_choices(
-                            "桌面风格",
-                            cur_preset,
-                            "stylePreset",
-                            &[
-                                ("macOS 磨砂", "macos_frosted"),
-                                ("macOS 液态", "macos_liquid"),
-                                ("Win11 现代", "win11_mica"),
-                                ("Fluent 亚克力", "win11_acrylic"),
-                            ],
-                        );
-                        let section_title = RectF::new(content.x, fb.row_y, content.w, 18.0);
-                        c.draw_text("一键美化", section_title, FS_TITLE_MD, TextWeight::Bold, theme.text, TextAlign::Left);
-                        c.draw_text(
-                            "开启后自动隐藏桌面图标和 Windows 底部栏，Dock 改为自动隐藏",
-                            RectF::new(content.right() - 300.0, fb.row_y, 300.0, 18.0),
-                            10.2,
-                            TextWeight::Normal,
-                            theme.text_muted,
-                            TextAlign::Right,
-                        );
-                        fb.row_y += 26.0;
-                        let card = RectF::new(content.x, fb.row_y, content.w, 78.0);
-                        let beautify_active = !snap.desktop_icons_visible
-                            && cfg.taskbar.mode == "hidden"
-                            && cfg.dock.enabled
-                            && !cfg.dock.auto_hide
-                            && cfg.dock.hide_mode == "dodge"
-                            && !cfg.dock.reserve
-                            && cfg.menubar.enabled
-                            && cfg.menubar.hide_mode == "dodge";
-                        draw_beautify_card(
-                            c,
-                            card,
-                            "✦",
-                            "一键美化",
-                            "隐藏桌面图标 · 隐藏 Windows 底部栏 · Dock 与顶部栏智能避让",
-                            AppAction::ApplyBeautifyPreset(BEAUTIFY_PRESET_ID.into()),
-                            beautify_active,
-                            fb.hover_pos.is_some_and(|(x, y)| card.contains(x, y)),
-                            theme,
-                            fb.hits,
-                        );
-                        fb.row_y += 92.0;
-                        let quick = RectF::new(content.x, fb.row_y, content.w, 56.0);
-                        draw_settings_card(c, quick, 14.0, theme, 1.0);
-                        let half = (quick.w - 36.0) * 0.5;
-                        for (i, (label, on, key)) in [
-                            ("开机自动启动", cfg.launch_at_login, "launchAtLogin"),
-                            ("护眼夜览", cfg.night_shift.enabled, "nightShift.enabled"),
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
-                            let x = quick.x + 14.0 + i as f32 * (half + 8.0);
-                            c.draw_text(label, RectF::new(x, quick.y, half - 52.0, quick.h), FS_ROW, TextWeight::SemiBold, theme.text, TextAlign::Left);
-                            let sw = RectF::new(x + half - 44.0, quick.cy() - 11.0, 38.0, 22.0);
-                            draw_mac_switch(c, sw, *on, theme);
-                            fb.hits.push((sw.inset(-7.0, -7.0), SettingHit::Toggle(key)));
-                        }
-                        fb.row_y += 66.0;
-                        let hint = RectF::new(content.x + 2.0, fb.row_y, content.w - 4.0, 34.0);
-                        c.draw_text(
-                            "还想继续调整？从左侧进入壁纸、程序坞、快捷键等常用页面。",
-                            hint,
-                            FS_DESC,
-                            TextWeight::Normal,
-                            theme.text_muted,
-                            TextAlign::Left,
-                        );
-                        let wall = RectF::new(content.right() - 258.0, fb.row_y + 2.0, 118.0, 28.0);
-                        let dock = RectF::new(content.right() - 128.0, fb.row_y + 2.0, 118.0, 28.0);
-                        draw_pill_button(c, wall, "壁纸设置", false, fb.hover_pos.is_some_and(|(x, y)| wall.contains(x, y)), theme);
-                        draw_pill_button(c, dock, "程序坞设置", false, fb.hover_pos.is_some_and(|(x, y)| dock.contains(x, y)), theme);
-                        fb.hits.push((wall, SettingHit::Tab(1)));
-                        fb.hits.push((dock, SettingHit::Tab(2)));
-                        // Reserve the hint row before the next card so the two never overlap.
-                        fb.row_y += 40.0;
+                    fb.row_y = skin::quick(c, gpu, cfg, snap, theme, workspace,
+                        fb.row_y, fb.hover_pos, fb.hits);
+                    let quick = RectF::new(content.x, fb.row_y, content.w, 56.0);
+                    draw_settings_card(c, quick, 14.0, theme, 1.0);
+                    let half = (quick.w - 36.0) * 0.5;
+                    c.draw_line(quick.cx(), quick.y + 15.0, quick.cx(), quick.bottom() - 15.0,
+                        theme.text_muted.with_alpha(0.18), 0.9);
+                    for (i, (label, on, key)) in [
+                        ("开机自动启动", cfg.launch_at_login, "launchAtLogin"),
+                        ("护眼夜览", cfg.night_shift.enabled, "nightShift.enabled"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let x = quick.x + 14.0 + i as f32 * (half + 8.0);
+                        c.draw_text(label, RectF::new(x, quick.y, half - 52.0, quick.h), FS_ROW, TextWeight::SemiBold, theme.text, TextAlign::Left);
+                        let sw = RectF::new(x + half - 44.0, quick.cy() - 11.0, 38.0, 22.0);
+                        draw_mac_switch(c, sw, *on, theme);
+                        fb.hits.push((sw.inset(-7.0, -7.0), SettingHit::Toggle(key)));
+                    }
+                    fb.row_y += 66.0;
                     fb.add_compact_choices("界面主题模式", &cfg.theme, "theme", &[("跟随系统", "auto"), ("浅色模式", "light"), ("深色模式", "dark")]);
                     fb.add_compact_choices(
                         "界面材质风格",
@@ -2454,6 +2115,10 @@ impl SettingsView {
                             c.fill_gradient_rounded_rect(img_r, 12.0, top_c, bot_c);
                             c.fill_circle(img_r.x + img_r.w * 0.68, img_r.y + img_r.h * 0.36, img_r.h * 0.38, mid_c);
                         }
+                        if is_cur && let Some((key,start))=&self.paper_from && let Some(old)=gpu.get_cached_bitmap(key) {
+                            let t=super::effects::ease(start.elapsed().as_secs_f32()/0.38);
+                            c.draw_bitmap_rounded(&old,img_r,12.,1.-t);
+                        }
                         let border_c = if is_cur {
                             theme.accent
                         } else if hov {
@@ -2513,7 +2178,57 @@ impl SettingsView {
                     }
                     c.pop_clip();
                 }
-                2 if dock_meters_tab => {
+                2 if dock_page == DockPage::Motion => {
+                    let d = &cfg.dock;
+                    let panel = RectF::new(content.x, fb.row_y, content.w, 194.0);
+                    if panel.bottom() > workspace.y && panel.y < workspace.bottom() {
+                        skin::illustration(c, gpu, panel, 0, 14.0);
+                        dock_sample.draw(c, gpu, cfg, panel, theme);
+                        fb.hits.push((panel, SettingHit::TestBounce));
+                    }
+                    fb.row_y += 201.0;
+                    c.draw_text("在上方滑过图标预览动效，单击可试弹跳。设置会同步到实际程序坞。",
+                        RectF::new(content.x+4.0,fb.row_y,content.w-8.0,21.0),FS_VALUE,TextWeight::Normal,theme.text_muted,TextAlign::Left);
+                    fb.row_y += 29.0;
+                    let style = if !d.magnify && matches!(d.hover_style.as_str(),"wave"|"pop") { "lift" } else { &d.hover_style };
+                    fb.add_compact_choices("悬停效果", style, "dock.hoverStyle", &[("高斯波浪","wave"),("轻弹","pop"),("微抬","lift"),("关闭","none")]);
+                    let controls = [
+                        [("图标大小", d.icon_size, 32.0, 68.0, "dock.iconSize","px"),
+                         ("放大峰值", d.magnify_size, 56.0, 112.0, "dock.magnifySize","px")],
+                        [("图标间距", d.icon_gap, 2.0, 16.0, "dock.iconGap","px"),
+                         ("底部距离", d.bottom_offset, 0.0, 20.0, "dock.bottomOffset","px")],
+                        [("波浪范围", d.magnify_range, 1.0, 3.2, "dock.magnifyRange","×"),
+                         ("跟随速度", d.magnify_speed, 10.0, 27.0, "dock.magnifySpeed","")],
+                    ];
+                    for pair in controls {
+                        let r=RectF::new(content.x,fb.row_y,content.w,56.0);
+                        draw_settings_card(c,r,12.0,theme,1.0);
+                        let half=(r.w-56.0)*0.5;
+                        for (i,(label,val,min,max,key,suffix)) in pair.into_iter().enumerate() {
+                            let x=r.x+15.0+i as f32*(half+26.0);
+                            let cap=RectF::new(x,r.y+5.0,half,20.0);
+                            let value=if suffix=="×"{format!("{val:.1}×")}else{format!("{val:.0} {suffix}")};
+                            c.draw_text(label,cap,FS_ROW,TextWeight::Medium,theme.text,TextAlign::Left);
+                            c.draw_text(&value,cap,FS_VALUE,TextWeight::SemiBold,theme.accent,TextAlign::Right);
+                            let tr=RectF::new(x,r.y+31.0,half,13.0);
+                            draw_mac_slider(c,tr,((val-min)/(max-min)*100.0).clamp(0.0,100.0),theme.accent,theme);
+                            fb.sliders.push(SliderHit{rect:tr,key,min,max});
+                        }
+                        fb.row_y+=62.0;
+                    }
+                    let r=RectF::new(content.x,fb.row_y,content.w,48.0);
+                    draw_settings_card(c,r,12.0,theme,1.0);
+                    for (i,(label,key,on)) in [("点击弹跳","dock.bounce",d.bounce),("显示应用名称","dock.showTooltip",d.show_tooltip)].into_iter().enumerate(){
+                        let x=r.x+15.0+i as f32*r.w*0.5;
+                        c.draw_text(label,RectF::new(x,r.y,r.w*0.5-80.0,r.h),FS_ROW,TextWeight::Medium,theme.text,TextAlign::Left);
+                        let sw=RectF::new(x+r.w*0.5-69.0,r.cy()-10.5,38.0,21.0);
+                        draw_mac_switch(c,sw,on,theme);
+                        fb.hits.push((sw.inset(-6.0,-6.0),SettingHit::Toggle(key)));
+                    }
+                    fb.row_y+=55.0;
+                    form_unscrolled_bottom = fb.row_y + quick_scroll;
+                }
+                2 if dock_page == DockPage::Meters => {
                     let meters = cfg.dock.meters;
                     let preview = RectF::new(content.x, fb.row_y, content.w, 122.0);
                     draw_settings_card(c, preview, 14.0, theme, 1.0);
@@ -2836,7 +2551,7 @@ impl SettingsView {
                     fb.add_toggle("日期", "关闭时只显示时间", bar.show_date, "menubar.secondary.showDate");
                     fb.add_toggle("电池与外设", "显示电池状态并打开电量面板", bar.show_battery, "menubar.secondary.showBattery");
                     fb.add_toggle("CPU 与内存", "在副屏顶栏显示系统占用", bar.show_stats, "menubar.secondary.showStats");
-                    fb.add_toggle("下载网速", "在副屏顶栏显示实时网速", bar.show_net_speed, "menubar.secondary.showNetSpeed");
+                    fb.add_toggle("上传与下载网速", "在副屏顶栏显示实时网速", bar.show_net_speed, "menubar.secondary.showNetSpeed");
                     fb.add_toggle("AI 额度", "显示当前 AI 来源与额度", bar.show_ai, "menubar.secondary.showAi");
                     fb.add_compact_choices("桌面小组件", if cfg.widgets.on_secondary_display { "secondary" } else { "primary" },
                         "widgets.display", &[("主屏", "primary"), ("副屏优先", "secondary")]);
@@ -2927,15 +2642,18 @@ impl SettingsView {
                     form_unscrolled_bottom = fb.row_y + 18.0 + quick_scroll;
                 }
                 3 => {
-                    fb.add_toggle("启用顶部菜单栏", "分翼悬浮玻璃顶栏，最大化窗口时智能融合", cfg.menubar.enabled, "menubar.enabled");
+                    fb.add_toggle("启用顶部菜单栏", "在控制中心图标上滚动可调音量，按中键可切换静音。点击性能指标可打开任务管理器。", cfg.menubar.enabled, "menubar.enabled");
                     fb.add_compact_choices("顶栏隐藏模式", &cfg.menubar.hide_mode, "menubar.hideMode", &[("常驻显示", "never"), ("最大化避让", "dodge"), ("自动隐藏", "always")]);
                     fb.add_compact_choices("顶栏左上角徽标", &cfg.menubar.logo_style, "menubar.logoStyle", &[("MacDesk 风格", "macdesk"), ("Windows 11", "win11")]);
-                    fb.add_toggle("预留顶部工作区 (常驻防遮挡)", "仅「常驻显示」时保留顶部 32px；开启「最大化避让 / 自动隐藏」会自动释放全部高度", cfg.menubar.reserve, "menubar.reserve");
+                    fb.add_toggle("预留顶部工作区 (常驻防遮挡)", "常驻时为顶栏留出 32 像素。避让或自动隐藏时，窗口可使用完整高度。", cfg.menubar.reserve, "menubar.reserve");
 
-                    // 3 compact dual-toggle cards (saves 246px vertical space -> zero clipping inside 608px!)
+                    // The layout and clock switches use the existing MenuBarConfig fields.
                     let dual_rows: &[(&str, bool, &'static str, &str, bool, &'static str)] = &[
-                        ("显示日期与星期", cfg.menubar.show_date, "menubar.showDate", "时钟显示秒数", cfg.menubar.show_seconds, "menubar.showSeconds"),
-                        ("显示 CPU / 内存", cfg.menubar.show_stats, "menubar.showStats", "显示实时网速", cfg.menubar.show_net_speed, "menubar.showNetSpeed"),
+                        ("紧凑布局", cfg.menubar.collapsed, "menubar.collapsed", "玻璃背景", cfg.menubar.blur, "menubar.blur"),
+                        ("最大化时增强对比度", cfg.menubar.adaptive_backdrop, "menubar.adaptiveBackdrop", "显示电脑电量", cfg.menubar.show_battery, "menubar.showBattery"),
+                        ("显示日期", cfg.menubar.show_date, "menubar.showDate", "日期旁显示星期", cfg.menubar.show_week, "menubar.showWeek"),
+                        ("24 小时制", cfg.menubar.hour24, "menubar.hour24", "时钟显示秒数", cfg.menubar.show_seconds, "menubar.showSeconds"),
+                        ("显示 CPU / 内存", cfg.menubar.show_stats, "menubar.showStats", "显示上传与下载网速", cfg.menubar.show_net_speed, "menubar.showNetSpeed"),
                         ("显示无线外设电量", cfg.menubar.show_peripheral_battery, "menubar.showPeripheralBattery", "灵动岛低电量提醒", cfg.menubar.low_battery_alert, "menubar.lowBatteryAlert"),
                     ];
                     for &(l1, on1, k1, l2, on2, k2) in dual_rows {
@@ -2965,7 +2683,7 @@ impl SettingsView {
                         TextAlign::Left,
                     );
                     c.draw_text(
-                        "点击顶栏右侧「托盘 / ‹」，点任意应用的「置顶栏」即可常驻",
+                        "在托盘面板中选择「置顶栏」，即可固定应用图标",
                         RectF::new(pin_card.x + 14.0, pin_card.y + 27.0, pin_card.w - 170.0, 16.0),
                         10.5,
                         TextWeight::Normal,
@@ -4096,6 +3814,7 @@ impl SettingsView {
                     }
                 }
             }
+            c.pop_clip();
             // Every form-scrolling page shares the same scroll range and scrollbar,
             // derived from its unscrolled content bottom. The hit range covers all
             // form controls pushed by the page so viewport clipping only affects
@@ -4108,9 +3827,9 @@ impl SettingsView {
                 quick_max_scroll = Self::quick_scroll_limit(content_bottom, workspace.bottom());
                 quick_hit_end = fb.hits.len();
                 if quick_max_scroll > 0.5 {
-                    let track = RectF::new(workspace.right() - 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
+                    let track = RectF::new(workspace.right() + 8.0, workspace.y + 8.0, 4.0, workspace.h - 16.0);
                     c.fill_rounded_rect(track, 2.0, theme.text_muted.with_alpha(0.18));
-                    let thumb_h = (track.h * (workspace.h / content_bottom).clamp(0.15, 1.0)).max(24.0).min(track.h);
+                    let thumb_h = (track.h * (workspace.h / (workspace.h + quick_max_scroll)).clamp(0.15, 1.0)).max(24.0).min(track.h);
                     let ty = track.y + (track.h - thumb_h) * (quick_scroll / quick_max_scroll).clamp(0.0, 1.0);
                     let dragging = self.quick_scroll_drag.is_some();
                     c.fill_rounded_rect(
@@ -4121,7 +3840,6 @@ impl SettingsView {
                     quick_scrollbar = Some((track.y, track.h, thumb_h));
                 }
             }
-            c.pop_clip();
 
             // Paint the search menu last so it floats above whichever page is active.
             // It is anchored directly below the search box and is painted outside the
@@ -4130,21 +3848,24 @@ impl SettingsView {
             if !search_text.is_empty() {
                 let matches = Self::search_matches(&search_text);
                 let result_h = if matches.is_empty() { 58.0 } else { 34.0 + matches.len().min(6) as f32 * 30.0 };
-                let results = RectF::new(search_rect.x, search_rect.bottom() + 4.0, 250.0, result_h);
+                let results = RectF::new(search_rect.x, search_rect.bottom() + 4.0, search_rect.w, result_h);
+                // Capture clicks on the menu padding before they reach sidebar items.
+                hits.push((results, SettingHit::FocusSearch));
                 c.fill_rounded_rect(results, 14.0, if theme.dark { Color::rgb_u8(25, 31, 48, 0.99) } else { Color::rgb_u8(255, 255, 255, 0.99) });
                 c.stroke_rounded_rect(results.inset(0.5, 0.5), 14.0, if theme.dark { Color::rgba(1.0, 1.0, 1.0, 0.16) } else { Color::rgb_u8(218, 225, 236, 1.0) }, 0.9);
                 c.draw_text("跳转到设置页面", RectF::new(results.x + 12.0, results.y + 7.0, results.w - 24.0, 16.0), 10.0, TextWeight::SemiBold, theme.text_muted, TextAlign::Left);
                 if matches.is_empty() {
                     c.draw_text("没有匹配的设置", RectF::new(results.x + 12.0, results.y + 25.0, results.w - 24.0, 22.0), 11.0, TextWeight::Normal, theme.text_muted, TextAlign::Left);
                 } else {
-                    for (row, idx) in matches.into_iter().take(6).enumerate() {
+                    let start = search_selected.saturating_sub(5);
+                    for (row, idx) in matches.into_iter().skip(start).take(6).enumerate() {
                         let item = RectF::new(results.x + 8.0, results.y + 27.0 + row as f32 * 30.0, results.w - 16.0, 26.0);
                         if row == search_selected.min(5) {
                             c.fill_rounded_rect(item, 8.0, theme.accent.with_alpha(if theme.dark { 0.24 } else { 0.12 }));
                         } else if hover_pos.is_some_and(|(x, y)| item.contains(x, y)) {
                             c.fill_rounded_rect(item, 8.0, theme.accent.with_alpha(0.08));
                         }
-                        c.draw_text(tabs[idx], item, 11.0, TextWeight::Medium, theme.text, TextAlign::Left);
+                        c.draw_text(tabs[idx], item.inset(9.0, 0.0), 12.0, TextWeight::Medium, theme.text, TextAlign::Left);
                         hits.push((item, SettingHit::Tab(idx)));
                     }
                 }
@@ -4176,6 +3897,147 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires isolated desktop"]
+    fn redesigned_pages_keep_navigation_and_controls_reachable() -> anyhow::Result<()> {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+        let gpu = GpuDevice::new_with_mode(macdesk_gfx::device::RendererMode::Warp)?;
+        let mut cfg = MacDeskConfig::default();
+        let snap = AppSnapshot::default();
+        let mut view = SettingsView::new()?;
+        for (w, h) in [(860, 640), (1440, 960)] {
+            for theme in [Theme::LIGHT, Theme::DARK] {
+                for tab in 0..SettingsView::TAB_COUNT {
+                    view.open_tab(tab);
+                    view.win.set_bounds(0, 0, w, h);
+                    view.render(&gpu, &cfg, &snap, &theme, 60.0);
+                    assert!(gpu.get_cached_bitmap("sys:macdesk-original").is_some(), "official MacDesk brand must upload");
+                    let viewport = view.quick_viewport();
+                    assert!(viewport.right() < w as f32 && viewport.bottom() < h as f32);
+                    let nav_ids: Vec<_> = view.hits.iter().filter_map(|(_, hit)| {
+                        if let SettingHit::Tab(id) = hit { Some(*id) } else { None }
+                    }).collect();
+                    for id in 0..SettingsView::TAB_COUNT { assert!(nav_ids.contains(&id)); }
+                    assert!(view.hits.iter().any(|(_, h)| matches!(h, SettingHit::FocusSearch)));
+                    assert!(view.hits.iter().any(|(_, h)| matches!(h, SettingHit::Close)));
+                    for (r, _) in &view.hits {
+                        assert!(r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.right() <= w as f32,
+                            "tab {tab}, size {w}x{h}, hit {},{} {}x{}", r.x, r.y, r.w, r.h);
+                    }
+                    if SettingsView::form_scroll_tab(tab) {
+                        let limit = view.quick_max_scroll;
+                        view.quick_scroll = limit;
+                        view.render(&gpu, &cfg, &snap, &theme, 60.0);
+                        assert!((view.quick_max_scroll - limit).abs() < 0.1, "tab {tab}: scroll range changed");
+                        for (r, _) in &view.hits[view.quick_hit_range.clone()] {
+                            assert!(r.y < viewport.bottom(), "tab {tab}: control below scroll range");
+                        }
+                    }
+                }
+            }
+        }
+        view.open_tab(0);
+        view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+        // Verify the uploaded artwork really decodes instead of silently using placeholders.
+        for key in ["prefs:peaks", "prefs:forest", "prefs:light", "prefs:blue", "prefs:dusk"] {
+            assert!(gpu.get_cached_bitmap(key).is_some(), "missing bundled artwork {key}");
+        }
+        let toggle = |v: &SettingsView| v.hits.iter().find_map(|(r, h)| {
+            matches!(h, SettingHit::Toggle("solidSettings")).then_some(*r)
+        }).expect("solid settings control");
+        let r = toggle(&view);
+        view.quick_scroll = (r.cy() - view.quick_viewport().cy()).clamp(0.0, view.quick_max_scroll);
+        view.render(&gpu, &cfg, &snap, &Theme::LIGHT, 60.0);
+        let r = toggle(&view);
+        assert!(view.quick_viewport().contains(r.cx(), r.cy()));
+        let x = (r.cx() * view.win.dpi_scale).round() as isize;
+        let y = (r.cy() * view.win.dpi_scale).round() as isize;
+        let before = cfg.solid_settings;
+        unsafe {
+            SendMessageW(view.win.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(x | (y << 16))));
+            SendMessageW(view.win.hwnd(), WM_LBUTTONUP, None, Some(LPARAM(x | (y << 16))));
+        }
+        let mut actions = Vec::new();
+        view.handle_events(&mut cfg, &mut actions);
+        assert_ne!(cfg.solid_settings, before);
+        assert!(actions.iter().any(|a| matches!(a, AppAction::SaveConfig)));
+        view.close();
+        SettingsView::release_preview_art(&gpu);
+        for key in ["prefs:peaks", "prefs:forest", "prefs:light", "prefs:blue", "prefs:dusk"] {
+            assert!(gpu.get_cached_bitmap(key).is_none(), "retained closed settings artwork {key}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dock_motion_options_round_trip() {
+        let mut cfg=MacDeskConfig::default();
+        let mut a=Vec::new();
+        cfg.dock.magnify=false;
+        SettingsView::apply_choice(&mut cfg,"dock.hoverStyle","wave".into(),&mut a);
+        SettingsView::apply_slider(&mut cfg,"dock.magnifyRange",2.32,&mut a);
+        SettingsView::apply_slider(&mut cfg,"dock.magnifySpeed",21.0,&mut a);
+        SettingsView::apply_slider(&mut cfg,"dock.iconGap",13.0,&mut a);
+        let read:MacDeskConfig=serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(read.dock.magnify);
+        assert_eq!((read.dock.magnify_range,read.dock.magnify_speed,read.dock.icon_gap),(2.3,21.0,13.0));
+        assert!(SettingsView::search_matches("动效调校").contains(&2));
+    }
+
+    #[test]
+    fn menu_controls_round_trip() {
+        let mut cfg = MacDeskConfig::default();
+        let before = cfg.menubar.clone();
+        let mut actions = Vec::new();
+        for key in ["menubar.blur", "menubar.collapsed", "menubar.adaptiveBackdrop",
+                    "menubar.hour24", "menubar.showWeek", "menubar.showBattery"] {
+            SettingsView::apply_toggle(&mut cfg, key, &mut actions);
+        }
+        let read: MacDeskConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let m = read.menubar;
+        assert_eq!(m.blur, !before.blur);
+        assert_eq!(m.collapsed, !before.collapsed);
+        assert_eq!(m.adaptive_backdrop, !before.adaptive_backdrop);
+        assert_eq!(m.hour24, !before.hour24);
+        assert_eq!(m.show_week, !before.show_week);
+        assert_eq!(m.show_battery, !before.show_battery);
+        assert_eq!(m.secondary, before.secondary);
+        assert!(SettingsView::search_matches("紧凑布局").contains(&3));
+    }
+
+    #[test]
+    fn settings_nav_covers_all_native_pages() {
+        let mut ids = skin::ORDER;
+        ids.sort_unstable();
+        assert_eq!(ids, std::array::from_fn(|i| i));
+        for (w,h) in [(1100,790),(860,640),(768,420),(1280,512),(1920,1080)] {
+            let scale = SettingsView::layout_scale(w,h);
+            let root = RectF::new(8.0,8.0,w as f32/scale-16.0,h as f32/scale-16.0);
+            let area = skin::form_box(skin::content_box(root));
+            assert!(area.w >= 573.9 && area.h >= 525.9);
+            let mut bottom = root.y+95.0;
+            for i in 0..SettingsView::TAB_COUNT {
+                let row = skin::nav_row(root,i);
+                assert!(row.y > bottom);
+                bottom = row.bottom();
+            }
+            assert!(bottom < root.bottom()-48.0);
+        }
+    }
+
+    #[test]
+    fn settings_style_cards_use_original_preset_keys() {
+        let mut cfg = MacDeskConfig::default();
+        let mut actions = Vec::new();
+        for (_, key) in skin::PRESETS {
+            SettingsView::apply_choice(&mut cfg, "stylePreset", key.into(), &mut actions);
+            assert_eq!(skin::matching_preset(&cfg), key);
+        }
+        assert_eq!(SettingsView::search_matches("性能仪表"), vec![2]);
+        assert_eq!(SettingsView::search_matches("副屏顶栏"), vec![12]);
+    }
 
     #[test]
     fn reflow_is_opt_in_and_reads_pr_config() {

@@ -1,12 +1,20 @@
 //! Launch through the Windows shell or a registered packaged-app identity.
 //! Paths captured from running MSIX processes are not executable launch entries.
 use crate::util::{from_wide_slice, to_wide};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use macdesk_core::dock_metrics::ScreenRect;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, PROPERTYKEY};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, PROPERTYKEY,
+    WAIT_OBJECT_0,
+};
+use windows::Win32::Security::{
+    DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_QUERY,
+    TokenPrimary,
+};
 use windows::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
@@ -14,17 +22,26 @@ use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::Threading::GetProcessId;
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CreateProcessWithTokenW, GetExitCodeProcess, GetProcessId, LOGON_WITH_PROFILE,
+    OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     AO_NONE, ApplicationActivationManager, IApplicationActivationManager, SEE_MASK_DOENVSUBST,
     SEE_MASK_FLAG_NO_UI, SEE_MASK_HMONITOR, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowThreadProcessId,
-    IsWindowVisible, GWL_EXSTYLE, GW_OWNER, SW_SHOWNORMAL, WS_EX_TOOLWINDOW,
+    EnumWindows, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, SW_SHOWNORMAL,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
+
+/// Hidden mode used to run ShellExecuteExW from a standard-user token.
+pub const STANDARD_SHELL_ARG: &str = "--standard-shell";
+static STANDARD_LAUNCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchPlan {
@@ -257,56 +274,244 @@ fn execute(plan: LaunchPlan, monitor: Option<ScreenRect>) -> Result<LaunchOutcom
                 })
             }
             LaunchPlan::Shell { target, args } => {
-                let verb = to_wide("open");
-                let file = to_wide(&target);
-                let parameters = to_wide(&args);
-                let directory = (!target.to_ascii_lowercase().ends_with(".lnk"))
-                    .then(|| {
-                        Path::new(&target)
-                            .parent()
-                            .filter(|p| p.is_dir())
-                            .map(|p| to_wide(&p.to_string_lossy()))
-                    })
-                    .flatten();
-                let mut info = SHELLEXECUTEINFOW {
-                    cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                    // Complete shell/DDE initialization before this STA thread exits.
-                    fMask: SEE_MASK_NOASYNC
-                        | SEE_MASK_NOCLOSEPROCESS
-                        | SEE_MASK_FLAG_NO_UI
-                        | SEE_MASK_DOENVSUBST,
-                    lpVerb: PCWSTR(verb.as_ptr()),
-                    lpFile: PCWSTR(file.as_ptr()),
-                    lpParameters: if args.is_empty() {
-                        PCWSTR::null()
-                    } else {
-                        PCWSTR(parameters.as_ptr())
-                    },
-                    lpDirectory: directory
-                        .as_ref()
-                        .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
-                    nShow: SW_SHOWNORMAL.0,
-                    ..Default::default()
-                };
-                if let Some(monitor) = monitor.and_then(crate::windows::monitor_handle) {
-                    info.fMask |= SEE_MASK_HMONITOR;
-                    info.Anonymous.hMonitor = HANDLE(monitor.0);
+                // Elevated MacDesk must not make ordinary apps elevated: Windows UIPI
+                // then blocks drag-and-drop from Explorer into them. Launch through a
+                // standard-user helper when possible, and fall back to the old path.
+                if crate::windows::is_current_process_elevated()
+                    && let Some(outcome) = launch_standard_shell(&target, &args, monitor)
+                {
+                    return Ok(outcome);
                 }
-                ShellExecuteExW(&mut info).context("Windows 启动失败")?;
-                let pid = if info.hProcess.is_invalid() {
-                    0
-                } else {
-                    let pid = GetProcessId(info.hProcess);
-                    let _ = CloseHandle(info.hProcess);
-                    pid
-                };
-                Ok(LaunchOutcome {
-                    target,
-                    pid,
-                    packaged: false,
-                })
+                shell_execute(&target, &args, monitor)
             }
         }
+    }
+}
+
+fn shell_execute(target: &str, args: &str, monitor: Option<ScreenRect>) -> Result<LaunchOutcome> {
+    let verb = to_wide("open");
+    let file = to_wide(target);
+    let parameters = to_wide(args);
+    let directory = (!target.to_ascii_lowercase().ends_with(".lnk"))
+        .then(|| {
+            Path::new(target)
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(|p| to_wide(&p.to_string_lossy()))
+        })
+        .flatten();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        // Complete shell/DDE initialization before this STA thread exits.
+        fMask: SEE_MASK_NOASYNC
+            | SEE_MASK_NOCLOSEPROCESS
+            | SEE_MASK_FLAG_NO_UI
+            | SEE_MASK_DOENVSUBST,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: if args.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(parameters.as_ptr())
+        },
+        lpDirectory: directory
+            .as_ref()
+            .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        if let Some(monitor) = monitor.and_then(crate::windows::monitor_handle) {
+            info.fMask |= SEE_MASK_HMONITOR;
+            info.Anonymous.hMonitor = HANDLE(monitor.0);
+        }
+        ShellExecuteExW(&mut info).context("Windows 启动失败")?;
+        let pid = if info.hProcess.is_invalid() {
+            0
+        } else {
+            let pid = GetProcessId(info.hProcess);
+            let _ = CloseHandle(info.hProcess);
+            pid
+        };
+        Ok(LaunchOutcome {
+            target: target.to_owned(),
+            pid,
+            packaged: false,
+        })
+    }
+}
+
+/// Hidden helper entry: ShellExecuteExW runs here with Explorer's medium-integrity token.
+pub fn serve_standard_shell(args: &[String]) -> Result<()> {
+    let [_, _, target, params, pid_file, monitor_spec] = args else {
+        bail!("无效的标准权限启动参数");
+    };
+    let target = hex_decode(target)?;
+    let params = hex_decode(params)?;
+    let pid_file = hex_decode(pid_file)?;
+    let monitor = monitor_from_spec(monitor_spec)?;
+    let outcome = shell_execute(&target, &params, monitor)?;
+    std::fs::write(&pid_file, outcome.pid.to_string()).context("无法写入启动结果")?;
+    Ok(())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Result<String> {
+    let bytes = s.as_bytes();
+    ensure!(bytes.len() % 2 == 0, "启动参数编码无效");
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16).context("启动参数编码无效")?;
+        let lo = (pair[1] as char).to_digit(16).context("启动参数编码无效")?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    String::from_utf8(out).context("启动参数编码无效")
+}
+
+fn monitor_to_spec(monitor: Option<ScreenRect>) -> String {
+    monitor.map_or_else(
+        || "none".to_string(),
+        |r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom),
+    )
+}
+
+fn monitor_from_spec(spec: &str) -> Result<Option<ScreenRect>> {
+    if spec == "none" {
+        return Ok(None);
+    }
+    let parts: Vec<_> = spec.split(',').collect();
+    ensure!(parts.len() == 4, "显示器参数无效");
+    let mut v = [0i32; 4];
+    for (slot, part) in v.iter_mut().zip(parts) {
+        *slot = part.parse().context("显示器参数无效")?;
+    }
+    Ok(Some(ScreenRect {
+        left: v[0],
+        top: v[1],
+        right: v[2],
+        bottom: v[3],
+    }))
+}
+
+fn standard_shell_command_line(
+    exe: &Path,
+    target: &str,
+    args: &str,
+    pid_file: &Path,
+    monitor: Option<ScreenRect>,
+) -> String {
+    format!(
+        "\"{}\" {STANDARD_SHELL_ARG} {} {} {} {}",
+        exe.display(),
+        hex_encode(target.as_bytes()),
+        hex_encode(args.as_bytes()),
+        hex_encode(pid_file.to_string_lossy().as_bytes()),
+        monitor_to_spec(monitor)
+    )
+}
+
+unsafe fn shell_medium_token() -> Option<HANDLE> {
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        opened.ok()?;
+        let mut primary = HANDLE::default();
+        let duplicated = DuplicateTokenEx(
+            token,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        );
+        let _ = CloseHandle(token);
+        duplicated.ok()?;
+        Some(primary)
+    }
+}
+
+fn launch_standard_shell(
+    target: &str,
+    args: &str,
+    monitor: Option<ScreenRect>,
+) -> Option<LaunchOutcome> {
+    let exe = std::env::current_exe().ok()?;
+    let pid_file = std::env::temp_dir().join(format!(
+        "macdesk-standard-launch-{}-{}.pid",
+        std::process::id(),
+        STANDARD_LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&pid_file);
+    let command = standard_shell_command_line(&exe, target, args, &pid_file, monitor);
+    unsafe {
+        let token = shell_medium_token()?;
+        let application = to_wide(&exe.to_string_lossy());
+        let mut command = to_wide(&command);
+        let mut desktop = to_wide("winsta0\\default");
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        let spawned = CreateProcessWithTokenW(
+            token,
+            LOGON_WITH_PROFILE,
+            PCWSTR(application.as_ptr()),
+            Some(PWSTR(command.as_mut_ptr())),
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut process,
+        );
+        let _ = CloseHandle(token);
+        if spawned.is_err() {
+            let _ = std::fs::remove_file(&pid_file);
+            return None;
+        }
+        let wait = WaitForSingleObject(process.hProcess, 5000);
+        let mut code = 1u32;
+        if wait == WAIT_OBJECT_0 {
+            let _ = GetExitCodeProcess(process.hProcess, &mut code);
+        } else {
+            let _ = TerminateProcess(process.hProcess, 1);
+        }
+        let _ = CloseHandle(process.hThread);
+        let _ = CloseHandle(process.hProcess);
+        let pid = if code == 0 {
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&pid_file);
+        pid.map(|pid| LaunchOutcome {
+            target: target.to_owned(),
+            pid,
+            packaged: false,
+        })
     }
 }
 
@@ -517,5 +722,48 @@ mod tests {
                 args: args.into(),
             }
         );
+    }
+
+    #[test]
+    fn standard_shell_payload_round_trips_unicode_args_and_monitor() {
+        for text in ["", r"C:\工具\项目 文件夹", "a\nb\0c", r#"--x "带 空格""#] {
+            assert_eq!(hex_decode(&hex_encode(text.as_bytes())).unwrap(), text);
+        }
+        assert!(hex_decode("0").is_err());
+        assert!(hex_decode("zz").is_err());
+        assert!(hex_decode("ff").is_err());
+        let monitor = Some(ScreenRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        });
+        assert_eq!(monitor_from_spec(&monitor_to_spec(monitor)).unwrap(), monitor);
+        assert_eq!(monitor_from_spec(&monitor_to_spec(None)).unwrap(), None);
+        assert!(monitor_from_spec("1,2,3").is_err());
+        let line = standard_shell_command_line(
+            Path::new(r"C:\Apps\MacDesk\macdesk.exe"),
+            r"C:\工具\项目",
+            r#"--name "a b""#,
+            Path::new(r"C:\Temp\launch.pid"),
+            monitor,
+        );
+        assert!(line.starts_with(r#""C:\Apps\MacDesk\macdesk.exe" --standard-shell "#));
+        let tokens: Vec<_> = line.split(' ').collect();
+        assert_eq!(hex_decode(tokens[2]).unwrap(), r"C:\工具\项目");
+        assert_eq!(hex_decode(tokens[3]).unwrap(), r#"--name "a b""#);
+        assert_eq!(hex_decode(tokens[4]).unwrap(), r"C:\Temp\launch.pid");
+        assert_eq!(tokens[5], "-1920,0,0,1080");
+    }
+
+    #[test]
+    fn shell_token_can_be_duplicated_for_standard_launches() {
+        unsafe {
+            if GetShellWindow().0.is_null() {
+                return;
+            }
+            let token = shell_medium_token().expect("无法复制桌面外壳令牌");
+            let _ = CloseHandle(token);
+        }
     }
 }

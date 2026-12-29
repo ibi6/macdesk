@@ -1,0 +1,28 @@
+{
+  "package": "lucide-static",
+  "version": "1.96.0",
+  "tarball": "https://registry.npmjs.org/lucide-static/-/lucide-static-1.96.0.tgz",
+  "integrity": "sha512-xjj8LLed8VFbH0iG45D7SCUkA/kZbGWP0vCwsufIeZE2TaGMJ4b8yKMY6dguauvTaNpliK1ofjAfiIuHY0USzQ==",
+  "license": "ISC",
+  "icons": [
+    "command",
+    "grid-2x2",
+    "panels-top-left",
+    "settings",
+    "sliders-horizontal",
+    "image",
+    "dock",
+    "panel-top",
+    "rectangle-ellipsis",
+    "layout-grid",
+    "keyboard",
+    "circle-arrow-up",
+    "scroll-text",
+    "shield-check",
+    "chart-no-axes-column-increasing",
+    "monitor",
+    "search",
+    "bell",
+    "chevron-up"
+  ]
+}

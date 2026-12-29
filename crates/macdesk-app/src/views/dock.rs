@@ -1,8 +1,13 @@
 use super::dock_meters;
+mod motion;
+mod sample;
+pub(super) mod tuning;
+mod paint;
+use motion::fit as compute_dock_fit;
 use crate::actions::AppAction;
 use macdesk_core::config::{DockConfig, DockMeterPosition, MacDeskConfig};
 use macdesk_core::dock_metrics::{
-    compute_dock_win_height, compute_item_magnification, effective_dock_hide_mode,
+    compute_dock_win_height, effective_dock_hide_mode,
     effective_dock_hover_style, should_reserve_dock_work_area, DockHideMode, DockHoverStyle,
     ScreenRect, Spring,
 };
@@ -128,6 +133,8 @@ pub struct DockView {
     pending_restore: HashMap<isize, Instant>,
     entries_sig: Option<u64>,
     icon_geometry: Vec<(f32, f32)>,
+    fallback_icon_key: String,
+    scroll: motion::Scroll,
     eff_dock_scratch: macdesk_core::config::DockConfig,
     last_hide_shift_base: f32,
     layout: Vec<LayoutEntry>,
@@ -139,6 +146,25 @@ pub struct DockView {
 }
 
 impl DockView {
+    pub fn over_launchpad_toggle(&self,x:i32,y:i32)->bool {
+        let d=self.win.dpi_scale.max(0.5);
+        self.win.visible && self.hit_test_icon((x-self.win.x) as f32/d,(y-self.win.y) as f32/d)
+            .is_some_and(|i| self.layout[i].entry.kind==DockEntryKind::Launchpad)
+    }
+
+    pub fn window_target(&self,hwnd:isize)->Option<(i32,i32,String)> {
+        if !self.win.visible{return None}
+        self.layout.iter().find(|entry|entry.entry.windows.iter().any(|w|w.hwnd==hwnd)).map(|s|{
+            let dpi=self.win.dpi_scale.max(0.5);
+            (self.win.x+(s.rect.cx()*dpi) as i32,self.win.y+(s.rect.cy()*dpi) as i32,s.entry.icon_key.clone())
+        })
+    }
+
+    pub fn launchpad_anchor(&self)->Option<f32> {
+        self.layout.iter().find(|s| self.win.visible && s.entry.kind==DockEntryKind::Launchpad)
+            .map(|s| self.win.x as f32 + s.rect.cx()*self.win.dpi_scale.max(0.5))
+    }
+
     #[cfg(test)]
     pub fn new(screen_w: i32, screen_h: i32, cfg: &MacDeskConfig) -> anyhow::Result<Self> {
         Self::new_for_monitor(
@@ -192,7 +218,7 @@ impl DockView {
             win_h,
             win_log_x: init_log_x,
             // Critically-damped 180Hz macOS spring curves (silky zero-overshoot bloom & glide!)
-            prox_spring: Spring::new(0.0, 340.0, 36.8),
+            prox_spring: Spring::new(0.0, 536.0, 43.0),
             hide_spring: Spring::new(0.0, 300.0, 34.6),
             mouse_x: None,
             smooth_mouse_x: None,
@@ -214,6 +240,8 @@ impl DockView {
             pending_restore: HashMap::new(),
             entries_sig: None,
             icon_geometry: Vec::new(),
+            fallback_icon_key: String::with_capacity(32),
+            scroll: motion::Scroll::default(),
             eff_dock_scratch: macdesk_core::config::DockConfig::default(),
             last_hide_shift_base: (cfg.icon_size + cfg.bottom_offset + 46.0).max(74.0),
             layout: Vec::new(),
@@ -274,6 +302,7 @@ impl DockView {
     }
 
     fn clear_hover(&mut self) {
+        self.scroll.clear();
         self.sync_meters_hover(false);
         self.hovered_uid = None;
         self.hover_started_at = None;
@@ -343,9 +372,26 @@ impl DockView {
         None
     }
 
+    /// Keep the wave and label continuous while crossing a 14px zone
+    /// divider. Never expand the button, wheel, drag, or context menu targets.
+    fn hit_test_hover(&self, x: f32, y: f32) -> Option<usize> {
+        let direct = self.hit_test_icon(x, y);
+        if direct.is_some() || self.hit_test_meters(x, y) { return direct; }
+        let y = y - self.hide_spring.value * self.last_hide_shift_base;
+        if y < self.shelf_rect.y - 36.0 || y > self.shelf_rect.bottom() + 10.0 {
+            return None;
+        }
+        let i = self.layout.partition_point(|slot| slot.rect.cx() < x);
+        let left = self.layout.get(i.checked_sub(1)?)?.rect.right();
+        let right = self.layout.get(i)?.rect.x;
+        if right - left > 30.1 || !(left..=right).contains(&x) { return None; }
+        Some(if x - left <= right - x { i - 1 } else { i })
+    }
+
     fn sync_hovered_icon(&mut self, index: Option<usize>) {
         let next_hov = index.map(|index| self.layout[index].entry.uid.as_str());
         if next_hov != self.hovered_uid.as_deref() {
+            self.scroll.clear();
             self.hovered_uid = next_hov.map(str::to_owned);
             self.hover_started_at = self.hovered_uid.as_ref().map(|_| Instant::now());
             if self.hovered_uid.is_none()
@@ -374,7 +420,7 @@ impl DockView {
             if !self.pointer_inside && self.prox_spring.value < 0.06 {
                 self.smooth_mouse_x = Some(x);
             }
-            if !self.pointer_inside || moved {
+            if !self.pointer_inside || moved || self.prox_spring.target < 0.5 {
                 self.mouse_x = Some(x);
                 self.prox_spring.set_target(1.0);
                 self.dirty = true;
@@ -501,10 +547,17 @@ impl DockView {
             self.win_h as f32 - rest_top,
         );
         let dock_is_up_or_rising = self.hide_spring.target < 0.5;
+        // Include only the actually painted crest above the activation band.
+        // A rectangular 100px strip here would swallow clicks in the foreground app.
+        let crest_y = local_y - self.hide_spring.value * self.last_hide_shift_base;
+        let over_crest = on_primary && self.hide_spring.value < 0.5
+            && crest_y >= 36.0 && crest_y <= self.shelf_rect.bottom()
+            && local_x >= self.shelf_rect.x && local_x <= self.shelf_rect.right()
+            && self.layout.iter().any(|it| it.rect.inset(-2.0, -4.0).contains(local_x, crest_y));
         let in_aura = on_primary
             && dock_is_up_or_rising
             && (span_r - span_l) > 10.0
-            && rest_aura.contains(local_x, local_y);
+            && (rest_aura.contains(local_x, local_y) || over_crest);
 
         // Compute auto-hide / smart-dodge target with strict anti-accidental-trigger protection!
         // When a maximized / big-screen window overlaps the bottom (e.g. Douyin / Browser / IDE),
@@ -586,7 +639,7 @@ impl DockView {
                 self.shelf_rect.w + 20.0,
                 self.shelf_rect.h + top_pad + 14.0,
             );
-            interactive_zone.contains(local_x, local_y)
+            over_crest || interactive_zone.contains(local_x, local_y)
         };
         self.win
             .set_click_through(!inside_interactive && self.drag_pin.is_none());
@@ -609,7 +662,7 @@ impl DockView {
                 self.track_pointer(local_x, dock);
             }
             if inside_interactive && self.hide_spring.value < 0.35 && self.drag_pin.is_none() {
-                let next_hov = self.hit_test_icon(local_x, local_y);
+                let next_hov = self.hit_test_hover(local_x, local_y);
                 self.sync_hovered_icon(next_hov);
             } else if self.drag_pin.is_none() {
                 self.sync_hovered_icon(None);
@@ -760,6 +813,13 @@ impl DockView {
                     self.dirty = true;
                 }
                 WindowEvent::PointerMove { x, y } => {
+                    if self.drag_pin.is_none() && self.hit_test_meters(x, y) {
+                        self.sync_meters_hover(true);
+                        self.sync_hovered_icon(None);
+                        self.prox_spring.set_target(0.0);
+                        self.pointer_inside = true;
+                        continue;
+                    }
                     self.track_pointer(x, cfg);
                     // Live drag-to-reorder for pinned apps directly on the Dock (no SetCapture on WS_EX_NOACTIVATE!)
                     if let Some(ref mut dp) = self.drag_pin {
@@ -767,31 +827,20 @@ impl DockView {
                             dp.moved = true;
                         }
                         if dp.moved {
-                            let uid = dp.uid.clone();
-                            let pinned_slots: Vec<(usize, f32, &str)> = self
-                                .layout
-                                .iter()
+                            let mut origin = None;
+                            let mut closest = None;
+                            let mut distance = f32::MAX;
+                            for (idx, item) in self.layout.iter()
                                 .filter(|it| it.entry.kind == DockEntryKind::App && it.entry.pinned)
-                                .enumerate()
-                                .map(|(idx, it)| (idx, it.rect.cx(), it.entry.uid.as_str()))
-                                .collect();
-                            if let Some((cur_idx, _, _)) =
-                                pinned_slots.iter().find(|(_, _, u)| *u == uid.as_str())
-                            {
-                                let target_idx = pinned_slots
-                                    .iter()
-                                    .min_by(|a, b| {
-                                        (a.1 - x)
-                                            .abs()
-                                            .partial_cmp(&(b.1 - x).abs())
-                                            .unwrap_or(std::cmp::Ordering::Equal)
-                                    })
-                                    .map(|(idx, _, _)| *idx)
-                                    .unwrap_or(*cur_idx);
-                                if target_idx != *cur_idx {
+                                .enumerate() {
+                                let delta = (item.rect.cx() - x).abs();
+                                if item.entry.uid == dp.uid { origin = Some(idx); }
+                                if delta < distance { distance = delta; closest = Some(idx); }
+                            }
+                            if let (Some(current), Some(target)) = (origin, closest) {
+                                if current != target {
                                     actions.push(AppAction::MoveDockPin {
-                                        uid,
-                                        to_index: target_idx,
+                                        uid: dp.uid.clone(), to_index: target,
                                     });
                                 }
                             }
@@ -800,7 +849,7 @@ impl DockView {
                         }
                     }
                     self.sync_meters_hover(self.hit_test_meters(x, y));
-                    let next_hov = self.hit_test_icon(x, y);
+                    let next_hov = self.hit_test_hover(x, y);
                     self.sync_hovered_icon(next_hov);
                 }
                 WindowEvent::PointerLeave => {
@@ -895,14 +944,18 @@ impl DockView {
                     }
                 }
                 WindowEvent::Wheel { x, y, delta } => {
-                    if let Some(it) = self.hit_test_icon(x, y).map(|index| &self.layout[index]) {
-                        if it.entry.windows.len() > 1 {
-                            let hwnds: Vec<isize> = it.entry.windows.iter().map(|w| w.hwnd).collect();
-                            actions.push(AppAction::CycleAppWindow {
-                                hwnds,
-                                delta: if delta > 0 { -1 } else { 1 },
-                            });
-                        }
+                    let Some(index) = self.hit_test_icon(x, y) else {
+                        self.scroll.clear();
+                        continue;
+                    };
+                    let windows = &self.layout[index].entry.windows;
+                    if windows.len() <= 1 {
+                        self.scroll.clear();
+                        continue;
+                    }
+                    if let Some(step) = self.scroll.direction(index, delta, Instant::now()) {
+                        let hwnds = windows.iter().map(|w| w.hwnd).collect();
+                        actions.push(AppAction::CycleAppWindow { hwnds, delta: step });
                     }
                 }
                 WindowEvent::FileDrag(point) => {
@@ -1008,17 +1061,10 @@ impl DockView {
         // Smooth cursor tracking for ultra-fluid wave follow at 180Hz (only while magnified/active)
         if hover_motion && (self.pointer_inside || self.prox_spring.value > 0.005) {
             if let Some(mx) = self.mouse_x {
-                let speed = (dock.magnify_speed * 1.4).clamp(16.0, 40.0);
-                // Preserve small time steps at high refresh rates.
-                let alpha = -(-speed * dt.max(0.0)).exp_m1();
                 match self.smooth_mouse_x {
                     Some(prev) => {
-                        let next = prev + (mx - prev) * alpha;
-                        let settled = (next - mx).abs() <= 0.12;
-                        if !settled {
-                            animating = true;
-                        }
-                        let position = if settled { mx } else { next };
+                        let position = motion::follow(prev, mx, dock.magnify_speed, dt);
+                        animating |= position != mx;
                         redraw_needed |= position != prev;
                         self.smooth_mouse_x = Some(position);
                     }
@@ -1032,9 +1078,9 @@ impl DockView {
 
         // Prune finished bounces
         if !self.bounce_times.is_empty() {
-            self.bounce_times.retain(|_, t| dock.bounce && t.elapsed().as_secs_f32() < 0.65);
+            self.bounce_times.retain(|_, t| dock.bounce && t.elapsed().as_secs_f32() < motion::BOUNCE_SECS);
             animating |= !self.bounce_times.is_empty();
-            redraw_needed |= dock.bounce;
+            redraw_needed = true;
         }
 
         if let Some((entry, started, delay_ms)) = self.pending_preview(dock.show_preview) {
@@ -1523,6 +1569,10 @@ impl DockView {
         let sig = self.compute_entries_sig(cfg, dock, snap);
         if self.entries_sig != Some(sig) {
             let entries = self.build_entries(cfg, dock, snap);
+            if self.layout.len() != entries.len() || self.layout.iter().zip(&entries)
+                .any(|(a, b)| a.entry.uid != b.uid) {
+                self.scroll.clear();
+            }
             self.layout.clear();
             self.layout.extend(entries.into_iter().map(|entry| LayoutEntry {
                 entry,
@@ -1531,7 +1581,7 @@ impl DockView {
             self.entries_sig = Some(sig);
         }
         let raw_base = dock.icon_size.clamp(28.0, 72.0);
-        let raw_gap = cfg.dock.icon_gap.clamp(2.0, 16.0);
+        let raw_gap = dock.icon_gap.clamp(2.0, 16.0);
         let bottom_off = dock.bottom_offset.clamp(0.0, 20.0);
 
         // Authentic macOS 3-Zone Dock dividers:
@@ -1548,6 +1598,8 @@ impl DockView {
                     | DockEntryKind::Settings
             )
         });
+        let run_divider_idx = run_divider_idx.filter(|&i| i > 0);
+        let sys_divider_idx = sys_divider_idx.filter(|&i| i > 0);
         let div_gap = 14.0;
         let div_total = (if run_divider_idx.is_some() { div_gap } else { 0.0 })
             + (if sys_divider_idx.is_some() { div_gap } else { 0.0 });
@@ -1565,20 +1617,20 @@ impl DockView {
         let meters_gap = if meters_width > 0.0 && n > 0 { 14.0 } else { 0.0 };
         let meters_span = meters_width + meters_gap;
         let meters_on_left = dock.meters.position == DockMeterPosition::Left;
-        let (fit, base, mut gap) = compute_dock_fit(n, raw_base, raw_gap, div_total, log_screen_w - meters_span);
+        let (fit, base, gap) = compute_dock_fit(n, raw_base, raw_gap, div_total, log_screen_w - meters_span);
         // Zero-allocation scalar update on scratch DockConfig (eliminates cloning cfg.dock at 180Hz!)
         self.eff_dock_scratch.icon_size = base;
         self.eff_dock_scratch.icon_gap = gap;
         self.eff_dock_scratch.bottom_offset = dock.bottom_offset;
-        self.eff_dock_scratch.magnify = cfg.dock.magnify;
+        self.eff_dock_scratch.magnify = dock.magnify;
         self.eff_dock_scratch.magnify_size = if fit < 0.999 {
-            (cfg.dock.magnify_size * fit).max(base + 8.0)
+            (dock.magnify_size * fit).max(base + 8.0)
         } else {
-            cfg.dock.magnify_size
+            dock.magnify_size
         };
-        self.eff_dock_scratch.magnify_range = cfg.dock.magnify_range;
-        if self.eff_dock_scratch.hover_style != cfg.dock.hover_style {
-            self.eff_dock_scratch.hover_style = cfg.dock.hover_style.clone();
+        self.eff_dock_scratch.magnify_range = dock.magnify_range;
+        if self.eff_dock_scratch.hover_style != dock.hover_style {
+            self.eff_dock_scratch.hover_style.clone_from(&dock.hover_style);
         }
         let eff_dock = &self.eff_dock_scratch;
         // Hardware DirectComposition vertical slide offset (draw shelf at rest y, translate visual!)
@@ -1600,7 +1652,10 @@ impl DockView {
             log_screen_w
         } else {
             let max_sz = eff_dock.magnify_size.clamp(44.0, 118.0).max(base);
-            let max_extra = (max_sz - base) * 3.5 + 180.0;
+            let max_extra = match effective_dock_hover_style(eff_dock) {
+                DockHoverStyle::None | DockHoverStyle::Lift => 80.0,
+                _ => (max_sz - base) * (2.55 * dock.magnify_range).clamp(2.6, 7.8) + 104.0,
+            };
             (((rest_total_w + max_extra) / 64.0).ceil() * 64.0).clamp(448.0f32.min(log_screen_w), log_screen_w)
         };
         let target_log_w_i = (target_log_w.round() as i32).max(16);
@@ -1638,61 +1693,13 @@ impl DockView {
             (rest_start_x + rest_total_w + shelf_pad_x).min(win_w),
         );
 
-        self.icon_geometry.clear();
-        let mut total_w = div_total + meters_span;
-        for i in 0..n {
-            let mut extra_before = 0.0;
-            if run_divider_idx.is_some_and(|d| i >= d) {
-                extra_before += div_gap;
-            }
-            if sys_divider_idx.is_some_and(|d| i >= d) {
-                extra_before += div_gap;
-            }
-            let rcx = apps_start_x + i as f32 * (base + gap) + extra_before + base * 0.5;
-            let (sz, lift) = compute_item_magnification(
-                rcx,
-                self.smooth_mouse_x,
-                self.prox_spring.value,
-                eff_dock,
-            );
-            self.icon_geometry.push((sz, lift));
-            total_w += sz;
-            if i + 1 < n {
-                total_w += gap;
-            }
-        }
-
-        // Guarantee even 24-35+ icon Docks NEVER overflow or clip past the shelf/screen edges
-        // during full hover magnification!
-        let max_total_w = (win_w - shelf_pad_x * 2.0 - 16.0).max(rest_total_w);
-        if total_w > max_total_w {
-            let excess = total_w - rest_total_w;
-            let allowed = (max_total_w - rest_total_w).max(0.0);
-            if excess > 0.5 {
-                let k = (allowed / excess).clamp(0.0, 1.0);
-                total_w = div_total + meters_span;
-                for (i, (sz, lift)) in self.icon_geometry.iter_mut().enumerate() {
-                    *sz = base + (*sz - base) * k;
-                    *lift *= k;
-                    total_w += *sz;
-                    if i + 1 < n {
-                        total_w += gap;
-                    }
-                }
-            }
-        }
-
-        let content_limit = win_w - shelf_pad_x * 2.0 - 16.0;
-        if meters_width > 0.0 && total_w > content_limit {
-            let fixed_width = div_total + meters_span;
-            let scale = (content_limit - fixed_width) / (total_w - fixed_width);
-            for (size, lift) in &mut self.icon_geometry {
-                *size *= scale;
-                *lift *= scale;
-            }
-            gap *= scale;
-            total_w = content_limit;
-        }
+        let wave = motion::Band {
+            n, base, gap, first: apps_start_x, dividers: [run_divider_idx, sys_divider_idx],
+            section_gap: div_gap, rest: rest_total_w, limit: win_w - shelf_pad_x * 2.0 - 16.0,
+            peak: eff_dock.magnify_size.max(base).min(118.0),
+            range: eff_dock.magnify_range, style: effective_dock_hover_style(eff_dock),
+        }.geometry(self.smooth_mouse_x, self.prox_spring.value, &mut self.icon_geometry);
+        let total_w = wave.width;
 
         let shelf_h = if meters_width > 0.0 {
             (base + 18.0).max(dock_meters::HEIGHT + 8.0)
@@ -1704,12 +1711,12 @@ impl DockView {
         } else {
             (total_w + shelf_pad_x * 2.0).min(win_w - 16.0)
         };
-        let shelf_x = (win_w - shelf_w) * 0.5;
+        let shelf_x = (win_w - shelf_w) * 0.5 + if full_backdrop { 0.0 } else { wave.shift };
         let shelf_y_rest = win_h - shelf_h - (if full_backdrop { 0.0 } else { bottom_off });
         let shelf_rect = RectF::new(shelf_x, shelf_y_rest, shelf_w, shelf_h);
         self.shelf_rect = shelf_rect;
 
-        let content_x = (win_w - total_w) * 0.5;
+        let content_x = (win_w - total_w) * 0.5 + wave.shift;
         let mut cur_x = content_x + if meters_on_left { meters_span } else { 0.0 };
         self.meters_rect = (meters_width > 0.0).then(|| {
             let ideal_x = if meters_on_left {
@@ -1733,36 +1740,31 @@ impl DockView {
 
         for (i, (item, &(sz, lift))) in self.layout.iter_mut().zip(&self.icon_geometry).enumerate() {
             if run_divider_idx == Some(i) {
-                divider_xs[0] = Some(cur_x + (div_gap - gap) * 0.5 + 1.0);
+                divider_xs[0] = Some(cur_x + (div_gap - gap) * 0.5);
                 cur_x += div_gap;
             }
             if sys_divider_idx == Some(i) {
-                divider_xs[1] = Some(cur_x + (div_gap - gap) * 0.5 + 1.0);
+                divider_xs[1] = Some(cur_x + (div_gap - gap) * 0.5);
                 cur_x += div_gap;
             }
-            let bounce_dy = self
-                .bounce_times
-                .get(&item.entry.uid)
-                .map(|t| {
-                    let s = now.duration_since(*t).as_secs_f32();
-                    if s < 0.65 && cfg.dock.bounce {
-                        -(s * std::f32::consts::PI * 3.0).sin().abs() * (1.0 - s / 0.65) * 16.0
-                    } else {
-                        0.0
-                    }
-                })
-                .unwrap_or(0.0);
-            item.rect = RectF::new(cur_x, base_bottom_y - sz - lift + bounce_dy, sz, sz);
+            let jump = self.bounce_times.get(&item.entry.uid)
+                .filter(|_| dock.bounce)
+                .map_or(0.0, |start| motion::bounce(now.saturating_duration_since(*start).as_secs_f32()));
+            let top = (base_bottom_y - sz - lift - jump).max(42.0);
+            item.rect = RectF::new(cur_x, top, sz, sz);
             cur_x += sz + gap;
         }
 
         let hovered_uid = self.hovered_uid.as_deref();
         let active_preview_uid = self.active_preview_uid.as_deref();
         let layout = &self.layout;
-        let show_tooltip = dock.show_tooltip && self.file_drag.is_none();
+        let show_tooltip = dock.show_tooltip && self.file_drag.is_none() && self.drag_pin.is_none();
+        let drag_uid = self.drag_pin.as_ref().filter(|pin| pin.moved).map(|p| p.uid.as_str());
+        let scratch = &mut self.fallback_icon_key;
+        let strength = self.prox_spring.value.clamp(0.0, 1.0);
         let recycle_has_items = snap.stats.recycle_count > 0;
         let wechat_attention = self.wechat_attention;
-        let shelf_radius = if full_backdrop { 0.0 } else { (shelf_h * 0.30).clamp(14.0, 22.0) };
+        let shelf_radius = if full_backdrop { 0.0 } else { (shelf_h * 0.35).clamp(13.0, 28.0) };
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             // Draw liquid-glass Dock shelf
@@ -1778,28 +1780,11 @@ impl DockView {
                 );
             } else {
                 c.draw_liquid_glass(shelf_rect, shelf_radius, theme, false);
+                paint::rim(c, shelf_rect, shelf_radius, theme);
             }
 
-            // Authentic macOS 3-Zone vertical glass dividers (Pinned Apps | Running Apps | System Utilities)
             for dx in divider_xs.into_iter().flatten().chain(meter_divider) {
-                if theme.dark {
-                    c.draw_line(
-                        dx + 1.0,
-                        shelf_rect.y + 11.0,
-                        dx + 1.0,
-                        shelf_rect.bottom() - 11.0,
-                        Color::rgba(0.0, 0.0, 0.0, 0.38),
-                        1.0,
-                    );
-                }
-                c.draw_line(
-                    dx,
-                    shelf_rect.y + 11.0,
-                    dx,
-                    shelf_rect.bottom() - 11.0,
-                    theme.glass_divider.with_alpha(if theme.dark { 0.30 } else { 0.24 }),
-                    1.0,
-                );
+                paint::divider(c, shelf_rect, dx, theme);
             }
 
             if let Some(rect) = self.meters_rect {
@@ -1812,8 +1797,33 @@ impl DockView {
 
             // Draw icons + running dots + tooltip (pre-baked built-in vector sprites -> 1 DrawBitmap per icon at 180Hz!)
             let sprite_box = RectF::new(2.0, 2.0, 124.0, 124.0);
+            let mut tooltip = None;
             for it in layout {
                 let r = it.rect;
+                let hovered = hovered_uid == Some(it.entry.uid.as_str());
+                let dragging = drag_uid == Some(it.entry.uid.as_str());
+                let bitmap = if it.entry.kind == DockEntryKind::App {
+                    gpu.cached_icon_with_tint(&it.entry.icon_key).or_else(|| {
+                        let w = it.entry.windows.first()?;
+                        use std::fmt::Write;
+                        scratch.clear();
+                        let _ = write!(scratch, "hwnd:{}", w.hwnd);
+                        gpu.cached_icon_with_tint(scratch)
+                    })
+                } else { None };
+                let color = match it.entry.kind {
+                    DockEntryKind::Launchpad => Some([143, 108, 255]),
+                    DockEntryKind::Trash | DockEntryKind::Settings => Some([119, 147, 188]),
+                    DockEntryKind::Finder | DockEntryKind::Downloads => Some([37, 159, 255]),
+                    DockEntryKind::App => bitmap.as_ref().and_then(|(_, tint)| *tint),
+                };
+                let tint = paint::accent(color, theme);
+                let lift = ((base_bottom_y - r.bottom()) / 12.0).clamp(0.0, 1.0);
+                let focus = if hovered { strength.max(lift) } else { lift * 0.38 };
+                paint::light(c, shelf_rect, r, tint, it.entry.active, focus, theme.dark);
+                if dragging {
+                    c.stroke_rounded_rect(r.inset(-2.0, -2.0), r.w * 0.23, tint, 1.7);
+                }
                 match it.entry.kind {
                     DockEntryKind::Finder => {
                         if use_win_icons {
@@ -1834,25 +1844,25 @@ impl DockView {
                             // drawing them straight into the Dock frame avoids any shared
                             // bake-target/cache invalidation that could leave the icon blank.
                             c.draw_win11_start_icon(r);
-                        } else if let Some(sp) = c.get_or_bake_sprite("sys:launchpad", 128.0, 128.0, |bc| bc.draw_launchpad_icon(sprite_box)) {
+                        } else if let Some(sp) = c.get_or_bake_sprite("sys:launchpad", 128.0, 128.0, |bc| paint::launcher(bc, sprite_box)) {
                             c.draw_bitmap(&sp, r, 1.0);
                         } else {
-                            c.draw_launchpad_icon(r);
+                            paint::launcher(c, r);
                         }
                     }
                     DockEntryKind::Downloads => {
                         if use_win_icons {
                             if let Some(bmp) = gpu.get_cached_bitmap("win11:downloads") {
                                 c.draw_bitmap(&bmp, r.inset(1.0, 1.0), 1.0);
-                            } else if let Some(sp) = c.get_or_bake_sprite("sys:downloads", 128.0, 128.0, |bc| bc.draw_downloads_icon(sprite_box)) {
+                            } else if let Some(sp) = c.get_or_bake_sprite("sys:downloads", 128.0, 128.0, |bc| paint::downloads(bc, sprite_box)) {
                                 c.draw_bitmap(&sp, r, 1.0);
                             } else {
-                                c.draw_downloads_icon(r);
+                                paint::downloads(c, r);
                             }
-                        } else if let Some(sp) = c.get_or_bake_sprite("sys:downloads", 128.0, 128.0, |bc| bc.draw_downloads_icon(sprite_box)) {
+                        } else if let Some(sp) = c.get_or_bake_sprite("sys:downloads", 128.0, 128.0, |bc| paint::downloads(bc, sprite_box)) {
                             c.draw_bitmap(&sp, r, 1.0);
                         } else {
-                            c.draw_downloads_icon(r);
+                            paint::downloads(c, r);
                         }
                     }
                     DockEntryKind::Trash => {
@@ -1876,25 +1886,19 @@ impl DockView {
                         if use_win_icons {
                             if let Some(bmp) = gpu.get_cached_bitmap("win11:settings") {
                                 c.draw_bitmap(&bmp, r.inset(1.0, 1.0), 1.0);
-                            } else if let Some(sp) = c.get_or_bake_sprite("sys:settings", 128.0, 128.0, |bc| bc.draw_settings_icon(sprite_box)) {
+                            } else if let Some(sp) = c.get_or_bake_sprite("sys:settings", 128.0, 128.0, |bc| paint::settings(bc, sprite_box)) {
                                 c.draw_bitmap(&sp, r, 1.0);
                             } else {
-                                c.draw_settings_icon(r);
+                                paint::settings(c, r);
                             }
-                        } else if let Some(sp) = c.get_or_bake_sprite("sys:settings", 128.0, 128.0, |bc| bc.draw_settings_icon(sprite_box)) {
+                        } else if let Some(sp) = c.get_or_bake_sprite("sys:settings", 128.0, 128.0, |bc| paint::settings(bc, sprite_box)) {
                             c.draw_bitmap(&sp, r, 1.0);
                         } else {
-                            c.draw_settings_icon(r);
+                            paint::settings(c, r);
                         }
                     }
                     DockEntryKind::App => {
-                        let bmp_opt = gpu.get_cached_bitmap(&it.entry.icon_key).or_else(|| {
-                            it.entry
-                                .windows
-                                .first()
-                                .and_then(|w| gpu.get_cached_bitmap(&format!("hwnd:{}", w.hwnd)))
-                        });
-                        if let Some(bmp) = bmp_opt {
+                        if let Some((bmp, _)) = bitmap {
                             c.draw_bitmap(&bmp, r.inset(1.0, 1.0), 1.0);
                         } else {
                             // Sleek squircle fallback monogram while icon extracts asynchronously
@@ -1905,16 +1909,10 @@ impl DockView {
                                 theme.accent.with_alpha(0.88),
                                 theme.purple.with_alpha(0.88),
                             );
-                            let ch = it
-                                .entry
-                                .name
-                                .chars()
-                                .next()
-                                .unwrap_or('A')
-                                .to_uppercase()
-                                .to_string();
+                            let mut buf = [0u8; 4];
+                            let ch = it.entry.name.chars().next().unwrap_or('A').to_ascii_uppercase();
                             c.draw_text(
-                                &ch,
+                                ch.encode_utf8(&mut buf),
                                 r,
                                 r.w * 0.44,
                                 TextWeight::Bold,
@@ -1927,53 +1925,23 @@ impl DockView {
 
                 // Opposite the window count. A flash is not an unread count.
                 if wechat_attention.is_some_and(|pid| Self::is_wechat_entry(&it.entry, pid)) {
-                    let rad = (r.w * 0.11).clamp(4.0, 7.0);
+                    let rad = (r.w * 0.11).clamp(1.1, 7.0);
                     c.fill_circle(r.x + rad, r.y + rad, rad + 1.5, Color::rgba(1.0, 1.0, 1.0, 1.0));
                     c.fill_circle(r.x + rad, r.y + rad, rad, Color::rgb_u8(236, 53, 70, 1.0));
                 }
-                // Running / Active indicator dot + crisp multi-window count badge when app has 2+ windows
-                if it.entry.windows.len() > 1 {
-                    const WINDOW_COUNTS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-                    let b_sz = 16.0;
-                    let br = RectF::new(r.right() - b_sz + 2.0, r.y - 2.0, b_sz, b_sz);
-                    c.fill_circle(br.cx(), br.cy(), b_sz * 0.5, theme.accent);
-                    c.stroke_circle(br.cx(), br.cy(), b_sz * 0.5, Color::rgba(1.0, 1.0, 1.0, 0.85), 1.0);
-                    c.draw_text(
-                        WINDOW_COUNTS[it.entry.windows.len().min(9)],
-                        br,
-                        9.5,
-                        TextWeight::Bold,
-                        Color::rgba(1.0, 1.0, 1.0, 0.98),
-                        TextAlign::Center,
-                    );
-                }
+                paint::count(c, r, it.entry.windows.len(), theme);
                 if it.entry.running {
-                    let dot_y = shelf_rect.bottom() - 5.0;
-                    if it.entry.active {
-                        c.fill_rounded_rect(
-                            RectF::new(r.cx() - 6.0, dot_y - 2.0, 12.0, 4.0),
-                            2.0,
-                            theme.accent,
-                        );
-                    } else {
-                        c.fill_circle(r.cx(), dot_y, 2.3, theme.dot_color);
-                    }
+                    paint::status(c, shelf_rect, r, tint, it.entry.active, theme);
                 }
-
-                // Floating glass tooltip over hovered icon (skip duplicate label when live preview card is already open for this icon)
-                if show_tooltip
-                    && hovered_uid == Some(it.entry.uid.as_str())
-                    && active_preview_uid != Some(it.entry.uid.as_str())
-                {
-                    let tw = (it.entry.name.chars().count() as f32 * 11.0 + 24.0).clamp(58.0, 210.0);
-                    let th = 26.0;
-                    let tx = (r.cx() - tw * 0.5).clamp(8.0, win_w - tw - 8.0);
-                    let ty = (r.y - th - 10.0).max(4.0);
-                    let tr = RectF::new(tx, ty, tw, th);
-                    // Uncached glass draw so transient hover tooltips never evict the resting Dock shelf!
-                    c.draw_liquid_glass_uncached(tr, 10.0, theme, true);
-                    c.draw_text(&it.entry.name, tr, 12.0, TextWeight::Medium, theme.text, TextAlign::Center);
+                if show_tooltip && hovered && active_preview_uid != Some(it.entry.uid.as_str()) {
+                    tooltip = Some((r, it.entry.name.as_str(), tint));
                 }
+            }
+            // Draw last. On fast passes, the tallest icon can be a neighbour.
+            if let Some((r,name,tint)) = tooltip {
+                let top = layout.iter().filter(|it| (it.rect.cx()-r.cx()).abs() < 154.0)
+                    .map(|it| it.rect.y).fold(r.y, f32::min);
+                paint::label(c, r, name, tint, top, win_w);
             }
         });
 
@@ -2007,25 +1975,6 @@ fn dock_click_minimises_with_pending(
 ) -> bool {
     restore_pending
         || dock_click_minimises(foreground, minimized, on_this_monitor, prefer_source_monitor)
-}
-
-fn compute_dock_fit(
-    n: usize,
-    raw_base: f32,
-    raw_gap: f32,
-    div_total: f32,
-    log_screen_w: f32,
-) -> (f32, f32, f32) {
-    let raw_rest_w = n as f32 * raw_base + (n.saturating_sub(1)) as f32 * raw_gap + div_total;
-    let max_content_w = (log_screen_w - 72.0).max(240.0);
-    let fit = if raw_rest_w > max_content_w && n > 0 {
-        ((max_content_w - div_total).max(160.0) / (raw_rest_w - div_total).max(1.0)).clamp(0.45, 1.0)
-    } else {
-        1.0
-    };
-    let base = (raw_base * fit).clamp(24.0, raw_base);
-    let gap = (raw_gap * fit).clamp(2.0, raw_gap);
-    (fit, base, gap)
 }
 
 fn dropped_file_pins(paths: Vec<String>) -> impl Iterator<Item = AppAction> {
@@ -2104,6 +2053,10 @@ mod tests {
                 assert!(dock.layout.len() >= 8);
                 for (i,item) in dock.layout.iter().enumerate() {
                     assert_eq!(dock.hit_test_icon(item.rect.cx(),item.rect.cy()),Some(i));
+                    if i > 0 {
+                        let x = (dock.layout[i - 1].rect.right() + item.rect.x) * 0.5;
+                        assert!(dock.hit_test_hover(x, dock.shelf_rect.cy()).is_some());
+                    }
                 }
             }
             println!("frames per pair {hz}, max render P95 {worst:.3} ms");
