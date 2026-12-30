@@ -29,3 +29,6 @@ desktop.ini
 
 # Local agent scratch notes
 /.dsh-switchman/
+
+# Noodle runtime state
+/.noodle/
