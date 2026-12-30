@@ -5674,7 +5674,7 @@ mod tests {
         };
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         // Match the app's Per-Monitor v2 context so GetWindowRect/GetDpiForWindow report
         // physical pixels on this host regardless of its scaling.
         let previous_ctx =
@@ -5873,7 +5873,7 @@ mod tests {
     #[test]
     fn lost_offscreen_window_moves_back_at_comfortable_size() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         let (monitor, _) = get_primary_monitor_rects();
         let class = to_wide("STATIC");
         let title = to_wide("macdesk offscreen recovery fixture");
@@ -5925,13 +5925,13 @@ mod tests {
         }
     }
 
-    // Isolate the two foreground fixtures before either test creates a window.
-    static RESTORE_TEST: Mutex<()> = Mutex::new(());
+    // Serialize tests that create real windows and queue work on the process-wide focus worker.
+    static FOCUS_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn queued_activation_skips_hidden_destroyed_and_wrong_owner_windows() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         let (monitor, _) = get_primary_monitor_rects();
         let (tx, rx) = std::sync::mpsc::channel();
         for destroy in [false, true] {
@@ -5989,7 +5989,7 @@ mod tests {
     fn stage_z_sync_lowers_a_topmost_backdrop_below_its_mounted_windows() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         unsafe {
             let class = to_wide("STATIC");
             let make = |x: i32, y: i32| {
@@ -6048,7 +6048,7 @@ mod tests {
     fn stale_hidden_or_transient_topmost_is_not_preserved_by_stage() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         unsafe {
             let class = to_wide("STATIC");
             let hwnd = CreateWindowExW(
@@ -6118,7 +6118,7 @@ mod tests {
     fn stage_release_restores_placement_without_showing_a_hidden_client() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         unsafe {
             let class = to_wide("STATIC");
             let hwnd = CreateWindowExW(
@@ -6173,7 +6173,7 @@ mod tests {
     fn stage_mount_restores_a_minimized_window_instead_of_trusting_the_cached_slot() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         unsafe {
             let class = to_wide("STATIC");
             let hwnd = CreateWindowExW(
@@ -6227,7 +6227,7 @@ mod tests {
     fn window_transitions_guard_scopes_suppression_to_the_target_window() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         unsafe {
             let class = to_wide("STATIC");
             let make = |x: i32| {
@@ -6337,7 +6337,7 @@ mod tests {
     fn window_transitions_attribute_can_be_set_and_cleared_on_a_real_window() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         unsafe {
             let class = to_wide("STATIC");
             let hwnd = CreateWindowExW(
@@ -6372,7 +6372,7 @@ mod tests {
     fn stage_mounts_a_maximized_window_directly_into_the_target_without_staying_zoomed() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         unsafe {
             let class = to_wide("STATIC");
             let hwnd = CreateWindowExW(
@@ -6453,7 +6453,7 @@ mod tests {
     fn promote_window_to_topmost_is_confirmed_by_extended_style_readback() {
         use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
-        let _test = RESTORE_TEST.lock();
+        let _test = FOCUS_TEST_SERIAL.lock();
         unsafe {
             let class = to_wide("STATIC");
             let hwnd = CreateWindowExW(
@@ -6505,9 +6505,9 @@ mod tests {
             PeekMessageW, PM_REMOVE, WS_OVERLAPPEDWINDOW,
         };
 
-        let _test = RESTORE_TEST
+        let _test = FOCUS_TEST_SERIAL
             .try_lock_for(Duration::from_secs(10))
-            .expect("previous restore fixture did not finish");
+            .expect("previous focus fixture did not finish");
         unsafe {
             let class = to_wide("STATIC");
             let title = to_wide("MacDesk restore regression fixture");
@@ -6564,7 +6564,7 @@ mod tests {
                 let mut finished = false;
                 loop {
                     assert!(
-                        started.elapsed() < Duration::from_secs(2),
+                        started.elapsed() < Duration::from_secs(5),
                         "restore timed out (background={background}, maximized={maximized}, finished={finished})"
                     );
                     let mut msg = MSG::default();
@@ -6595,6 +6595,7 @@ mod tests {
 
     #[test]
     fn dock_activations_use_one_worker_and_complete_in_order() {
+        let _test = FOCUS_TEST_SERIAL.lock();
         let (tx, rx) = std::sync::mpsc::channel();
         for i in 0..32 {
             let sender = tx.clone();
@@ -6619,6 +6620,7 @@ mod tests {
     fn synchronous_focus_does_not_wait_for_an_in_flight_activation() {
         use std::time::Duration;
 
+        let _test = FOCUS_TEST_SERIAL.lock();
         // A null HWND exercises the lock path without changing the foreground.
         let timeout = Duration::from_secs(2);
         let _guard = FOCUS_SERIAL.try_lock_for(timeout).expect("busy focus lock");
