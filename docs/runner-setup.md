@@ -13,7 +13,7 @@
 
 ## 注册 Runner
 
-只在一台**专用 Windows 测试机/测试会话**上注册，不要在日常使用的主桌面注册。
+只在一台**专用 Windows 测试机/测试会话**上注册，不要在日常使用的主桌面注册。如果暂时只能注册在当前日常机器上，务必只手动触发，并确保运行 UI 测试时桌面空闲；长期仍建议迁移到专用 Windows VM。
 
 1. 在仓库 `Settings → Actions → Runners → New self-hosted runner` 下载 Windows x64 runner。
 2. 在专用测试机解压，例如 `C:\actions-runner`。
@@ -41,7 +41,17 @@
 - `profile=ui`：跑隔离 smoke + 指定面板。
 - `profile=bench`：跑隔离 Dock 基准。
 
-当前仓库还没有注册任何自托管 runner（`gh api repos/ibi6/macdesk/actions/runners` 返回 0）。在 runner 注册前，不要把这个工作流改成 `pull_request` 触发，否则检查会一直排队。
+## 当前注册状态
+
+仓库已注册一个交互式 runner：
+
+- 名称：`macdesk-ui-01`
+- 标签：`self-hosted`、`Windows`、`X64`、`macdesk-ui`
+- 安装目录：`C:\actions-runner`
+- 运行方式：当前用户会话中的 `run.cmd`（不是 Windows 服务；UI 测试需要交互桌面）
+- 验证：`gh api repos/ibi6/macdesk/actions/runners` 显示 `online`
+
+这个 runner 目前注册在本机（Dell G15 笔记本，非专用 VM），因此**只在桌面空闲时手动触发 `ui-proof.yml`**，不要改成 `pull_request` 自动触发。runner 离线时，在 `C:\actions-runner` 重新运行 `run.cmd`。
 
 ## 安全边界
 
