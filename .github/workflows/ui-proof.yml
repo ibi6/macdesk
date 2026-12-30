@@ -1,0 +1,81 @@
+name: UI Proof (self-hosted Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Verification profile"
+        type: choice
+        options:
+          - isolated
+          - ui
+          - bench
+        default: isolated
+      panel:
+        description: "Panel for the ui profile"
+        type: choice
+        options:
+          - updates
+          - shortcuts
+          - launchpad
+          - todo
+          - countdown
+        default: updates
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-proof-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ui-proof:
+    name: MacDesk UI proof (self-hosted Windows)
+    runs-on: [self-hosted, windows, macdesk-ui]
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --workspace --release --locked
+
+      - name: Run UI proof
+        shell: pwsh
+        run: |
+          $profile = "${{ inputs.profile }}"
+          $panel = "${{ inputs.panel }}"
+          $outDir = Join-Path $env:RUNNER_TEMP "macdesk-proof"
+          $verifyArgs = @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", "tools/verify-macdesk.ps1",
+            "-Profile", $profile,
+            "-Panel", $panel,
+            "-OutputDir", $outDir
+          )
+          if ($profile -eq "isolated") {
+            $verifyArgs += "-ConfirmIsolated"
+          }
+          & powershell.exe @verifyArgs
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macdesk-ui-proof-${{ github.run_id }}
+          path: ${{ runner.temp }}/macdesk-proof
+          if-no-files-found: warn
