@@ -26,8 +26,9 @@
 
 | ID | 条目 / PR / Issue | 范围与验收 | 风险 | 最大尝试 |
 |---|---|---|---|---|
-| A | CI 性能测试 flaky：`canvas::tests::glass_panel_cache_bakes_static_panels_and_speeds_up_warps` | 复现并判断是测试噪声还是缓存路径真实回归；只改测试方法或缓存路径，不能只放宽断言。验收：目标测试连续 20 次通过，PR 附前后基准。 | 低 | 3 |
-| B | 窗口恢复测试偶发超时：`windows::tests::foreground_handoff_preserves_maximize_state_across_window_threads` | 复现 `BUGS.md #122` 的并发超时；只修测试夹具/有界等待，不改生产恢复语义。验收：连续 10 次 `cargo test --workspace --locked` 不超时，目标测试 20 次通过。 | 中 | 2 |
+|  |  |  |  |  |
+
+> 2026-12-30 夜班已完成：A → [#44](https://github.com/ibi6/macdesk/pull/44)（`d94ca01`），B → [#45](https://github.com/ibi6/macdesk/pull/45)（`d0a02c6`）。下一晚使用前重新填写本表。
 
 ## 早班检查
 
