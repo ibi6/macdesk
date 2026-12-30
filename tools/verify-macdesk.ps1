@@ -85,12 +85,22 @@ function Write-Section {
     Write-Host ("=== " + $Text + " ===") -ForegroundColor Cyan
 }
 
+function Quote-NativeArg {
+    param([string]$Arg)
+    if ($Arg -match '[\s"]') {
+        return '"' + ($Arg -replace '"', '\"') + '"'
+    }
+    return $Arg
+}
+
 function Invoke-Check {
     param(
         [string]$Name,
         [string]$FilePath,
         [string[]]$Arguments,
         [string]$ExpectText = '',
+        [string]$LogFile = '',
+        [switch]$GuiProcess,
         [switch]$Informational
     )
 
@@ -100,8 +110,27 @@ function Invoke-Check {
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $output = & $FilePath @Arguments 2>&1
-        $code = $LASTEXITCODE
+        if ($GuiProcess) {
+            # Windows GUI executables return immediately when invoked with & in
+            # Windows PowerShell 5.1. Start-Process -Wait is required to get the
+            # real exit code and to keep the evidence log attached to the run.
+            $stdoutPath = Join-Path $script:EvidenceDir ($Name + '.stdout.log')
+            $stderrPath = Join-Path $script:EvidenceDir ($Name + '.stderr.log')
+            $argLine = ($Arguments | ForEach-Object { Quote-NativeArg $_ }) -join ' '
+            $proc = Start-Process -FilePath $FilePath -ArgumentList $argLine -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+            $code = $proc.ExitCode
+            $output = @()
+            if (Test-Path -LiteralPath $stdoutPath) {
+                $output += Get-Content -LiteralPath $stdoutPath -Raw
+            }
+            if (Test-Path -LiteralPath $stderrPath) {
+                $output += Get-Content -LiteralPath $stderrPath -Raw
+            }
+        }
+        else {
+            $output = & $FilePath @Arguments 2>&1
+            $code = $LASTEXITCODE
+        }
     }
     finally {
         $ErrorActionPreference = $previousEap
@@ -109,6 +138,10 @@ function Invoke-Check {
 
     if ($null -eq $code) {
         $code = 1
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($LogFile) -and (Test-Path -LiteralPath $LogFile)) {
+        $output += Get-Content -LiteralPath $LogFile -Raw
     }
 
     $text = ($output | Out-String)
@@ -201,7 +234,7 @@ function Invoke-Ui {
     $exePath = Resolve-MacDeskExe
 
     $smokeDir = New-IsolatedTestDir 'ui-smoke'
-    Invoke-Check -Name 'ui-smoke' -FilePath $exePath -Arguments @('--smoke-test', [string]$SmokeSeconds, '--test-data-dir', $smokeDir) -ExpectText 'SMOKE_OK'
+    Invoke-Check -Name 'ui-smoke' -FilePath $exePath -Arguments @('--smoke-test', [string]$SmokeSeconds, '--test-data-dir', $smokeDir) -ExpectText 'SMOKE_OK' -GuiProcess -LogFile (Join-Path $smokeDir 'logs\macdesk-rs.log')
 
     $panelDir = New-IsolatedTestDir ('ui-panel-' + $Panel)
     $panelArgs = @()
@@ -216,7 +249,7 @@ function Invoke-Ui {
     $previousPanel = $env:MACDESK_QA_PANEL
     try {
         $env:MACDESK_QA_PANEL = $Panel
-        Invoke-Check -Name ('ui-panel-' + $Panel) -FilePath $exePath -Arguments $panelArgs -ExpectText 'SMOKE_OK'
+        Invoke-Check -Name ('ui-panel-' + $Panel) -FilePath $exePath -Arguments $panelArgs -ExpectText 'SMOKE_OK' -GuiProcess -LogFile (Join-Path $panelDir 'logs\macdesk-rs.log')
     }
     finally {
         if ($null -eq $previousPanel) {
@@ -232,7 +265,7 @@ function Invoke-Bench {
     Write-Section 'bench: isolated Dock benchmark'
     $exePath = Resolve-MacDeskExe
     $benchDir = New-IsolatedTestDir 'bench-dock'
-    Invoke-Check -Name 'bench-dock' -FilePath $exePath -Arguments @('--bench-dock', '--smoke-test', [string]$BenchSeconds, '--test-data-dir', $benchDir) -ExpectText 'BENCH_DOCK_OK'
+    Invoke-Check -Name 'bench-dock' -FilePath $exePath -Arguments @('--bench-dock', '--smoke-test', [string]$BenchSeconds, '--test-data-dir', $benchDir) -ExpectText 'BENCH_DOCK_OK' -GuiProcess -LogFile (Join-Path $benchDir 'logs\macdesk-rs.log')
 }
 
 function Invoke-Isolated {
