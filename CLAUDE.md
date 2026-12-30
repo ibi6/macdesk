@@ -1,6 +1,6 @@
-# MacDesk 软件工厂规则（阶段 2）
+# MacDesk 软件工厂规则（阶段 3）
 
-本文件约束所有参与 MacDesk 的 Agent。阶段 1 已启用“验证先行”；阶段 2 接入 pstack 工作法和 Noodle 受监督调度。所有合并仍由人批准，任何 Bot 不得自动合并。
+本文件约束所有参与 MacDesk 的 Agent。阶段 1 已启用“验证先行”；阶段 2 接入 pstack 工作法和 Noodle 受监督调度；阶段 3 增加真实桌面验证入口、防复发循环和清理流程。所有合并仍由人批准，任何 Bot 不得自动合并。
 
 ## 不可违反的规则
 
@@ -38,6 +38,13 @@ Prove 使用 `.claude/skills/verify-macdesk/SKILL.md`。最低证据：
 - 领班不写代码；构建不自证；验证不改构建分支；清理不删用户内容。
 - 阶段 2 不改业务代码；分支保护要求 PR + `Windows x64 tests & build check (Rust)`。
 
+## 阶段 3：真实桌面验证、防复发与清理
+
+- **真实桌面验证**：`tools/verify-macdesk.ps1 -Profile isolated -ConfirmIsolated` 只允许在专用 Windows 测试桌面运行；日常会话禁止。工作流 `.github/workflows/ui-proof.yml` 只手动触发，需要标签为 `self-hosted, windows, macdesk-ui` 的 runner，见 `docs/runner-setup.md`。
+- **防复发**：同一个错误出现两次时，运行 `/pstack:correct`（Claude Code）或按其流程手工执行：先找 mistake class，再按架构 → 类型 → lint/CI → 测试 → 文档的顺序修；每个新检查必须能在一个真实旧错误上失败。规则与执行方式写进本文件规则表，改表需人同意。
+- **清理**：`cleanup` skill 只清理已合并或明确可丢弃的 Noodle worktree 和 Bot 分支；`noodle worktree prune` 可自动处理已合并项，`--force`、删非 Bot 分支、关 issue 必须人同意。
+- 阶段 3 不自动注册 runner；仓库当前没有自托管 runner，`ui-proof.yml` 保持 `workflow_dispatch`，不要改成 `pull_request`。
+
 ## 读代码的顺序
 
 - 先读 `docs/review-lessons-2026-12-12.md` 的“维护经验”“如何复验”。
@@ -47,7 +54,7 @@ Prove 使用 `.claude/skills/verify-macdesk/SKILL.md`。最低证据：
 ## 同一个错误只犯一次
 
 - 修复 bug 时补回归测试。
-- 同类错误出现两次：优先用架构 / 类型 / lint / CI 防复发，其次测试，最后文档。
+- 同类错误出现两次：运行 `/pstack:correct`，优先用架构 / 类型 / lint / CI 防复发，其次测试，最后文档；每个新检查要在一个真实旧错误上验证会失败。
 - 规则与执行方式记录在本文件的“规则表”；改规则表需要人同意。
 
 ## 规则表
@@ -61,3 +68,5 @@ Prove 使用 `.claude/skills/verify-macdesk/SKILL.md`。最低证据：
 | 测试不碰日常配置 | `--test-data-dir` + `tools/verify-macdesk.ps1` |
 | 不自动合并 | Noodle `supervised` + 禁止 `noodle worktree merge` + 只用 `autopilot-stack` 语义 |
 | 构建与验证分离 | Noodle 流水线 `execute` → `verify-macdesk`；验证不改构建分支 |
+| 真实桌面测试只在专用环境 | `-Profile isolated -ConfirmIsolated`；手动 `ui-proof.yml`；不在日常会话运行 |
+| 同一个错误只犯两次 | `/pstack:correct` + 架构/类型/lint/测试；规则表记录执行方式 |

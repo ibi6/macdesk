@@ -27,6 +27,7 @@ schedule: "Follow-up stage after execute. Independently verify the draft PR befo
 4. 需要运行界面时，先构建并定位 `macdesk.exe`，再运行：
    - 隔离 smoke：`powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile ui -Panel updates`
    - Dock 基准：`powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile bench`
+   - 专用 Windows 桌面的真实窗口测试：`powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile isolated -ConfirmIsolated`
    - 手工启动：`macdesk.exe --smoke-test 8 --test-data-dir <独立空目录>`
 5. 对用户可见改动，按功能文件驱动受影响入口，覆盖成功 / 取消 / 错误 / 空状态 / 持久化路径；保存截图或录屏、日志、退出码、关键配置差异。
 6. 对照验收标准给出结论，把证据写进 PR 的“证明”区。
@@ -45,6 +46,9 @@ powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile ui -P
 
 # Dock 基准
 powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile bench
+
+# 真实窗口 ignored 测试（只在专用 Windows 桌面）
+powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile isolated -ConfirmIsolated
 
 # 单独运行需要独立桌面的测试组（只在专用 Windows 会话）
 powershell -ExecutionPolicy Bypass -File tools\run-ignored-tests.ps1 -Group isolated-desktop

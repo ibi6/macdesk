@@ -3,17 +3,23 @@
 Runs MacDesk verification checks and writes evidence logs.
 
 .DESCRIPTION
-Phase 1 wrapper for the Prove bot. It never uses the daily MacDesk config
+Phase 3 wrapper for the Prove bot. It never uses the daily MacDesk config
 directory, never runs --test-desktop, never runs live network tests, and never
 installs an update. All UI runs use a fresh --test-data-dir under the evidence
-folder.
+folder. The isolated profile is gated by -ConfirmIsolated and must only run on
+a dedicated Windows test desktop.
 
 .PARAMETER Profile
 quick    : cargo test --workspace --locked
 standard : all-targets tests + doc tests + release build
 ui       : isolated smoke + one panel check
 bench    : isolated Dock benchmark
+isolated : ignored tests that open real windows (dedicated Windows desktop only)
 all      : standard + ui + bench
+
+.PARAMETER ConfirmIsolated
+Required for -Profile isolated. Confirms this is a dedicated Windows test
+desktop, not the daily session.
 
 .PARAMETER Exe
 Path to macdesk.exe. Defaults to target\release\macdesk.exe, then
@@ -33,11 +39,14 @@ do not fail this script in Phase 1.
 powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile quick
 powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile ui -Panel updates
 powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile bench
+powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile isolated -ConfirmIsolated
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('quick', 'standard', 'ui', 'bench', 'all')]
+    [ValidateSet('quick', 'standard', 'ui', 'bench', 'isolated', 'all')]
     [string]$Profile = 'quick',
+
+    [switch]$ConfirmIsolated,
 
     [string]$Exe = '',
 
@@ -226,6 +235,18 @@ function Invoke-Bench {
     Invoke-Check -Name 'bench-dock' -FilePath $exePath -Arguments @('--bench-dock', '--smoke-test', [string]$BenchSeconds, '--test-data-dir', $benchDir) -ExpectText 'BENCH_DOCK_OK'
 }
 
+function Invoke-Isolated {
+    Write-Section 'isolated: real-window tests on a dedicated Windows desktop'
+    if (-not $ConfirmIsolated) {
+        throw 'Refusing -Profile isolated without -ConfirmIsolated. Run this only on a dedicated Windows test desktop, never on the daily session.'
+    }
+    $runner = Join-Path $script:RepoRoot 'tools\run-ignored-tests.ps1'
+    if (-not (Test-Path -LiteralPath $runner)) {
+        throw ('Missing ignored-tests runner: ' + $runner)
+    }
+    Invoke-Check -Name 'isolated-desktop' -FilePath 'powershell.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $runner, '-Group', 'isolated-desktop')
+}
+
 function Write-Summary {
     $summaryPath = Join-Path $script:EvidenceDir 'summary.txt'
     $lines = @()
@@ -275,6 +296,9 @@ switch ($Profile) {
     }
     'bench' {
         Invoke-Bench
+    }
+    'isolated' {
+        Invoke-Isolated
     }
     'all' {
         Invoke-Standard
