@@ -1,6 +1,6 @@
-# MacDesk 软件工厂规则（阶段 3）
+# MacDesk 软件工厂规则（阶段 4）
 
-本文件约束所有参与 MacDesk 的 Agent。阶段 1 已启用“验证先行”；阶段 2 接入 pstack 工作法和 Noodle 受监督调度；阶段 3 增加真实桌面验证入口、防复发循环和清理流程。所有合并仍由人批准，任何 Bot 不得自动合并。
+本文件约束所有参与 MacDesk 的 Agent。阶段 1 已启用“验证先行”；阶段 2 接入 pstack 工作法和 Noodle 受监督调度；阶段 3 增加真实桌面验证入口、防复发循环和清理流程；阶段 4 开启受控夜班（只构建和验证，不合并）。所有合并仍由人批准，任何 Bot 不得自动合并。
 
 ## 不可违反的规则
 
@@ -43,7 +43,16 @@ Prove 使用 `.claude/skills/verify-macdesk/SKILL.md`。最低证据：
 - **真实桌面验证**：`tools/verify-macdesk.ps1 -Profile isolated -ConfirmIsolated` 只允许在专用 Windows 测试桌面运行；日常会话禁止。工作流 `.github/workflows/ui-proof.yml` 只手动触发，需要标签为 `self-hosted, windows, macdesk-ui` 的 runner，见 `docs/runner-setup.md`。
 - **防复发**：同一个错误出现两次时，运行 `/pstack:correct`（Claude Code）或按其流程手工执行：先找 mistake class，再按架构 → 类型 → lint/CI → 测试 → 文档的顺序修；每个新检查必须能在一个真实旧错误上失败。规则与执行方式写进本文件规则表，改表需人同意。
 - **清理**：`cleanup` skill 只清理已合并或明确可丢弃的 Noodle worktree 和 Bot 分支；`noodle worktree prune` 可自动处理已合并项，`--force`、删非 Bot 分支、关 issue 必须人同意。
-- 阶段 3 不自动注册 runner；仓库当前没有自托管 runner，`ui-proof.yml` 保持 `workflow_dispatch`，不要改成 `pull_request`。
+- 阶段 3 已注册交互式 runner `macdesk-ui-01`（`self-hosted, windows, macdesk-ui`）；`ui-proof.yml` 保持 `workflow_dispatch`，只在桌面空闲时手动触发，不要改成 `pull_request`。
+
+## 阶段 4：受控夜班
+
+- 只有人明确说“开始夜班”并在 `docs/night-shift.md` 的 Allowlist 里点名条目时才运行；空 Allowlist 或条目不清就停下，不自己从 backlog 挑活。
+- 使用 pstack 的 `autopilot-stack` playbook：每个 PR 一个 owner，构建、开草稿 PR、独立验证，**停在已验证且当前 head 为绿的 PR**。
+- **禁止合并**：不使用 `autopilot-full`、`shipping`、`noodle worktree merge`、auto-merge，不推 `main`；handoff 后不再推送。
+- 红线路径不进入夜班：更新器、Explorer/任务栏/托盘/键盘 hook、文件移动/复制/拖放、配置恢复、提权/`macdesk-guard`、Release/tag、`--test-desktop`、联网测试、真实升级。
+- 默认只跑 `quick` / `standard`；`ui` / `bench` / `isolated` 只有在 Allowlist 明确写明“专用测试机且桌面空闲”时才跑。
+- 早班报告必须列出每个条目的 PR、commit、验证结论、跳过原因，并明确声明没有合并任何 PR。
 
 ## 读代码的顺序
 
@@ -70,3 +79,5 @@ Prove 使用 `.claude/skills/verify-macdesk/SKILL.md`。最低证据：
 | 构建与验证分离 | Noodle 流水线 `execute` → `verify-macdesk`；验证不改构建分支 |
 | 真实桌面测试只在专用环境 | `-Profile isolated -ConfirmIsolated`；手动 `ui-proof.yml`；不在日常会话运行 |
 | 同一个错误只犯两次 | `/pstack:correct` + 架构/类型/lint/测试；规则表记录执行方式 |
+| 夜班只做明确 Allowlist | `night-shift` skill + `docs/night-shift.md`；空 Allowlist 不启动 |
+| 夜班不合并 | 只用 `autopilot-stack`；禁止 `autopilot-full` / `shipping` / auto-merge |
