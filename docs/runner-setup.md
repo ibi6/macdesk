@@ -53,6 +53,15 @@
 
 这个 runner 目前注册在本机（Dell G15 笔记本，非专用 VM），因此**只在桌面空闲时手动触发 `ui-proof.yml`**，不要改成 `pull_request` 自动触发。runner 离线时，在 `C:\actions-runner` 重新运行 `run.cmd`。
 
+runner 需要预装 Rust stable（工作流只检查 `cargo --version`，不再联网安装 toolchain）。如果直连 `github.com` 不稳定，启动 `run.cmd` 前设置本地代理环境变量：
+
+```powershell
+$env:HTTP_PROXY = "http://127.0.0.1:7890"
+$env:HTTPS_PROXY = $env:HTTP_PROXY
+$env:NO_PROXY = "localhost,127.0.0.1,::1"
+C:\actions-runner\run.cmd
+```
+
 ## 安全边界
 
 - 工作流只读仓库内容（`permissions: contents: read`），不发布、不合并。
