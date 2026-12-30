@@ -2596,9 +2596,35 @@ mod tests {
                 "GlassPanelCache must bake and store the offscreen bitmap cleanly on WARP"
             );
 
-            // Frame 4-23: measure cached blit frames vs direct uncached frames
-            let t_cached = std::time::Instant::now();
+            // Warm the cached blit path before timing. The bake frame can still be
+            // draining on WARP, and that one-time cost must not be charged to the
+            // steady-state blit comparison.
+            for _ in 0..2 {
+                d2d_ctx.BeginDraw();
+                let c = GlassCanvas::new(
+                    &gpu,
+                    &d2d_ctx,
+                    &solid,
+                    &grad_cache,
+                    &noise_brush,
+                    &wall_brush,
+                    &panel_cache,
+                    1.0,
+                    200.0,
+                    120.0,
+                    856.0,
+                    608.0,
+                );
+                c.clear_transparent();
+                c.draw_liquid_glass(panel, 22.0, &theme, true);
+                d2d_ctx.EndDraw(None, None).expect("EndDraw cached warmup");
+            }
+
+            // Measure per-frame medians so a single scheduler stall on a shared CI
+            // runner cannot turn a real cache win into a false failure.
+            let mut cached_samples = Vec::with_capacity(20);
             for _ in 0..20 {
+                let start = std::time::Instant::now();
                 d2d_ctx.BeginDraw();
                 let c = GlassCanvas::new(
                     &gpu,
@@ -2617,11 +2643,14 @@ mod tests {
                 c.clear_transparent();
                 c.draw_liquid_glass(panel, 22.0, &theme, true);
                 d2d_ctx.EndDraw(None, None).expect("EndDraw cached");
+                cached_samples.push(start.elapsed().as_secs_f64() * 1000.0);
             }
-            let cached_ms = t_cached.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            cached_samples.sort_by(|a, b| a.partial_cmp(b).expect("cached sample order"));
+            let cached_ms = cached_samples[cached_samples.len() / 2];
 
-            let t_direct = std::time::Instant::now();
+            let mut direct_samples = Vec::with_capacity(20);
             for _ in 0..20 {
+                let start = std::time::Instant::now();
                 d2d_ctx.BeginDraw();
                 let c = GlassCanvas::new(
                     &gpu,
@@ -2640,15 +2669,17 @@ mod tests {
                 c.clear_transparent();
                 c.draw_liquid_glass_direct(panel, 22.0, &theme, true);
                 d2d_ctx.EndDraw(None, None).expect("EndDraw direct bench");
+                direct_samples.push(start.elapsed().as_secs_f64() * 1000.0);
             }
-            let direct_ms = t_direct.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            direct_samples.sort_by(|a, b| a.partial_cmp(b).expect("direct sample order"));
+            let direct_ms = direct_samples[direct_samples.len() / 2];
             eprintln!(
-                "GLASS_CACHE_BENCH_856x608 direct_ms={direct_ms:.3} cached_ms={cached_ms:.3} speedup={:.2}x",
+                "GLASS_CACHE_BENCH_856x608 direct_ms={direct_ms:.3} cached_ms={cached_ms:.3} speedup={:.2}x (median of 20)",
                 direct_ms / cached_ms.max(0.001)
             );
             assert!(
                 cached_ms < direct_ms,
-                "cached glass blit ({cached_ms:.3}ms) must be faster than direct ({direct_ms:.3}ms)"
+                "cached glass blit median ({cached_ms:.3}ms) must be faster than direct median ({direct_ms:.3}ms)"
             );
 
             // Upload a new wallpaper generation and verify stale baked panel is pruned immediately!
