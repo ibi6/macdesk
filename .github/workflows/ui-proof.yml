@@ -49,9 +49,6 @@ jobs:
           }
           cargo --version
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
       - name: Run unit tests
         # The self-hosted laptop can have an elevated daily app owning the
         # foreground desktop; this fixture is still covered by the hosted CI job.
