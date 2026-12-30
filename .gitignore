@@ -32,3 +32,4 @@ desktop.ini
 
 # Noodle runtime state
 /.noodle/
+.worktrees/
