@@ -1,6 +1,6 @@
-# MacDesk 软件工厂规则（阶段 1）
+# MacDesk 软件工厂规则（阶段 2）
 
-本文件约束所有参与 MacDesk 的 Agent。阶段 1 只启用“验证先行”：先手动跑 Prove，所有合并仍由人批准。后续阶段再接入 pstack / Noodle / 清理 Bot。
+本文件约束所有参与 MacDesk 的 Agent。阶段 1 已启用“验证先行”；阶段 2 接入 pstack 工作法和 Noodle 受监督调度。所有合并仍由人批准，任何 Bot 不得自动合并。
 
 ## 不可违反的规则
 
@@ -20,7 +20,7 @@
 7. **不把用户个人信息、联系方式、私信内容带进仓库。** 公开反馈只保留复现所需信息。
 8. **不执行 `--test-desktop`、真实升级、真实桌面接管**，除非在独立 Windows 测试会话且人已同意。
 
-## 验证先行（阶段 1）
+## 验证先行（阶段 1 起）
 
 Prove 使用 `.claude/skills/verify-macdesk/SKILL.md`。最低证据：
 
@@ -28,6 +28,15 @@ Prove 使用 `.claude/skills/verify-macdesk/SKILL.md`。最低证据：
 - `powershell -ExecutionPolicy Bypass -File tools\verify-macdesk.ps1 -Profile quick`
 - 用户可见改动：`tools/verify-macdesk.ps1 -Profile ui`，或手工 smoke / bench + 截图或录屏 + 日志 + 退出码
 - 涉及更新器 / 文件操作：失败分支、旧数据保留、备份 / 恢复结果
+
+## 阶段 2：pstack 与 Noodle
+
+- **pstack**：Claude Code 里用 `/pstack:poteto-mode` 进入工作法；`/pstack:setup-pstack` 只写用户级 `~/.claude/rules/pstack-models.md`，不写进仓库。
+- **只允许 `autopilot-stack` 语义**：构建 + 验证，停在已验证的 PR，交给人合并。`autopilot-full`、`shipping` 或任何自动合并都必须在人明确授权后才可用。
+- **Noodle 受监督模式**：`.noodle.toml` 使用 `mode = "supervised"`，并发为 1。`schedule` 只拆活不写代码；`execute` 只开草稿 PR；`verify-macdesk` 独立证明；`cleanup` 只清理已合并的 Bot 产物。
+- **禁止 `noodle worktree merge` 和直接推 `main`**。Noodle 的自动合并必须保持关闭；合并只能由人执行或明确授权。
+- 领班不写代码；构建不自证；验证不改构建分支；清理不删用户内容。
+- 阶段 2 不改业务代码；分支保护要求 PR + `Windows x64 tests & build check (Rust)`。
 
 ## 读代码的顺序
 
@@ -45,8 +54,10 @@ Prove 使用 `.claude/skills/verify-macdesk/SKILL.md`。最低证据：
 
 | 规则 | 执行方式 |
 |---|---|
-| 不直推 `main` | 分支 + PR；阶段 2 起启用分支保护 |
+| 不直推 `main` | 分支 + PR；`main` 已启用分支保护，必需检查 `Windows x64 tests & build check (Rust)` |
 | 一个 bug 一个 PR | PR 模板检查 |
 | 没有证明不合并 | `verify-macdesk` + PR 模板 + 人审批 |
 | 高风险改动先问人 | PR 模板风险标记 + 本文件红线 |
 | 测试不碰日常配置 | `--test-data-dir` + `tools/verify-macdesk.ps1` |
+| 不自动合并 | Noodle `supervised` + 禁止 `noodle worktree merge` + 只用 `autopilot-stack` 语义 |
+| 构建与验证分离 | Noodle 流水线 `execute` → `verify-macdesk`；验证不改构建分支 |

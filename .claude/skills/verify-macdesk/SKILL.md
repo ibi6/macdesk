@@ -1,6 +1,7 @@
 ---
 name: verify-macdesk
 description: "Independently verify a MacDesk change on Windows using the repository's native tests, isolated smoke/bench runs, panel checks, and evidence capture. Use before merge or when a bug fix needs proof."
+schedule: "Follow-up stage after execute. Independently verify the draft PR before human merge; never merge."
 ---
 
 # Verify MacDesk
