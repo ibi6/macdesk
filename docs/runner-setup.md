@@ -62,6 +62,8 @@ $env:NO_PROXY = "localhost,127.0.0.1,::1"
 C:\actions-runner\run.cmd
 ```
 
+自托管 runner 运行在带日常应用的桌面时，`guard_clears_hidden_style_when_hidden_target_took_foreground` 可能因前台窗口被提权应用占用而失败；`ui-proof.yml` 的单元测试步骤显式跳过这一项，主 CI（GitHub 托管）仍会运行它。
+
 ## 安全边界
 
 - 工作流只读仓库内容（`permissions: contents: read`），不发布、不合并。
